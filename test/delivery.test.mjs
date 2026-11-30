@@ -456,6 +456,47 @@ test("reload rebuilds the delivered set from the ledger and listAdmittedDeliveri
 	assert.equal(s.exists(f2), false);
 });
 
+test("async session entries re-ack a phone reply without delivering it twice", async (t) => {
+	const s = setup({
+		ctx: {
+			sessionManager: {
+				getEntries: async () => [
+					{ type: "custom", customType: "session_control_delivery", data: { deliveryId: "d1" } },
+				],
+			},
+		},
+	});
+	t.after(s.cleanup);
+	const file = answerFile(s.home, { kind: "turn", text: "이미 전달한 답변" });
+
+	await s.delivery.drain();
+
+	assert.deepEqual(s.calls, []);
+	assert.deepEqual(s.posts[0].body, { deliveryId: "d1", how: "message", detail: null });
+	assert.equal(s.exists(file), false);
+});
+
+test("a disposed async session entry read still allows ledger-based re-acks", async (t) => {
+	const s = setup({
+		ctx: {
+			sessionManager: {
+				getEntries: async () => {
+					throw Object.assign(new Error("session closed"), { name: "SessionDisposedError" });
+				},
+			},
+		},
+	});
+	t.after(s.cleanup);
+	fs.mkdirSync(path.join(s.home, "ledger"), { recursive: true });
+	fs.writeFileSync(ledgerFile(s.home), JSON.stringify({ v: 1, ids: ["d1"] }));
+	answerFile(s.home, { kind: "turn", text: "이미 전달한 답변" });
+
+	await s.delivery.drain();
+
+	assert.deepEqual(s.calls, []);
+	assert.deepEqual(s.posts[0].body, { deliveryId: "d1", how: "message", detail: null });
+});
+
 test("the ledger records the deliveryId before the bridge call runs", async (t) => {
 	const s = setup({ items: { [ITEM]: questionItem() } });
 	t.after(s.cleanup);

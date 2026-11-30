@@ -87,7 +87,7 @@ function makeHarness() {
 	async function turn({ tools = [], aborted = false, abortSource } = {}) {
 		state.stamp += 1000;
 		const message = { role: "assistant", content: [{ type: "text", text: `완료 ${state.stamp}` }], timestamp: state.stamp };
-		capture.onAgentStart(ctx);
+		await capture.onAgentStart(ctx);
 		for (const tool of tools) {
 			capture.onToolExecutionStart({ toolCallId: tool.id ?? "t", toolName: tool.name, args: tool.args ?? {} }, ctx);
 			capture.onToolExecutionEnd({ toolCallId: tool.id ?? "t", toolName: tool.name, result: tool.result ?? { content: [] }, isError: false }, ctx);

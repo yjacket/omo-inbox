@@ -263,7 +263,7 @@ export function createInbox(pi, deps = {}) {
 		}
 		capture.restoreEpisode(body?.items);
 		capture.reportOpenQuestionBridgeStates(body?.items);
-		if (reload) capture.recoverTurnEnd(body?.items);
+		if (reload) await capture.recoverTurnEnd(body?.items);
 	}
 
 	/** The desk install the trial mode coexists with; its config is what takeover reads. */
@@ -867,7 +867,7 @@ export function createInbox(pi, deps = {}) {
 		});
 		pi?.on?.("tool_execution_end", onToolExecutionEnd);
 		const capturing = (name, call) => safe(name, async (event, eventCtx) => {
-			call(event, eventCtx ?? ctx);
+			return call(event, eventCtx ?? ctx);
 		});
 		pi?.on?.("tool_execution_start", capturing("capture:tool_execution_start", (event, c) => capture.onToolExecutionStart(event, c)));
 		pi?.on?.("tool_execution_end", capturing("capture:tool_execution_end", (event, c) => capture.onToolExecutionEnd(event, c)));
@@ -875,7 +875,7 @@ export function createInbox(pi, deps = {}) {
 		pi?.on?.("message_end", capturing("message_end", (event, c) => capture.onMessageEnd(event, c)));
 		pi?.on?.("agent_start", capturing("agent_start", (_event, c) => {
 			bridge.setRunInFlight(true);
-			capture.onAgentStart(c);
+			return capture.onAgentStart(c);
 		}));
 		pi?.on?.("agent_end", capturing("agent_end", (event, c) => {
 			bridge.setRunInFlight(false);

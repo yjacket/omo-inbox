@@ -32,6 +32,13 @@ function fakeCtx(over = {}) {
 	};
 }
 
+function asyncBranchCtx(branch) {
+	const ctx = fakeCtx({ branch });
+	const getBranch = ctx.sessionManager.getBranch;
+	ctx.sessionManager.getBranch = async () => getBranch();
+	return ctx;
+}
+
 function assistantMessage(text = ASSISTANT_TEXT) {
 	return { role: "assistant", content: [{ type: "text", text }] };
 }
@@ -97,8 +104,8 @@ function makeCapture(options = {}) {
 	return { capture, state, posts, logs, summaries, timers, only, items, activities, flush, advance };
 }
 
-function runTurnAt(harness, ctx, { messages = [assistantMessage()], aborted = false, abortSource } = {}) {
-	harness.capture.onAgentStart(ctx);
+async function runTurnAt(harness, ctx, { messages = [assistantMessage()], aborted = false, abortSource } = {}) {
+	await harness.capture.onAgentStart(ctx);
 	harness.capture.onAgentEnd({ messages, aborted, abortSource }, ctx);
 	harness.capture.onAgentSettled(ctx);
 	return ctx;
@@ -109,9 +116,9 @@ function stamped(text, timestamp) {
 }
 
 /** One run with one stamped assistant message: start, message_end (a line), end, settled. */
-function runLineTurn(harness, ctx, { text = ASSISTANT_TEXT, stamp = 5000, ...rest } = {}) {
+async function runLineTurn(harness, ctx, { text = ASSISTANT_TEXT, stamp = 5000, ...rest } = {}) {
 	const message = stamped(text, stamp);
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	harness.capture.onMessageEnd({ message }, ctx);
 	harness.capture.onAgentEnd({ messages: [message], ...rest }, ctx);
 	harness.capture.onAgentSettled(ctx);
@@ -124,7 +131,7 @@ const lineItemId = (harness) => `i-${harness.posts.findIndex((entry) => entry.pa
 /** A terminal background job started inside the episode (a level signal: published once). */
 const JOB = { source: "terminal-background-sessions", activeCount: 1, items: [{ id: "bg-1", startedAtMs: START_AT + 10 }] };
 
-function runTurn(harness, options = {}) {
+async function runTurn(harness, options = {}) {
 	const ctx = options.ctx ?? fakeCtx();
 	harness.capture.onSessionStart(ctx);
 	return runTurnAt(harness, ctx, options);
@@ -132,7 +139,7 @@ function runTurn(harness, options = {}) {
 
 test("meta is posted before the first item and carries the thread facts", async () => {
 	const harness = makeCapture();
-	const ctx = runTurn(harness);
+	const ctx = await runTurn(harness);
 	await harness.advance(2500);
 	await harness.flush();
 
@@ -146,6 +153,59 @@ test("meta is posted before the first item and carries the thread facts", async 
 		model: "anthropic/claude-haiku-4-5",
 	});
 	assert.equal(harness.posts.filter((entry) => entry.path.endsWith("/meta")).length, 1);
+});
+
+test("async session branch supplies thread metadata and the phone's request text", async () => {
+	const harness = makeCapture();
+	const ctx = asyncBranchCtx();
+	harness.capture.onSessionStart(ctx);
+	await harness.capture.onAgentStart(ctx);
+	harness.capture.onMessageEnd({ message: stamped(ASSISTANT_TEXT, 5000) }, ctx);
+	await harness.flush();
+
+	const meta = harness.only("/meta")[0].body;
+	assert.equal(meta.firstRequest, USER_TEXT);
+	assert.equal(meta.lastRequest, USER_TEXT);
+	assert.equal(harness.items()[0].raw.request, USER_TEXT);
+});
+
+test("async session branch supplies the episode opener stamp at agent start", async () => {
+	const harness = makeCapture();
+	const ctx = asyncBranchCtx([
+		{ type: "message", message: { role: "user", timestamp: 4200, content: USER_TEXT } },
+	]);
+	await harness.capture.onAgentStart(ctx);
+	harness.capture.onMessageEnd({ message: stamped(ASSISTANT_TEXT, 5000) }, ctx);
+	await harness.flush();
+
+	assert.equal(harness.items()[0]?.meta.episode.key, `e:${SESSION}:4200`, harness.logs.join("\n"));
+});
+
+test("async session branch recovers a turn end dropped by reload", async () => {
+	const harness = makeCapture();
+	const ctx = asyncBranchCtx([
+		{ type: "message", message: { ...stamped(ASSISTANT_TEXT, 900_000), stopReason: "stop" } },
+	]);
+	harness.capture.onSessionStart(ctx);
+	await harness.capture.recoverTurnEnd([]);
+	await harness.advance(2500);
+
+	assert.equal(harness.items()[0]?.raw.final, ASSISTANT_TEXT, harness.logs.join("\n"));
+});
+
+test("a disposed async session branch is ignored without an unhandled rejection", async () => {
+	const harness = makeCapture();
+	const ctx = fakeCtx();
+	ctx.sessionManager.getBranch = async () => {
+		throw Object.assign(new Error("session closed"), { name: "SessionDisposedError" });
+	};
+	harness.capture.onSessionStart(ctx);
+	await harness.capture.recoverTurnEnd([]);
+	await harness.flush();
+
+	assert.equal(harness.timers.size, 0);
+	assert.deepEqual(harness.items(), []);
+	assert.deepEqual(harness.logs, []);
 });
 
 test("meta is re-sent once a request exists, keeping firstRequest and updating lastRequest", async () => {
@@ -167,7 +227,7 @@ test("meta is re-sent once a request exists, keeping firstRequest and updating l
 	assert.equal(harness.only("/meta")[0].body.lastRequest, "");
 
 	branch = [{ type: "message", message: { role: "user", content: [{ type: "text", text: "첫 요청" }] } }];
-	runTurnAt(harness, ctx);
+	await runTurnAt(harness, ctx);
 	await harness.advance(2500);
 	let metas = harness.only("/meta");
 	assert.equal(metas.length, 2);
@@ -175,7 +235,7 @@ test("meta is re-sent once a request exists, keeping firstRequest and updating l
 	assert.equal(metas[1].body.lastRequest, "첫 요청");
 
 	branch = [...branch, { type: "message", message: { role: "user", content: [{ type: "text", text: "두 번째 요청" }] } }];
-	runTurnAt(harness, ctx);
+	await runTurnAt(harness, ctx);
 	await harness.advance(2500);
 	metas = harness.only("/meta");
 	assert.equal(metas.length, 3);
@@ -249,7 +309,7 @@ test("an empty session id posts nothing and logs once", async () => {
 		},
 	});
 	harness.capture.onSessionStart(ctx);
-	runTurnAt(harness, ctx);
+	await runTurnAt(harness, ctx);
 	harness.capture.onAskUserAsked({ ctx, request: { requestId: "r-1", questions: [] } });
 	harness.capture.onInput({ source: "interactive" }, ctx);
 	await harness.advance(2500);
@@ -261,7 +321,7 @@ test("a throw from the settle timer is logged, not left unhandled", async () => 
 	const harness = makeCapture();
 	const ctx = fakeCtx({ ctx: { isIdle: () => { throw new Error("boom"); } } });
 	harness.capture.onSessionStart(ctx);
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	harness.capture.onAgentEnd({ messages: [assistantMessage()] }, ctx);
 	harness.capture.onAgentSettled(ctx);
 	await harness.advance(2500);
@@ -431,7 +491,7 @@ test("a close that lands before the item response is applied once the id arrives
 
 test("a settled turn waits 2500 ms and then closes the episode with a needs-you final", async () => {
 	const harness = makeCapture();
-	runTurn(harness);
+	await runTurn(harness);
 	assert.equal(harness.timers.size, 1);
 	const [handle] = [...harness.timers];
 	assert.equal(handle.ms, 2500);
@@ -465,7 +525,7 @@ test("a settled turn waits 2500 ms and then closes the episode with a needs-you 
 
 test("a second settle in the same run does not post a second final", async () => {
 	const harness = makeCapture({ goal: { status: "complete", objective: "배포 준비", updatedAt: Math.ceil(START_AT / 1000) } });
-	const ctx = runTurn(harness);
+	const ctx = await runTurn(harness);
 	await harness.advance(2500);
 	assert.deepEqual(kinds(harness), ["done"]);
 	harness.capture.onAgentSettled(ctx);
@@ -476,9 +536,9 @@ test("a second settle in the same run does not post a second final", async () =>
 
 test("agent_start inside the settle delay cancels the classification", async () => {
 	const harness = makeCapture();
-	const ctx = runTurn(harness);
+	const ctx = await runTurn(harness);
 	await harness.advance(1000);
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	await harness.advance(10_000);
 	assert.deepEqual(harness.items(), []);
 	assert.deepEqual(harness.activities(), [
@@ -492,14 +552,14 @@ test("no turn item is created while a question or permission dialog is open", as
 	const ctx = fakeCtx();
 	harness.capture.onSessionStart(ctx);
 	harness.capture.onAskUserAsked({ ctx, request: { requestId: "r-open", questions: [], waitForAnswer: true } });
-	runTurnAt(harness, ctx);
+	await runTurnAt(harness, ctx);
 	await harness.advance(2500);
 	assert.equal(harness.items().length, 1);
 	assert.equal(harness.items()[0].kind, "question");
 
 	harness.capture.onAskUserClosed({ requestId: "r-open", status: "answered", resolvedBy: "local_ui" });
 	harness.capture.onPermissionDialog({ id: "d-1", title: "Permission required: bash", options: ["Allow once", "Deny"] }, ctx);
-	runTurnAt(harness, ctx);
+	await runTurnAt(harness, ctx);
 	await harness.advance(2500);
 	assert.deepEqual(harness.items().map((item) => item.kind), ["question", "permission"]);
 	assert.equal(harness.items()[1].dedupeKey, "perm:d-1");
@@ -508,7 +568,7 @@ test("no turn item is created while a question or permission dialog is open", as
 
 test("a user abort posts a quiet turn", async () => {
 	const harness = makeCapture();
-	runTurn(harness, { aborted: true, abortSource: "user" });
+	await runTurn(harness, { aborted: true, abortSource: "user" });
 	await harness.advance(2500);
 	assert.equal(harness.items()[0].kind, "turn");
 	assert.equal(harness.items()[0].policy, "quiet");
@@ -518,7 +578,7 @@ test("an active goal with a wake source posts the line and marks it waiting", as
 	const harness = makeCapture({ goal: { status: "active", objective: "배포 준비", updatedAt: 10 } });
 	const ctx = fakeCtx();
 	harness.capture.onSessionStart(ctx);
-	runLineTurn(harness, ctx);
+	await runLineTurn(harness, ctx);
 	harness.capture.onSignal("wake_source_state", { source: "senpi-task", activeCount: 2 });
 	await harness.advance(2500);
 	assert.deepEqual(harness.items(), [
@@ -550,7 +610,7 @@ test("holds, a scheduled continuation and a running monitor each keep the episod
 		const harness = makeCapture({ goal: { status: "active", objective: "배포 준비", updatedAt: 10 } });
 		const ctx = fakeCtx();
 		harness.capture.onSessionStart(ctx);
-		runLineTurn(harness, ctx);
+		await runLineTurn(harness, ctx);
 		// An agent start clears the scheduled flag, so these arrive after it.
 		harness.capture.onSignal(entry.channel, entry.event);
 		await harness.advance(2500);
@@ -564,7 +624,7 @@ test("an active goal with no wake, hold or schedule closes stalled", async () =>
 	const ctx = fakeCtx();
 	harness.capture.onSessionStart(ctx);
 	harness.capture.onSignal("wake_source_state", { source: "omo-inbox", activeCount: 3 });
-	runLineTurn(harness, ctx);
+	await runLineTurn(harness, ctx);
 	await harness.advance(2500);
 	assert.deepEqual(kinds(harness), ["progress", "turn"]);
 	const final = harness.items()[1];
@@ -578,7 +638,7 @@ test("an active goal with no wake, hold or schedule closes stalled", async () =>
 
 test("a stopped active goal is a plain needs-you turn", async () => {
 	const harness = makeCapture({ goal: { status: "active", objective: "배포 준비", updatedAt: 10, continuationStoppedAt: 11 } });
-	runTurn(harness);
+	await runTurn(harness);
 	await harness.advance(2500);
 	assert.equal(harness.items()[0].kind, "turn");
 	assert.equal(harness.items()[0].policy, "needs-you");
@@ -594,7 +654,7 @@ test("a needs-you final reports its standing monitors and watchCount follows the
 		activeCount: 1,
 		monitors: [{ id: "m-standing", startedAtMs: START_AT, persistent: true, paused: false }],
 	});
-	runTurnAt(harness, ctx);
+	await runTurnAt(harness, ctx);
 	await harness.advance(2500);
 	assert.deepEqual(kinds(harness), ["turn"]);
 	assert.equal(harness.items()[0].meta.watch, 1);
@@ -620,7 +680,7 @@ test("a paused standing monitor is not reported on the final", async () => {
 		activeCount: 1,
 		monitors: [{ id: "m-paused", startedAtMs: START_AT, persistent: true, paused: true }],
 	});
-	runTurnAt(harness, ctx);
+	await runTurnAt(harness, ctx);
 	await harness.advance(2500);
 	assert.deepEqual(kinds(harness), ["turn"]);
 	assert.equal(harness.items()[0].meta.watch, undefined);
@@ -634,7 +694,7 @@ test("a desk wake is a waiting line in either mode and carries the boards it wai
 		const ctx = fakeCtx();
 		harness.capture.onSessionStart(ctx);
 		harness.capture.onSignal("wake_source_state", { source: "omo-desk", activeCount: 1 });
-		runLineTurn(harness, ctx);
+		await runLineTurn(harness, ctx);
 		await harness.advance(2500);
 		assert.deepEqual(kinds(harness), ["progress"], mode);
 		assert.deepEqual(stateBodies(harness), [{ state: "waiting", reasons: ["omo-desk"], boards: mode === "trial" ? boards : [] }], mode);
@@ -695,7 +755,7 @@ test("a settled turn does not repeat a blocked goal the tool event already captu
 	const harness = makeCapture({ goal: { status: "blocked", blockedReason: "키 필요", objective: "배포", updatedAt: 7 } });
 	const ctx = fakeCtx();
 	harness.capture.onSessionStart(ctx);
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	harness.capture.onToolExecutionEnd({ toolName: "update_goal", result: { details: { goal: harness.state.goal } } }, ctx);
 	await harness.flush();
 	harness.capture.onAgentEnd({ messages: [assistantMessage()] }, ctx);
@@ -708,7 +768,7 @@ test("a complete goal updated in this run posts done once", async () => {
 	const harness = makeCapture();
 	const ctx = fakeCtx();
 	harness.capture.onSessionStart(ctx);
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	harness.state.goal = { status: "complete", objective: "배포", updatedAt: 1100 };
 	harness.capture.onAgentEnd({ messages: [assistantMessage()] }, ctx);
 	harness.capture.onAgentSettled(ctx);
@@ -718,7 +778,7 @@ test("a complete goal updated in this run posts done once", async () => {
 
 test("activity is posted for interactive input and agent start only", async () => {
 	const harness = makeCapture();
-	const ctx = runTurn(harness);
+	const ctx = await runTurn(harness);
 	harness.capture.onInput({ source: "interactive", text: "계속" }, ctx);
 	harness.capture.onInput({ source: "extension", text: "계속" }, ctx);
 	harness.capture.onInput({ source: "rpc", text: "계속" }, ctx);
@@ -732,7 +792,7 @@ test("activity is posted for interactive input and agent start only", async () =
 test("the queue keeps a failed post in order and retries it on the next flush", async () => {
 	const harness = makeCapture();
 	harness.state.fail = true;
-	runTurn(harness);
+	await runTurn(harness);
 	await harness.advance(2500);
 	assert.deepEqual(harness.items(), []);
 	assert.equal(harness.logs.some((line) => line.includes("queued for retry")), true);
@@ -750,7 +810,7 @@ test("the queue keeps a failed post in order and retries it on the next flush", 
 test("a summary request returned by the items post is handed to onSummaryRequest", async () => {
 	const summaryRequest = { system: "s", user: "u", maxTokens: 700 };
 	const harness = makeCapture({ summaryRequest });
-	runTurn(harness);
+	await runTurn(harness);
 	await harness.advance(2500);
 	assert.equal(harness.summaries.length, 1);
 	assert.deepEqual(harness.summaries[0].request, summaryRequest);
@@ -759,7 +819,7 @@ test("a summary request returned by the items post is handed to onSummaryRequest
 
 test("child sessions and non-tui modes stay inert", async () => {
 	const child = makeCapture({ env: { OMO_SENPI_TASK_RPC_CHILD: "1" } });
-	const childCtx = runTurn(child);
+	const childCtx = await runTurn(child);
 	child.capture.onAskUserAsked({ request: { requestId: "r", questions: [] } });
 	child.capture.onInput({ source: "interactive" }, childCtx);
 	child.capture.onNotice({ producer: "omo-inbox", dedupeKey: "k", title: "t", body: "b", urgency: "now" }, childCtx);
@@ -768,7 +828,7 @@ test("child sessions and non-tui modes stay inert", async () => {
 
 	const rpc = makeCapture();
 	const rpcCtx = fakeCtx({ ctx: { mode: "rpc" } });
-	runTurn(rpc, { ctx: rpcCtx });
+	await runTurn(rpc, { ctx: rpcCtx });
 	rpc.capture.onAskUserAsked({ ctx: rpcCtx, request: { requestId: "r", questions: [] } });
 	await rpc.advance(3000);
 	assert.deepEqual(rpc.posts, []);
@@ -776,12 +836,12 @@ test("child sessions and non-tui modes stay inert", async () => {
 
 test("an assistant message without text parts produces no item", async () => {
 	const harness = makeCapture();
-	runTurn(harness, { messages: [{ role: "assistant", content: [{ type: "toolCall", name: "read" }] }] });
+	await runTurn(harness, { messages: [{ role: "assistant", content: [{ type: "toolCall", name: "read" }] }] });
 	await harness.advance(2500);
 	assert.deepEqual(harness.items(), []);
 
 	const empty = makeCapture();
-	runTurn(empty, { messages: [{ role: "assistant", content: [] }] });
+	await runTurn(empty, { messages: [{ role: "assistant", content: [] }] });
 	await empty.advance(2500);
 	assert.deepEqual(empty.items(), []);
 });
@@ -790,7 +850,7 @@ test("message_end alone can supply the turn text", async () => {
 	const harness = makeCapture();
 	const ctx = fakeCtx();
 	harness.capture.onSessionStart(ctx);
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	harness.capture.onMessageStart({ message: assistantMessage() }, ctx);
 	harness.capture.onMessageEnd({ message: assistantMessage("배포 준비가 끝났습니다.") }, ctx);
 	harness.capture.onAgentEnd({ messages: [] }, ctx);
@@ -802,7 +862,7 @@ test("message_end alone can supply the turn text", async () => {
 test("the cache post only fires when warmUntil moves by more than 30 s", async () => {
 	const tracker = { value: { warmUntil: START_AT + 300_000, ttlSec: 300 }, onAssistantStart: () => tracker.value };
 	const harness = makeCapture({ cacheTracker: tracker });
-	const ctx = runTurn(harness);
+	const ctx = await runTurn(harness);
 	harness.capture.onMessageStart({ message: assistantMessage() }, ctx);
 	await harness.flush();
 	assert.deepEqual(harness.only("/cache")[0].body, { warmUntil: START_AT + 300_000, ttlSec: 300 });
@@ -854,7 +914,7 @@ test("the answer frame is not the request text and the request is capped", async
 			},
 		},
 	});
-	runTurn(harness, { ctx });
+	await runTurn(harness, { ctx });
 	await harness.advance(2500);
 	assert.equal(harness.items()[0].raw.request.length, 2048);
 	assert.equal(harness.items()[0].raw.request, long.slice(0, 2048));
@@ -865,7 +925,7 @@ test("goal active, background job started mid-turn is a waiting line, not a stal
 	const harness = makeCapture({ goal: { status: "active", objective: "배포 준비", updatedAt: 10 } });
 	const ctx = fakeCtx();
 	harness.capture.onSessionStart(ctx);
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	harness.capture.onSignal("wake_source_state", JOB);
 	const message = stamped(ASSISTANT_TEXT, 5000);
 	harness.capture.onMessageEnd({ message }, ctx);
@@ -888,7 +948,7 @@ test("no goal and a background job is a waiting line, not a needs-you turn", asy
 	const ctx = fakeCtx();
 	harness.capture.onSessionStart(ctx);
 	harness.capture.onSignal("wake_source_state", JOB);
-	runLineTurn(harness, ctx);
+	await runLineTurn(harness, ctx);
 	await harness.advance(2500);
 	assert.deepEqual(kinds(harness), ["progress"]);
 	assert.equal(stateBodies(harness).length, 1);
@@ -900,9 +960,9 @@ test("signals published before the session start and across turn ends still coun
 	harness.capture.onSignal("wake_source_state", JOB);
 	const ctx = fakeCtx();
 	harness.capture.onSessionStart(ctx);
-	runLineTurn(harness, ctx, { stamp: 5000 });
+	await runLineTurn(harness, ctx, { stamp: 5000 });
 	await harness.advance(2500);
-	runLineTurn(harness, ctx, { stamp: 6000 });
+	await runLineTurn(harness, ctx, { stamp: 6000 });
 	await harness.advance(2500);
 	assert.deepEqual(kinds(harness), ["progress", "progress"]);
 	assert.equal(stateBodies(harness).length, 2);
@@ -914,7 +974,7 @@ test("flip: the last job ending while idle closes the episode after 10 s", async
 		const ctx = fakeCtx();
 		harness.capture.onSessionStart(ctx);
 		harness.capture.onSignal("wake_source_state", JOB);
-		runLineTurn(harness, ctx);
+		await runLineTurn(harness, ctx);
 		await harness.advance(2500);
 		assert.deepEqual(kinds(harness), ["progress"]);
 
@@ -938,12 +998,12 @@ test("flip: a start within 10 s cancels the close", async () => {
 	const ctx = fakeCtx();
 	harness.capture.onSessionStart(ctx);
 	harness.capture.onSignal("wake_source_state", JOB);
-	runLineTurn(harness, ctx);
+	await runLineTurn(harness, ctx);
 	await harness.advance(2500);
 	harness.capture.onSignal("wake_source_state", { source: JOB.source, activeCount: 0 });
 	assert.equal(harness.timers.size, 1);
 	await harness.advance(5000);
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	assert.equal(harness.timers.size, 0);
 	await harness.advance(30_000);
 	assert.deepEqual(kinds(harness), ["progress"]);
@@ -960,7 +1020,7 @@ test("flip: a wake that returns, a running session or no open episode arm nothin
 	assert.equal(harness.timers.size, 0, "no episode open yet");
 
 	harness.capture.onSignal("wake_source_state", JOB);
-	runLineTurn(harness, ctx);
+	await runLineTurn(harness, ctx);
 	await harness.advance(2500);
 	idle.value = false;
 	harness.capture.onSignal("wake_source_state", jobEnds);
@@ -986,7 +1046,7 @@ test("update_goal during an episode posts no goal item: one final at settle with
 		const harness = makeCapture();
 		const ctx = fakeCtx({ ctx: { isIdle: () => idle.value } });
 		harness.capture.onSessionStart(ctx);
-		harness.capture.onAgentStart(ctx);
+		await harness.capture.onAgentStart(ctx);
 		idle.value = false;
 		harness.state.goal = entry.goal;
 		harness.capture.onToolExecutionEnd({ toolName: "update_goal", result: { details: { goal: entry.goal } } }, ctx);
@@ -1015,7 +1075,7 @@ test("update_goal complete survives a follow-up run that starts inside the settl
 	const harness = makeCapture({ goal: { status: "active", objective: "배포", updatedAt: 10 } });
 	const ctx = fakeCtx();
 	harness.capture.onSessionStart(ctx);
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	harness.capture.onToolExecutionEnd({ toolName: "update_goal", result: { details: { goal } } }, ctx);
 	const first = stamped("목표를 끝냈습니다.", 7000);
 	harness.capture.onMessageEnd({ message: first }, ctx);
@@ -1023,7 +1083,7 @@ test("update_goal complete survives a follow-up run that starts inside the settl
 	harness.capture.onAgentSettled(ctx);
 	await harness.advance(1000);
 	const second = stamped("확인했습니다.", 9000);
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	harness.capture.onMessageEnd({ message: second }, ctx);
 	harness.capture.onAgentEnd({ messages: [second] }, ctx);
 	harness.capture.onAgentSettled(ctx);
@@ -1037,7 +1097,7 @@ test("update_goal complete closes the episode even while a job still runs", asyn
 	const ctx = fakeCtx();
 	harness.capture.onSessionStart(ctx);
 	harness.capture.onSignal("wake_source_state", JOB);
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	harness.capture.onToolExecutionEnd({ toolName: "update_goal", result: { details: { goal } } }, ctx);
 	const message = stamped("끝났습니다.", 7000);
 	harness.capture.onMessageEnd({ message }, ctx);
@@ -1052,7 +1112,7 @@ test("every assistant message with text posts one progress line", async () => {
 	const harness = makeCapture();
 	const ctx = fakeCtx();
 	harness.capture.onSessionStart(ctx);
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	harness.capture.onMessageEnd({ message: stamped("첫 메시지입니다.", 1000) }, ctx);
 	harness.capture.onMessageEnd({ message: { role: "assistant", content: [{ type: "toolCall", name: "read" }], timestamp: 1500 } }, ctx);
 	harness.capture.onMessageEnd({ message: { role: "user", content: [{ type: "text", text: "사용자" }], timestamp: 1600 } }, ctx);
@@ -1088,7 +1148,7 @@ test("a line is built when it is sent: the server's reopen answer changes its ep
 	});
 	const ctx = fakeCtx();
 	harness.capture.onSessionStart(ctx);
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	harness.capture.onMessageEnd({ message: stamped("이어서 작업합니다.", 3000) }, ctx);
 	await harness.flush();
 	assert.deepEqual(harness.posts.map((entry) => entry.path), [
@@ -1113,11 +1173,11 @@ test("a closed episode answered to an owner start gives the turn a new key", asy
 	});
 	const ctx = fakeCtx();
 	harness.capture.onSessionStart(ctx);
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	await harness.flush();
 	harness.state.t += 5000;
 	harness.capture.onInput({ source: "interactive", text: "다음 일" }, ctx);
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	harness.capture.onMessageEnd({ message: stamped("다음 일을 시작합니다.", 9000) }, ctx);
 	await harness.flush();
 	assert.deepEqual(harness.activities().map((body) => [body.source, body.cause, body.opened]), [
@@ -1135,18 +1195,18 @@ test("owner causes mark the next agent start once", async () => {
 	const ctx = fakeCtx();
 	harness.capture.onSessionStart(ctx);
 	harness.capture.onInput({ source: "interactive", text: "계속" }, ctx);
-	harness.capture.onAgentStart(ctx);
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	harness.capture.onAskUserAsked({ ctx, request: { requestId: "r-1", questions: [], waitForAnswer: true } });
 	harness.capture.onAskUserClosed({ requestId: "r-1", status: "answered", resolvedBy: "local_ui" });
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	harness.capture.markOwner("phone");
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	harness.capture.markOwner("robot");
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	harness.capture.onAskUserAsked({ ctx, request: { requestId: "r-2", questions: [], waitForAnswer: true } });
 	harness.capture.onAskUserClosed({ requestId: "r-2", status: "cancelled" });
-	harness.capture.onAgentStart(ctx);
+	await harness.capture.onAgentStart(ctx);
 	await harness.flush();
 	const starts = harness.activities().filter((body) => body.source === "agent-start");
 	assert.deepEqual(starts.map((body) => body.cause), ["owner", "system", "owner", "owner", "system", "system"]);
@@ -1158,7 +1218,7 @@ test("the verdict of every classification is logged", async () => {
 	harness.capture.onSessionStart(ctx);
 	harness.capture.onSignal("wake_source_state", { source: "senpi-task", activeCount: 1 });
 	harness.capture.onSignal("continuation_hold_state", { source: "omo-inbox", active: true });
-	runLineTurn(harness, ctx);
+	await runLineTurn(harness, ctx);
 	await harness.advance(2500);
 	harness.capture.onSignal("wake_source_state", { source: "senpi-task", activeCount: 0 });
 	harness.capture.onSignal("continuation_hold_state", { source: "omo-inbox", active: false });
@@ -1182,7 +1242,7 @@ test("a restored episode counts as waking for 60 s, then closes through the flip
 	];
 	harness.capture.restoreEpisode(items);
 	assert.deepEqual([...harness.timers].map((handle) => handle.ms), [60_000]);
-	harness.capture.recoverTurnEnd(items);
+	await harness.capture.recoverTurnEnd(items);
 	await harness.advance(2500);
 	assert.deepEqual(harness.only("/state"), [
 		{ path: "/api/items/i-9/state", body: { state: "waiting", reasons: ["reload-grace"], boards: [] } },
