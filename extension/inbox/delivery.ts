@@ -212,9 +212,9 @@ export function createDelivery(deps = {}) {
 			await note(`delivery: admitted ledger unavailable: ${messageOf(error)}`);
 		}
 		try {
-			for (const id of idsFromEntries(getCtx?.()?.sessionManager?.getEntries?.())) ids.add(id);
+			for (const id of idsFromEntries(await getCtx?.()?.sessionManager?.getEntries?.())) ids.add(id);
 		} catch {
-			// a missing entry list must not stop the delivery
+			// A disposed session (SessionDisposedError) or other unavailable transcript does not erase ledger ids.
 		}
 		for (const id of ids) delivered.add(id);
 		return delivered;

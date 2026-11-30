@@ -89,6 +89,7 @@ export function createCapture(deps: CaptureDeps) {
 	const deskBoards = deps.deskBoards ?? (() => []);
 
 	let ctx: any = null;
+	let sessionGeneration = 0;
 	let sessionStartMs = 0;
 	let metaSent = false;
 	let metaFirstRequest = "";
@@ -171,14 +172,17 @@ export function createCapture(deps: CaptureDeps) {
 		return 0;
 	}
 
-	function userTexts(target: any): string[] {
-		let branch: any[] = [];
+	async function readBranch(target: any): Promise<any[]> {
 		try {
-			branch = target?.sessionManager?.getBranch?.() ?? [];
+			return (await target?.sessionManager?.getBranch?.()) ?? [];
 		} catch (error) {
-			log(`capture: branch unavailable: ${text(error)}`);
+			// A timer or queued post can outlive its session. Older senpi does not export this error.
+			if ((error as Error | null)?.name !== "SessionDisposedError") log(`capture: branch unavailable: ${text(error)}`);
 			return [];
 		}
+	}
+
+	function userTexts(branch: any[]): string[] {
 		const texts = [];
 		for (const entry of branch) {
 			if (entry?.type !== "message" || entry.message?.role !== "user") continue;
@@ -189,22 +193,11 @@ export function createCapture(deps: CaptureDeps) {
 		return texts;
 	}
 
-	function firstRequest(target: any): string {
-		const texts = userTexts(target);
-		return clip(texts[0] ?? "", REQUEST_META_LIMIT);
+	function latestRequest(texts: string[]): string {
+		return clip(texts.at(-1) ?? "", REQUEST_LIMIT);
 	}
 
-	function latestRequest(target: any): string {
-		const texts = userTexts(target);
-		return clip(texts[texts.length - 1] ?? "", REQUEST_LIMIT);
-	}
-
-	function lastMetaRequest(target: any): string {
-		const texts = userTexts(target);
-		return clip(texts[texts.length - 1] ?? "", REQUEST_META_LIMIT);
-	}
-
-	function sessionMeta(target: any, first = firstRequest(target), last = lastMetaRequest(target)): Record<string, unknown> {
+	function sessionMeta(target: any, first: string, last: string): Record<string, unknown> {
 		const model = target?.model;
 		const modelId = typeof model?.id === "string" && model.id.length > 0
 			? [model.provider, model.id].filter((part: unknown) => typeof part === "string" && part.length > 0).join("/")
@@ -260,14 +253,7 @@ export function createCapture(deps: CaptureDeps) {
 	 * before the new user message is persisted). A message entry gives its message timestamp, any other entry its
 	 * own timestamp, an empty branch 0.
 	 */
-	function branchStamp(target: any): number {
-		let branch: any[] = [];
-		try {
-			branch = target?.sessionManager?.getBranch?.() ?? [];
-		} catch (error) {
-			log(`capture: branch unavailable: ${text(error)}`);
-			return 0;
-		}
+	function branchStamp(branch: any[]): number {
 		const last = branch[branch.length - 1];
 		if (last === undefined || last === null) return 0;
 		const fromMessage = last.type === "message" ? Number(last.message?.timestamp) : Number.NaN;
@@ -296,11 +282,11 @@ export function createCapture(deps: CaptureDeps) {
 	}
 
 	/** The request that opened the open episode, read once when its first line or final needs it. */
-	function openerRequestFor(target: any): string {
+	function openerRequestFor(request: string): string {
 		const key = ep.episode?.key ?? "";
 		if (key !== openerKey) {
 			openerKey = key;
-			openerRequest = latestRequest(target);
+			openerRequest = request;
 		}
 		return openerRequest;
 	}
@@ -326,7 +312,7 @@ export function createCapture(deps: CaptureDeps) {
 						entry.prepare = undefined;
 						let built: unknown = null;
 						try {
-							built = prepare();
+							built = await prepare();
 						} catch (error) {
 							log(`capture: preparing ${entry.path} failed, dropped: ${text(error)}`);
 						}
@@ -361,7 +347,7 @@ export function createCapture(deps: CaptureDeps) {
 	function send(path: string, body: unknown, onResponse?: (response: any) => void, prepare?: () => unknown): void {
 		queue.push({ path, body, onResponse, prepare });
 		while (queue.length > QUEUE_LIMIT) {
-			const dropped = queue.shift();
+			const [dropped] = queue.splice(draining ? 1 : 0, 1);
 			log(`capture: queue full, dropped post ${String(dropped?.path)}`);
 		}
 		void drain();
@@ -370,19 +356,26 @@ export function createCapture(deps: CaptureDeps) {
 	function ensureMeta(target: any, sid?: string | null, extra?: Record<string, unknown>, force = false): void {
 		const id = sid === undefined ? sessionIdOrNull(target) : sid;
 		if (id === null) return;
-		const first = metaFirstRequest.length > 0 ? metaFirstRequest : firstRequest(target);
-		const last = lastMetaRequest(target) || metaLastRequest;
-		if (!force && metaSent && first === metaFirstRequest && last === metaLastRequest) return;
-		metaSent = true;
-		metaFirstRequest = first;
-		metaLastRequest = last;
-		const body = sessionMeta(target, first, last);
-		if (extra !== undefined) Object.assign(body, extra);
-		send(`/api/threads/${id}/meta`, body);
+		// Start the read at the event, but update the metadata cache in post order.
+		const branch = readBranch(target);
+		const generation = sessionGeneration;
+		send(`/api/threads/${id}/meta`, null, undefined, async () => {
+			const texts = userTexts(await branch);
+			const current = generation === sessionGeneration;
+			const first = (current && metaFirstRequest) || clip(texts[0] ?? "", REQUEST_META_LIMIT);
+			const last = clip(texts.at(-1) ?? "", REQUEST_META_LIMIT) || (current ? metaLastRequest : "");
+			if (current) {
+				if (!force && metaSent && first === metaFirstRequest && last === metaLastRequest) return null;
+				metaSent = true;
+				metaFirstRequest = first;
+				metaLastRequest = last;
+			}
+			return { ...sessionMeta(target, first, last), ...extra };
+		});
 	}
 
 	/** `input` may be a builder: it runs when the post reaches the front of the queue (null drops the post). */
-	function postItem(target: any, input: Record<string, unknown> | (() => Record<string, unknown> | null), onResponse?: (response: any) => void): void {
+	function postItem(target: any, input: Record<string, unknown> | (() => Promise<Record<string, unknown> | null>), onResponse?: (response: any) => void): void {
 		const sid = sessionIdOrNull(target);
 		if (sid === null) return;
 		ensureMeta(target, sid);
@@ -429,15 +422,19 @@ export function createCapture(deps: CaptureDeps) {
 		const record: LineRecord = { itemId: null, waiting: null };
 		lastLine = record;
 		lastLineText = lineText;
-		postItem(target, () => {
-			const request = latestRequest(target);
+		const generation = sessionGeneration;
+		const branch = readBranch(target);
+		postItem(target, async () => {
+			if (generation !== sessionGeneration) return null;
 			const open = currentEpisode(ep);
 			if (open === null) {
 				const key = stamp > 0 ? lineKey(sid, stamp, "", 0) : `line:${sid}:r${runId}:${Math.floor(now())}`;
+				const request = latestRequest(userTexts(await branch));
 				return itemInput("progress", "progress", key, { text: lineText, request });
 			}
-			openerRequestFor(target);
 			const seq = noteLine(ep);
+			const request = latestRequest(userTexts(await branch));
+			if (generation === sessionGeneration && currentEpisode(ep)?.key === open.key) openerRequestFor(request);
 			return itemInput("progress", "progress", lineKey(sid, stamp, open.key, seq), { text: lineText, request }, {
 				episode: { key: open.key, opener: open.opener, openedAt: open.openedAt, seq },
 			});
@@ -506,12 +503,13 @@ export function createCapture(deps: CaptureDeps) {
 		goalCapturedStatus = String(goal.status);
 		goalCapturedRunId = runId;
 		const kind = goal.status === "blocked" ? "blocked" : "done";
-		const raw = {
-			text: runText,
-			request: latestRequest(target),
+		const finalText = runText;
+		const branch = readBranch(target);
+		postItem(target, async () => itemInput(kind, "needs-you", key, {
+			text: finalText,
+			request: latestRequest(userTexts(await branch)),
 			goal: { reason: goal.blockedReason ?? null, objective: goal.objective ?? null },
-		};
-		postItem(target, itemInput(kind, "needs-you", key, raw));
+		}));
 	}
 
 	/** Inside an open episode a blocked or completed goal does not post its own item: the turn end closes the episode with it. */
@@ -597,7 +595,9 @@ export function createCapture(deps: CaptureDeps) {
 		}
 		const remind = await reviewDue(target, decision);
 		if (!current()) return;
-		closeNow(target, decision, turnText, goal, remind);
+		const request = !remind && decision.closeReason !== null ? latestRequest(userTexts(await readBranch(target))) : "";
+		if (!current()) return;
+		closeNow(target, decision, turnText, goal, remind, request);
 	}
 
 	/**
@@ -630,7 +630,7 @@ export function createCapture(deps: CaptureDeps) {
 		}
 	}
 
-	function closeNow(target: any, decision: Verdict, turnText: string, goal: any, remind: boolean): void {
+	function closeNow(target: any, decision: Verdict, turnText: string, goal: any, remind: boolean, lastRequest: string): void {
 		if (decision.closeReason === null) return;
 		if (remind) {
 			// The reminded turn end counts as waking: the episode stays open and the next turn end closes it.
@@ -644,8 +644,7 @@ export function createCapture(deps: CaptureDeps) {
 			deps.remind?.(REVIEW_REMINDER_TEXT);
 			return;
 		}
-		const request = openerRequestFor(target);
-		const lastRequest = latestRequest(target);
+		const request = openerRequestFor(lastRequest);
 		const closed = closeEpisode(ep, decision.closeReason, runEndStamp > 0 ? runEndStamp : lastMessageStamp, now());
 		if (closed === null) return;
 		closedRunId = runId;
@@ -716,6 +715,7 @@ export function createCapture(deps: CaptureDeps) {
 	}
 
 	function resetSession(): void {
+		sessionGeneration += 1;
 		cancelSettle();
 		cancelFlip();
 		ctx = null;
@@ -870,7 +870,7 @@ export function createCapture(deps: CaptureDeps) {
 			postLine(target, runText, validStamp ? stamp : 0);
 		},
 
-		onAgentStart(nextCtx: any): void {
+		async onAgentStart(nextCtx: any): Promise<void> {
 			const target = nextCtx ?? ctx;
 			if (!live(target)) return;
 			ctx = target;
@@ -888,8 +888,12 @@ export function createCapture(deps: CaptureDeps) {
 			// A pending blocked/done close outlives a run that starts inside the settle delay (seen live: the runtime
 			// continued right after update_goal complete and the episode then closed as a plain turn). closeNow clears it.
 			syncEpisodeSession(target);
+			const generation = sessionGeneration;
+			const run = runId;
+			const branch = await readBranch(target);
+			if (generation !== sessionGeneration || run !== runId || ctx !== target) return;
 			const before = currentEpisode(ep);
-			const started = startEpisode(ep, { stamp: branchStamp(target), now: now() });
+			const started = startEpisode(ep, { stamp: branchStamp(branch), now: runStartedAtMs });
 			if (started.opened) {
 				lastLine = null;
 				lastLineText = "";
@@ -905,7 +909,7 @@ export function createCapture(deps: CaptureDeps) {
 				opened: started.opened,
 				episode: before === null ? null : before.key,
 			}, (response) => {
-				if (mine !== startSeq) return;
+				if (mine !== startSeq || generation !== sessionGeneration) return;
 				if (response?.episodeClosed === true) {
 					applyServerState(ep, { episodeClosed: true, closeReason: typeof response.closeReason === "string" ? response.closeReason : null });
 				}
@@ -943,17 +947,14 @@ export function createCapture(deps: CaptureDeps) {
 		 * transcript when the session ended on an assistant reply and the thread got no item after that reply. The
 		 * classification goes through the episode verdict like any turn end.
 		 */
-		recoverTurnEnd(items: any): void {
+		async recoverTurnEnd(items: any): Promise<void> {
 			const target = ctx;
 			if (!live(target) || settleHandle !== null || runId !== 0) return;
 			if (typeof target.isIdle === "function" && target.isIdle() === false) return;
-			let branch: any[] = [];
-			try {
-				branch = target?.sessionManager?.getBranch?.() ?? [];
-			} catch (error) {
-				log(`capture: branch unavailable, turn end not recovered: ${text(error)}`);
-				return;
-			}
+			const generation = sessionGeneration;
+			const branch = await readBranch(target);
+			if (generation !== sessionGeneration || ctx !== target || settleHandle !== null || runId !== 0) return;
+			if (!idleNow(target)) return;
 			const last = [...branch].reverse().find((entry) => entry?.type === "message" || entry?.type === "custom_message");
 			const message = last?.type === "message" ? last.message : null;
 			if (message?.role !== "assistant" || (message.stopReason !== "stop" && message.stopReason !== "length")) return;
@@ -1062,8 +1063,10 @@ export function createCapture(deps: CaptureDeps) {
 			});
 		},
 
-		sessionMeta(nextCtx: any): Record<string, unknown> {
-			return sessionMeta(nextCtx ?? ctx);
+		async sessionMeta(nextCtx: any): Promise<Record<string, unknown>> {
+			const target = nextCtx ?? ctx;
+			const texts = userTexts(await readBranch(target));
+			return sessionMeta(target, clip(texts[0] ?? "", REQUEST_META_LIMIT), clip(texts.at(-1) ?? "", REQUEST_META_LIMIT));
 		},
 
 		/**
