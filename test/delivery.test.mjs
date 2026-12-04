@@ -828,6 +828,8 @@ for (const [label, holds, detail] of [
 	["an inherited hold", [{ kind: "inherited_hold", key: "parent" }], "held:stop"],
 	["the interrupted-run hold", [{ kind: "session_hold", key: "interrupted-run" }], "held:interrupted"],
 	["Stop on top of the interrupted-run hold", [{ kind: "session_hold", key: "interrupted-run" }, { kind: "session_hold", key: "stop" }], "held:stop"],
+	["the refused-history hold", [{ kind: "blocked_by_history", key: "blocked-by-history" }], "held:refused"],
+	["Stop on top of the refused-history hold", [{ kind: "blocked_by_history", key: "blocked-by-history" }, { kind: "session_hold", key: "stop" }], "held:stop"],
 	["only a run fence", [{ kind: "run_fence", key: "r" }], null],
 ]) {
 	test(`a reply admitted under ${label} is acked with detail ${detail}`, async (t) => {
@@ -849,6 +851,7 @@ for (const [label, holds, detail] of [
 for (const [label, holds, pauseHolds, detail] of [
 	["without pause state", ["inherited_hold"], null, "held:stop"],
 	["with an interrupted-run hold", ["session_hold"], [{ kind: "session_hold", key: "interrupted-run" }], "held:interrupted"],
+	["without pause state for a refused history", ["blocked_by_history"], null, "held:refused"],
 ]) {
 	test(`a held admission ${label} is acked on the first drain and never retried`, async (t) => {
 		const s = setup({
