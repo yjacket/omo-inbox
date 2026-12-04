@@ -36,7 +36,7 @@
 	const TEXT_ANSWER_KINDS = new Set(["turn", "blocked", "done", "notice"]);
 	const SENDING_TEXT = "보내는 중";
 	// The session queued the message but holds new turns until the terminal resumes it.
-	const HELD_LINE = { "held:stop": "세션이 멈춰 있어 터미널에서 재개하면 처리됩니다", "held:interrupted": "세션이 중단됐다 다시 열려 터미널에서 재개하면 처리됩니다" };
+	const HELD_LINE = { "held:stop": "세션이 멈춰 있어 터미널에서 재개하면 처리됩니다", "held:interrupted": "세션이 중단됐다 다시 열려 터미널에서 재개하면 처리됩니다", "held:refused": "모델이 대화를 거부해 멈춰 있어 터미널에서 입력하면 처리됩니다" };
 	const OFFLINE_TEXT = "세션이 꺼져 있어 다시 열면 전달됩니다";
 	const EXPLAINING_TEXT = "더 쉬운 설명을 만드는 중";
 	const EMPTY_TEXT = "아직 온 것이 없습니다";

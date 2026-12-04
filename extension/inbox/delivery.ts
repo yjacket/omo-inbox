@@ -250,9 +250,11 @@ export function createDelivery(deps = {}) {
 
 	/**
 	 * Why the engine holds new turns right now: "stop" after the user's Esc/Stop
-	 * (5.1.44+), "interrupted" for a session reopened after it died mid-run
-	 * (5.1.48+, senpi#4206), or null. A held message is queued, not lost, and
-	 * waits for terminal input or /resume; the ack tells the phone so.
+	 * (5.1.44+), "refused" after the model refused the conversation twice in a
+	 * row (5.1.96+, senpi#8012; terminal input or a model switch releases it),
+	 * "interrupted" for a session reopened after it died mid-run (5.1.48+,
+	 * senpi#4206), or null. A held message is queued, not lost, and waits for
+	 * terminal input or /resume; the ack tells the phone so.
 	 */
 	function holdCause() {
 		try {
@@ -262,6 +264,7 @@ export function createDelivery(deps = {}) {
 				(hold) => (hold?.kind === "session_hold" && hold.key !== "interrupted-run") || hold?.kind === "inherited_hold",
 			);
 			if (stop) return "stop";
+			if (holds.some((hold) => hold?.kind === "blocked_by_history")) return "refused";
 			return holds.some((hold) => hold?.kind === "session_hold" && hold.key === "interrupted-run") ? "interrupted" : null;
 		} catch {
 			return null;
@@ -306,7 +309,7 @@ export function createDelivery(deps = {}) {
 			if (result) {
 				const kind = String(result.kind ?? "");
 				if (RETRY_KINDS.has(kind)) return { keep: true, kind };
-				if (ADMITTED.has(kind)) return { keep: false, kind };
+				if (ADMITTED.has(kind)) return { keep: false, kind, holds: Array.isArray(result.holds) ? result.holds : [] };
 				return { keep: true, kind: kind || "unknown" };
 			}
 		}
@@ -458,7 +461,7 @@ export function createDelivery(deps = {}) {
 				return "kept";
 			}
 			// The verdict's hold kinds omit keys, so only the pause state can identify interrupted-run.
-			if (sent.kind === "held") held ??= "stop";
+			if (sent.kind === "held") held ??= sent.holds?.length > 0 && sent.holds.every((kind) => kind === "blocked_by_history") ? "refused" : "stop";
 		}
 		if (deliveryId) await ledgerRemember(deliveryId, verdict.ack.how);
 		try {
