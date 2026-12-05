@@ -270,6 +270,34 @@
 		.chip-ended { color: var(--ink-3); box-shadow: inset 0 0 0 1px var(--line); }
 		.count { height: 24px; font-size: var(--fs-cap); }
 
+		/* brief card: the three parts above the sections, same text as `inbox brief` */
+		.brief { margin-bottom: var(--s6); padding: var(--s3) var(--s4); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-row); }
+		.brief[hidden] { display: none; }
+		.brief .group-head { margin: 0 0 var(--s1); }
+		.brief-part + .brief-part { margin-top: var(--s2); }
+		.brief-line { margin: 0; font-size: var(--fs-cap); font-weight: 600; }
+		.brief-items { list-style: none; margin: var(--s1) 0 0; padding: 0; display: grid; gap: var(--s1); }
+		.brief-items[hidden] { display: none; }
+		.brief-items li { display: flex; align-items: flex-start; gap: var(--s2); }
+		.brief-item {
+			flex: 1;
+			min-width: 0;
+			font-size: var(--fs-cap);
+			color: var(--ink-2);
+			text-decoration: none;
+			overflow-wrap: anywhere;
+			display: -webkit-box;
+			-webkit-box-orient: vertical;
+			-webkit-line-clamp: 2;
+			overflow: hidden;
+			border-radius: var(--r-xs);
+		}
+		.brief-item:hover { color: var(--ink); text-decoration: underline; }
+		.brief-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+		.brief-more { font-size: var(--fs-cap); color: var(--ink-3); }
+		.brief .fold { margin-left: 0; flex: none; }
+		.brief .group-head .fold { margin-left: auto; }
+
 		/* empty, loading */
 		.empty {
 			margin: 0;
@@ -321,6 +349,10 @@
 				<span>목록을 불러오지 못했습니다.</span>
 				<button type="button" id="retry">다시 시도</button>
 			</div>
+			<section class="brief" id="brief" aria-labelledby="briefTitle" hidden>
+				<div class="group-head"><h2 id="briefTitle">브리핑</h2><button type="button" class="fold" id="briefFold" aria-expanded="true">접기</button></div>
+				<div id="briefParts"></div>
+			</section>
 			<div class="list" id="list" aria-busy="true"></div>
 		</main>
 	</div>
@@ -349,6 +381,9 @@
 				reportLink: document.getElementById("reportLink"),
 				reviewLink: document.getElementById("reviewLink"),
 				reviewBadge: document.getElementById("reviewBadge"),
+				brief: document.getElementById("brief"),
+				briefFold: document.getElementById("briefFold"),
+				briefParts: document.getElementById("briefParts"),
 			};
 
 			let rows = [];
@@ -631,7 +666,92 @@
 				loaded = true;
 			}
 
+			const BRIEF_OPEN_KEY = "inbox.briefOpen";
+			let brief = null;
+			let briefSig = null;
+
+			function briefOpen() {
+				try {
+					return localStorage.getItem(BRIEF_OPEN_KEY) !== "0";
+				} catch {
+					return true;
+				}
+			}
+
+			// A link to a thread carries its sid (and message hash) so the split view can select it in place.
+			function briefLink(item) {
+				const match = /^\/s\/([^#]+)(#.*)?$/.exec(item.href || "");
+				const sid = match ? decodeURIComponent(match[1]) : null;
+				return h("a", { class: "brief-item", href: item.href, "data-brief-session": sid, "data-brief-hash": match && match[2] ? match[2] : null, "data-user-content": true }, item.text);
+			}
+
+			function renderBrief() {
+				if (!brief || !Array.isArray(brief.parts)) return;
+				const open = briefOpen();
+				els.briefFold.textContent = open ? "접기" : "펼치기";
+				els.briefFold.setAttribute("aria-expanded", open ? "true" : "false");
+				els.briefParts.replaceChildren(
+					...brief.parts.map((part) => {
+						const items = (part.items || []).map((item) =>
+							h("li", null, briefLink(item), item.deferId ? h("button", { type: "button", class: "fold", "data-defer": item.deferId }, "완료") : null),
+						);
+						if (part.more > 0) items.push(h("li", { class: "brief-more" }, `외 ${part.more}건.`));
+						const list = items.length ? h("ul", { class: "brief-items" }, ...items) : null;
+						if (list) list.hidden = !open;
+						return h("div", { class: "brief-part", "data-part": part.key }, h("p", { class: "brief-line", "data-user-content": true }, part.line), list);
+					}),
+				);
+				els.brief.hidden = false;
+			}
+
+			async function loadBrief() {
+				try {
+					const res = await fetch("/api/brief", { headers: { accept: "application/json" }, cache: "no-store" });
+					if (!res.ok) throw new Error(`HTTP ${res.status}`);
+					brief = await res.json();
+				} catch (error) {
+					console.error("inbox: brief failed", error);
+					return;
+				}
+				const signature = JSON.stringify(brief.parts);
+				if (signature === briefSig) return;
+				briefSig = signature;
+				renderBrief();
+			}
+
+			els.briefFold.addEventListener("click", () => {
+				try {
+					localStorage.setItem(BRIEF_OPEN_KEY, briefOpen() ? "0" : "1");
+				} catch (error) {
+					console.error("inbox: brief setting not saved", error);
+				}
+				renderBrief();
+			});
+
+			els.briefParts.addEventListener("click", async (event) => {
+				const done = event.target.closest("button[data-defer]");
+				if (done) {
+					done.disabled = true;
+					try {
+						const res = await postJson("/api/deferred/" + encodeURIComponent(done.getAttribute("data-defer")) + "/done", {});
+						if (!res.ok) throw new Error(`HTTP ${res.status}`);
+					} catch (error) {
+						console.error("inbox: deferred close failed", error);
+						done.disabled = false;
+						return;
+					}
+					await loadBrief();
+					return;
+				}
+				const link = event.target.closest("a[data-brief-session]");
+				if (!link || !wide || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+				event.preventDefault();
+				history.pushState(null, "", listUrl(link.getAttribute("data-brief-session")) + (link.getAttribute("data-brief-hash") || ""));
+				syncSplit();
+			});
+
 			async function load() {
+				void loadBrief();
 				const seq = ++requestSeq;
 				const skeleton = loaded ? null : setTimeout(renderSkeleton, SKELETON_DELAY_MS);
 				let data;

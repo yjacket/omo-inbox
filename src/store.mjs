@@ -578,6 +578,18 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		return items.sort((a, b) => a.since < b.since ? -1 : a.since > b.since ? 1 : 0);
 	}
 
+	/** Open decision boards waiting on the owner (status `mine`), oldest first; `since` is the last submitted, revised or feedback event. */
+	function waitingOnOwner() {
+		const items = [];
+		for (const entry of entries.values()) {
+			const summary = summaryOf(entry);
+			if (summary.kind !== "decision" || summary.status !== "mine") continue;
+			const lastEvent = [...entry.events].reverse().find((event) => ["submitted", "revised", "feedback"].includes(event.type));
+			items.push({ id: summary.id, title: summary.title, product: summary.product.key, since: lastEvent ? lastEvent.at : summary.created });
+		}
+		return items.sort((a, b) => a.since < b.since ? -1 : a.since > b.since ? 1 : 0);
+	}
+
 	/**
 	 * The newest board activity of `session` at or after `sinceMs`: `board` is a submit or revise, `reply` a reply
 	 * (ISO times, null when none). An event without a session counts for the board's owner.
@@ -611,6 +623,7 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		facets,
 		forWorktree,
 		waitingFor,
+		waitingOnOwner,
 		activitySince,
 	};
 }

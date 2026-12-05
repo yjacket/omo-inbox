@@ -29,6 +29,7 @@ import { createPublisher } from "./reports-publisher.mjs";
 import { migrateLegacy } from "./reports-legacy.mjs";
 import { computeNext, finalText, planSlugOf, validateProviderActions } from "./next.mjs";
 import { probeFacts } from "./facts.mjs";
+import { buildBrief } from "./brief.mjs";
 
 const BODY_LIMIT = 30 * 1024 * 1024;
 const URL_LIMIT = 30000;
@@ -1092,6 +1093,11 @@ export function createServer({
 	}
 
 	async function handleThreadPost(res, req, sid, action, body, access) {
+		if (action === "deferred") {
+			if (!guard(res, access, "session")) return;
+			const { deferId } = threads.defer(sid, body.text);
+			return sendJson(res, 200, { ok: true, deferId });
+		}
 		if (action === "actions") {
 			if (!guard(res, access, "session")) return;
 			const checked = validateProviderActions({ v: 1, producer: body.producer, actions: body.actions });
@@ -1488,6 +1494,11 @@ export function createServer({
 				const counts = proposalCounts(store.list({ status: "all" }));
 				return sendJson(res, 200, { items, facets: store.facets(), counts });
 			}
+			if (parts[2] === "brief" && parts.length === 3) {
+				if (!guard(res, access, "read")) return;
+				expireAll();
+				return sendJson(res, 200, buildBrief({ facts: threads.briefFacts(), boards: store.waitingOnOwner(), now: now() }));
+			}
 			if (parts[2] === "threads" && parts.length === 3) {
 				if (!guard(res, access, "read")) return;
 				expireAll();
@@ -1695,6 +1706,11 @@ export function createServer({
 			const itemId = decodeOnce(parts[3]);
 			if (parts[4] === "action") return handleItemAction(res, itemId, body, access);
 			return handleItemPost(res, req, itemId, parts[4], body, access);
+		}
+		if (parts[1] === "api" && parts[2] === "deferred" && parts.length === 5 && parts[4] === "done") {
+			if (!guard(res, access, "feedback")) return;
+			threads.undefer(decodeOnce(parts[3]), body.by ?? "owner");
+			return sendJson(res, 200, { ok: true });
 		}
 		if (parts[1] === "api" && parts[2] === "notices" && parts.length === 3) {
 			if (!guard(res, access, "session")) return;

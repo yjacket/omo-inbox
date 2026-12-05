@@ -128,6 +128,9 @@ checkout 에서:
 | `server status\|start\|stop\|restart` | `running pid=<pid> port=<port> version=<v>` 또는 `stopped` | 0; 7 꺼짐(status) |
 | `notify --producer p --key k --title t [--body b] [--urgency now\|soon\|fyi] [--session id] [--expires iso]` | `ok <itemId>` | 0; 1 사용법 오류; 2 잘못된 공지(각 상세를 stderr에); 3 서버에 닿지 않음 |
 | `threads [--status s]` | 대화마다 `<status>\t<title>\t<product>\t<branch>\t<headline>` | 0; 3 |
+| `brief` | 브리핑 문장(브리핑 참고) | 0; 3 |
+| `defer <text...> [--session id] [--session-file path]` | `ok <deferId>` | 0; 1 사용법 오류(글 없음, 300자 넘음, 세션 없음); 3 |
+| `undefer <deferId>` | `ok <deferId> done` | 0; 1; 3; 4 없음 |
 | `mode` | `trial` 또는 `primary` | 0 |
 | `takeover` | `<step>: <result>` 줄(모드 참고) | 0 전환함; 1 건너뜀 또는 실패 |
 | `handback` | `<step>: <result>` 줄 | 0 전환함; 1 건너뜀 또는 실패 |
@@ -174,6 +177,8 @@ Windows에서는 서버를 `Win32_Process.Create`(PowerShell, 숨김)로 만들�
 ### 대화 목록 (`/`)
 
 머리글에 `Inbox`, `알림 받기` 버튼, **Review** 버튼, `🙋 N`(내 차례인 대화 수, 숨긴 대화는 세지 않음)이 있습니다. Review 버튼에는 나를 기다리는 Review 수(`reviews.mine`, 보고 Review 포함)를 둥근 배지로 답니다. 0이면 배지가 없고, 5초마다 목록을 다시 읽을 때 같이 바뀝니다. 대화마다 한 줄: 제목, 제품과 브랜치, 상태(칩 `🙋 내 차례`, 가장 최근 항목이 막힘이면 `⛔ 막힘`, 알림이면 `🔔 알림`, 세션이 꺼져 있으면 회색 `세션 꺼짐` 칩도), 가장 최근 항목의 제목과 시각, 안 읽은 수, 프롬프트 캐시가 따뜻한 동안의 🔥 표시. 나를 기다리는 대화가 먼저(오래 기다린 순), 그다음 작업 중, 그다음 끝난 대화(최근 순)입니다. 나를 기다리는 대화 묶음의 제목은 `내 차례` 입니다. 숨긴 대화는 맨 끝 묶음 `숨긴 대화 N` 에만 나오고 기본으로 접혀 있습니다. `펼치기` / `접기` 로 바꾸고, 펼친 상태는 브라우저마다 `localStorage` 키 `inbox.hiddenOpen` 에 남습니다. 다음 판정이 있는 내 차례 줄은 상태 칩 바로 뒤에 회색 칩을 답니다: `할 일 없음`(done), `실행 대기`(plan), `마무리 남음`(ship). 세션이 종료됐고 판정이 plan이나 ship인 끝남 줄도 같은 칩을 답니다. ask, blocked, stalled 줄에는 없습니다.
+
+구역들 위에 브리핑 카드 `브리핑`(브리핑 참고)이 있습니다. 부분마다 요약 줄, 그다음 항목들입니다. 항목은 링크입니다. 세션은 그 대화로, Review는 `/p/<id>` 로, 질문과 권한 요청은 그 메시지로, 미뤄 둔 일은 그 대화로 갑니다. 미뤄 둔 일에는 `완료` 도 있어 누르면 닫힙니다. `접기` / `펼치기` 는 카드를 요약 줄만 남기고 접으며, 상태는 브라우저마다 `localStorage` 키 `inbox.briefOpen` 에 남습니다(기본은 펼침). 카드는 5초마다 목록을 다시 읽을 때 같이 바뀝니다.
 
 대화 제목은 한국어인 세션 이름, 아니면 모델이 첫 요청으로 지은 한국어 제목(omo는 세션 이름을 영어로 붙이므로 보통 이쪽), 그것도 없으면 24자로 자른 `요청: <첫 요청>` 입니다. 세션 없는 공지는 `알림` 대화로 갑니다.
 
@@ -247,6 +252,18 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
 - 처리 시작. `처리 맡기기` 는 새 세션의 첫 메시지로 `inbox-report <owner>/<repo>#<n>` 을 줍니다.
 - 테스트와 QA용 환경 변수: `INBOX_GITHUB_API`(기본 `https://api.github.com`), `INBOX_GITHUB_TIMEOUT_MS`(요청마다, 기본 20000), `INBOX_REPORT_RETRY_MS`(다시 시도 간격 기준, 기본 5000), `INBOX_REPORT_RECONCILE_MS`(잃은 생성을 찾기 전 기다림, 기본 60000).
 
+## 브리핑
+브리핑은 세 가지를 짧은 몇 줄로 답합니다. 폰에서 읽거나 듣기 좋게 씁니다: 세션마다 어디까지 왔는지, 내 결정을 기다리는 것, 미뤄 둔 일. `inbox brief`, `GET /api/brief`, `/` 의 카드가 같은 문장을 보입니다.
+
+- `지금 상태`: 대화마다 항목 하나, `<제목>, <상태>. <내용>`. 숨긴 대화와 `알림` 대화는 빠지고, 목록 상태가 `ended`인 대화는 가장 최근 항목이 24시간 안에 생긴 동안만 나옵니다. 상태: 가장 최근의 열린 needs-you 항목이 막힘이나 멈춘 마지막 메시지이거나, 대화의 가장 최근 항목이 내가 중단한(Stop) 마지막 메시지면 `멈춤`, 그 외에는 답이 필요한 열린 항목이 있을 때만 `결정 기다림`, working이면 `진행 중`, 나머지는 `끝남`입니다. 세션이 켜져 있어도 작업이 끝났고 답할 일이 없으면 `끝남`입니다. 내용: ask가 있는 가장 최근 항목의 ask, 없으면 답을 기다리는 가장 최근 항목의 제목(결정 기다림), `막힘: `, `진행 없음: `, `중단함: ` 뒤에 제목(멈춤), `지금: ` 뒤에 가장 최근 제목(진행 중), `다음: ` 뒤에 그 줄의 다음 표시, 없으면 가장 최근 제목(끝남). 항목 순서는 목록과 같습니다. 요약 줄은 `지금 상태: 세션 N개, 결정 기다림 a, 멈춤 b, 진행 중 c, 끝남 d.` 이고 0이 아닌 수만 씁니다.
+- `내 결정 기다림`: 나를 기다리는 열린 결정 Review(상태 `mine`, 보고 Review는 빠짐)와 숨기지 않은 대화의 열린 질문·권한 요청 항목, 오래된 순서. 항목은 `Review, <제목>. <기다린 시간>.`, `질문, <대화 제목>. <ask 또는 제목>. <기다린 시간>.`, `권한 요청, <대화 제목>. <ask 또는 제목>. <기다린 시간>.` 이고, 기다린 시간은 Review의 마지막 제출·수정·의견 이벤트나 항목이 생긴 때부터 `방금`, `<n>분째`, `<n>시간째`, `<n>일째` 입니다. 요약 줄은 `내 결정 기다림: N건.`
+- `미뤄 둔 일`: 에이전트가 `inbox defer` 로 기록한 항목, 오래된 순서, `<글>. <제품 이름>, <대화 제목>, <M월 D일>.`. 기록은 그 세션의 대화에 속하고 세션이 끝나도 남습니다. 카드의 `완료` 나 `inbox undefer <deferId>` 가 닫습니다. 요약 줄은 `미뤄 둔 일: N건.`
+- 항목이 없는 부분은 `<부분>: 없음.` 입니다. 부분마다 항목은 최대 5개이고, 나머지는 `외 N건.` 입니다.
+- 항목 문장에는 경로, URL, 항목·Review·미룬 일 id, 코드, 표가 들어가지 않습니다. 이런 것은 지우고, 조각마다 자릅니다(제목 24자, 내용 60자, 미룬 일 글 80자). id는 카드의 링크에만 남습니다.
+- `/api/brief` 의 항목마다 그 대화나 Review의 제품 키 `product`(목록이 쓰는 키, 예: `github.com/<owner>/<repo>`. 모르면 null)가 붙어 있어 프로젝트별로 묶을 수 있습니다. 카드와 `text` 는 이것을 쓰지 않습니다.
+- `text` 는 부분마다 요약 줄 뒤에 항목마다 `- <항목>` 줄(그리고 `- 외 N건.`)을 두고, 부분은 위 순서로 한 줄씩 이어 씁니다.
+- 사용자가 일을 미루면(`나중에`, 세워 둔 갈래) 에이전트가 기록합니다: `node "<home>/app/bin/inbox.mjs" defer <글>`. 세션은 다른 명령처럼 `--session`, `INBOX_SESSION`, `PI_SESSION_ID` 에서 정합니다.
+
 ## 데이터 구조
 ```
 <home>/
@@ -258,7 +275,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
     crops/<seq6>-<n>.png
   data/threads/<sid>/  세션 대화마다 폴더 하나
     thread.json        { v: 1, session, cwd, product, feature, worktree, branch, title, titleSource, firstRequest, created, ended, sessionFile, hidden }
-    events/<seq6>-<type>.json   item, summary, answer, delivered, bridge, state, pushed, closed, activity, cache, read, next, actions, handoff
+    events/<seq6>-<type>.json   item, summary, answer, delivered, bridge, state, pushed, closed, activity, cache, read, next, actions, handoff, deferred, undeferred
   data/reports/<id>/   제보마다 한 폴더 (서버만 씀)
     report.json        { v: 1, id, createdAt, fingerprint, report, image, asset, issueRequest, delivery, github, handoff, legacy, rewrite }
     image.png          제보에 그림이 있을 때 그 그림
@@ -283,6 +300,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
 - 항목 상태: 닫혔으면 `closed`, 아니면 답에 맞는 `delivered` 가 없을 때 `answered`, 아니면 `delivered`, 아니면 `open`. 24시간이 지나도 열린 질문과 권한 요청은 `expired` 로 닫힌 것으로 읽습니다.
 - `thread.json` 키 `sessionFile`(문자열 또는 null, 기본 null. 확장이 알려 준 세션 파일로, 다시 열기에 씀)과 `hidden`(불리언, 기본 false). 이 키가 없는 예전 thread.json은 null과 false로 읽습니다.
 - `thread.json` 키 `executes`(문자열 또는 null, 기본 null): 이 세션이 직접 실행하는 계획 slug로, 첫 입력 원문에서 읽습니다. `next` 이벤트 `{itemId, next}` 는 마지막 메시지의 판정을, `actions` 이벤트 `{producer, actions}` 는 제공자의 목록을, `handoff` 이벤트 `{itemId, to, via, status, slug}` 는 새 세션 띄우기를 저장합니다(`via` 는 `orca`, `wt`, `sink`, `status` 는 `launching`, `connected`).
+- `deferred` 이벤트 `{deferId, text}` 는 나중으로 미룬 일을 기록하고(id `d-YYMMDD-xxxxxx`, 글 1~300자), `undeferred` 이벤트 `{deferId, by}`(`owner` 나 `session`)가 그것을 닫습니다. 세션이나 항목을 닫아도 이 기록은 그대로입니다.
 - 닫힘 이유에 `session-closed`(`세션 닫힘`) 외에 `closed-by-owner`(`닫음`)와 `handed-off`(`새 세션으로 넘어감`)가 있습니다.
 - 대화 상태. 세션이 90초 안에 `/api/here` 를 불렀거나 90초 안에 그냥 bye(`/reload`)를 보냈으면 살아 있습니다. 열린 needs-you 항목이 있고 세션이 살아 있거나, 세션이 꺼졌는데 열린 항목이 아직 묻고 있으면(하는 일 참고) `needs-you`, 아니면 살아 있을 때 `working`, 아니면 `ended`. 목록 줄과 대화 보기에는 `live`, `off`(살아 있지 않은데 needs-you, `_notices` 는 늘 false), `hidden` 이 붙습니다.
 - `delivered.how` 는 `bridge`, `message`, `late-message`, `dropped`(터미널이 먼저 답함), `refused`, `control`(세션 제어 파일 적용). 엔진이 `held` 를 반환하면 이미 접수된 메시지이므로 다시 보내지 않고 확인합니다. Stop이나 물려받은 보류 없이 모델이 대화를 두 번 연달아 거부해 생긴 보류(`blocked_by_history`, 터미널 입력이나 모델 변경으로 풀림)면 detail은 `held:refused`, 그것들 없이 `ctx.getPauseState()` 가 `interrupted-run` 보류만 알리면 `held:interrupted`, 그 외에는 `held:stop` 입니다. `ctx.getPauseState()` 로만 보류를 알리는 이전 엔진에도 같은 detail을 씁니다.
@@ -355,6 +373,9 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
 | POST | `/api/threads/<sid>/read` | feedback | `{seq}` |
 | POST | `/api/notices` | session | v1 공지(다른 확장의 공지 참고). 400은 `details` 포함 |
 | GET | `/api/threads?status=` | read | `{items: rows, counts: {needsYou, working, ended, hidden}, reviews: {mine}}`. 줄에는 `live`, `off`, `hidden` 이 붙고 숨긴 대화도 `hidden: true` 로 들어 있음(`inbox threads --json` 도 같음). `needsYou` 는 숨긴 대화를 세지 않음 |
+| GET | `/api/brief` | read | `{at, parts: [{key: "sessions"\|"decisions"\|"deferred", title, line, items: [{text, href, product, deferId?}], more}], text}`(브리핑 참고) |
+| POST | `/api/threads/<sid>/deferred` | session | `{text}` -> `{ok, deferId}`. 400 `bad_input` |
+| POST | `/api/deferred/<deferId>/done` | feedback | `{by?}`(`owner` 가 기본, 또는 `session`) -> `{ok}`, 이미 닫힌 것도 같음. 다른 `by` 는 400 `bad_input`, 404 `not_found` |
 | POST | `/api/threads/<sid>/hide` | feedback | `{hidden: boolean}` -> `{ok, hidden}`. 400 `bad_input`, 404 `not_found` |
 | POST | `/api/threads/<sid>/reopen` | reopen | `{}` -> `{ok, via: "orca"\|"wt"\|"sink", already?}`. 409 `{error: "live"\|"cwd_missing"\|"no_session"}`, 503 `no_launcher`, 502 `launch_failed`, 404 `not_found`, `_notices` 대화는 400 |
 | POST | `/api/items/<itemId>/action` | reopen | `{action, confirm?}` -> `{ok, via: "message"\|"session"\|"offline"\|"orca"\|"wt"\|"sink", deliveryId?, off?, session?}`. 404 `not_found`, 400 `bad_input`(없는 행동 id), 409 `{error: "closed", reason}`, `busy`, `off`, `confirm_required` `{warnings}`, `stale` `{next}`, `plan_missing`, `cwd_missing`, 503 `no_launcher`, 502 `launch_failed`, 403 `forbidden` |

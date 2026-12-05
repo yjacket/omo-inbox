@@ -48,13 +48,14 @@ function makeGitRepo(home) {
 	return dir;
 }
 
-async function setup(t) {
+async function setup(t, { now } = {}) {
 	const tmp = makeTmpHome("inbox-cli-");
 	const server = createServer({
 		home: tmp.home,
 		webDir: WEB,
 		port: 0,
 		config: { v: 1, port: 0, publicBase: null, pcTailnetIps: [], owner: null },
+		now,
 	});
 	const { port } = await server.listen();
 	const repo = makeGitRepo(tmp.home);
@@ -1057,4 +1058,33 @@ test("takeover outside trial mode exits 1 with the skipped line", async (t) => {
 	assert.equal(result.stdout.trim(), "takeover: skipped (already primary)");
 	assert.equal(fs.existsSync(path.join(s.desk.deskHome, "disabled")), false);
 	assert.equal(fs.existsSync(s.desk.log), false);
+});
+
+test("brief prints the same text as the api, defer and undefer record and close a deferred item", async (t) => {
+	const ctx = await setup(t, { now: () => new Date("2026-12-06T09:00:00Z") });
+	const boardDir = makeBoard(path.join(ctx.home, "board"));
+	assert.equal((await runCli(ctx, ["submit", boardDir])).code, 0);
+
+	const deferred = await runCli(ctx, ["defer", "음성으로", "읽어", "주기"]);
+	assert.equal(deferred.code, 0, deferred.stderr);
+	const deferId = deferred.stdout.trim().match(/^ok (d-\d{6}-[a-z0-9]{6})$/)?.[1];
+	assert.ok(deferId, deferred.stdout);
+
+	const printed = await runCli(ctx, ["brief"]);
+	assert.equal(printed.code, 0, printed.stderr);
+	const api = await (await fetch(`${ctx.base}/api/brief`)).json();
+	assert.equal(printed.stdout, `${api.text}\n`);
+	assert.equal(api.parts[1].items[0].product, "local/repo");
+	assert.match(printed.stdout, /^내 결정 기다림: 1건\.\n- Review, 테스트 보드\. 방금\.$/m);
+	assert.match(printed.stdout, /^미뤄 둔 일: 1건\.\n- 음성으로 읽어 주기\. /m);
+
+	const closed = await runCli(ctx, ["undefer", deferId]);
+	assert.deepEqual([closed.code, closed.stdout], [0, `ok ${deferId} done\n`]);
+	assert.match((await runCli(ctx, ["brief"])).stdout, /^미뤄 둔 일: 없음\.$/m);
+
+	assert.equal((await runCli(ctx, ["defer"])).code, 1);
+	const tooLong = await runCli(ctx, ["defer", "가".repeat(301)]);
+	assert.deepEqual([tooLong.code, tooLong.stderr.trim()], [1, "bad_input"]);
+	assert.equal((await runCli(ctx, ["defer", "할 일"], { env: { PI_SESSION_ID: undefined, INBOX_SESSION: undefined } })).code, 1);
+	assert.equal((await runCli(ctx, ["undefer", "d-000000-nothere"])).code, 4);
 });
