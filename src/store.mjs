@@ -585,7 +585,7 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 			const summary = summaryOf(entry);
 			if (summary.kind !== "decision" || summary.status !== "mine") continue;
 			const lastEvent = [...entry.events].reverse().find((event) => ["submitted", "revised", "feedback"].includes(event.type));
-			items.push({ id: summary.id, title: summary.title, product: summary.product.key, since: lastEvent ? lastEvent.at : summary.created });
+			items.push({ id: summary.id, title: summary.title, owner: summary.owner, product: summary.product.key, since: lastEvent ? lastEvent.at : summary.created });
 		}
 		return items.sort((a, b) => a.since < b.since ? -1 : a.since > b.since ? 1 : 0);
 	}

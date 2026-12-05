@@ -443,8 +443,7 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 		return null;
 	}
 
-	function rowOf(entry) {
-		const waiting = waitingItems(entry);
+	function rowOf(entry, waiting = waitingItems(entry)) {
 		const { status, live } = threadStatus(entry, waiting);
 		return {
 			session: entry.thread.session,
@@ -825,9 +824,8 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 	}
 
 	/**
-	 * What the brief reads, in one pass: every thread's row with its newest waiting item, its newest waiting item that
-	 * asks something and its newest item; the open question and permission items; the deferred items still open
-	 * (oldest first).
+	 * Brief inputs: stored title (not the first-request fallback), owner activity, and open items
+	 * with their next verdicts. List status is intentionally broader than a pending decision.
 	 */
 	function briefFacts() {
 		const sessions = [];
@@ -835,19 +833,21 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 		const deferred = [];
 		for (const entry of threads.values()) {
 			const waiting = waitingItems(entry);
-			const row = rowOf(entry);
+			const row = rowOf(entry, waiting);
 			const ids = itemIdsOf(entry);
 			const newestItem = ids.length ? buildItem(entry.sid, ids[ids.length - 1]) : null;
-			const askingItem = waiting.findLast((item) => typeof item.summary?.summary?.ask === "string" && item.summary.summary.ask.trim())
-				?? waiting.findLast(stillAsks) ?? null;
-			sessions.push({ ...row, waitingItem: waiting.at(-1) ?? null, askingItem, newestItem });
+			const activity = entry.events.findLast((event) => event.type === "activity" && (event.cause == null || event.cause === "owner"));
+			const threadTitle = entry.thread.title;
+			const askingItem = waiting.findLast((item) => ASK_KINDS.has(item.kind));
+			const nextItem = waiting.findLast((item) => FINAL_KINDS.has(item.kind));
+			sessions.push({ ...row, title: threadTitle, activityAt: activity?.at, askingItem, nextItem, newestItem });
 			if (!row.hidden) {
-				for (const item of waiting) if (ASK_KINDS.has(item.kind)) asks.push({ ...item, threadTitle: row.title, product: row.product });
+				for (const item of waiting) if (ASK_KINDS.has(item.kind)) asks.push({ ...item, threadTitle, product: row.product });
 			}
 			const closed = new Set(entry.events.filter((event) => event.type === "undeferred").map((event) => event.deferId));
 			for (const event of entry.events) {
 				if (event.type !== "deferred" || closed.has(event.deferId)) continue;
-				deferred.push({ deferId: event.deferId, session: entry.sid, text: event.text, at: event.at, threadTitle: row.title, product: row.product });
+				deferred.push({ deferId: event.deferId, session: entry.sid, text: event.text, at: event.at, threadTitle, product: row.product });
 			}
 		}
 		sessions.sort(compareRows);
@@ -860,7 +860,7 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 	function list({ status } = {}) {
 		if (status != null && !LIST_STATUSES.has(status)) throw fail("bad_input", `unknown status: ${status}`);
 		return [...threads.values()]
-			.map(rowOf)
+			.map((entry) => rowOf(entry))
 			.filter((row) => status == null || row.status === status)
 			.sort(compareRows);
 	}

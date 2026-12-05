@@ -17,7 +17,7 @@ function setup(t, live = []) {
 }
 
 function item(threads, sid, kind, { policy = "needs-you", headline = null, ask = null, meta = null, key } = {}) {
-	const { item: created } = threads.createItem(sid, { kind, policy, dedupeKey: key ?? `${kind}:${sid}:${Math.random()}`, raw: { text: headline ?? "" }, meta });
+	const { item: created } = threads.createItem(sid, { kind, policy, dedupeKey: key ?? null, raw: { text: headline ?? "" }, meta });
 	if (headline || ask) threads.addSummary(created.itemId, { headline, ask }, "model");
 	return created;
 }
@@ -63,7 +63,7 @@ test("live turns and completed goals without a pending ask count as 끝남", (t)
 	const sessions = partOf(brief, "sessions");
 	assert.equal(sessions.line, "지금 상태: 세션 2개, 끝남 2.");
 	assert.deepEqual(sessions.items.map((entry) => entry.text).sort(), [
-		"끝난 작업, 끝남. 다음: 할 일 없음.",
+		"끝난 작업, 끝남. 테스트가 통과했습니다.",
 		"완료된 목표, 끝남. 목표를 달성했습니다.",
 	]);
 });
@@ -82,20 +82,147 @@ test("a stalled needs-you turn counts as 멈춤", (t) => {
 	assert.equal(sessions.items[0].text, "진행하던 목표, 멈춤. 진행 없음: 목표를 이어가지 못했습니다.");
 });
 
-test("hidden threads, the 알림 thread and threads ended over 24 h ago are left out", (t) => {
+test("only visible, inactive threads older than 48 h count toward the old-session summary", (t) => {
 	const s = setup(t, ["shown"]);
 	s.threads.setMeta("shown", { title: "보이는 세션" });
 	item(s.threads, "shown", "progress", { policy: "progress", headline: "일하는 중" });
+	s.clock.at = START - 49 * 60 * MIN;
 	s.threads.setMeta("hid", { title: "숨긴 세션", hidden: true });
 	item(s.threads, "hid", "progress", { policy: "progress", headline: "숨김" });
 	s.threads.createItem("_notices", { kind: "notice", policy: "fyi", dedupeKey: "n:1", raw: { text: "공지" } });
 	s.threads.setMeta("old", { title: "오래된 세션" });
-	s.clock.at = START - 25 * 60 * MIN;
 	item(s.threads, "old", "done", { policy: "fyi", headline: "어제 끝남" });
 	s.clock.at = START;
 
 	const brief = buildBrief({ facts: s.threads.briefFacts(), now: new Date(START) });
-	assert.deepEqual(partOf(brief, "sessions").items.map((entry) => entry.text), ["보이는 세션, 진행 중. 지금: 일하는 중."]);
+	const sessions = partOf(brief, "sessions");
+	assert.equal(sessions.line, "지금 상태: 세션 1개, 진행 중 1. 그 밖에 오래된 세션 1개.");
+	assert.deepEqual(sessions.items.map((entry) => entry.text), ["보이는 세션, 진행 중. 지금: 일하는 중."]);
+	assert.equal(sessions.more, 0);
+	assert.ok(brief.text.startsWith(`${sessions.line}\n`));
+});
+
+test("old blocked and stalled finals stay visible but an old abort does not", (t) => {
+	const s = setup(t, ["abort"]);
+	s.clock.at = START - 72 * 60 * MIN;
+	s.threads.setMeta("blocked", { title: "배포 차단" });
+	const blocked = item(s.threads, "blocked", "blocked", { headline: "토큰 확인이 필요합니다." });
+	s.threads.setNext(blocked.itemId, { state: "blocked" });
+	s.threads.setMeta("stalled", { title: "멈춘 목표" });
+	const stalled = item(s.threads, "stalled", "turn", { headline: "검증이 멈췄습니다." });
+	s.threads.setNext(stalled.itemId, { state: "stalled" });
+	s.threads.setMeta("abort", { title: "중단한 작업" });
+	item(s.threads, "abort", "turn", { policy: "quiet", headline: "로그를 읽던 중", meta: { episode: { closeReason: "aborted" } } });
+	s.clock.at = START;
+	const sessions = partOf(buildBrief({ facts: s.threads.briefFacts(), now: new Date(START) }), "sessions");
+	assert.equal(sessions.line, "지금 상태: 세션 2개, 멈춤 2. 그 밖에 오래된 세션 1개.");
+	assert.deepEqual(sessions.items.map((entry) => entry.text), [
+		"배포 차단, 멈춤. 막힘: 토큰 확인이 필요합니다.",
+		"멈춘 목표, 멈춤. 진행 없음: 검증이 멈췄습니다.",
+	]);
+});
+
+test("completed reviews and reports are not decisions; an open next verdict can be", (t) => {
+	const s = setup(t, ["publish", "plan"]);
+	s.threads.setMeta("publish", { title: "공개 저장소 게시" });
+	item(s.threads, "publish", "board", { headline: "공개 저장소 게시와 검증을 마쳤습니다." });
+	const report = item(s.threads, "publish", "turn", { headline: "공개 저장소 게시와 검증을 마쳤습니다." });
+	s.threads.setNext(report.itemId, { state: "done" });
+	s.threads.setMeta("plan", { title: "계획 검토" });
+	const plan = item(s.threads, "plan", "turn", { headline: "계획을 작성했습니다." });
+	s.threads.setNext(plan.itemId, { state: "plan", reason: "계획 실행 대기" });
+	const sessions = partOf(buildBrief({ facts: s.threads.briefFacts(), now: new Date(START) }), "sessions");
+	assert.equal(sessions.line, "지금 상태: 세션 2개, 결정 기다림 1, 끝남 1.");
+	assert.deepEqual(sessions.items.map((entry) => entry.text), [
+		"계획 검토, 결정 기다림. 계획 실행 대기.",
+		"공개 저장소 게시, 끝남. 공개 저장소 게시와 검증을 마쳤습니다.",
+	]);
+});
+
+test("old inert waiting rows are counted, but a pending decision board has no age cutoff", (t) => {
+	const s = setup(t, ["cache-old"]);
+	s.clock.at = START - 72 * 60 * MIN;
+	s.threads.setMeta("cache-old", { title: "캐시 만료 검증 시나리오 수정" });
+	item(s.threads, "cache-old", "board", { headline: "세션 닫은 뒤 확인을 마쳤습니다." });
+	s.threads.setMeta("review", { title: "승인할 작업" });
+	const boards = [{ owner: "review", id: "261203-abcd", title: "레이아웃 선택", since: new Date(s.clock.at).toISOString() }];
+	s.clock.at = START - 47 * 60 * MIN;
+	s.threads.setMeta("recent", { title: "최근에 끝낸 일" });
+	item(s.threads, "recent", "done", { policy: "fyi", headline: "완료했습니다." });
+	const sessions = partOf(buildBrief({ facts: s.threads.briefFacts(), boards, now: new Date(START) }), "sessions");
+	assert.equal(sessions.line, "지금 상태: 세션 2개, 결정 기다림 1, 끝남 1. 그 밖에 오래된 세션 1개.");
+	assert.deepEqual(sessions.items.map((entry) => entry.text), [
+		"승인할 작업, 결정 기다림. 레이아웃 선택.",
+		"최근에 끝낸 일, 끝남. 완료했습니다.",
+	]);
+});
+
+test("an old open final with next ask still needs an answer", (t) => {
+	const s = setup(t);
+	s.clock.at = START - 60 * 60 * MIN;
+	s.threads.setMeta("reply", { title: "변경 범위" });
+	const turn = item(s.threads, "reply", "turn", { headline: "두 선택지가 있습니다." });
+	s.threads.setNext(turn.itemId, { state: "ask", reason: "답을 기다립니다" });
+	s.clock.at = START;
+	const { items } = partOf(buildBrief({ facts: s.threads.briefFacts(), now: new Date(START) }), "sessions");
+	assert.deepEqual(items.map((entry) => entry.text), ["변경 범위, 결정 기다림. 답을 기다립니다."]);
+});
+
+test("an open question in brief facts has no brief age cutoff; the inbox still expires it", (t) => {
+	const s = setup(t);
+	s.clock.at = START - 60 * 60 * MIN;
+	s.threads.setMeta("question", { title: "작업 범위" });
+	item(s.threads, "question", "question", { ask: "어디까지 할까요?" });
+	// The renderer receives an already open question, without changing the inbox's 24 h expiry policy.
+	const openFacts = s.threads.briefFacts();
+	const result = buildBrief({ facts: openFacts, now: new Date(START) });
+	assert.deepEqual(partOf(result, "sessions").items.map((entry) => entry.text), ["작업 범위, 결정 기다림. 어디까지 할까요?"]);
+	assert.equal(partOf(result, "decisions").line, "내 결정 기다림: 1건.");
+	s.clock.at = START;
+	const expired = buildBrief({ facts: s.threads.briefFacts(), now: new Date(START) });
+	assert.deepEqual(partOf(expired, "sessions").items, []);
+	assert.equal(partOf(expired, "sessions").line, "지금 상태: 없음. 그 밖에 오래된 세션 1개.");
+	assert.equal(partOf(expired, "decisions").line, "내 결정 기다림: 없음.");
+});
+
+test("recent owner activity makes an older session working until its new turn finishes", (t) => {
+	const s = setup(t, ["work"]);
+	s.clock.at = START - 60 * 60 * MIN;
+	s.threads.setMeta("work", { title: "검증 이어가기" });
+	item(s.threads, "work", "turn", { policy: "fyi", headline: "이전 점검을 마쳤습니다." });
+	const sessions = () => partOf(buildBrief({ facts: s.threads.briefFacts(), now: new Date(START) }), "sessions");
+	s.clock.at = START - 5 * MIN;
+	s.threads.activity("work", "agent-start", "system");
+	assert.deepEqual(sessions().items, []);
+	s.threads.activity("work", "terminal-input", "owner");
+	assert.deepEqual(sessions().items.map((entry) => entry.text), ["검증 이어가기, 진행 중. 지금: 이전 점검을 마쳤습니다."]);
+	s.clock.at = START;
+	item(s.threads, "work", "turn", { policy: "fyi", headline: "다시 점검했습니다." });
+	assert.deepEqual(sessions().items.map((entry) => entry.text), ["검증 이어가기, 끝남. 다시 점검했습니다."]);
+});
+
+test("brief titles never read the first prompt and speech discards broken separators", (t) => {
+	const s = setup(t);
+	s.threads.setMeta("tips", { firstRequest: "ulw set goal and work on the following" });
+	item(s.threads, "tips", "done", { policy: "fyi", headline: "omo-tips-translate , : the \"Want the full story on any tip?…" });
+	s.threads.setMeta("summary", { firstRequest: "Do not read this prompt" });
+	const done = item(s.threads, "summary", "done", { policy: "fyi", headline: "확인을 마쳤습니다." });
+	s.threads.addSummary(done.itemId, { title: "검증 작업", headline: "확인을 마쳤습니다." }, "model");
+	const { items } = partOf(buildBrief({ facts: s.threads.briefFacts(), now: new Date(START) }), "sessions");
+	const tips = items.find((entry) => entry.href === "/s/tips");
+	assert.equal(tips.text, "이름 없는 세션, 끝남. omo-tips-translate.");
+	assert.equal(items.find((entry) => entry.href === "/s/summary").text, "검증 작업, 끝남. 확인을 마쳤습니다.");
+});
+
+test("a stored title may start with 요청 and legitimate question and note text keep separator chains", (t) => {
+	const s = setup(t);
+	s.threads.setMeta("work", { title: "요청: 작업 범위" });
+	item(s.threads, "work", "question", { ask: "구분자 , : 뒤도 검사할까요?" });
+	s.threads.defer("work", "구분자 , : 뒤도 확인하기");
+	const result = buildBrief({ facts: s.threads.briefFacts(), now: new Date(START) });
+	assert.equal(partOf(result, "sessions").items[0].text, "요청: 작업 범위, 결정 기다림. 구분자 , : 뒤도 검사할까요?");
+	assert.equal(partOf(result, "decisions").items[0].text, "질문, 요청: 작업 범위. 구분자 , : 뒤도 검사할까요? 방금.");
+	assert.equal(partOf(result, "deferred").items[0].text, `구분자 , : 뒤도 확인하기. 요청: 작업 범위, ${new Date(START).getMonth() + 1}월 ${new Date(START).getDate()}일.`);
 });
 
 test("decisions list Reviews and open questions oldest first with their wait, at most 5 then 외 N건", (t) => {
