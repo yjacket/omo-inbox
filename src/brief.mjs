@@ -27,9 +27,7 @@ const STOP_PREFIX = { blocked: "막힘", stalled: "진행 없음", aborted: "중
 export function speakable(text, limit) {
 	let value = stripPaths(redact(typeof text === "string" ? text : "").replace(URL_PATTERN, " "));
 	for (const pattern of UNSPEAKABLE) value = value.replace(pattern, " ");
-	// Broken separator chains (e.g. `, :`) introduce leftover fragments, not a spoken clause.
-	value = value.split(/[,;:](?:\s+[,;:])+/u, 1)[0]
-		.replace(/\uFFFD+/gu, " ")
+	value = value.replace(/\uFFFD+/gu, " ")
 		.replace(/\s+/g, " ").trim()
 		.replace(/^[,;:\s]+|[,;:\s]+$/g, "");
 	if (!/[\p{L}\p{N}]/u.test(value)) return "";
@@ -61,7 +59,7 @@ function productName(product) {
 }
 
 function titleOf(title) {
-	return (!/^\s*요청\s*[:：]/u.test(title ?? "") && speakable(title, TITLE_LIMIT)) || NO_TITLE;
+	return speakable(title, TITLE_LIMIT) || NO_TITLE;
 }
 
 function threadHref(sid, itemId) {
@@ -72,33 +70,41 @@ const headlineOf = (item) => item?.summary?.summary?.headline ?? null;
 const askOf = (item) => item?.summary?.summary?.ask ?? null;
 const isStalled = (item) => item?.meta?.stalled === true || item?.meta?.episode?.closeReason === "stalled";
 
+// Trim broken summary fragments only in session status headlines, not in an ask or note.
+const statusHeadline = (headline) => (headline ?? "").split(/[,;:](?:\s+[,;:])+/u, 1)[0];
+
 /** One row's state and detail: 멈춤 / 결정 기다림 / 진행 중 / 끝남 (README "Brief"). */
 function sessionLine(row, board) {
-	const waiting = row.waitingItem;
-	const next = row.nextItem?.next;
+	const final = row.nextItem;
+	const next = final?.next;
+	const stop = next?.state === "blocked" || final?.kind === "blocked" ? "blocked"
+		: next?.state === "stalled" || isStalled(final) ? "stalled" : null;
+	let needsOwner = false;
 	let state;
 	let detail;
 	if (row.askingItem || board || next?.state === "ask" || next?.state === "plan") {
 		state = "decision";
+		needsOwner = true;
 		detail = row.askingItem
 			? askOf(row.askingItem) || headlineOf(row.askingItem)
 			: board?.title ?? (next?.state === "ask" ? askOf(row.nextItem) || next.reason : next?.reason);
-	} else if (row.status === "needs-you" && waiting && (waiting.kind === "blocked" || isStalled(waiting))) {
+	} else if (stop) {
 		state = "stopped";
-		detail = `${STOP_PREFIX[waiting.kind === "blocked" ? "blocked" : "stalled"]}: ${headlineOf(waiting) ?? ""}`;
+		needsOwner = true;
+		detail = `${STOP_PREFIX[stop]}: ${statusHeadline(headlineOf(final))}`;
 	} else if (row.status === "working" && row.newestItem?.meta?.episode?.closeReason === "aborted") {
 		state = "stopped";
-		detail = `${STOP_PREFIX.aborted}: ${headlineOf(row.newestItem) ?? ""}`;
+		detail = `${STOP_PREFIX.aborted}: ${statusHeadline(headlineOf(row.newestItem))}`;
 	} else if (row.status === "working" && (
 		!["turn", "done"].includes(row.newest?.kind) || row.activityAt > row.newest.at
 	)) {
 		state = "working";
-		detail = row.newest?.headline ? `지금: ${row.newest.headline}` : "";
+		detail = row.newest?.headline ? `지금: ${statusHeadline(row.newest.headline)}` : "";
 	} else {
 		state = "ended";
-		detail = row.next?.label && row.next.state !== "done" ? `다음: ${row.next.label}` : (headlineOf(row.newestItem) ?? "");
+		detail = row.next?.label && row.next.state !== "done" ? `다음: ${row.next.label}` : statusHeadline(headlineOf(row.newestItem));
 	}
-	return { state, detail: speakable(detail, DETAIL_LIMIT) };
+	return { state, needsOwner, detail: speakable(detail, DETAIL_LIMIT) };
 }
 
 const STATE_LABEL = { decision: "결정 기다림", stopped: "멈춤", working: "진행 중", ended: "끝남" };
@@ -109,11 +115,15 @@ function sessionsPart(sessions, boards, nowMs) {
 	for (const board of boards) if (board.owner) boardByOwner.set(board.owner, board);
 	const counts = { decision: 0, stopped: 0, working: 0, ended: 0 };
 	const recent = [];
+	let older = 0;
 	for (const row of sessions) {
 		if (row.hidden || row.session === NOTICES_SID) continue;
-		const { state, detail } = sessionLine(row, boardByOwner.get(row.session));
-		const at = Math.max(Date.parse(row.newest?.at) || 0, Date.parse(row.activityAt) || 0);
-		if (state !== "decision" && (!at || nowMs - at > RECENT_WINDOW_MS)) continue;
+		const { state, needsOwner, detail } = sessionLine(row, boardByOwner.get(row.session));
+		const at = Math.max(...[row.newest?.at, row.activityAt].map(Date.parse).filter(Number.isFinite));
+		if (!needsOwner && nowMs - at > RECENT_WINDOW_MS) {
+			if (Number.isFinite(at)) older++;
+			continue;
+		}
 		counts[state]++;
 		const item = { text: [`${titleOf(row.title)}, ${STATE_LABEL[state]}.`, sentence(detail)].filter(Boolean).join(" "), href: threadHref(row.session), product: row.product ?? null };
 		recent.push({ state, at, item });
@@ -121,7 +131,9 @@ function sessionsPart(sessions, boards, nowMs) {
 	recent.sort((a, b) => STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state) || b.at - a.at);
 	const items = recent.map(({ item }) => item);
 	const tally = STATE_ORDER.filter((state) => counts[state] > 0).map((state) => `${STATE_LABEL[state]} ${counts[state]}`);
-	return { key: "sessions", title: "지금 상태", lead: items.length ? [`세션 ${items.length}개`, ...tally].join(", ") : null, items };
+	let lead = items.length ? [`세션 ${items.length}개`, ...tally].join(", ") : null;
+	if (older) lead = `${lead ?? "없음"}. 그 밖에 오래된 세션 ${older}개`;
+	return { key: "sessions", title: "지금 상태", lead, items };
 }
 
 function decisionsPart(boards, asks, nowMs) {

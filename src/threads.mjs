@@ -840,7 +840,7 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 			const threadTitle = entry.thread.title;
 			const askingItem = waiting.findLast((item) => ASK_KINDS.has(item.kind));
 			const nextItem = waiting.findLast((item) => FINAL_KINDS.has(item.kind));
-			sessions.push({ ...row, title: threadTitle, activityAt: activity?.at, waitingItem: waiting.at(-1), askingItem, nextItem, newestItem });
+			sessions.push({ ...row, title: threadTitle, activityAt: activity?.at, askingItem, nextItem, newestItem });
 			if (!row.hidden) {
 				for (const item of waiting) if (ASK_KINDS.has(item.kind)) asks.push({ ...item, threadTitle, product: row.product });
 			}
