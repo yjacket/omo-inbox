@@ -128,6 +128,9 @@ Overrides for tests and sandboxes: `INBOX_USER_HOME` (user home, default `os.hom
 | `server status\|start\|stop\|restart` | `running pid=<pid> port=<port> version=<v>` or `stopped` | 0; 7 stopped (status) |
 | `notify --producer p --key k --title t [--body b] [--urgency now\|soon\|fyi] [--session id] [--expires iso]` | `ok <itemId>` | 0; 1 usage error; 2 invalid notice (each detail on stderr); 3 server unreachable |
 | `threads [--status s]` | `<status>\t<title>\t<product>\t<branch>\t<headline>` per thread | 0; 3 |
+| `brief` | the brief text (see Brief) | 0; 3 |
+| `defer <text...> [--session id] [--session-file path]` | `ok <deferId>` | 0; 1 usage error (no text, text over 300 characters, or no session); 3 |
+| `undefer <deferId>` | `ok <deferId> done` | 0; 1; 3; 4 not found |
 | `mode` | `trial` or `primary` | 0 |
 | `takeover` | `<step>: <result>` lines (see Modes) | 0 switched; 1 skipped or failed |
 | `handback` | `<step>: <result>` lines | 0 switched; 1 skipped or failed |
@@ -174,6 +177,8 @@ See `skill/example/` for a working board.
 ### Threads list (`/`)
 
 The header has `Inbox`, the `알림 받기` button, a **Review** button and `🙋 N` (threads in 내 차례, hidden ones not counted). The Review button carries a round badge with the number of Reviews waiting on you (`reviews.mine`, report Reviews included); there's no badge at 0, and it refreshes with the 5 s list poll. One row per thread: title, product and branch, status (chip `🙋 내 차례`, or `⛔ 막힘` when the newest item is blocked and `🔔 알림` for a notice, plus a gray `세션 꺼짐` chip when the session is off), the newest item's headline and time, unread count and a 🔥 badge while the prompt cache is warm. Threads that need you come first (oldest waiting first), then working, then ended (newest first). The section of threads that need you is titled `내 차례`. Hidden threads appear only in a last group `숨긴 대화 N`, folded by default; `펼치기` / `접기` toggles it and the open state is kept per browser in `localStorage` key `inbox.hiddenOpen`. A 내 차례 row with a next verdict gets a gray chip right after the status chip: `할 일 없음` (done), `실행 대기` (plan) or `마무리 남음` (ship). An ended row whose session quit with a plan or ship verdict gets the same chip. Ask, blocked and stalled rows get none.
+
+Above the sections sits the brief card `브리핑` (see Brief): each part's line, then its items. An item is a link: a session to its thread, a Review to `/p/<id>`, a question or permission to its message, a deferred item to its thread. A deferred item also has `완료`, which closes it. `접기` / `펼치기` folds the card to the part lines; the state is kept per browser in `localStorage` key `inbox.briefOpen` (open by default). The card refreshes with the 5 s list poll.
 
 A thread's title is the session name when it is Korean, else a model-written Korean title of your first request (omo names sessions in English, so this is the usual case), else `요청: <first request>` clipped to 24 characters. Notices without a session go to the `알림` thread.
 
@@ -247,6 +252,17 @@ The Review list lives at `/boards` (title and heading `Review`, tab title `(N) R
 - Processing kickoff. `처리 맡기기` gives the new session `inbox-report <owner>/<repo>#<n>` as its first message.
 - Env overrides for tests and QA: `INBOX_GITHUB_API` (default `https://api.github.com`), `INBOX_GITHUB_TIMEOUT_MS` (per request, default 20000), `INBOX_REPORT_RETRY_MS` (backoff base, default 5000), `INBOX_REPORT_RECONCILE_MS` (wait before searching for a lost create, default 60000).
 
+## Brief
+The brief answers three things in a few short lines, written to be read on the phone or heard: where each session stands, what waits on your decision, and what was put off. `inbox brief`, `GET /api/brief` and the card on `/` show the same text.
+
+- `지금 상태`: one item per thread, `<title>, <state>. <detail>`. Hidden threads and the `알림` thread are left out, and an ended thread only appears while its newest item is under 24 h old. States: `멈춤` when the newest open needs-you item is a blocked or stalled final, or when the thread's newest item is a final you aborted (Stop); else `결정 기다림` for 내 차례, `진행 중` for working and `끝남` for ended. Detail: the ask of the newest waiting item that has one, else the newest waiting item's headline (결정 기다림); `막힘: `, `진행 없음: ` or `중단함: ` and the headline (멈춤); `지금: ` and the newest headline (진행 중); `다음: ` and the row's next label, else the newest headline (끝남). Items follow the list order. The part line reads `지금 상태: 세션 N개, 결정 기다림 a, 멈춤 b, 진행 중 c, 끝남 d.` with only the non-zero counts.
+- `내 결정 기다림`: open decision Reviews waiting on you (status `mine`; report Reviews are left out) and open question and permission items of threads that aren't hidden, oldest first. Items read `Review, <title>. <wait>.`, `질문, <thread title>. <ask or headline>. <wait>.` and `권한 요청, <thread title>. <ask or headline>. <wait>.`, where the wait is `방금`, `<n>분째`, `<n>시간째` or `<n>일째`, counted from the Review's last submitted, revised or feedback event or the item's creation. The part line reads `내 결정 기다림: N건.`
+- `미뤄 둔 일`: items an agent recorded with `inbox defer`, oldest first, `<text>. <product name>, <thread title>, <M월 D일>.`. The record belongs to the session's thread and stays when the session quits. `완료` on the card or `inbox undefer <deferId>` closes it. The part line reads `미뤄 둔 일: N건.`
+- A part without items reads `<part>: 없음.`. Each part lists at most 5 items, then `외 N건.`.
+- Item text never holds paths, URLs, item, Review or deferred ids, code or tables: they are removed, and each piece is clipped (title 24 characters, detail 60, deferred text 80). Ids stay as links on the card.
+- `text` is each part's line followed by one `- <item>` line per item (and `- 외 N건.`), parts in the order above, one per line.
+- Agents record a deferred item when you put something off (`나중에`, a parked branch): `node "<home>/app/bin/inbox.mjs" defer <text>`. The session comes from `--session`, `INBOX_SESSION` or `PI_SESSION_ID`, as for the other commands.
+
 ## Data layout
 ```
 <home>/
@@ -258,7 +274,7 @@ The Review list lives at `/boards` (title and heading `Review`, tab title `(N) R
     crops/<seq6>-<n>.png
   data/threads/<sid>/  one folder per session thread
     thread.json        { v: 1, session, cwd, product, feature, worktree, branch, title, titleSource, firstRequest, created, ended, sessionFile, hidden }
-    events/<seq6>-<type>.json   item, summary, answer, delivered, bridge, state, pushed, closed, activity, cache, read, next, actions, handoff
+    events/<seq6>-<type>.json   item, summary, answer, delivered, bridge, state, pushed, closed, activity, cache, read, next, actions, handoff, deferred, undeferred
   data/reports/<id>/   one folder per report (the server is its only writer)
     report.json        { v: 1, id, createdAt, fingerprint, report, image, asset, issueRequest, delivery, github, handoff, legacy, rewrite }
     image.png          the picture, when the report has one
@@ -283,6 +299,7 @@ Threads:
 - Item status: `closed` when closed; else `answered` when an answer has no matching `delivered`; else `delivered`; else `open`. Questions and permissions still open after 24 h read as closed `expired`.
 - `thread.json` keys `sessionFile` (string or null, default null; the session file the extension reported, used by reopen) and `hidden` (boolean, default false). An older thread.json without them reads as null and false.
 - `thread.json` key `executes` (string or null, default null): the plan slug this session runs itself, seen in its raw first input. A `next` event `{itemId, next}` stores a final's verdict, an `actions` event `{producer, actions}` a provider's list, and a `handoff` event `{itemId, to, via, status, slug}` a new-session launch (`via` `orca`, `wt` or `sink`; `status` `launching` or `connected`).
+- A `deferred` event `{deferId, text}` records an item put off for later (id `d-YYMMDD-xxxxxx`, text 1 to 300 characters), and an `undeferred` event `{deferId, by}` (`owner` or `session`) closes it. Closing a session or its items never touches them.
 - Close reasons add `closed-by-owner` (`닫음`) and `handed-off` (`새 세션으로 넘어감`) to `session-closed` (`세션 닫힘`).
 - Thread status. A session is live when it called `/api/here` within 90 s, or sent a plain bye (`/reload`) within 90 s. `needs-you` when an open needs-you item exists and the session is live, or when the session is off and an open item still asks (see What it does); else `working` when live; else `ended`. Rows and the thread view carry `live`, `off` (needs-you while not live, never for `_notices`) and `hidden`.
 - `delivered.how` is `bridge`, `message`, `late-message`, `dropped` (the terminal answered first), `refused` or `control` (a session-control file was applied). A message with the engine's `held` verdict is already admitted and is acked without resending. The detail is `held:refused` when the model refused the conversation twice in a row (a `blocked_by_history` hold, released by terminal input or a model switch) without Stop or an inherited hold, `held:interrupted` when `ctx.getPauseState()` identifies an `interrupted-run` hold without any of those, and `held:stop` otherwise. Older engines that report a hold only through `ctx.getPauseState()` use the same details.
@@ -355,6 +372,9 @@ Server on `127.0.0.1:4387`. All POSTs need `content-type: application/json` and 
 | POST | `/api/threads/<sid>/read` | feedback | `{seq}` |
 | POST | `/api/notices` | session | a v1 notice (see Notices for other extensions); 400 with `details` |
 | GET | `/api/threads?status=` | read | `{items: rows, counts: {needsYou, working, ended, hidden}, reviews: {mine}}`; rows carry `live`, `off`, `hidden` and include hidden threads with `hidden: true` (so does `inbox threads --json`); `needsYou` leaves hidden threads out |
+| GET | `/api/brief` | read | `{at, parts: [{key: "sessions"\|"decisions"\|"deferred", title, line, items: [{text, href, deferId?}], more}], text}` (see Brief) |
+| POST | `/api/threads/<sid>/deferred` | session | `{text}` -> `{ok, deferId}`; 400 `bad_input` |
+| POST | `/api/deferred/<deferId>/done` | feedback | `{by?}` (`owner`, the default, or `session`) -> `{ok}`, also for one already closed; 400 `bad_input` for another `by`; 404 `not_found` |
 | POST | `/api/threads/<sid>/hide` | feedback | `{hidden: boolean}` -> `{ok, hidden}`; 400 `bad_input`; 404 `not_found` |
 | POST | `/api/threads/<sid>/reopen` | reopen | `{}` -> `{ok, via: "orca"\|"wt"\|"sink", already?}`; 409 `{error: "live"\|"cwd_missing"\|"no_session"}`; 503 `no_launcher`; 502 `launch_failed`; 404 `not_found`; 400 for the `_notices` thread |
 | POST | `/api/items/<itemId>/action` | reopen | `{action, confirm?}` -> `{ok, via: "message"\|"session"\|"offline"\|"orca"\|"wt"\|"sink", deliveryId?, off?, session?}`; 404 `not_found`; 400 `bad_input` (no such action id); 409 `{error: "closed", reason}`, `busy`, `off`, `confirm_required` `{warnings}`, `stale` `{next}`, `plan_missing`, `cwd_missing`; 503 `no_launcher`; 502 `launch_failed`; 403 `forbidden` |

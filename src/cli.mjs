@@ -27,6 +27,9 @@ const USAGE = [
 	"  server status|start|stop|restart",
 	"  notify --producer p --key k --title t [--body b] [--urgency now|soon|fyi] [--session id] [--expires iso]",
 	"  threads [--status s]",
+	"  brief",
+	"  defer <text...> [--session id] [--session-file path]",
+	"  undefer <deferId>",
 	"  mode",
 	"  takeover",
 	"  handback",
@@ -487,6 +490,53 @@ async function cmdThreads(rest, json) {
 	return 0;
 }
 
+async function cmdBrief(rest, json) {
+	const env = process.env;
+	const ensured = await ensureOk(env);
+	if (ensured) return ensured;
+	const res = await call("GET", "/api/brief", null, env);
+	if (res.status !== 200) return mapError(res);
+	out(json ? JSON.stringify(res.json) : res.json.text);
+	return 0;
+}
+
+async function cmdDefer(rest, json) {
+	const { flags, pos } = parse(rest);
+	const text = pos.join(" ").trim();
+	const env = process.env;
+	const session = sessionOf(env, flags);
+	if (!text || text.length > 300) {
+		err(`usage: ${CLI} defer <text...> (1 to 300 characters)`);
+		return 1;
+	}
+	if (!session.id) {
+		err("usage: no session; pass --session <id>");
+		return 1;
+	}
+	const ensured = await ensureOk(env);
+	if (ensured) return ensured;
+	const res = await call("POST", `/api/threads/${encodeURIComponent(session.id)}/deferred`, { text }, env);
+	if (res.status !== 200) return mapError(res);
+	out(json ? JSON.stringify(res.json) : `ok ${res.json.deferId}`);
+	return 0;
+}
+
+async function cmdUndefer(rest, json) {
+	const { pos } = parse(rest);
+	const id = pos[0];
+	if (!id) {
+		err(`usage: ${CLI} undefer <deferId>`);
+		return 1;
+	}
+	const env = process.env;
+	const ensured = await ensureOk(env);
+	if (ensured) return ensured;
+	const res = await call("POST", `/api/deferred/${encodeURIComponent(id)}/done`, { by: "session" }, env);
+	if (res.status !== 200) return mapError(res);
+	out(json ? JSON.stringify(res.json) : `ok ${id} done`);
+	return 0;
+}
+
 function cmdMode(rest, json) {
 	const mode = readConfig(process.env).mode === "primary" ? "primary" : "trial";
 	if (json) {
@@ -665,6 +715,12 @@ export async function main(argv = []) {
 				return await cmdNotify(rest, json);
 			case "threads":
 				return await cmdThreads(rest, json);
+			case "brief":
+				return await cmdBrief(rest, json);
+			case "defer":
+				return await cmdDefer(rest, json);
+			case "undefer":
+				return await cmdUndefer(rest, json);
 			case "mode":
 				return cmdMode(rest, json);
 			case "takeover":

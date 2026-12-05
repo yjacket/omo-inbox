@@ -15,6 +15,9 @@ const ASKING_KINDS = new Set(["question", "permission", "blocked", "notice", "bo
 const THREAD_KEYS = ["cwd", "product", "feature", "worktree", "branch", "title", "titleSource", "firstRequest", "ended", "sessionFile", "hidden", "executes"];
 const ROW_NEXT_LABELS = { done: "할 일 없음", plan: "실행 대기", ship: "마무리 남음" };
 const FINAL_KINDS = new Set(["turn", "done", "blocked"]);
+const ASK_KINDS = new Set(["question", "permission"]);
+const DEFER_TEXT_LIMIT = 300;
+const UNDEFER_BY = new Set(["owner", "session"]);
 
 function fail(code, message, extra) {
 	const error = new Error(message);
@@ -110,6 +113,7 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 	const threads = new Map();
 	const itemIndex = new Map();
 	const handoffIndex = new Map();
+	const deferIndex = new Map();
 
 	function readEvents(dir) {
 		let names;
@@ -150,6 +154,7 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 		threads.clear();
 		itemIndex.clear();
 		handoffIndex.clear();
+		deferIndex.clear();
 		let dirents;
 		try {
 			dirents = fs.readdirSync(threadsDir, { withFileTypes: true });
@@ -172,6 +177,7 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 				if (event.type === "handoff" && typeof event.to === "string") {
 					handoffIndex.set(event.to, { sid: thread.session, itemId: event.itemId, via: event.via, status: event.status, slug: event.slug });
 				}
+				if (event.type === "deferred" && typeof event.deferId === "string") deferIndex.set(event.deferId, thread.session);
 			}
 		}
 	}
@@ -225,16 +231,20 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 		return clean.length >= n ? clean.slice(0, n) : clean + defaultRandomId(n - clean.length);
 	}
 
-	function makeItemId() {
+	function makeId(prefix, taken) {
 		for (let attempt = 0; attempt < 1000; attempt++) {
 			const at = now();
 			const yy = String(at.getFullYear() % 100).padStart(2, "0");
 			const mm = String(at.getMonth() + 1).padStart(2, "0");
 			const dd = String(at.getDate()).padStart(2, "0");
-			const id = `i-${yy}${mm}${dd}-${pick(6)}`;
-			if (!itemIndex.has(id)) return id;
+			const id = `${prefix}-${yy}${mm}${dd}-${pick(6)}`;
+			if (!taken.has(id)) return id;
 		}
-		throw fail("bad_input", "could not allocate an item id");
+		throw fail("bad_input", "could not allocate an id");
+	}
+
+	function makeItemId() {
+		return makeId("i", itemIndex);
 	}
 
 	function itemIdsOf(entry) {
@@ -792,6 +802,60 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 			.sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
 	}
 
+	/** Records an item put off for later on the session's thread; closing the session leaves it open. */
+	function defer(sid, text) {
+		if (typeof sid !== "string" || !sid || sid === NOTICES_SID) throw fail("bad_input", "session id is required");
+		const value = typeof text === "string" ? text.trim() : "";
+		if (!value || value.length > DEFER_TEXT_LIMIT) throw fail("bad_input", `text must be 1 to ${DEFER_TEXT_LIMIT} characters`);
+		const entry = ensureThread(sid);
+		const deferId = makeId("d", deferIndex);
+		const event = writeEvent(entry, { type: "deferred", deferId, text: value });
+		deferIndex.set(deferId, sid);
+		return { deferId, at: event.at };
+	}
+
+	function undefer(deferId, by = "owner") {
+		const sid = deferIndex.get(deferId);
+		if (!sid) throw fail("not_found", `deferred item not found: ${deferId}`);
+		if (!UNDEFER_BY.has(by)) throw fail("bad_input", "by must be owner or session");
+		const entry = threads.get(sid);
+		if (entry.events.some((event) => event.type === "undeferred" && event.deferId === deferId)) return { deferId, already: true };
+		writeEvent(entry, { type: "undeferred", deferId, by });
+		return { deferId, already: false };
+	}
+
+	/**
+	 * What the brief reads, in one pass: every thread's row with its newest waiting item, its newest waiting item that
+	 * asks something and its newest item; the open question and permission items; the deferred items still open
+	 * (oldest first).
+	 */
+	function briefFacts() {
+		const sessions = [];
+		const asks = [];
+		const deferred = [];
+		for (const entry of threads.values()) {
+			const waiting = waitingItems(entry);
+			const row = rowOf(entry);
+			const ids = itemIdsOf(entry);
+			const newestItem = ids.length ? buildItem(entry.sid, ids[ids.length - 1]) : null;
+			const askingItem = [...waiting].reverse().find((item) => typeof item.summary?.summary?.ask === "string" && item.summary.summary.ask.trim()) ?? null;
+			sessions.push({ ...row, waitingItem: waiting.at(-1) ?? null, askingItem, newestItem });
+			if (!row.hidden) {
+				for (const item of waiting) if (ASK_KINDS.has(item.kind)) asks.push({ ...item, threadTitle: row.title });
+			}
+			const closed = new Set(entry.events.filter((event) => event.type === "undeferred").map((event) => event.deferId));
+			for (const event of entry.events) {
+				if (event.type !== "deferred" || closed.has(event.deferId)) continue;
+				deferred.push({ deferId: event.deferId, session: entry.sid, text: event.text, at: event.at, threadTitle: row.title, product: row.product });
+			}
+		}
+		sessions.sort(compareRows);
+		const byTime = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+		asks.sort((a, b) => byTime(a.createdAt, b.createdAt));
+		deferred.sort((a, b) => byTime(a.at, b.at));
+		return { sessions, asks, deferred };
+	}
+
 	function list({ status } = {}) {
 		if (status != null && !LIST_STATUSES.has(status)) throw fail("bad_input", `unknown status: ${status}`);
 		return [...threads.values()]
@@ -841,6 +905,9 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 		episodeItems,
 		list,
 		counts,
+		defer,
+		undefer,
+		briefFacts,
 		writeAnswerMailbox,
 		statusOfItem,
 	};
