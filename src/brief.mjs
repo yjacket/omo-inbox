@@ -3,7 +3,9 @@ import { stripPaths } from "./summary.mjs";
 
 // The brief: three short parts written to be read on the phone or heard (README "Brief").
 const PART_LIMIT = 5;
-const RECENT_WINDOW_MS = 48 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const RECENT_WINDOW_MS = 2 * DAY_MS;
+const FINAL_ASK_WINDOW_MS = 7 * DAY_MS;
 const NOTICES_SID = "_notices";
 const TITLE_LIMIT = 24;
 const DETAIL_LIMIT = 60;
@@ -77,12 +79,13 @@ const statusHeadline = (headline) => (headline ?? "").split(/[,;:](?:\s+[,;:])+/
 function sessionLine(row, board) {
 	const final = row.nextItem;
 	const next = final?.next;
+	const finalAsk = !row.askingItem && !board && (next?.state === "ask" || next?.state === "plan");
 	const stop = next?.state === "blocked" || final?.kind === "blocked" ? "blocked"
 		: next?.state === "stalled" || isStalled(final) ? "stalled" : null;
 	let needsOwner = false;
 	let state;
 	let detail;
-	if (row.askingItem || board || next?.state === "ask" || next?.state === "plan") {
+	if (row.askingItem || board || finalAsk) {
 		state = "decision";
 		needsOwner = true;
 		detail = row.askingItem
@@ -104,7 +107,7 @@ function sessionLine(row, board) {
 		state = "ended";
 		detail = row.next?.label && row.next.state !== "done" ? `다음: ${row.next.label}` : statusHeadline(headlineOf(row.newestItem));
 	}
-	return { state, needsOwner, detail: speakable(detail, DETAIL_LIMIT) };
+	return { state, needsOwner, finalAsk, detail: speakable(detail, DETAIL_LIMIT) };
 }
 
 const STATE_LABEL = { decision: "결정 기다림", stopped: "멈춤", working: "진행 중", ended: "끝남" };
@@ -116,10 +119,15 @@ function sessionsPart(sessions, boards, nowMs) {
 	const counts = { decision: 0, stopped: 0, working: 0, ended: 0 };
 	const recent = [];
 	let older = 0;
+	let olderAsks = 0;
 	for (const row of sessions) {
 		if (row.hidden || row.session === NOTICES_SID) continue;
-		const { state, needsOwner, detail } = sessionLine(row, boardByOwner.get(row.session));
+		const { state, needsOwner, finalAsk, detail } = sessionLine(row, boardByOwner.get(row.session));
 		const at = Math.max(...[row.newest?.at, row.activityAt].map(Date.parse).filter(Number.isFinite));
+		if (finalAsk && Number.isFinite(at) && nowMs - at > FINAL_ASK_WINDOW_MS) {
+			olderAsks++;
+			continue;
+		}
 		if (!needsOwner && nowMs - at > RECENT_WINDOW_MS) {
 			if (Number.isFinite(at)) older++;
 			continue;
@@ -133,6 +141,7 @@ function sessionsPart(sessions, boards, nowMs) {
 	const tally = STATE_ORDER.filter((state) => counts[state] > 0).map((state) => `${STATE_LABEL[state]} ${counts[state]}`);
 	let lead = items.length ? [`세션 ${items.length}개`, ...tally].join(", ") : null;
 	if (older) lead = `${lead ?? "없음"}. 그 밖에 오래된 세션 ${older}개`;
+	if (olderAsks) lead = `${lead ?? "없음"}. 오래된 질문 ${olderAsks}개`;
 	return { key: "sessions", title: "지금 상태", lead, items };
 }
 

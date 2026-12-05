@@ -6,6 +6,7 @@ import { buildBrief, speakable } from "../src/brief.mjs";
 
 const START = Date.parse("2026-12-06T09:00:00Z");
 const MIN = 60_000;
+const DAY = 24 * 60 * MIN;
 
 function setup(t, live = []) {
 	const tmp = makeTmpHome("inbox-brief-");
@@ -104,7 +105,7 @@ test("only visible, inactive threads older than 48 h count toward the old-sessio
 
 test("old blocked and stalled finals stay visible but an old abort does not", (t) => {
 	const s = setup(t, ["abort"]);
-	s.clock.at = START - 72 * 60 * MIN;
+	s.clock.at = START - 8 * DAY;
 	s.threads.setMeta("blocked", { title: "배포 차단" });
 	const blocked = item(s.threads, "blocked", "blocked", { headline: "토큰 확인이 필요합니다." });
 	s.threads.setNext(blocked.itemId, { state: "blocked" });
@@ -141,7 +142,7 @@ test("completed reviews and reports are not decisions; an open next verdict can 
 
 test("old inert waiting rows are counted, but a pending decision board has no age cutoff", (t) => {
 	const s = setup(t, ["cache-old"]);
-	s.clock.at = START - 72 * 60 * MIN;
+	s.clock.at = START - 8 * DAY;
 	s.threads.setMeta("cache-old", { title: "캐시 만료 검증 시나리오 수정" });
 	item(s.threads, "cache-old", "board", { headline: "세션 닫은 뒤 확인을 마쳤습니다." });
 	s.threads.setMeta("review", { title: "승인할 작업" });
@@ -149,28 +150,64 @@ test("old inert waiting rows are counted, but a pending decision board has no ag
 	s.clock.at = START - 47 * 60 * MIN;
 	s.threads.setMeta("recent", { title: "최근에 끝낸 일" });
 	item(s.threads, "recent", "done", { policy: "fyi", headline: "완료했습니다." });
-	const sessions = partOf(buildBrief({ facts: s.threads.briefFacts(), boards, now: new Date(START) }), "sessions");
+	const brief = buildBrief({ facts: s.threads.briefFacts(), boards, now: new Date(START) });
+	const sessions = partOf(brief, "sessions");
 	assert.equal(sessions.line, "지금 상태: 세션 2개, 결정 기다림 1, 끝남 1. 그 밖에 오래된 세션 1개.");
 	assert.deepEqual(sessions.items.map((entry) => entry.text), [
 		"승인할 작업, 결정 기다림. 레이아웃 선택.",
 		"최근에 끝낸 일, 끝남. 완료했습니다.",
 	]);
+	const decisions = partOf(brief, "decisions");
+	assert.equal(decisions.line, "내 결정 기다림: 1건.");
+	assert.deepEqual(decisions.items.map(({ text, href }) => [text, href]), [
+		["Review, 레이아웃 선택. 8일째.", "/p/261203-abcd"],
+	]);
 });
 
-test("an old open final with next ask still needs an answer", (t) => {
+test("eight-day-old final asks become one count, a six-day-old ask stays listed", (t) => {
 	const s = setup(t);
-	s.clock.at = START - 60 * 60 * MIN;
-	s.threads.setMeta("reply", { title: "변경 범위" });
-	const turn = item(s.threads, "reply", "turn", { headline: "두 선택지가 있습니다." });
+	s.clock.at = START - 8 * DAY;
+	const oldAsk = item(s.threads, "old-ask", "turn", { ask: "어느 쪽을 고를까요?" });
+	s.threads.setNext(oldAsk.itemId, { state: "ask" });
+	const oldPlan = item(s.threads, "old-plan", "turn", { headline: "계획을 작성했습니다." });
+	s.threads.setNext(oldPlan.itemId, { state: "plan", reason: "계획 실행 대기" });
+	item(s.threads, "old-done", "done", { policy: "fyi", headline: "완료했습니다." });
+
+	s.clock.at = START - 6 * DAY;
+	s.threads.setMeta("recent-ask", { title: "변경 범위" });
+	const turn = item(s.threads, "recent-ask", "turn", { headline: "두 선택지가 있습니다." });
 	s.threads.setNext(turn.itemId, { state: "ask", reason: "답을 기다립니다" });
 	s.clock.at = START;
-	const { items } = partOf(buildBrief({ facts: s.threads.briefFacts(), now: new Date(START) }), "sessions");
-	assert.deepEqual(items.map((entry) => entry.text), ["변경 범위, 결정 기다림. 답을 기다립니다."]);
+
+	const brief = buildBrief({ facts: s.threads.briefFacts(), now: new Date(s.clock.at) });
+	const sessions = partOf(brief, "sessions");
+	assert.equal(sessions.line, "지금 상태: 세션 1개, 결정 기다림 1. 그 밖에 오래된 세션 1개. 오래된 질문 2개.");
+	assert.deepEqual(sessions.items.map((entry) => entry.text), ["변경 범위, 결정 기다림. 답을 기다립니다."]);
+	assert.equal(sessions.more, 0);
+	assert.equal(partOf(brief, "decisions").line, "내 결정 기다림: 없음.");
+});
+
+test("a final ask stays listed at seven days since the latest item", (t) => {
+	const s = setup(t);
+	s.clock.at = START - 8 * DAY;
+	const turn = item(s.threads, "reply", "turn", { ask: "계속할까요?" });
+	s.threads.setNext(turn.itemId, { state: "ask" });
+	s.clock.at = START - 7 * DAY;
+	item(s.threads, "reply", "progress", { policy: "progress", headline: "확인 중" });
+
+	const at = (ms) => {
+		s.clock.at = ms;
+		return partOf(buildBrief({ facts: s.threads.briefFacts(), now: new Date(ms) }), "sessions");
+	};
+	assert.equal(at(START).line, "지금 상태: 세션 1개, 결정 기다림 1.");
+	const later = at(START + 1);
+	assert.equal(later.line, "지금 상태: 없음. 오래된 질문 1개.");
+	assert.deepEqual(later.items, []);
 });
 
 test("an open question in brief facts has no brief age cutoff; the inbox still expires it", (t) => {
 	const s = setup(t);
-	s.clock.at = START - 60 * 60 * MIN;
+	s.clock.at = START - 8 * DAY;
 	s.threads.setMeta("question", { title: "작업 범위" });
 	item(s.threads, "question", "question", { ask: "어디까지 할까요?" });
 	// The renderer receives an already open question, without changing the inbox's 24 h expiry policy.
