@@ -51,6 +51,37 @@ test("each session gets its state and detail: 결정 기다림, 멈춤 (막힘, 
 	assert.deepEqual([card.href, card.product], ["/s/ask", "github.com/yjacket/omo-inbox"]);
 });
 
+test("live turns and completed goals without a pending ask count as 끝남", (t) => {
+	const s = setup(t, ["turn", "goal"]);
+	s.threads.setMeta("turn", { title: "끝난 작업" });
+	const turn = item(s.threads, "turn", "turn", { headline: "테스트가 통과했습니다", meta: { episode: { key: "e:1", closeReason: "needs-you" } } });
+	s.threads.setNext(turn.itemId, { state: "done" });
+	s.threads.setMeta("goal", { title: "완료된 목표" });
+	item(s.threads, "goal", "done", { headline: "목표를 달성했습니다", meta: { episode: { key: "e:2", closeReason: "done" } } });
+
+	const brief = buildBrief({ facts: s.threads.briefFacts(), now: new Date(START) });
+	const sessions = partOf(brief, "sessions");
+	assert.equal(sessions.line, "지금 상태: 세션 2개, 끝남 2.");
+	assert.deepEqual(sessions.items.map((entry) => entry.text).sort(), [
+		"끝난 작업, 끝남. 다음: 할 일 없음.",
+		"완료된 목표, 끝남. 목표를 달성했습니다.",
+	]);
+});
+
+test("a stalled needs-you turn counts as 멈춤", (t) => {
+	const s = setup(t, ["stalled"]);
+	s.threads.setMeta("stalled", { title: "진행하던 목표" });
+	item(s.threads, "stalled", "turn", {
+		headline: "목표를 이어가지 못했습니다",
+		meta: { stalled: true, episode: { key: "e:1", closeReason: "stalled" } },
+	});
+
+	const brief = buildBrief({ facts: s.threads.briefFacts(), now: new Date(START) });
+	const sessions = partOf(brief, "sessions");
+	assert.equal(sessions.line, "지금 상태: 세션 1개, 멈춤 1.");
+	assert.equal(sessions.items[0].text, "진행하던 목표, 멈춤. 진행 없음: 목표를 이어가지 못했습니다.");
+});
+
 test("hidden threads, the 알림 thread and threads ended over 24 h ago are left out", (t) => {
 	const s = setup(t, ["shown"]);
 	s.threads.setMeta("shown", { title: "보이는 세션" });

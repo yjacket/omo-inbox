@@ -48,13 +48,14 @@ function makeGitRepo(home) {
 	return dir;
 }
 
-async function setup(t) {
+async function setup(t, { now } = {}) {
 	const tmp = makeTmpHome("inbox-cli-");
 	const server = createServer({
 		home: tmp.home,
 		webDir: WEB,
 		port: 0,
 		config: { v: 1, port: 0, publicBase: null, pcTailnetIps: [], owner: null },
+		now,
 	});
 	const { port } = await server.listen();
 	const repo = makeGitRepo(tmp.home);
@@ -1060,7 +1061,7 @@ test("takeover outside trial mode exits 1 with the skipped line", async (t) => {
 });
 
 test("brief prints the same text as the api, defer and undefer record and close a deferred item", async (t) => {
-	const ctx = await setup(t);
+	const ctx = await setup(t, { now: () => new Date("2026-12-06T09:00:00Z") });
 	const boardDir = makeBoard(path.join(ctx.home, "board"));
 	assert.equal((await runCli(ctx, ["submit", boardDir])).code, 0);
 
@@ -1082,6 +1083,8 @@ test("brief prints the same text as the api, defer and undefer record and close 
 	assert.match((await runCli(ctx, ["brief"])).stdout, /^미뤄 둔 일: 없음\.$/m);
 
 	assert.equal((await runCli(ctx, ["defer"])).code, 1);
+	const tooLong = await runCli(ctx, ["defer", "가".repeat(301)]);
+	assert.deepEqual([tooLong.code, tooLong.stderr.trim()], [1, "bad_input"]);
 	assert.equal((await runCli(ctx, ["defer", "할 일"], { env: { PI_SESSION_ID: undefined, INBOX_SESSION: undefined } })).code, 1);
 	assert.equal((await runCli(ctx, ["undefer", "d-000000-nothere"])).code, 4);
 });

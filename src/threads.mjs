@@ -838,7 +838,8 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 			const row = rowOf(entry);
 			const ids = itemIdsOf(entry);
 			const newestItem = ids.length ? buildItem(entry.sid, ids[ids.length - 1]) : null;
-			const askingItem = [...waiting].reverse().find((item) => typeof item.summary?.summary?.ask === "string" && item.summary.summary.ask.trim()) ?? null;
+			const askingItem = waiting.findLast((item) => typeof item.summary?.summary?.ask === "string" && item.summary.summary.ask.trim())
+				?? waiting.findLast(stillAsks) ?? null;
 			sessions.push({ ...row, waitingItem: waiting.at(-1) ?? null, askingItem, newestItem });
 			if (!row.hidden) {
 				for (const item of waiting) if (ASK_KINDS.has(item.kind)) asks.push({ ...item, threadTitle: row.title, product: row.product });

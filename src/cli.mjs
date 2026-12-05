@@ -505,8 +505,8 @@ async function cmdDefer(rest, json) {
 	const text = pos.join(" ").trim();
 	const env = process.env;
 	const session = sessionOf(env, flags);
-	if (!text || text.length > 300) {
-		err(`usage: ${CLI} defer <text...> (1 to 300 characters)`);
+	if (!text) {
+		err(`usage: ${CLI} defer <text...>`);
 		return 1;
 	}
 	if (!session.id) {

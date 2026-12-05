@@ -78,9 +78,9 @@ function sessionLine(row) {
 	} else if (row.status === "working" && row.newestItem?.meta?.episode?.closeReason === "aborted") {
 		state = "stopped";
 		detail = `${STOP_PREFIX.aborted}: ${headlineOf(row.newestItem) ?? ""}`;
-	} else if (row.status === "needs-you") {
+	} else if (row.status === "needs-you" && row.askingItem) {
 		state = "decision";
-		detail = askOf(row.askingItem) || headlineOf(waiting) || row.newest?.headline || "";
+		detail = askOf(row.askingItem) || headlineOf(row.askingItem) || row.newest?.headline || "";
 	} else if (row.status === "working") {
 		state = "working";
 		detail = row.newest?.headline ? `지금: ${row.newest.headline}` : "";
