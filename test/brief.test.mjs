@@ -26,7 +26,7 @@ const partOf = (brief, key) => brief.parts.find((part) => part.key === key);
 
 test("each session gets its state and detail: 결정 기다림, 멈춤 (막힘, 중단함), 진행 중, 끝남", (t) => {
 	const s = setup(t, ["ask", "blocked", "aborted", "busy"]);
-	s.threads.setMeta("ask", { title: "브리핑 카드" });
+	s.threads.setMeta("ask", { title: "브리핑 카드", product: "github.com/yjacket/omo-inbox" });
 	item(s.threads, "ask", "question", { headline: "카드 위치", ask: "카드를 어디에 둘까요?" });
 	item(s.threads, "ask", "board", { headline: "새 Review · 카드 모양" });
 	s.threads.setMeta("blocked", { title: "배포 준비" });
@@ -47,7 +47,8 @@ test("each session gets its state and detail: 결정 기다림, 멈춤 (막힘, 
 	assert.ok(texts.includes("점검 작업, 멈춤. 중단함: 로그를 읽던 중."), texts.join("\n"));
 	assert.ok(texts.includes("테스트 정리, 진행 중. 지금: 테스트를 돌리는 중."), texts.join("\n"));
 	assert.ok(texts.includes("끝난 일, 끝남. 모두 끝냈습니다."), texts.join("\n"));
-	assert.equal(sessions.items.find((entry) => entry.text.startsWith("브리핑 카드")).href, "/s/ask");
+	const card = sessions.items.find((entry) => entry.text.startsWith("브리핑 카드"));
+	assert.deepEqual([card.href, card.product], ["/s/ask", "github.com/yjacket/omo-inbox"]);
 });
 
 test("hidden threads, the 알림 thread and threads ended over 24 h ago are left out", (t) => {
@@ -68,7 +69,7 @@ test("hidden threads, the 알림 thread and threads ended over 24 h ago are left
 
 test("decisions list Reviews and open questions oldest first with their wait, at most 5 then 외 N건", (t) => {
 	const s = setup(t, ["q"]);
-	s.threads.setMeta("q", { title: "질문 세션" });
+	s.threads.setMeta("q", { title: "질문 세션", product: "dir/q-app" });
 	for (let i = 0; i < 5; i++) {
 		s.clock.at = START + i * 10 * MIN;
 		item(s.threads, "q", "question", { headline: `질문 ${i}`, ask: `${i}번을 고를까요?` });
@@ -76,14 +77,15 @@ test("decisions list Reviews and open questions oldest first with their wait, at
 	s.clock.at = START + 3 * 60 * MIN;
 	const answered = item(s.threads, "q", "question", { headline: "답한 질문" });
 	s.threads.answer(answered.itemId, { text: "A" });
-	const boards = [{ id: "261206-abcd", title: "카드 모양", since: new Date(START - 2 * 60 * MIN).toISOString() }];
+	const boards = [{ id: "261206-abcd", title: "카드 모양", product: "github.com/example/app", since: new Date(START - 2 * 60 * MIN).toISOString() }];
 
 	const brief = buildBrief({ facts: s.threads.briefFacts(), boards, now: new Date(START + 3 * 60 * MIN) });
 	const decisions = partOf(brief, "decisions");
 	assert.equal(decisions.line, "내 결정 기다림: 6건.");
 	assert.equal(decisions.items.length, 5);
 	assert.equal(decisions.more, 1);
-	assert.deepEqual(decisions.items[0], { text: "Review, 카드 모양. 5시간째.", href: "/p/261206-abcd" });
+	assert.deepEqual(decisions.items[0], { text: "Review, 카드 모양. 5시간째.", href: "/p/261206-abcd", product: "github.com/example/app" });
+	assert.equal(decisions.items[1].product, "dir/q-app");
 	assert.equal(decisions.items[1].text, "질문, 질문 세션. 0번을 고를까요? 3시간째.");
 	assert.match(decisions.items[1].href, /^\/s\/q#i-\d{6}-[a-z0-9]{6}$/);
 	assert.equal(decisions.items[4].text, "질문, 질문 세션. 3번을 고를까요? 2시간째.");
@@ -105,6 +107,7 @@ test("deferred items outlive the session, leave on undefer and survive a rebuild
 	assert.deepEqual(deferred.items[0], {
 		text: `음성으로 읽어 주기 붙이기. omo-inbox, 음성 브리핑, ${new Date(START).getMonth() + 1}월 ${new Date(START).getDate()}일.`,
 		href: "/s/work",
+		product: "github.com/yjacket/omo-inbox",
 		deferId: first.deferId,
 	});
 

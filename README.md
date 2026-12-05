@@ -260,6 +260,7 @@ The brief answers three things in a few short lines, written to be read on the p
 - `미뤄 둔 일`: items an agent recorded with `inbox defer`, oldest first, `<text>. <product name>, <thread title>, <M월 D일>.`. The record belongs to the session's thread and stays when the session quits. `완료` on the card or `inbox undefer <deferId>` closes it. The part line reads `미뤄 둔 일: N건.`
 - A part without items reads `<part>: 없음.`. Each part lists at most 5 items, then `외 N건.`.
 - Item text never holds paths, URLs, item, Review or deferred ids, code or tables: they are removed, and each piece is clipped (title 24 characters, detail 60, deferred text 80). Ids stay as links on the card.
+- Each item in `/api/brief` also carries `product`, the product key of its thread or Review (the key the lists use, such as `github.com/<owner>/<repo>`; null when unknown), so the items can be grouped by project. The card and `text` don't use it.
 - `text` is each part's line followed by one `- <item>` line per item (and `- 외 N건.`), parts in the order above, one per line.
 - Agents record a deferred item when you put something off (`나중에`, a parked branch): `node "<home>/app/bin/inbox.mjs" defer <text>`. The session comes from `--session`, `INBOX_SESSION` or `PI_SESSION_ID`, as for the other commands.
 
@@ -372,7 +373,7 @@ Server on `127.0.0.1:4387`. All POSTs need `content-type: application/json` and 
 | POST | `/api/threads/<sid>/read` | feedback | `{seq}` |
 | POST | `/api/notices` | session | a v1 notice (see Notices for other extensions); 400 with `details` |
 | GET | `/api/threads?status=` | read | `{items: rows, counts: {needsYou, working, ended, hidden}, reviews: {mine}}`; rows carry `live`, `off`, `hidden` and include hidden threads with `hidden: true` (so does `inbox threads --json`); `needsYou` leaves hidden threads out |
-| GET | `/api/brief` | read | `{at, parts: [{key: "sessions"\|"decisions"\|"deferred", title, line, items: [{text, href, deferId?}], more}], text}` (see Brief) |
+| GET | `/api/brief` | read | `{at, parts: [{key: "sessions"\|"decisions"\|"deferred", title, line, items: [{text, href, product, deferId?}], more}], text}` (see Brief) |
 | POST | `/api/threads/<sid>/deferred` | session | `{text}` -> `{ok, deferId}`; 400 `bad_input` |
 | POST | `/api/deferred/<deferId>/done` | feedback | `{by?}` (`owner`, the default, or `session`) -> `{ok}`, also for one already closed; 400 `bad_input` for another `by`; 404 `not_found` |
 | POST | `/api/threads/<sid>/hide` | feedback | `{hidden: boolean}` -> `{ok, hidden}`; 400 `bad_input`; 404 `not_found` |

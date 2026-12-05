@@ -260,6 +260,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
 - `미뤄 둔 일`: 에이전트가 `inbox defer` 로 기록한 항목, 오래된 순서, `<글>. <제품 이름>, <대화 제목>, <M월 D일>.`. 기록은 그 세션의 대화에 속하고 세션이 끝나도 남습니다. 카드의 `완료` 나 `inbox undefer <deferId>` 가 닫습니다. 요약 줄은 `미뤄 둔 일: N건.`
 - 항목이 없는 부분은 `<부분>: 없음.` 입니다. 부분마다 항목은 최대 5개이고, 나머지는 `외 N건.` 입니다.
 - 항목 문장에는 경로, URL, 항목·Review·미룬 일 id, 코드, 표가 들어가지 않습니다. 이런 것은 지우고, 조각마다 자릅니다(제목 24자, 내용 60자, 미룬 일 글 80자). id는 카드의 링크에만 남습니다.
+- `/api/brief` 의 항목마다 그 대화나 Review의 제품 키 `product`(목록이 쓰는 키, 예: `github.com/<owner>/<repo>`. 모르면 null)가 붙어 있어 프로젝트별로 묶을 수 있습니다. 카드와 `text` 는 이것을 쓰지 않습니다.
 - `text` 는 부분마다 요약 줄 뒤에 항목마다 `- <항목>` 줄(그리고 `- 외 N건.`)을 두고, 부분은 위 순서로 한 줄씩 이어 씁니다.
 - 사용자가 일을 미루면(`나중에`, 세워 둔 갈래) 에이전트가 기록합니다: `node "<home>/app/bin/inbox.mjs" defer <글>`. 세션은 다른 명령처럼 `--session`, `INBOX_SESSION`, `PI_SESSION_ID` 에서 정합니다.
 
@@ -372,7 +373,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
 | POST | `/api/threads/<sid>/read` | feedback | `{seq}` |
 | POST | `/api/notices` | session | v1 공지(다른 확장의 공지 참고). 400은 `details` 포함 |
 | GET | `/api/threads?status=` | read | `{items: rows, counts: {needsYou, working, ended, hidden}, reviews: {mine}}`. 줄에는 `live`, `off`, `hidden` 이 붙고 숨긴 대화도 `hidden: true` 로 들어 있음(`inbox threads --json` 도 같음). `needsYou` 는 숨긴 대화를 세지 않음 |
-| GET | `/api/brief` | read | `{at, parts: [{key: "sessions"\|"decisions"\|"deferred", title, line, items: [{text, href, deferId?}], more}], text}`(브리핑 참고) |
+| GET | `/api/brief` | read | `{at, parts: [{key: "sessions"\|"decisions"\|"deferred", title, line, items: [{text, href, product, deferId?}], more}], text}`(브리핑 참고) |
 | POST | `/api/threads/<sid>/deferred` | session | `{text}` -> `{ok, deferId}`. 400 `bad_input` |
 | POST | `/api/deferred/<deferId>/done` | feedback | `{by?}`(`owner` 가 기본, 또는 `session`) -> `{ok}`, 이미 닫힌 것도 같음. 다른 `by` 는 400 `bad_input`, 404 `not_found` |
 | POST | `/api/threads/<sid>/hide` | feedback | `{hidden: boolean}` -> `{ok, hidden}`. 400 `bad_input`, 404 `not_found` |

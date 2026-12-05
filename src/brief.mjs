@@ -105,7 +105,7 @@ function sessionsPart(sessions, nowMs) {
 	const items = shown.map((row) => {
 		const { state, detail } = sessionLine(row);
 		counts[state]++;
-		return { text: [`${titleOf(row.title)}, ${STATE_LABEL[state]}.`, sentence(detail)].filter(Boolean).join(" "), href: threadHref(row.session) };
+		return { text: [`${titleOf(row.title)}, ${STATE_LABEL[state]}.`, sentence(detail)].filter(Boolean).join(" "), href: threadHref(row.session), product: row.product ?? null };
 	});
 	const tally = STATE_ORDER.filter((state) => counts[state] > 0).map((state) => `${STATE_LABEL[state]} ${counts[state]}`);
 	return { key: "sessions", title: "지금 상태", lead: items.length ? [`세션 ${items.length}개`, ...tally].join(", ") : null, items };
@@ -117,6 +117,7 @@ function decisionsPart(boards, asks, nowMs) {
 			since: board.since,
 			text: `Review, ${sentence(speakable(board.title, TITLE_LIMIT) || "제목 없음")} ${waitText(board.since, nowMs)}.`,
 			href: `/p/${encodeURIComponent(board.id)}`,
+			product: board.product ?? null,
 		})),
 		...asks.map((item) => {
 			const detail = speakable(askOf(item) || headlineOf(item) || "", DETAIL_LIMIT);
@@ -124,16 +125,17 @@ function decisionsPart(boards, asks, nowMs) {
 				since: item.createdAt,
 				text: [`${ASK_LABEL[item.kind]}, ${titleOf(item.threadTitle)}.`, sentence(detail), `${waitText(item.createdAt, nowMs)}.`].filter(Boolean).join(" "),
 				href: threadHref(item.session, item.itemId),
+				product: item.product ?? null,
 			};
 		}),
 	].sort((a, b) => (a.since < b.since ? -1 : a.since > b.since ? 1 : 0));
-	return { key: "decisions", title: "내 결정 기다림", lead: entries.length ? `${entries.length}건` : null, items: entries.map(({ text, href }) => ({ text, href })) };
+	return { key: "decisions", title: "내 결정 기다림", lead: entries.length ? `${entries.length}건` : null, items: entries.map(({ text, href, product }) => ({ text, href, product })) };
 }
 
 function deferredPart(deferred) {
 	const items = deferred.map((entry) => {
 		const where = [productName(entry.product), titleOf(entry.threadTitle), monthDay(entry.at)].filter(Boolean).join(", ");
-		return { text: `${sentence(speakable(entry.text, DEFER_LIMIT))} ${where}.`, href: threadHref(entry.session), deferId: entry.deferId };
+		return { text: `${sentence(speakable(entry.text, DEFER_LIMIT))} ${where}.`, href: threadHref(entry.session), product: entry.product ?? null, deferId: entry.deferId };
 	});
 	return { key: "deferred", title: "미뤄 둔 일", lead: items.length ? `${items.length}건` : null, items };
 }

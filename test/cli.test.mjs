@@ -1073,6 +1073,7 @@ test("brief prints the same text as the api, defer and undefer record and close 
 	assert.equal(printed.code, 0, printed.stderr);
 	const api = await (await fetch(`${ctx.base}/api/brief`)).json();
 	assert.equal(printed.stdout, `${api.text}\n`);
+	assert.equal(api.parts[1].items[0].product, "local/repo");
 	assert.match(printed.stdout, /^내 결정 기다림: 1건\.\n- Review, 테스트 보드\. 방금\.$/m);
 	assert.match(printed.stdout, /^미뤄 둔 일: 1건\.\n- 음성으로 읽어 주기\. /m);
 

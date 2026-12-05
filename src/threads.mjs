@@ -841,7 +841,7 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 			const askingItem = [...waiting].reverse().find((item) => typeof item.summary?.summary?.ask === "string" && item.summary.summary.ask.trim()) ?? null;
 			sessions.push({ ...row, waitingItem: waiting.at(-1) ?? null, askingItem, newestItem });
 			if (!row.hidden) {
-				for (const item of waiting) if (ASK_KINDS.has(item.kind)) asks.push({ ...item, threadTitle: row.title });
+				for (const item of waiting) if (ASK_KINDS.has(item.kind)) asks.push({ ...item, threadTitle: row.title, product: row.product });
 			}
 			const closed = new Set(entry.events.filter((event) => event.type === "undeferred").map((event) => event.deferId));
 			for (const event of entry.events) {
