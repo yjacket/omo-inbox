@@ -1,0 +1,273 @@
+import { classify, needsTap, utteranceVerdict } from "./policy.mjs";
+import { OrgError } from "./store.mjs";
+
+/**
+ * Proposals to the owner and re-proposal in another form (plan todo 14). Pure:
+ * no file access and no clock read; times arrive as epoch milliseconds.
+ */
+
+const FORMS = ["short", "split", "full", "timing", "medium", "default-veto"];
+const FORM_BY_GUESS = {
+	too_long: "short",
+	unclear: "split",
+	missing_info: "full",
+	bad_time: "timing",
+	low_priority: "timing",
+	disagree: "split",
+};
+const UNKNOWN_ROTATION = ["short", "default-veto", "medium", "timing"];
+const SIGNALS = ["heard_ratio", "asked_what", "asked_evidence", "busy", "snoozed", "low_priority", "disagree"];
+const MINUTE_MS = 60 * 1000;
+
+function fail(code, message) {
+	throw new OrgError(code, message);
+}
+
+function latestRevision(proposal) {
+	const revisions = proposal.revisions ?? [];
+	return revisions[revisions.length - 1] ?? null;
+}
+
+function lastShown(proposal) {
+	const revisions = proposal.revisions ?? [];
+	for (let index = revisions.length - 1; index >= 0; index -= 1) {
+		const shown = revisions[index].shown ?? [];
+		if (shown.length > 0) return shown[shown.length - 1];
+	}
+	return null;
+}
+
+function shownCount(proposal) {
+	return (proposal.revisions ?? []).reduce((count, revision) => count + (revision.shown ?? []).length, 0);
+}
+
+function shownTimes(proposal) {
+	const times = [];
+	for (const revision of proposal.revisions ?? []) {
+		for (const entry of revision.shown ?? []) times.push(entry.at);
+	}
+	return times;
+}
+
+function formAllowed(proposal, form) {
+	return form !== "default-veto" || proposal.class === "auto";
+}
+
+export function openProposal(input, { now, makeId, policy }) {
+	if (!input || typeof input !== "object") fail("bad_proposal", "a proposal input is required");
+	if (typeof input.family !== "string" || input.family.length === 0) fail("bad_proposal", "the proposal names no family");
+	if (typeof input.org !== "string" || input.org.length === 0) fail("bad_proposal", "the proposal names no organization");
+	if (!input.effect || typeof input.effect !== "object") fail("bad_proposal", "the proposal needs an effect");
+	const effect = {
+		kind: input.effect.kind,
+		reversible: input.effect.reversible,
+		withinGoal: input.effect.withinGoal,
+		withinBudget: input.effect.withinBudget,
+	};
+	const proposalClass = classify(effect, policy);
+	return {
+		v: 1,
+		id: makeId("p", now),
+		family: input.family,
+		org: input.org,
+		workId: input.workId ?? null,
+		question: input.question ?? "",
+		options: Array.isArray(input.options) ? input.options.map((option) => ({ ...option })) : [],
+		effect,
+		class: proposalClass,
+		asked: proposalClass === "auto" ? "chief" : "owner",
+		pendingAnswer: null,
+		state: "open",
+		revisions: [
+			{
+				n: 1,
+				form: "full",
+				text: input.text ?? "",
+				speakable: input.speakable ?? "",
+				shown: [],
+			},
+		],
+		silence: { guess: "unknown", signals: [] },
+		nextAt: null,
+		answers: [],
+	};
+}
+
+export function guessSilence(obs) {
+	const heard = obs?.heardRatio;
+	if (typeof heard === "number" && heard < 0.5) return "too_long";
+	if (obs?.askedWhat === true) return "unclear";
+	if (obs?.askedEvidence === true) return "missing_info";
+	if (obs?.busyNow === true || obs?.snoozed === true) return "bad_time";
+	if (obs?.saidLowPriority === true) return "low_priority";
+	if (obs?.saidDisagree === true) return "disagree";
+	return "unknown";
+}
+
+export function observations(proposal) {
+	const latest = new Map();
+	for (const signal of proposal.silence?.signals ?? []) {
+		if (latest.has(signal.kind)) latest.delete(signal.kind);
+		latest.set(signal.kind, signal.value);
+	}
+	const heard = latest.get("heard_ratio");
+	return {
+		heardRatio: typeof heard === "number" ? heard : null,
+		askedWhat: latest.get("asked_what") === true,
+		askedEvidence: latest.get("asked_evidence") === true,
+		busyNow: latest.get("busy") === true,
+		snoozed: latest.get("snoozed") === true,
+		saidLowPriority: latest.get("low_priority") === true,
+		saidDisagree: latest.get("disagree") === true,
+	};
+}
+
+export function nextForm(proposal, guess) {
+	const last = lastShown(proposal)?.form ?? null;
+	const mapped = guess === "unknown" || !FORM_BY_GUESS[guess]
+		? UNKNOWN_ROTATION[shownCount(proposal) % UNKNOWN_ROTATION.length]
+		: FORM_BY_GUESS[guess];
+	const start = FORMS.indexOf(mapped);
+	for (let step = 0; step < FORMS.length; step += 1) {
+		const candidate = FORMS[(start + step) % FORMS.length];
+		if (candidate !== last && formAllowed(proposal, candidate)) return candidate;
+	}
+	fail("bad_form", `${proposal.id} has no form to follow ${last}`);
+}
+
+export function demandFor(proposal, form, guess, headId) {
+	return {
+		to: headId,
+		proposalId: proposal.id,
+		form,
+		defect: guess,
+		want: `rewrite the proposal in the ${form} form because the owner showed ${guess}`,
+	};
+}
+
+export function addRevision(proposal, { form, text, speakable }, actor) {
+	if (!actor || (actor.kind !== "head" && actor.kind !== "role")) {
+		fail("forbidden", `${actor?.kind ?? "nobody"} may not revise a proposal`);
+	}
+	if (!FORMS.includes(form)) fail("bad_form", `${form} is not a proposal form`);
+	const revision = latestRevision(proposal);
+	const next = revision ? revision.n + 1 : 1;
+	const revisions = [...(proposal.revisions ?? []), { n: next, form, text: text ?? "", speakable: speakable ?? "", shown: [] }];
+	return { ...proposal, revisions };
+}
+
+/** `nextNudgeAt(nowMs)` returns the earliest allowed nudge from now and
+ * `pushesToday(shownTimes, nowMs)` counts today's pushes; the caller binds the
+ * policy, time zone and last nudge into both. */
+export function isDue(proposal, { nowMs, nextNudgeAt, pushesToday, maxPerDay }) {
+	if (proposal.state !== "open") return false;
+	if (proposal.nextAt != null && nowMs < proposal.nextAt) return false;
+	if (pushesToday(shownTimes(proposal), nowMs) >= maxPerDay) return false;
+	return nowMs >= nextNudgeAt(nowMs);
+}
+
+export function markShown(proposal, { at, via, nextAt, form }) {
+	const revision = latestRevision(proposal);
+	if (!revision) fail("bad_state", `${proposal.id} has no revision to show`);
+	const shownForm = form ?? revision.form;
+	const entry = { at, via, form: shownForm };
+	const revisions = (proposal.revisions ?? []).map((item, index) =>
+		index === (proposal.revisions ?? []).length - 1
+			? { ...item, shown: [...(item.shown ?? []), entry] }
+			: item,
+	);
+	return { ...proposal, revisions, nextAt: nextAt ?? proposal.nextAt };
+}
+
+export function addSignal(proposal, { kind, value }) {
+	if (!SIGNALS.includes(kind)) fail("bad_signal", `${kind} is not a proposal signal`);
+	const silence = proposal.silence ?? { guess: "unknown", signals: [] };
+	const next = {
+		guess: silence.guess,
+		signals: [...(silence.signals ?? []), { kind, value }],
+	};
+	const withSignal = { ...proposal, silence: next };
+	return { ...withSignal, silence: { ...next, guess: guessSilence(observations(withSignal)) } };
+}
+
+function optionLabel(proposal, choice) {
+	const option = (proposal.options ?? []).find((entry) => entry.value === choice);
+	if (option) return String(option.label ?? option.value);
+	return String(choice ?? "");
+}
+
+function readBack(proposal, choice) {
+	return `${optionLabel(proposal, choice)}. 이대로 할까요?`;
+}
+
+export function answer(proposal, { choice, text, via, tap, confirmed, utterance }, { now, policy }) {
+	if (!isUnanswered(proposal)) return { ok: false, code: "bad_state" };
+	if (needsTap(proposal.effect, policy) && tap !== true) return { ok: false, code: "needs_tap" };
+	if (via !== "screen" && via !== "keyboard" && confirmed !== true) {
+		const pendingAnswer = { choice: choice ?? null, text: text ?? null, via, at: now, revision: latestRevision(proposal)?.n ?? 0 };
+		return {
+			ok: false,
+			code: "needs_readback",
+			readback: readBack(proposal, choice ?? text),
+			proposal: { ...proposal, pendingAnswer },
+		};
+	}
+	if (confirmed === true) {
+		const pending = proposal.pendingAnswer;
+		const revision = latestRevision(proposal);
+		if (!pending || pending.choice !== (choice ?? null) || pending.text !== (text ?? null) || pending.revision !== (revision?.n ?? 0)) {
+			return { ok: false, code: "needs_readback" };
+		}
+		const verdict = utteranceVerdict(utterance);
+		if (verdict) return { ok: false, code: verdict };
+	}
+	const revision = latestRevision(proposal);
+	const entry = { choice: choice ?? null, text: text ?? null, via, at: now, revision: revision?.n ?? 0 };
+	return {
+		ok: true,
+		proposal: {
+			...proposal,
+			pendingAnswer: null,
+			state: "accepted",
+			nextAt: null,
+			answers: [...(proposal.answers ?? []), entry],
+		},
+	};
+}
+
+export function later(proposal, { when }, { nowMs, policy }) {
+	if (!isUnanswered(proposal)) fail("bad_state", `${proposal.id} is ${proposal.state}`);
+	const nextAt = when ?? nowMs + policy.nudge.laterMin * MINUTE_MS;
+	return { ...proposal, state: "parked", nextAt };
+}
+
+export function reopenDue(proposal, nowMs) {
+	if (proposal.state !== "parked" || proposal.nextAt == null || nowMs < proposal.nextAt) return proposal;
+	return { ...proposal, state: "open", nextAt: null };
+}
+
+export function isUnanswered(proposal) {
+	return proposal.state === "open" || proposal.state === "parked";
+}
+
+export function escalate(proposal) {
+	return { ...proposal, asked: "owner" };
+}
+
+export function expireDefault(proposal, { nowMs, vetoMin }) {
+	if (proposal.state !== "open" || proposal.class !== "auto") return proposal;
+	const revision = latestRevision(proposal);
+	if (!revision || revision.form !== "default-veto") return proposal;
+	const shown = (revision.shown ?? [])[revision.shown.length - 1];
+	if (!shown || nowMs < shown.at + vetoMin * MINUTE_MS) return proposal;
+	const options = proposal.options ?? [];
+	const chosen = options.find((option) => option.rec === true) ?? options[0] ?? null;
+	const entry = { choice: chosen?.value ?? null, text: null, via: "default", at: nowMs, revision: revision.n };
+	return {
+		...proposal,
+		pendingAnswer: null,
+		state: "accepted",
+		nextAt: null,
+		answers: [...(proposal.answers ?? []), entry],
+	};
+}
