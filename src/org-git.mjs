@@ -1,0 +1,64 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { orgPaths } from "./org/paths.mjs";
+
+const AUTHOR = ["-c", "user.name=omo-org", "-c", "user.email=omo-org@localhost"];
+
+// Anchored at the root, so an organization whose id equals a record folder keeps its definition files tracked.
+function ignoreText(home) {
+	const paths = orgPaths(home);
+	const folders = ["ledger", "drafts", "dockets", "proposals", "reminders", "topics", "telemetry", "imports"];
+	const files = ["calendar", "auditLast", "sessions", "paused"];
+	const line = (key) => `/${path.relative(home, paths[key]).replaceAll("\\", "/")}`;
+	return [...folders.map((key) => `${line(key)}/`), ...files.map(line)].join("\n") + "\n";
+}
+
+export function createOrgGit({ home, spawnImpl = spawn }) {
+	// The explicit git dir keeps a missing or inherited GIT_DIR from reaching a repository around the org home.
+	const base = ["--git-dir", path.join(home, ".git"), "--work-tree", home];
+	// A path such as `:/` is a file name, never pathspec magic that reaches other files.
+	const env = { ...process.env, GIT_LITERAL_PATHSPECS: "1" };
+
+	function run(args) {
+		return new Promise((resolve) => {
+			let out = "";
+			const unavailable = () => resolve({ ok: false, code: "git_unavailable" });
+			let child;
+			try {
+				child = spawnImpl("git", [...base, ...args], { cwd: home, env, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+			} catch {
+				unavailable();
+				return;
+			}
+			child.stdout.on("data", (chunk) => { out += chunk; });
+			child.on("error", unavailable);
+			child.on("close", (status) => resolve(status === 0 ? { ok: true, out: out.trim() } : { ok: false, code: "git_failed", status }));
+		});
+	}
+
+	const refused = ({ code }) => ({ ok: false, code });
+
+	return {
+		async init() {
+			fs.mkdirSync(home, { recursive: true });
+			const made = await run(["init", "--quiet"]);
+			if (!made.ok) return refused(made);
+			fs.writeFileSync(orgPaths(home).gitignore, ignoreText(home));
+			return { ok: true, sha: null };
+		},
+		async commit(message, paths) {
+			// An empty path list would make git take everything that is staged.
+			if (!paths.length) return { ok: true, sha: null };
+			const added = await run(["add", "--", ...paths]);
+			if (!added.ok) return refused(added);
+			const diff = await run(["diff", "--cached", "--quiet", "--", ...paths]);
+			if (diff.ok) return { ok: true, sha: null };
+			if (diff.status !== 1) return refused(diff);
+			const committed = await run([...AUTHOR, "commit", "--quiet", "-m", message, "--", ...paths]);
+			if (!committed.ok) return refused(committed);
+			const head = await run(["rev-parse", "HEAD"]);
+			return head.ok ? { ok: true, sha: head.out } : refused(head);
+		},
+	};
+}
