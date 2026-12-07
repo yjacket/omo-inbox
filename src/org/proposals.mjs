@@ -203,7 +203,13 @@ function readBack(proposal, choice) {
 export function answer(proposal, { choice, text, via, tap, confirmed, utterance }, { now, policy }) {
 	if (!isUnanswered(proposal)) return { ok: false, code: "bad_state" };
 	if (needsTap(proposal.effect, policy) && tap !== true) return { ok: false, code: "needs_tap" };
-	if (via !== "screen" && via !== "keyboard" && confirmed !== true) {
+	if (via === "default") {
+		const expired = expireDefault(proposal, { nowMs: now, vetoMin: policy.nudge.vetoMin });
+		return expired === proposal ? { ok: false, code: "forbidden" } : { ok: true, proposal: expired };
+	}
+	const proxy = via === "proxy";
+	if (proxy && (proposal.class !== "auto" || proposal.asked !== "chief")) return { ok: false, code: "forbidden" };
+	if (!proxy && via !== "screen" && via !== "keyboard" && confirmed !== true) {
 		const pendingAnswer = { choice: choice ?? null, text: text ?? null, via, at: now, revision: latestRevision(proposal)?.n ?? 0 };
 		return {
 			ok: false,
@@ -212,7 +218,7 @@ export function answer(proposal, { choice, text, via, tap, confirmed, utterance 
 			proposal: { ...proposal, pendingAnswer },
 		};
 	}
-	if (confirmed === true) {
+	if (!proxy && confirmed === true) {
 		const pending = proposal.pendingAnswer;
 		const revision = latestRevision(proposal);
 		if (!pending || pending.choice !== (choice ?? null) || pending.text !== (text ?? null) || pending.revision !== (revision?.n ?? 0)) {

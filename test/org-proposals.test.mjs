@@ -322,6 +322,19 @@ test("an answer from any channel but screen or keyboard is read back first", () 
 	assert.equal(answer(proposal(), { choice: "raise", via: "keyboard" }, DEPS).ok, true);
 });
 
+test("a proxy answer is accepted at once only on an auto proposal that the chief was asked", () => {
+	const proxied = { choice: "raise", via: "proxy" };
+	const accepted = answer(proposal(AUTO_EFFECT), proxied, DEPS);
+	assert.equal(accepted.ok, true);
+	assert.equal(accepted.proposal.state, "accepted");
+	assert.deepEqual(accepted.proposal.answers, [{ choice: "raise", text: null, via: "proxy", at: NOW, revision: 1 }]);
+	for (const p of [proposal(), escalate(proposal(AUTO_EFFECT)), { ...proposal(), asked: "chief" }]) {
+		assert.deepEqual(answer(p, proxied, DEPS), { ok: false, code: "forbidden" }, `${p.class} ${p.asked}`);
+	}
+	const spend = proposal({ kind: "spend", reversible: "no", withinGoal: true, withinBudget: true });
+	assert.deepEqual(answer(spend, proxied, DEPS), { ok: false, code: "needs_tap" });
+});
+
 test("a confirmation must carry the text that was read back", () => {
 	const pending = answer(proposal(), { text: "raise to ten", via: "voice" }, DEPS).proposal;
 	const confirmed = { via: "voice", confirmed: true, utterance: "네" };
@@ -353,6 +366,25 @@ test("the veto window runs from the last showing of the default-veto revision", 
 	const again = markShown(first, { at: NOW + 45 * MINUTE, via: "push", form: "timing" });
 	assert.equal(expireDefault(again, { nowMs: NOW + 104 * MINUTE, vetoMin: 60 }).state, "open");
 	assert.equal(expireDefault(again, { nowMs: NOW + 105 * MINUTE, vetoMin: 60 }).state, "accepted");
+});
+
+test("the default channel is accepted only after the veto window of a shown default-veto", () => {
+	const shown = markShown(vetoProposal(), { at: NOW, via: "push" });
+	const end = NOW + DEFAULT_POLICY.nudge.vetoMin * MINUTE;
+	// The choice sent with this channel is ignored: the recommended option is stored.
+	const byDefault = { choice: "wait", via: "default" };
+	const after = { now: end, policy: DEFAULT_POLICY };
+	const accepted = answer(shown, byDefault, after);
+	assert.equal(accepted.ok, true);
+	assert.equal(accepted.proposal.state, "accepted");
+	assert.deepEqual(accepted.proposal.answers, [{ choice: "raise", text: null, via: "default", at: end, revision: 2 }]);
+	assert.deepEqual(answer(accepted.proposal, byDefault, after), { ok: false, code: "bad_state" });
+
+	const forbidden = { ok: false, code: "forbidden" };
+	assert.deepEqual(answer(shown, byDefault, { now: end - 1, policy: DEFAULT_POLICY }), forbidden);
+	assert.deepEqual(answer(markShown(proposal(AUTO_EFFECT), { at: NOW, via: "push" }), byDefault, after), forbidden);
+	assert.deepEqual(answer(vetoProposal(), byDefault, after), forbidden);
+	assert.deepEqual(answer({ ...shown, class: "owner" }, byDefault, after), forbidden);
 });
 
 test("a default-veto revision that was never shown never expires", () => {
