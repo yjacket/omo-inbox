@@ -1,0 +1,127 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+	classify,
+	DEFAULT_POLICY,
+	INVARIANT_KEYS,
+	loadPolicy,
+	needsTap,
+	policyChangeEffect,
+	policyFor,
+	validatePolicy,
+	validatePolicyChange,
+} from "../src/org/policy.mjs";
+
+const KINDS = ["plain", "budget_change", "spend", "public"];
+const REVERSIBLE = ["yes", "no", "unknown"];
+const FLAGS = [true, false];
+
+test("classify and needsTap over every kind, reversible and flag combination", () => {
+	for (const kind of KINDS) {
+		for (const reversible of REVERSIBLE) {
+			for (const withinGoal of FLAGS) {
+				for (const withinBudget of FLAGS) {
+					const effect = { kind, reversible, withinGoal, withinBudget };
+					const expectedClass = kind === "plain" && reversible === "yes" && withinGoal && withinBudget ? "auto" : "owner";
+					assert.equal(classify(effect), expectedClass, `classify ${JSON.stringify(effect)}`);
+					const expectedTap = kind === "spend" || kind === "public" || reversible !== "yes";
+					assert.equal(needsTap(effect), expectedTap, `needsTap ${JSON.stringify(effect)}`);
+				}
+			}
+		}
+	}
+});
+
+test("budget_change is the owner's but not a tap", () => {
+	const effect = { kind: "budget_change", reversible: "yes", withinGoal: true, withinBudget: true };
+	assert.equal(classify(effect), "owner");
+	assert.equal(needsTap(effect), false);
+});
+
+test("loadPolicy fills missing keys from the defaults", () => {
+	assert.deepEqual(loadPolicy({}), DEFAULT_POLICY);
+	assert.deepEqual(loadPolicy(() => ({})), DEFAULT_POLICY);
+	const partial = loadPolicy(() => ({ nudge: { minGapMin: 60 }, voice: { allowed: [] } }));
+	assert.equal(partial.nudge.minGapMin, 60);
+	assert.equal(partial.nudge.maxPerDay, DEFAULT_POLICY.nudge.maxPerDay);
+	assert.deepEqual(partial.nudge.quiet, DEFAULT_POLICY.nudge.quiet);
+	assert.deepEqual(partial.voice.allowed, []);
+	assert.equal(partial.voice.maxChars, DEFAULT_POLICY.voice.maxChars);
+	assert.equal(partial.improve.models.decide.length, 3);
+});
+
+test("loadPolicy returns a fresh copy", () => {
+	const loaded = loadPolicy({});
+	loaded.voice.allowed.push("text");
+	assert.deepEqual(DEFAULT_POLICY.voice.allowed, ["webspeech", "openai-live", "gemini-live"]);
+});
+
+test("DEFAULT_POLICY holds the fixed decision and model values", () => {
+	assert.equal(DEFAULT_POLICY.v, 1);
+	assert.equal(DEFAULT_POLICY.tz, "+09:00");
+	assert.equal(DEFAULT_POLICY.confidential, false);
+	assert.deepEqual(DEFAULT_POLICY.decision.owner, ["spend", "irreversible", "public", "hire", "retire", "merge", "goal_change", "budget_change"]);
+	assert.deepEqual(DEFAULT_POLICY.decision.tap, ["spend", "irreversible", "public"]);
+	assert.deepEqual(DEFAULT_POLICY.voice.allowed, ["webspeech", "openai-live", "gemini-live"]);
+	assert.deepEqual(DEFAULT_POLICY.improve.models.gather, ["anthropic-subscription/claude-sonnet-5", "chatgpt-subscription/gpt-6-luna-fast", "anthropic-subscription/claude-haiku-4-5"]);
+	assert.deepEqual(DEFAULT_POLICY.improve.models.decide, ["anthropic-subscription/claude-fable-5-2", "chatgpt-subscription/gpt-6.2-astra", "anthropic-subscription/claude-opus-5-5"]);
+	assert.equal(DEFAULT_POLICY.budget.usdPerMTok, 2);
+	assert.deepEqual(DEFAULT_POLICY.budget.seeds, { org: 100, head: 15, role: 25, chief: 10 });
+	assert.equal(DEFAULT_POLICY.model.maxCallsPerHour, 120);
+});
+
+test("policyFor marks a confidential home and allows no voice vendor", () => {
+	const open = policyFor({});
+	assert.deepEqual(open, DEFAULT_POLICY);
+	const closed = policyFor({ confidential: true });
+	assert.equal(closed.confidential, true);
+	assert.deepEqual(closed.voice.allowed, []);
+	assert.deepEqual(closed.decision, DEFAULT_POLICY.decision);
+	assert.equal(DEFAULT_POLICY.confidential, false);
+});
+
+test("policy changes name their effect and the confidential key is fixed", () => {
+	const policy = loadPolicy({});
+	const publicEffect = policyChangeEffect(policy, "voice.allowed");
+	assert.equal(publicEffect.kind, "public");
+	assert.equal(needsTap(publicEffect), true);
+	assert.equal(needsTap(policyChangeEffect(policy, "export.titles")), true);
+	const plainEffect = policyChangeEffect(policy, "nudge.minGapMin");
+	assert.equal(plainEffect.kind, "plain");
+	assert.equal(needsTap(plainEffect), false);
+	assert.equal(needsTap(policyChangeEffect(policy, "voice.maxChars")), false);
+
+	assert.deepEqual(validatePolicyChange(policy, "nudge.minGapMin"), []);
+	assert.deepEqual(validatePolicyChange(policy, "voice.allowed"), []);
+	const refused = validatePolicyChange(policy, "confidential");
+	assert.equal(refused.length, 1);
+	assert.equal(refused[0].code, "fixed");
+	assert.equal(refused[0].path, "confidential");
+});
+
+test("validatePolicy refuses a nudge gap below five minutes", () => {
+	assert.deepEqual(validatePolicy(DEFAULT_POLICY), []);
+	const tight = loadPolicy({ nudge: { minGapMin: 4 } });
+	const errors = validatePolicy(tight);
+	assert.equal(errors.length, 1);
+	assert.equal(errors[0].path, "nudge.minGapMin");
+	assert.deepEqual(validatePolicy(loadPolicy({ nudge: { minGapMin: 5 } })), []);
+});
+
+test("budget seeds are filled in and must be positive numbers", () => {
+	const loaded = loadPolicy({ budget: { usdPerMTok: 3 } });
+	assert.equal(loaded.budget.usdPerMTok, 3);
+	assert.deepEqual(loaded.budget.seeds, { org: 100, head: 15, role: 25, chief: 10 });
+	assert.deepEqual(loadPolicy({}), DEFAULT_POLICY);
+	assert.deepEqual(validatePolicy(DEFAULT_POLICY), []);
+	for (const bad of [0, -1, "10", null]) {
+		const errors = validatePolicy(loadPolicy({ budget: { seeds: { head: bad } } }));
+		assert.equal(errors.length, 1, `seed ${JSON.stringify(bad)}`);
+		assert.equal(errors[0].code, "bad_seed");
+		assert.equal(errors[0].path, "budget.seeds.head");
+	}
+});
+
+test("INVARIANT_KEYS names what the improvement loop may never change", () => {
+	assert.deepEqual(INVARIANT_KEYS, ["decision", "export", "confidential", "voice.allowed"]);
+});
