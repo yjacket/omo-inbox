@@ -46,6 +46,15 @@ export const DEFAULT_POLICY = {
 
 export const INVARIANT_KEYS = ["decision", "export", "confidential", "voice.allowed"];
 
+const AFFIRMATIVE = ["응", "네", "예", "그래", "맞아", "보내", "좋아", "yes", "ok"];
+const NEGATIVE = ["안", "말고", "아니", "취소", "하지 마", "no", "don't"];
+const NUMBER_WORDS = [
+	"하나", "둘", "셋", "넷", "다섯", "여섯", "일곱", "여덟", "아홉", "열",
+	"스물", "서른", "마흔", "쉰", "예순", "일흔", "여든", "아흔",
+	"두", "세", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+];
+const QUESTION_ENDINGS = ["까", "까요", "나요", "냐", "니", "죠", "는지", "인지", "가요", "어때", "어때요"];
+
 function isPlain(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -84,16 +93,40 @@ export function validatePolicy(policy) {
 	return errors;
 }
 
-export function classify(effect) {
+function words(text) {
+	return text.split(/[^A-Za-z0-9가-힣]+/).filter((token) => token !== "");
+}
+
+function hasWord(text, word) {
+	if (/^[a-z']+$/i.test(word)) return new RegExp(`\\b${word.replace(/'/g, "\\'")}\\b`, "i").test(text);
+	return words(text).some((token) => token === word || (word.length >= 2 && token.startsWith(word)));
+}
+
+/** null for a plain yes, else why the utterance is not one. */
+export function utteranceVerdict(utterance) {
+	const text = String(utterance ?? "").trim();
+	const lower = text.toLowerCase();
+	if (NEGATIVE.some((marker) => lower.includes(marker))) return "negated";
+	const plainYes =
+		!text.includes("?") &&
+		!QUESTION_ENDINGS.some((ending) => text.endsWith(ending)) &&
+		AFFIRMATIVE.some((marker) => hasWord(text, marker)) &&
+		!/\d/.test(text) &&
+		!words(lower).some((token) => NUMBER_WORDS.includes(token)) &&
+		text.split(/\s+/).length <= 4;
+	return plainYes ? null : "not_affirmed";
+}
+
+export function classify(effect, policy) {
 	const kind = effect?.kind;
-	const inOwner = DEFAULT_POLICY.decision.owner.includes(kind);
+	const inOwner = policy.decision.owner.includes(kind);
 	if (inOwner || effect?.reversible !== "yes" || effect?.withinGoal === false || effect?.withinBudget === false) return "owner";
 	return "auto";
 }
 
-export function needsTap(effect) {
+export function needsTap(effect, policy) {
 	const kind = effect?.kind;
-	return DEFAULT_POLICY.decision.tap.includes(kind) || effect?.reversible !== "yes";
+	return policy.decision.tap.includes(kind) || effect?.reversible !== "yes";
 }
 
 export function policyFor({ confidential } = {}) {

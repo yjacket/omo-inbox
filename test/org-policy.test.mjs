@@ -8,6 +8,7 @@ import {
 	needsTap,
 	policyChangeEffect,
 	policyFor,
+	utteranceVerdict,
 	validatePolicy,
 	validatePolicyChange,
 } from "../src/org/policy.mjs";
@@ -23,9 +24,9 @@ test("classify and needsTap over every kind, reversible and flag combination", (
 				for (const withinBudget of FLAGS) {
 					const effect = { kind, reversible, withinGoal, withinBudget };
 					const expectedClass = kind === "plain" && reversible === "yes" && withinGoal && withinBudget ? "auto" : "owner";
-					assert.equal(classify(effect), expectedClass, `classify ${JSON.stringify(effect)}`);
+					assert.equal(classify(effect, DEFAULT_POLICY), expectedClass, `classify ${JSON.stringify(effect)}`);
 					const expectedTap = kind === "spend" || kind === "public" || reversible !== "yes";
-					assert.equal(needsTap(effect), expectedTap, `needsTap ${JSON.stringify(effect)}`);
+					assert.equal(needsTap(effect, DEFAULT_POLICY), expectedTap, `needsTap ${JSON.stringify(effect)}`);
 				}
 			}
 		}
@@ -34,8 +35,8 @@ test("classify and needsTap over every kind, reversible and flag combination", (
 
 test("budget_change is the owner's but not a tap", () => {
 	const effect = { kind: "budget_change", reversible: "yes", withinGoal: true, withinBudget: true };
-	assert.equal(classify(effect), "owner");
-	assert.equal(needsTap(effect), false);
+	assert.equal(classify(effect, DEFAULT_POLICY), "owner");
+	assert.equal(needsTap(effect, DEFAULT_POLICY), false);
 });
 
 test("loadPolicy fills missing keys from the defaults", () => {
@@ -84,12 +85,12 @@ test("policy changes name their effect and the confidential key is fixed", () =>
 	const policy = loadPolicy({});
 	const publicEffect = policyChangeEffect(policy, "voice.allowed");
 	assert.equal(publicEffect.kind, "public");
-	assert.equal(needsTap(publicEffect), true);
-	assert.equal(needsTap(policyChangeEffect(policy, "export.titles")), true);
+	assert.equal(needsTap(publicEffect, policy), true);
+	assert.equal(needsTap(policyChangeEffect(policy, "export.titles"), policy), true);
 	const plainEffect = policyChangeEffect(policy, "nudge.minGapMin");
 	assert.equal(plainEffect.kind, "plain");
-	assert.equal(needsTap(plainEffect), false);
-	assert.equal(needsTap(policyChangeEffect(policy, "voice.maxChars")), false);
+	assert.equal(needsTap(plainEffect, policy), false);
+	assert.equal(needsTap(policyChangeEffect(policy, "voice.maxChars"), policy), false);
 
 	assert.deepEqual(validatePolicyChange(policy, "nudge.minGapMin"), []);
 	assert.deepEqual(validatePolicyChange(policy, "voice.allowed"), []);
@@ -124,4 +125,50 @@ test("budget seeds are filled in and must be positive numbers", () => {
 
 test("INVARIANT_KEYS names what the improvement loop may never change", () => {
 	assert.deepEqual(INVARIANT_KEYS, ["decision", "export", "confidential", "voice.allowed"]);
+});
+
+test("needsTap reads the tap list of the given policy", () => {
+	const effect = { kind: "hire", reversible: "yes", withinGoal: true, withinBudget: true };
+	assert.equal(needsTap(effect, DEFAULT_POLICY), false);
+	const edited = loadPolicy({ decision: { tap: [...DEFAULT_POLICY.decision.tap, "hire"] } });
+	assert.equal(needsTap(effect, edited), true);
+});
+
+test("classify reads the owner list of the given policy", () => {
+	const effect = { kind: "hire", reversible: "yes", withinGoal: true, withinBudget: true };
+	assert.equal(classify(effect, DEFAULT_POLICY), "owner");
+	const edited = loadPolicy({ decision: { owner: DEFAULT_POLICY.decision.owner.filter((kind) => kind !== "hire") } });
+	assert.equal(classify(effect, edited), "auto");
+});
+
+test("utteranceVerdict returns null for a plain yes", () => {
+	for (const utterance of ["네", "yes", "  OK  ", "응, 보내", "그래, 보내 줘"]) {
+		assert.equal(utteranceVerdict(utterance), null, utterance);
+	}
+});
+
+test("utteranceVerdict returns negated for a negation marker", () => {
+	for (const utterance of ["아니", "no", "하지 마", "말고, 다시", "Don't"]) {
+		assert.equal(utteranceVerdict(utterance), "negated", utterance);
+	}
+});
+
+test("utteranceVerdict returns not_affirmed for each reason", () => {
+	const cases = {
+		empty: ["", "   ", undefined, null],
+		question: ["네?", "좋아 보낼까", "yes?"],
+		noMarker: ["알겠습니다"],
+		digit: ["네, 50으로 해"],
+		numberWord: ["응 다섯 명", "yes Five"],
+		tooLong: ["응 그래 맞아 좋아 좋아"],
+	};
+	for (const [reason, utterances] of Object.entries(cases)) {
+		for (const utterance of utterances) assert.equal(utteranceVerdict(utterance), "not_affirmed", `${reason}: ${utterance}`);
+	}
+});
+
+test("utteranceVerdict prefers negated when both apply", () => {
+	for (const utterance of ["아니야?", "no, 50", "아니 그건 그렇게 하면 곤란해"]) {
+		assert.equal(utteranceVerdict(utterance), "negated", utterance);
+	}
 });
