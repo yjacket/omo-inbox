@@ -95,6 +95,10 @@ export function geminiText(text) {
 	return { realtimeInput: { text } };
 }
 
+export function geminiInterrupt() {
+	return { clientContent: { turnComplete: false } };
+}
+
 export function geminiAudio(base64) {
 	return { realtimeInput: { audio: { data: base64, mimeType: "audio/pcm;rate=16000" } } };
 }

@@ -7,6 +7,7 @@ import {
 	mapGeminiMessage,
 	geminiToolResponse,
 	geminiText,
+	geminiInterrupt,
 	geminiAudio,
 	floatTo16kPcm,
 	bytesToBase64,
@@ -177,6 +178,10 @@ test("floatTo16kPcm of 48000 samples at 48 kHz returns 16000 samples", () => {
 test("floatTo16kPcm keeps 16 kHz samples and clamps out-of-range values", () => {
 	const pcm = floatTo16kPcm(new Float32Array([0.5, -1, 2, -2]), 16000);
 	assert.deepEqual(Array.from(pcm), [16384, -32767, 32767, -32767]);
+});
+
+test("geminiInterrupt is a client content message that starts no generation", () => {
+	assert.deepEqual(geminiInterrupt(), { clientContent: { turnComplete: false } });
 });
 
 test("bytesToBase64 encodes bytes without padding mistakes", () => {
