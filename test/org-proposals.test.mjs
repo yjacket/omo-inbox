@@ -392,3 +392,18 @@ test("a default-veto revision that was never shown never expires", () => {
 	assert.deepEqual(unshown.revisions.at(-1).shown, []);
 	assert.equal(expireDefault(unshown, { nowMs: NOW + 1_000_000 * MINUTE, vetoMin: 60 }).state, "open");
 });
+
+test("a spoken answer with a choice and free text reads both back", () => {
+	const proposal = {
+		v: 1, id: "p-261208-readbk", family: "ask", org: "acme", workId: null, question: "q",
+		options: [{ value: "raise", label: "raise the cap" }],
+		effect: { kind: "plain", reversible: "yes", withinGoal: true, withinBudget: true },
+		class: "auto", asked: "owner", pendingAnswer: null, state: "open",
+		revisions: [{ n: 1, form: "full", text: "t", speakable: "s", shown: [] }],
+		silence: { guess: "unknown", signals: [] }, nextAt: null, answers: [],
+	};
+	const first = answer(proposal, { choice: "raise", text: "to ninety a week", via: "voice" }, DEPS);
+	assert.equal(first.code, "needs_readback");
+	assert.ok(first.readback.includes("raise the cap"));
+	assert.ok(first.readback.includes("to ninety a week"));
+});

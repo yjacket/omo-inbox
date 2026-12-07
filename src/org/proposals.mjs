@@ -196,8 +196,9 @@ function optionLabel(proposal, choice) {
 	return String(choice ?? "");
 }
 
-function readBack(proposal, choice) {
-	return `${optionLabel(proposal, choice)}. 이대로 할까요?`;
+function readBack(proposal, choice, text) {
+	const said = [choice == null ? null : optionLabel(proposal, choice), text].filter(Boolean);
+	return `${said.join(", ")}. 이대로 할까요?`;
 }
 
 export function answer(proposal, { choice, text, via, tap, confirmed, utterance }, { now, policy }) {
@@ -214,7 +215,7 @@ export function answer(proposal, { choice, text, via, tap, confirmed, utterance 
 		return {
 			ok: false,
 			code: "needs_readback",
-			readback: readBack(proposal, choice ?? text),
+			readback: readBack(proposal, choice, text),
 			proposal: { ...proposal, pendingAnswer },
 		};
 	}
