@@ -1,0 +1,217 @@
+import { level } from "./budget.mjs";
+import { classify } from "./policy.mjs";
+
+/**
+ * Who may run which command, the chief's proxy decisions and the facts a docket
+ * session works from (plan todo 21). Pure: the caller supplies the records.
+ */
+
+const OWNER_ANSWERS_SHOWN = 20;
+const NOT_OWNER_VIAS = new Set(["proxy", "default"]);
+
+const always = () => true;
+const ownOrg = (context) => context.isHead === true;
+const assignee = (context) => context.isAssignee === true;
+const docketPersona = (context) => context.isDocketPersona === true;
+const autoClass = (context) => context.proposalClass === "auto";
+const askFamily = (context) => context.family === "ask";
+
+const OWNER = { owner: always };
+const SYSTEM = { system: always };
+const OWNER_SYSTEM = { owner: always, system: always };
+const OWNER_HEAD = { owner: always, head: ownOrg };
+const HEAD = { head: ownOrg };
+const ASSIGNEE = { role: assignee, head: assignee };
+const HOLD = { owner: always, head: ownOrg, chief: always, system: always };
+
+/** verb -> {actor kind: condition on the context}; a kind that is not listed may not run the verb. */
+export const VERBS_BY_ACTOR = {
+	"registry.init": OWNER,
+	"registry.addRemote": OWNER,
+	"registry.hireApprove": OWNER,
+	"registry.rename": OWNER,
+	"registry.retireApprove": OWNER,
+	"registry.mergeApprove": OWNER,
+	"registry.reject": OWNER,
+	"registry.hirePropose": { owner: always, head: (context) => ownOrg(context) && context.approve !== true },
+	"registry.retirePropose": OWNER_HEAD,
+	"registry.mergePropose": OWNER_HEAD,
+	"registry.update": OWNER,
+	"work.draft": OWNER,
+	"work.revise": OWNER,
+	"work.readBack": OWNER,
+	"work.confirm": OWNER,
+	"work.cancel": OWNER,
+	"work.route": SYSTEM,
+	"work.deliver": SYSTEM,
+	"work.remind": SYSTEM,
+	"work.overdue": SYSTEM,
+	"work.reassign": SYSTEM,
+	"work.join": SYSTEM,
+	"work.assign": HEAD,
+	"work.split": HEAD,
+	"work.check": HEAD,
+	"work.ack": ASSIGNEE,
+	"work.progress": ASSIGNEE,
+	"work.coord": ASSIGNEE,
+	"work.report": ASSIGNEE,
+	"work.note": { head: ownOrg, role: always, chief: always },
+	"work.demand": { chief: always, system: always },
+	"work.heard": OWNER,
+	"work.open": OWNER,
+	"reminder.heard": OWNER,
+	"work.decide": { owner: always, chief: autoClass, system: autoClass },
+	"work.hold": HOLD,
+	"work.resume": HOLD,
+	"proposal.open": { head: (context) => ownOrg(context) && askFamily(context), role: (context) => assignee(context) && askFamily(context), system: always },
+	"proposal.revise": { head: ownOrg, role: assignee },
+	"proposal.answer": { owner: always, chief: (context) => autoClass(context) && context.asked === "chief", system: (context) => context.defaultExpiry === true },
+	"proposal.later": OWNER,
+	"proposal.signal": OWNER,
+	"proposal.shown": OWNER_SYSTEM,
+	"proposal.reopen": SYSTEM,
+	"proposal.escalate": { chief: always },
+	"topic.move": OWNER,
+	"goal.set": OWNER_HEAD,
+	"goal.remove": OWNER_HEAD,
+	"calendar.put": OWNER_HEAD,
+	"calendar.remove": OWNER_HEAD,
+	"calendar.import": SYSTEM,
+	"calendar.sync": OWNER,
+	"budget.set": {
+		owner: always,
+		head: (context) => ownOrg(context) && context.personaBudget === true && context.withinOrgBudget === true,
+	},
+	"policy.set": OWNER,
+	"improve.run": OWNER_SYSTEM,
+	"improve.rollback": OWNER_SYSTEM,
+	"kernel.pause": OWNER_SYSTEM,
+	"kernel.resume": OWNER,
+	"docket.done": { chief: docketPersona, head: docketPersona, role: docketPersona },
+	"docket.create": SYSTEM,
+	"docket.launched": SYSTEM,
+	"docket.fail": SYSTEM,
+	"telemetry.record": OWNER_SYSTEM,
+};
+
+export function checkActor(verb, actor, context) {
+	const rules = Object.hasOwn(VERBS_BY_ACTOR, verb) ? VERBS_BY_ACTOR[verb] : {};
+	return Object.hasOwn(rules, actor.kind) && rules[actor.kind](context) ? true : "forbidden";
+}
+
+/** `item` is null for a proposal that names no work item. */
+export function proxyDecision({ item, proposal, choice, reason, registry, usage }, policy) {
+	if (proposal.class !== "auto" || proposal.asked !== "chief") return { ok: false, code: "needs_owner" };
+	const scopes = [
+		[usage.orgs, registry.orgs.find((org) => org.id === proposal.org)],
+		[usage.personas, registry.personas.find((persona) => persona.id === item?.assignee)],
+	];
+	// The chief's office is no registered organization and an item may have no assignee yet.
+	const withinBudget = scopes.every(([used, record]) => !record || level(used[record.id] ?? 0, record.budget.usd).level !== "stop");
+	if (classify({ ...proposal.effect, withinBudget }, policy) !== "auto") return { ok: false, code: "needs_owner" };
+	const option = proposal.options.find((entry) => entry.value === choice);
+	if (!option) return { ok: false, code: "bad_choice" };
+	const chief = registry.personas.find((persona) => persona.kind === "chief");
+	const label = option.label ?? choice;
+	const id = `proxy-${proposal.id}`;
+	return {
+		ok: true,
+		command: {
+			commandId: id,
+			actor: { kind: "chief", personaId: chief.id },
+			verb: "proposal.answer",
+			args: { proposalId: proposal.id, choice, via: "proxy", reason },
+		},
+		afterReport: {
+			id,
+			kind: "reminder",
+			org: proposal.org,
+			from: { personaId: chief.id, name: chief.name },
+			// The digest puts the sender's name in front; the decision comes first so that a clipped speech keeps it.
+			speakable: `대신 정했습니다, 답은 ${label}. 질문: ${proposal.question}`,
+			card: { title: proposal.question, lines: [label, reason].filter(Boolean), href: `/org#${proposal.id}` },
+			workId: proposal.workId,
+			proposalId: proposal.id,
+		},
+	};
+}
+
+const workFacts = ({ id, title, body, why, doneWhen, due, requested, assignee: holder, state }) =>
+	({ id, title, body, why, doneWhen, due, requested, assignee: holder, state });
+
+function activePersonas({ docket, registry, usage, running }) {
+	return registry.personas
+		.filter((persona) => persona.org === docket.org && persona.state === "active")
+		.map(({ id, name, role, mission, owns, notOwns, budget }) => ({
+			id,
+			name,
+			role,
+			mission,
+			owns,
+			notOwns,
+			budgetLevel: level(usage.personas[id] ?? 0, budget.usd).level,
+			running: running[id] ?? 0,
+		}));
+}
+
+const FACTS = {
+	onboard({ docket, registry }) {
+		const { id, org, kind, name, role, mission, owns, notOwns, budget, predecessors, successors } =
+			registry.personas.find((persona) => persona.id === docket.personaId);
+		// A merge or a retirement may link personas of two organizations.
+		const here = (ids) => ids.filter((other) => registry.personas.some((persona) => persona.id === other && persona.org === org));
+		return {
+			persona: { id, org, kind, name, role, mission, owns, notOwns, budget, predecessors: here(predecessors), successors: here(successors) },
+		};
+	},
+	route(context) {
+		return { work: workFacts(context.item), personas: activePersonas(context) };
+	},
+	check({ item, reworkRounds }) {
+		return { work: workFacts(item), report: item.report, reworkRounds };
+	},
+	coord(context) {
+		const { item, events } = context;
+		const { need, reason } = events.findLast((event) => event.workId === item.id && event.type === "coord_requested").data;
+		return { work: workFacts(item), request: { need, reason }, personas: activePersonas(context) };
+	},
+	demand(context) {
+		const { docket, registry, item, events, goals } = context;
+		const personas = activePersonas(context);
+		if (docket.subject.type === "work") {
+			const { defect, want } = events.find((event) => event.seq === docket.facts.eventSeq).data;
+			return { subject: { type: "work", ...workFacts(item) }, defect, want, personas };
+		}
+		const { id, name, finalGoals, budget } = registry.orgs.find((org) => org.id === docket.subject.id);
+		// The sweep asks an organization with measurements, not with a sentence: budget scope or idle goal ids.
+		const { defect, scope, ratio, period, goals: goalIds } = docket.facts;
+		const measured = defect === "idle" ? { goals: goals.filter((goal) => goalIds.includes(goal.id)) } : { scope, ratio, period };
+		return { subject: { type: "org", id, name, finalGoals, budget }, defect, want: null, ...measured, personas };
+	},
+	revise({ docket, proposal }) {
+		const { form, defect, want } = docket.facts;
+		return { proposal, form, silence: defect, want };
+	},
+	decide({ proposal, proposals, policy }) {
+		// A conflict proposal quotes the other organization's schedule, so its answer stays out.
+		const ownerAnswers = proposals
+			.filter((other) => other.org === proposal.org && other.family !== "conflict")
+			.flatMap(({ question, effect, answers }) =>
+				answers
+					.filter((entry) => !NOT_OWNER_VIAS.has(entry.via))
+					.map(({ choice, text, at }) => ({ question, effectKind: effect.kind, choice, text, at })))
+			.sort((left, right) => left.at - right.at)
+			.slice(-OWNER_ANSWERS_SHOWN);
+		return { proposal, decision: policy.decision, ownerAnswers };
+	},
+};
+
+/**
+ * Everything the docket's session needs without another read. `context` holds the
+ * docket and registry, and per kind: usage and running ({personaId: count}) for a
+ * persona list, item and events, reworkRounds, goals of the organization,
+ * proposal, proposals and policy.
+ */
+export function docketFacts(kind, context) {
+	return FACTS[kind](context);
+}
