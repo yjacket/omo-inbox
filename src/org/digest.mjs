@@ -1,0 +1,129 @@
+/**
+ * Worker feedback made fit to hear (plan todo 15). Pure: the text scrub and the
+ * work ranking are passed in.
+ */
+
+export const SCREEN_POINTER = "나머지는 화면에서 보세요.";
+
+const LIST_ITEMS_SPOKEN = 3;
+const LIST_MARK = /^\s*(?:[-*+•]|\d+[.)])\s+/;
+const ORG_ID = /\b[wtpdk]-\d{6}-[a-z0-9]{6}\b/g;
+const SENTENCE_BREAK = /(?<=[.?!…。？！]["'”’)\]]*)\s+/;
+const QUESTION = /[?？]["'”’)\]]*$/;
+
+const isTableLine = (line) => line.trimStart().startsWith("|") || line.split("|").length > 2;
+
+/** Drops what cannot be heard while the text still has its lines. */
+function heardLines(text) {
+	const kept = [];
+	let dropped = false;
+	let listed = 0;
+	for (const line of text.split(/\r?\n/)) {
+		if (isTableLine(line)) {
+			dropped = true;
+			continue;
+		}
+		const mark = LIST_MARK.exec(line);
+		if (mark) {
+			listed += 1;
+			if (listed > LIST_ITEMS_SPOKEN) {
+				dropped = true;
+				continue;
+			}
+		} else if (line.trim() !== "") {
+			listed = 0;
+		}
+		// The marker goes too: "1." would otherwise count as a sentence.
+		const body = mark ? line.slice(mark[0].length) : line;
+		const spoken = body.replace(ORG_ID, "");
+		if (spoken !== body) dropped = true;
+		kept.push(spoken);
+	}
+	return { text: kept.join("\n"), dropped };
+}
+
+export function shapeSpeech(text, { maxSentences, maxQuestions, maxChars, speakable }) {
+	const heard = heardLines(text);
+	// The pointer takes one of the allowed sentences, and its characters and the space before it.
+	const sentenceRoom = heard.dropped ? maxSentences - 1 : maxSentences;
+	const charRoom = heard.dropped ? maxChars - SCREEN_POINTER.length - 1 : maxChars;
+	const scrubbed = speakable(heard.text, charRoom);
+	const clipped = scrubbed.endsWith("…") && !heard.text.trimEnd().endsWith("…");
+	const sentences = scrubbed.split(SENTENCE_BREAK).filter(Boolean);
+	const questions = sentences.filter((sentence) => QUESTION.test(sentence));
+	const surplus = new Set(questions.slice(0, Math.max(0, questions.length - maxQuestions)));
+	const kept = sentences.filter((sentence) => !surplus.has(sentence)).slice(0, sentenceRoom);
+	const overflow = heard.dropped || clipped || kept.length < sentences.length;
+	if (heard.dropped) kept.push(SCREEN_POINTER);
+	return { speech: kept.join(" "), overflow };
+}
+
+/** The persona that speaks: the one named, else the organization's head, else the chief. */
+function speaker(registry, personaId, orgId) {
+	const byId = (id) => registry.personas.find((persona) => persona.id === id);
+	const persona = byId(personaId)
+		?? byId(registry.orgs.find((org) => org.id === orgId)?.headId)
+		?? registry.personas.find((entry) => entry.kind === "chief");
+	return { personaId: persona.id, name: persona.name };
+}
+
+/** The screen holds the full text, and the spoken source too when the full text lacks it. */
+function cardLines(full, spoken) {
+	return (full.includes(spoken) ? full : [full, spoken].filter(Boolean).join("\n")).split(/\r?\n/);
+}
+
+/** `rank(items)` returns the work items in order; the caller binds the goals and the time into it. */
+export function buildDigest({ items, proposals, reminders, registry, policy, rank, speakable }) {
+	const ranked = rank(items);
+	const position = new Map(ranked.map((item, index) => [item.id, index]));
+	const placeOf = (proposal) => position.get(proposal.workId) ?? ranked.length;
+
+	function entry({ id, kind, org, personaId, text, card, workId, proposalId }) {
+		const from = speaker(registry, personaId, org);
+		const { speech } = shapeSpeech(text, { ...policy.voice, speakable });
+		return { id, kind, org, from, speakable: [from.name, speech].filter(Boolean).join(": "), card, workId, proposalId };
+	}
+
+	const asks = proposals
+		.filter((proposal) => proposal.state === "open" && proposal.asked === "owner")
+		.sort((left, right) => placeOf(left) - placeOf(right))
+		.map((proposal) => {
+			const revision = proposal.revisions.at(-1);
+			return entry({
+				id: proposal.id,
+				kind: "ask",
+				org: proposal.org,
+				personaId: items.find((item) => item.id === proposal.workId)?.assignee,
+				text: revision.speakable,
+				card: { title: proposal.question, lines: cardLines(revision.text, revision.speakable), href: `/org#${proposal.id}` },
+				workId: proposal.workId,
+				proposalId: proposal.id,
+			});
+		});
+
+	const reports = ranked
+		.filter((item) => (item.state === "decide" || item.state === "done") && !item.heardAt)
+		.map((item) => entry({
+			id: item.id,
+			kind: "report",
+			org: item.org,
+			personaId: item.assignee,
+			text: item.report.speakable,
+			card: { title: item.title, lines: cardLines(item.report.summary, item.report.speakable), href: `/org#${item.id}` },
+			workId: item.id,
+			proposalId: null,
+		}));
+
+	const reminded = reminders.map((reminder) => entry({
+		id: reminder.key,
+		kind: "reminder",
+		org: reminder.org,
+		personaId: reminder.from?.personaId,
+		text: reminder.speakable,
+		card: reminder.card,
+		workId: null,
+		proposalId: null,
+	}));
+
+	return [...asks, ...reports, ...reminded];
+}
