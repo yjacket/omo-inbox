@@ -1,4 +1,5 @@
 import { canLaunch, periodStart } from "./budget.mjs";
+import { tzOffsetMin } from "./policy.mjs";
 import { makeId } from "./store.mjs";
 
 /**
@@ -15,7 +16,7 @@ const ADDRESSED_EVENTS = new Set(["demand", "reminded", "noted"]);
 // `reassigned` hands the item to a new session, so it restarts the count as an assign does.
 const ANSWERING_EVENTS = new Set(["acked", "progress", "reported", "assigned", "reassigned"]);
 
-export function planDispatch({ items, events, dockets, proposals, registry, usage, policy, nowMs, uuid, memoryExists, isRunning }) {
+export function planDispatch({ items, events, dockets, proposals, registry, usage, policy, nowMs, uuid, memoryExists, running }) {
 	const personas = new Map(registry.personas.map((persona) => [persona.id, persona]));
 	const orgs = new Map(registry.orgs.map((org) => [org.id, org]));
 	const chief = registry.personas.find((persona) => persona.kind === "chief");
@@ -24,11 +25,12 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 	const history = new Map(items.map((item) => [item.id, []]));
 	for (const event of events) history.get(event.workId)?.push(event);
 
-	const running = new Set();
+	// Only a session that an item or a launched docket holds takes a slot.
+	const occupied = new Set();
 	for (const { sessionId } of [...items, ...dockets.filter((docket) => docket.state === "launched")]) {
-		if (sessionId && isRunning(sessionId)) running.add(sessionId);
+		if (running.has(sessionId)) occupied.add(sessionId);
 	}
-	let slots = policy.dispatch.maxRunning - running.size;
+	let slots = policy.dispatch.maxRunning - occupied.size;
 
 	const actions = [];
 	const queue = dockets.filter((docket) => docket.state === "queued");
@@ -242,7 +244,7 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 
 	// Rule 15: one proposal for each refused persona or organization in each budget period.
 	if (refused.size > 0) {
-		const period = periodStart(nowMs, offsetMinutes(policy.tz));
+		const period = periodStart(nowMs, tzOffsetMin(policy.tz));
 		for (const { scope, org, name, cap, used } of refused.values()) {
 			const asked = proposals.some((proposal) => {
 				if (proposal.family !== "budget") return false;
@@ -292,9 +294,4 @@ function activeWantsResume(item, list, nowMs, ackMs) {
 	if (item.nextCheck !== null && item.nextCheck < nowMs && !(delivery?.at > item.nextCheck)) return true;
 	if (list.some((event) => ADDRESSED_EVENTS.has(event.type) && event.data.to === item.assignee && event.seq > (delivery?.seq ?? 0))) return true;
 	return !(item.nextCheck > nowMs) && nowMs - list.at(-1).at >= ackMs;
-}
-
-function offsetMinutes(tz) {
-	const [, sign, hours, minutes] = /^([+-])(\d{2}):(\d{2})$/.exec(tz);
-	return (sign === "-" ? -1 : 1) * (Number(hours) * 60 + Number(minutes));
 }

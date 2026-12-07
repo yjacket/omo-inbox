@@ -116,7 +116,7 @@ function plan(input = {}) {
 		nowMs: NOW,
 		uuid,
 		memoryExists: () => true,
-		isRunning: () => false,
+		running: new Set(),
 		...input,
 	});
 }
@@ -157,7 +157,7 @@ test("rule 1: a first-run persona gets an onboard docket launched in a tab and n
 	assert.ok(actions.findIndex((action) => action.docket === onboard) < actions.indexOf(launches(actions)[0]));
 
 	const open = { ...onboard, state: "launched", attempt: 1, launchedAt: NOW, sessionId: "o-1" };
-	const waiting = plan({ items: [work()], dockets: [open], isRunning: (id) => id === "o-1" });
+	const waiting = plan({ items: [work()], dockets: [open], running: new Set(["o-1"]) });
 	assert.equal(launches(waiting).length, 0);
 	assert.equal(created(waiting, "onboard").length, 0);
 	const done = plan({ items: [work()], dockets: [{ ...open, state: "done" }] });
@@ -221,7 +221,7 @@ test("rule 6: an unacknowledged delivery is resumed once ackTimeoutMin old", () 
 	const events = [ev(1, "assigned"), ev(2, "delivered", { resume: false })];
 	assert.equal(launches(plan({ items, events }))[0].spec.resume, true);
 	assert.equal(launches(plan({ items, events, nowMs: NOW - 1 })).length, 0);
-	assert.equal(launches(plan({ items, events, isRunning: () => true })).length, 0);
+	assert.equal(launches(plan({ items, events, running: new Set(["s-1"]) })).length, 0);
 });
 
 test("rule 7: an active item resumes after a passed nextCheck or after ending silently", () => {
@@ -260,7 +260,7 @@ test("rule 8: a silent active item is resumed twice, then demanded once with no 
 		assert.equal(resume.spec.resume, true);
 		step(log, "deliver", { sessionId: "s-1", resume: true }, SYSTEM, at);
 	}
-	assert.equal(commands(on(log, { nowMs: at, isRunning: () => true }), "work.demand").length, 0);
+	assert.equal(commands(on(log, { nowMs: at, running: new Set(["s-1"]) }), "work.demand").length, 0);
 	at += ACK;
 	const third = on(log, { nowMs: at });
 	assert.equal(launches(third).length, 0);
@@ -330,10 +330,8 @@ test("rule 14: the fourth launch waits while three are outstanding", () => {
 	items.push(work({ id: "w-261207-000004" }));
 	const events = items.map((item, index) => ev(index + 1, "assigned", {}, NOW, item.id));
 	const dockets = [docket({ state: "launched", attempt: 1, launchedAt: NOW, sessionId: "d-1" })];
-	const running = new Set(["s-1", "s-2", "d-1"]);
-	assert.equal(launches(plan({ items, events, dockets, isRunning: (id) => running.has(id) })).length, 0);
-	running.delete("d-1");
-	assert.equal(launches(plan({ items, events, dockets, isRunning: (id) => running.has(id) })).length, 1);
+	assert.equal(launches(plan({ items, events, dockets, running: new Set(["s-1", "s-2", "d-1"]) })).length, 0);
+	assert.equal(launches(plan({ items, events, dockets, running: new Set(["s-1", "s-2"]) })).length, 1);
 });
 
 test("rule 14: one plan never launches more than maxRunning", () => {
