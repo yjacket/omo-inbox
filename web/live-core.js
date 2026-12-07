@@ -126,8 +126,13 @@ function flushHeard(state, effects) {
 }
 
 function bargeIn(state, effects) {
-	if (state.phase !== "speaking") return;
 	const turn = openAssistant(state);
+	if (state.phase !== "speaking") {
+		if (!turn) return;
+		turn.final = true;
+		flushHeard(state, effects);
+		return;
+	}
 	if (turn) turn.interrupted = true;
 	effects.push({ type: "speak_stop" });
 	flushHeard(state, effects);

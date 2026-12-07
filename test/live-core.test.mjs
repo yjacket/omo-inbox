@@ -111,6 +111,26 @@ test("typed text during speaking appends a verbatim keyboard turn and one send_t
 	assert.equal(sends[0].text, "Stop, do this instead");
 });
 
+test("an owner text while a reply without a final is open and the phase is listening closes that reply first", () => {
+	let state = speakPartial(listening(), "partial reply");
+	state = reduce(state, { type: "vendor", event: { type: "state", state: "listening" } }).state;
+	const { state: next, effects } = reduce(state, { type: "typed", text: "next thing", turnId: "turn-c1" });
+	assert.deepEqual(next.turns.map((turn) => [turn.role, turn.final, turn.interrupted]), [["assistant", true, false], ["owner", true, false]]);
+	assert.equal(types(effects).includes("speak_stop"), false);
+	const after = speakPartial(next, "new reply");
+	assert.equal(after.turns.length, 3);
+	assert.equal(after.turns[2].role, "assistant");
+	assert.equal(after.turns[2].text, "new reply");
+});
+
+test("the same owner text while the phase is speaking marks the open reply interrupted", () => {
+	const state = speakPartial(listening(), "partial reply");
+	const { state: next, effects } = reduce(state, { type: "typed", text: "next thing", turnId: "turn-c2" });
+	assert.deepEqual(next.turns.map((turn) => [turn.role, turn.interrupted]), [["assistant", true], ["owner", false]]);
+	assert.ok(types(effects).includes("speak_stop"));
+	assert.equal(speakPartial(next, "new reply").turns.length, 3);
+});
+
 test("an assistant_text while an interim is open closes the owner turn first", () => {
 	let state = reduce(started(), { type: "vendor", event: { type: "user_text", text: "unfinished idea", final: false } }).state;
 	const { state: next, effects } = reduce(state, {
