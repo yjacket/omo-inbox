@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 import {
 	classify,
 	DEFAULT_POLICY,
+	hasNumber,
 	INVARIANT_KEYS,
 	loadPolicy,
 	needsTap,
 	policyChangeEffect,
 	policyFor,
+	tzOffsetMin,
 	utteranceVerdict,
 	validatePolicy,
 	validatePolicyChange,
@@ -170,5 +172,19 @@ test("utteranceVerdict returns not_affirmed for each reason", () => {
 test("utteranceVerdict prefers negated when both apply", () => {
 	for (const utterance of ["아니야?", "no, 50", "아니 그건 그렇게 하면 곤란해"]) {
 		assert.equal(utteranceVerdict(utterance), "negated", utterance);
+	}
+});
+
+test("hasNumber is true for a digit or a number word", () => {
+	for (const text of ["5", "응 5시로", "응 다섯 명", "두 개", "yes Five", "ten"]) assert.equal(hasNumber(text), true, text);
+	for (const text of ["", "네", "ok", "someone", "다섯시"]) assert.equal(hasNumber(text), false, text);
+});
+
+test("tzOffsetMin reads a signed offset and refuses anything else", () => {
+	assert.equal(tzOffsetMin("+09:00"), 540);
+	assert.equal(tzOffsetMin("-05:30"), -330);
+	assert.equal(tzOffsetMin("+00:00"), 0);
+	for (const bad of ["09:00", "+9:00", "+0900", "+09:60", "Z", "Asia/Seoul", "", " +09:00", undefined, null, 540, ["+09:00"]]) {
+		assert.throws(() => tzOffsetMin(bad), { name: "OrgError", code: "bad_tz" }, String(bad));
 	}
 });

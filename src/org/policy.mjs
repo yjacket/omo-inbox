@@ -3,6 +3,8 @@
  * supplies the policy reader; nothing here touches the file system or a clock.
  */
 
+import { OrgError } from "./store.mjs";
+
 export const DEFAULT_POLICY = {
 	v: 1,
 	tz: "+09:00",
@@ -102,6 +104,18 @@ function hasWord(text, word) {
 	return words(text).some((token) => token === word || (word.length >= 2 && token.startsWith(word)));
 }
 
+/** True for a digit or a number word. */
+export function hasNumber(text) {
+	return /\d/.test(text) || words(text.toLowerCase()).some((token) => NUMBER_WORDS.includes(token));
+}
+
+/** Minutes east of UTC of a policy time zone such as "+09:00". */
+export function tzOffsetMin(tz) {
+	const match = typeof tz === "string" ? /^([+-])(\d{2}):([0-5]\d)$/.exec(tz) : null;
+	if (!match) throw new OrgError("bad_tz", `not a time zone offset: ${tz}`);
+	return (match[1] === "-" ? -1 : 1) * (Number(match[2]) * 60 + Number(match[3]));
+}
+
 /** null for a plain yes, else why the utterance is not one. */
 export function utteranceVerdict(utterance) {
 	const text = String(utterance ?? "").trim();
@@ -111,8 +125,7 @@ export function utteranceVerdict(utterance) {
 		!text.includes("?") &&
 		!QUESTION_ENDINGS.some((ending) => text.endsWith(ending)) &&
 		AFFIRMATIVE.some((marker) => hasWord(text, marker)) &&
-		!/\d/.test(text) &&
-		!words(lower).some((token) => NUMBER_WORDS.includes(token)) &&
+		!hasNumber(text) &&
 		text.split(/\s+/).length <= 4;
 	return plainYes ? null : "not_affirmed";
 }
