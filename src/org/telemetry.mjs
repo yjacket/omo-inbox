@@ -84,6 +84,17 @@ export function createTelemetry({ home, now = Date.now, store } = {}) {
 	return { record, read, metrics };
 }
 
+/** Which way each entry of `metrics()` improves. */
+export const METRIC_BETTER = {
+	resume_utterances_median: "down",
+	correction_ratio: "down",
+	change_request_ratio: "down",
+	parked_recall_rate: "up",
+	proposal_acceptance_rate: "up",
+	blocked_on_owner_ms: "down",
+	budget_burn: "down",
+};
+
 export function metrics(events) {
 	const list = Array.isArray(events) ? events : [];
 	let confirmed = 0;

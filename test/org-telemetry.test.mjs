@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createTelemetry, metrics } from "../src/org/telemetry.mjs";
+import { METRIC_BETTER, createTelemetry, metrics } from "../src/org/telemetry.mjs";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 
 function at(minute) {
@@ -109,6 +109,11 @@ test("metrics over the median of two utterances and no answers", () => {
 	];
 	assert.equal(metrics(events).resume_utterances_median, 7);
 	assert.equal(metrics(events).correction_ratio, null);
+});
+
+test("every metric has a direction and every direction names a metric", () => {
+	assert.deepEqual(Object.keys(METRIC_BETTER).sort(), Object.keys(metrics([])).sort());
+	for (const direction of Object.values(METRIC_BETTER)) assert.ok(direction === "up" || direction === "down");
 });
 
 test("metrics over an empty list are null for every ratio", () => {
