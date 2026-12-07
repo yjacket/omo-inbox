@@ -1,0 +1,569 @@
+/* Voice vendors behind one interface (Contracts VENDOR): fake, webspeech,
+ * openai-live, gemini-live and text. Every browser API arrives through deps.
+ */
+
+import {
+	mapOpenAiEvent,
+	openAiToolResult,
+	openAiTypedText,
+	mapGeminiMessage,
+	geminiToolResponse,
+	geminiText,
+	geminiInterrupt,
+	geminiAudio,
+	floatTo16kPcm,
+	bytesToBase64,
+} from "./live-proto.js";
+
+const MINUTE_MS = 60000;
+const REPLY_QUIET_MS = 1500;
+const GEMINI_OUTPUT_RATE = 24000;
+const SOCKET_OPEN = 1;
+const PCM_PROCESSOR = "live-pcm";
+const PCM_URL = new URL("./live-pcm.js", import.meta.url).href;
+const MICROPHONE = { audio: { echoCancellation: true, noiseSuppression: true } };
+const FATAL_RECOGNITION_ERRORS = new Set(["not-allowed", "service-not-allowed", "audio-capture"]);
+
+const LISTENING = { type: "state", state: "listening" };
+const SPEAKING = { type: "state", state: "speaking" };
+const THINKING = { type: "state", state: "thinking" };
+const CONNECTING = { type: "state", state: "connecting" };
+const RECONNECTING = { type: "state", state: "reconnecting" };
+const INTERRUPTED = { type: "interrupted" };
+
+function ended(reason) {
+	return reason ? { type: "state", state: "ended", reason } : { type: "state", state: "ended" };
+}
+
+function codeOf(error) {
+	return error.code || error.name || "failed";
+}
+
+async function postJson(fetch, url, body) {
+	const response = await fetch(url, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(body),
+	});
+	const data = await response.json();
+	if (!response.ok || data.ok === false) {
+		throw Object.assign(new Error(`${url} answered ${response.status}`), { code: data.code || `http_${response.status}` });
+	}
+	return data;
+}
+
+async function postTurn(deps, out, convId, text, turnId) {
+	out.emit(THINKING);
+	try {
+		return await postJson(deps.fetch, "/api/live/turn", { convId, turnId, text });
+	} catch (error) {
+		out.emit({ type: "error", code: codeOf(error) });
+		out.emit(LISTENING);
+		return null;
+	}
+}
+
+function stopTracks(stream) {
+	if (stream) for (const track of stream.getTracks()) track.stop();
+}
+
+function sessionLimits(deps, limits, end) {
+	const max = deps.setTimer(() => end("limit"), limits.maxSessionMin * MINUTE_MS);
+	let idle = null;
+	function heard() {
+		if (idle !== null) deps.clearTimer(idle);
+		idle = deps.setTimer(() => end("idle"), limits.idleEndMin * MINUTE_MS);
+	}
+	heard();
+	return {
+		heard,
+		clear() {
+			deps.clearTimer(max);
+			deps.clearTimer(idle);
+		},
+	};
+}
+
+function iceGathered(pc) {
+	return new Promise((resolve) => {
+		if (pc.iceGatheringState === "complete") return resolve();
+		pc.addEventListener("icegatheringstatechange", function check() {
+			if (pc.iceGatheringState !== "complete") return;
+			pc.removeEventListener("icegatheringstatechange", check);
+			resolve();
+		});
+	});
+}
+
+function koreanVoice(synthesis) {
+	const voices = synthesis.getVoices().filter((voice) => /^ko\b/i.test(String(voice.lang).replace("_", "-")));
+	return voices.find((voice) => voice.default) || voices.find((voice) => voice.localService) || voices[0] || null;
+}
+
+function fake(deps, out) {
+	const record = { sent: [], toolResults: [] };
+	globalThis.__liveFake = record;
+	const timers = [];
+	return {
+		capabilities: { fullDuplex: true, bargeIn: true },
+		async start() {
+			for (const step of deps.script) timers.push(deps.setTimer(() => out.emit(step.event), step.at));
+		},
+		async stop() {
+			for (const timer of timers) deps.clearTimer(timer);
+			out.emit(ended("user"));
+		},
+		interrupt() {
+			out.emit(INTERRUPTED);
+		},
+		async sendText(text, turnId) {
+			record.sent.push({ text, turnId });
+			return true;
+		},
+		toolResult(id, result) {
+			record.toolResults.push({ id, result });
+		},
+	};
+}
+
+function typedOnly(deps, out) {
+	let convId = null;
+	return {
+		capabilities: { fullDuplex: false, bargeIn: false },
+		async start(options) {
+			convId = options.convId;
+			out.emit(LISTENING);
+		},
+		async stop() {
+			out.emit(ended("user"));
+		},
+		interrupt() {
+			out.emit(INTERRUPTED);
+		},
+		async sendText(text, turnId) {
+			const reply = await postTurn(deps, out, convId, text, turnId);
+			if (!reply) return false;
+			out.emit({ type: "assistant_text", text: reply.say, final: true });
+			out.emit(LISTENING);
+			return true;
+		},
+		toolResult() {},
+	};
+}
+
+function webSpeech(deps, out) {
+	const synthesis = deps.speechSynthesis;
+	let convId = null;
+	let rate = 1;
+	let recognition = null;
+	let stopped = false;
+
+	function interrupt() {
+		synthesis.cancel();
+		out.emit(INTERRUPTED);
+		out.emit(LISTENING);
+	}
+
+	function speak(text) {
+		const utterance = new deps.SpeechSynthesisUtterance(text);
+		utterance.lang = "ko-KR";
+		utterance.rate = rate;
+		const voice = koreanVoice(synthesis);
+		if (voice) utterance.voice = voice;
+		utterance.onend = () => {
+			if (!stopped) out.emit(LISTENING);
+		};
+		out.emit(SPEAKING);
+		synthesis.speak(utterance);
+	}
+
+	function stop(reason, code) {
+		if (stopped) return;
+		stopped = true;
+		synthesis.cancel();
+		if (recognition) recognition.abort();
+		if (code) out.emit({ type: "error", code });
+		out.emit(ended(reason));
+	}
+
+	return {
+		capabilities: { fullDuplex: false, bargeIn: true },
+		async start(options) {
+			convId = options.convId;
+			rate = options.limits.rate;
+			recognition = new deps.SpeechRecognition();
+			recognition.lang = "ko-KR";
+			recognition.interimResults = true;
+			recognition.continuous = true;
+			recognition.onspeechstart = () => {
+				if (synthesis.speaking) interrupt();
+			};
+			recognition.onresult = (event) => {
+				for (let i = event.resultIndex; i < event.results.length; i += 1) {
+					const result = event.results[i];
+					if (result.isFinal) out.emit({ type: "user_text", text: result[0].transcript, final: true, needsSend: true });
+					else if (synthesis.speaking) interrupt();
+				}
+			};
+			recognition.onerror = (event) => {
+				if (FATAL_RECOGNITION_ERRORS.has(event.error)) stop(undefined, event.error);
+			};
+			recognition.onend = () => {
+				if (!stopped) recognition.start();
+			};
+			recognition.start();
+			out.emit(LISTENING);
+		},
+		async stop() {
+			stop("user");
+		},
+		interrupt,
+		async sendText(text, turnId) {
+			const reply = await postTurn(deps, out, convId, text, turnId);
+			if (!reply) return false;
+			out.emit({ type: "assistant_text", text: reply.say, final: true });
+			if (!stopped) speak(reply.say);
+			return true;
+		},
+		toolResult() {},
+	};
+}
+
+function openAiLive(deps, out) {
+	let pc = null;
+	let channel = null;
+	let stream = null;
+	let audio = null;
+	let guard = null;
+	let done = false;
+	let gate = null;
+	let anchorMs = null;
+	let replyTimer = null;
+
+	function clearReply() {
+		if (replyTimer !== null) deps.clearTimer(replyTimer);
+		replyTimer = null;
+	}
+
+	function release(closeSession) {
+		if (guard) guard.clear();
+		clearReply();
+		if (closeSession && channel && channel.readyState === "open") channel.send(JSON.stringify({ type: "session.close" }));
+		if (pc) pc.close();
+		stopTracks(stream);
+	}
+
+	function end(reason, code, closeSession = true) {
+		if (done) return;
+		done = true;
+		release(closeSession);
+		if (code) out.emit({ type: "error", code });
+		out.emit(ended(reason));
+	}
+
+	function openGate() {
+		gate = null;
+		audio.muted = false;
+	}
+
+	function replyEnded() {
+		replyTimer = null;
+		if (gate) return openGate();
+		out.emit({ type: "assistant_text", text: "", final: true });
+		out.emit(LISTENING);
+	}
+
+	function replyContinues(raw) {
+		clearReply();
+		const audioLeftMs = anchorMs + raw.end_ms - deps.now();
+		replyTimer = deps.setTimer(replyEnded, audioLeftMs > REPLY_QUIET_MS ? audioLeftMs : REPLY_QUIET_MS);
+	}
+
+	function receive(message) {
+		const raw = JSON.parse(message.data);
+		for (const event of mapOpenAiEvent(raw)) {
+			if (event.type === "state" && event.state === "ended") {
+				end(undefined, undefined, false);
+				continue;
+			}
+			if (event.type === "user_text") {
+				guard.heard();
+				if (gate) gate.ownerEndMs = raw.end_ms;
+				out.emit(event);
+				out.emit(LISTENING);
+				continue;
+			}
+			if (event.type === "assistant_text") {
+				if (gate && (gate.ownerEndMs === null || raw.start_ms < gate.ownerEndMs)) {
+					replyContinues(raw);
+					continue;
+				}
+				if (gate) {
+					clearReply();
+					openGate();
+				}
+				out.emit(SPEAKING);
+				out.emit(event);
+				replyContinues(raw);
+				continue;
+			}
+			out.emit(event);
+		}
+	}
+
+	function send(message) {
+		if (!channel || channel.readyState !== "open") return false;
+		channel.send(JSON.stringify(message));
+		return true;
+	}
+
+	return {
+		capabilities: { fullDuplex: true, bargeIn: true },
+		async start({ convId }) {
+			out.emit(CONNECTING);
+			try {
+				stream = await deps.getUserMedia(MICROPHONE);
+				if (done) return release(false);
+				pc = new deps.RTCPeerConnection();
+				audio = new deps.Audio();
+				audio.autoplay = true;
+				pc.ontrack = (event) => {
+					audio.srcObject = event.streams[0];
+				};
+				for (const track of stream.getTracks()) pc.addTrack(track, stream);
+				channel = pc.createDataChannel("oai-events");
+				channel.onmessage = receive;
+				channel.onopen = () => {
+					anchorMs = deps.now();
+					out.emit(LISTENING);
+				};
+				await pc.setLocalDescription(await pc.createOffer());
+				await iceGathered(pc);
+				if (done) return release(false);
+				const answer = await postJson(deps.fetch, "/api/live/session", { convId, vendor: "openai-live", sdp: pc.localDescription.sdp });
+				if (done) return release(false);
+				await pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+				guard = sessionLimits(deps, answer.limits, end);
+			} catch (error) {
+				end(undefined, codeOf(error), false);
+			}
+		},
+		async stop() {
+			end("user");
+		},
+		interrupt() {
+			if (replyTimer !== null && !gate) {
+				audio.muted = true;
+				gate = { ownerEndMs: null };
+			}
+			out.emit(INTERRUPTED);
+			out.emit(LISTENING);
+		},
+		async sendText(text) {
+			if (gate) {
+				clearReply();
+				openGate();
+			}
+			return send(openAiTypedText(text));
+		},
+		toolResult(id, result) {
+			if (!openAiToolResult(id, result).every(send)) out.emit({ type: "error", code: "not_connected" });
+		},
+	};
+}
+
+function geminiLive(deps, out) {
+	let convId = null;
+	let socket = null;
+	let stream = null;
+	let context = null;
+	let node = null;
+	let guard = null;
+	let handle = null;
+	let done = false;
+	let gated = false;
+	let playing = [];
+	let playAt = 0;
+	const toolNames = new Map();
+
+	function flush() {
+		for (const source of playing) source.stop();
+		playing = [];
+		playAt = 0;
+	}
+
+	function play(base64) {
+		const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
+		const samples = new Int16Array(bytes.buffer, 0, bytes.length >> 1);
+		const buffer = context.createBuffer(1, samples.length, GEMINI_OUTPUT_RATE);
+		const channel = buffer.getChannelData(0);
+		for (let i = 0; i < samples.length; i += 1) channel[i] = samples[i] / 32768;
+		const source = context.createBufferSource();
+		source.buffer = buffer;
+		source.connect(context.destination);
+		source.onended = () => {
+			playing = playing.filter((item) => item !== source);
+			if (!playing.length && !done) out.emit(LISTENING);
+		};
+		playAt = Math.max(playAt, context.currentTime);
+		source.start(playAt);
+		playAt += buffer.duration;
+		playing.push(source);
+		out.emit(SPEAKING);
+	}
+
+	function send(message) {
+		if (!socket || socket.readyState !== SOCKET_OPEN) return false;
+		socket.send(JSON.stringify(message));
+		return true;
+	}
+
+	function receive(message) {
+		const content = message.serverContent || {};
+		const replyEnds = content.turnComplete === true || content.interrupted === true;
+		let away = false;
+		for (const event of mapGeminiMessage(message)) {
+			if (event.type === "resume_handle") handle = event.handle;
+			else if (event.type === "state") away = true;
+			else if (event.type === "interrupted") {
+				flush();
+				if (!gated) out.emit(event);
+			} else {
+				if (event.type === "user_text") {
+					guard.heard();
+					gated = false;
+				}
+				if (gated && (event.type === "audio" || event.type === "assistant_text")) continue;
+				if (event.type === "audio") {
+					play(event.data);
+					continue;
+				}
+				if (event.type === "tool_call") toolNames.set(event.id, event.name);
+				out.emit(event);
+			}
+		}
+		if (replyEnds) gated = false;
+		if (away) reconnect();
+	}
+
+	async function open() {
+		const answer = await postJson(deps.fetch, "/api/live/session", { convId, vendor: "gemini-live" });
+		if (done) return answer;
+		const frame = structuredClone(answer.setup);
+		if (handle) frame.setup.sessionResumption = { ...frame.setup.sessionResumption, handle };
+		const joiner = answer.wsUrl.includes("?") ? "&" : "?";
+		const ws = new deps.WebSocket(`${answer.wsUrl}${joiner}access_token=${encodeURIComponent(answer.token)}`);
+		ws.binaryType = "arraybuffer";
+		ws.onopen = () => {
+			ws.send(JSON.stringify(frame));
+			out.emit(LISTENING);
+		};
+		ws.onmessage = (event) => {
+			if (ws === socket) receive(JSON.parse(typeof event.data === "string" ? event.data : new TextDecoder().decode(event.data)));
+		};
+		ws.onclose = () => {
+			if (ws === socket && !done) reconnect();
+		};
+		socket = ws;
+		return answer;
+	}
+
+	function reconnect() {
+		out.emit(RECONNECTING);
+		const old = socket;
+		socket = null;
+		gated = false;
+		old.close();
+		open().catch((error) => end(undefined, codeOf(error)));
+	}
+
+	function release() {
+		if (guard) guard.clear();
+		flush();
+		if (socket) socket.close();
+		if (node) node.disconnect();
+		stopTracks(stream);
+		if (context) context.close();
+	}
+
+	function end(reason, code) {
+		if (done) return;
+		done = true;
+		release();
+		if (code) out.emit({ type: "error", code });
+		out.emit(ended(reason));
+	}
+
+	return {
+		capabilities: { fullDuplex: true, bargeIn: true },
+		async start(options) {
+			convId = options.convId;
+			out.emit(CONNECTING);
+			try {
+				stream = await deps.getUserMedia(MICROPHONE);
+				if (done) return release();
+				context = new deps.AudioContext();
+				await context.audioWorklet.addModule(PCM_URL);
+				if (done) return release();
+				node = new deps.AudioWorkletNode(context, PCM_PROCESSOR);
+				node.port.onmessage = (event) => {
+					const pcm = floatTo16kPcm(event.data, context.sampleRate);
+					send(geminiAudio(bytesToBase64(new Uint8Array(pcm.buffer))));
+				};
+				context.createMediaStreamSource(stream).connect(node);
+				const answer = await open();
+				if (done) return release();
+				guard = sessionLimits(deps, answer.limits, end);
+			} catch (error) {
+				end(undefined, codeOf(error));
+			}
+		},
+		async stop() {
+			end("user");
+		},
+		interrupt() {
+			flush();
+			gated = true;
+			send(geminiInterrupt());
+			out.emit(INTERRUPTED);
+		},
+		async sendText(text) {
+			gated = false;
+			return send(geminiText(text));
+		},
+		toolResult(id, result) {
+			if (!send(geminiToolResponse(id, toolNames.get(id), result))) out.emit({ type: "error", code: "not_connected" });
+		},
+	};
+}
+
+const FACTORIES = {
+	fake,
+	webspeech: webSpeech,
+	"openai-live": openAiLive,
+	"gemini-live": geminiLive,
+	text: typedOnly,
+};
+
+export function createVendor(kind, deps) {
+	const factory = FACTORIES[kind];
+	if (!factory) throw new Error(`unknown vendor kind: ${kind}`);
+	const listeners = new Set();
+	let state = null;
+	const out = {
+		emit(event) {
+			if (event.type === "state") {
+				if (event.state === state && !event.reason) return;
+				state = event.state;
+			}
+			for (const listener of listeners) listener(event);
+		},
+	};
+	return {
+		...factory(deps, out),
+		on(listener) {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
+	};
+}
