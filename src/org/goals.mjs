@@ -58,7 +58,8 @@ export function contribution(item, goals, parentOf) {
 }
 
 function dueKey(due) {
-	return Number.isFinite(due) ? due : Infinity;
+	const at = typeof due === "string" ? Date.parse(due) : due;
+	return Number.isFinite(at) ? at : Infinity;
 }
 
 export function rank(items, { goalsByOrg, nowMs } = {}) {

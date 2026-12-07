@@ -103,6 +103,16 @@ test("an unmapped item ranks after a support item and due null sorts last", () =
 	assert.deepEqual(rank(items, { goalsByOrg, nowMs: 1000 }).map((entry) => entry.id), ["w-1", "w-3", "w-2", "w-9"]);
 });
 
+test("an ISO due orders like its instant", () => {
+	const items = [
+		item("w-late", { due: "2026-12-20", createdAt: 1 }),
+		item("w-soon", { due: "2026-12-09T09:00:00+09:00", createdAt: 2 }),
+		item("w-none", { due: null, createdAt: 3 }),
+	];
+	const ranked = rank(items, { goalsByOrg: {}, nowMs: Date.UTC(2026, 11, 8) });
+	assert.deepEqual(ranked.map((entry) => entry.id), ["w-soon", "w-late", "w-none"]);
+});
+
 test("rank looks a parent up among the items and only its own organization's goals", () => {
 	const goalsByOrg = { acme: [goal("g-1", "year", 5)] };
 	const items = [
