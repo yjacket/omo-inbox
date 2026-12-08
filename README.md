@@ -458,11 +458,11 @@ Server on `127.0.0.1:4387`. All POSTs need `content-type: application/json` and 
 | POST | `/api/org/cmd` | feedback | `{commandId, sessionId?, owner?, verb, args, confirm?}` -> `{ok: true, result}` or `{ok: false, code, message}` |
 | POST | `/api/org/confirm` | feedback | `{subject: {type, id}, revision, choice}` -> `{token, expiresAt}`; refused with a session id |
 | POST | `/api/live/vendor` | feedback | `{convId}` -> `{vendor, limits}` (the choice only; no vendor is contacted) |
-| POST | `/api/live/session` | feedback | `{convId, vendor, sdp?}`: openai-live gets the answer SDP, gemini-live gets `token`, `wsUrl` and `setup`; a vendor that isn't the current choice is refused with `vendor_changed` |
+| POST | `/api/live/session` | feedback | `{convId, vendor, sdp?}`: openai-live gets the answer SDP, gemini-live gets `token`, `wsUrl` and `setup`; a vendor that isn't the current choice is refused with `vendor_changed`, and a paid vendor is refused with `no_watch` unless `/api/live/watch` was called for the conversation within the last 90 s |
 | POST | `/api/live/tool` | feedback | `{convId, id, name, args}` -> the tool result |
 | POST | `/api/live/turns` | feedback | `{convId, turnId, role, via, text, final}` -> `{seq, vendorAllowed}` |
 | POST | `/api/live/turn` | feedback | `{convId, turnId, text}` -> the answer; a repeated `turnId` gets the stored answer and runs nothing twice |
-| POST | `/api/live/watch` | feedback | `{convId, vendor}` -> `{vendorAllowed}`, held open until the allow list changes, else answered after 25 s |
+| POST | `/api/live/watch` | feedback | `{convId, vendor}` -> `{vendorAllowed}`, held open until the allow list changes, else answered after 25 s. The page opens it before `/api/live/session` and keeps one open while a vendor runs; the server measures a paid session's minutes by these calls |
 
 Items and their views carry `next` (the contract shape, or null). 내 차례 rows and ended rows with an actionable closed final carry `next: {state, label}` or null. The thread view adds `handoff` (`{to, via, status, slug, at}` or null) and `actions` (the provider actions). `/api/here` takes `watch=<n>`, the session's live count of standing monitors.
 

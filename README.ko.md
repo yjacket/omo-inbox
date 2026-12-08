@@ -458,11 +458,11 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 | POST | `/api/org/cmd` | feedback | `{commandId, sessionId?, owner?, verb, args, confirm?}` -> `{ok: true, result}` or `{ok: false, code, message}` |
 | POST | `/api/org/confirm` | feedback | `{subject: {type, id}, revision, choice}` -> `{token, expiresAt}`; 세션 id가 있으면 거부 |
 | POST | `/api/live/vendor` | feedback | `{convId}` -> `{vendor, limits}` (선택만 알려 주며 업체에 연결하지 않음) |
-| POST | `/api/live/session` | feedback | `{convId, vendor, sdp?}`: openai-live는 answer SDP, gemini-live는 `token`, `wsUrl`, `setup`을 받습니다; 현재 선택이 아닌 업체는 `vendor_changed`로 거부 |
+| POST | `/api/live/session` | feedback | `{convId, vendor, sdp?}`: openai-live는 answer SDP, gemini-live는 `token`, `wsUrl`, `setup`을 받습니다; 현재 선택이 아닌 업체는 `vendor_changed`로 거부하고, 유료 업체는 그 대화에 대해 최근 90초 안에 `/api/live/watch`가 호출되지 않았으면 `no_watch`로 거부합니다 |
 | POST | `/api/live/tool` | feedback | `{convId, id, name, args}` -> 도구 결과 |
 | POST | `/api/live/turns` | feedback | `{convId, turnId, role, via, text, final}` -> `{seq, vendorAllowed}` |
 | POST | `/api/live/turn` | feedback | `{convId, turnId, text}` -> 답; 같은 `turnId`는 저장된 답을 받고 아무것도 두 번 실행하지 않음 |
-| POST | `/api/live/watch` | feedback | `{convId, vendor}` -> `{vendorAllowed}`, 허용 목록이 바뀔 때까지 열어 두고, 아니면 25초 뒤 답함 |
+| POST | `/api/live/watch` | feedback | `{convId, vendor}` -> `{vendorAllowed}`, 허용 목록이 바뀔 때까지 열어 두고, 아니면 25초 뒤 답합니다. 화면은 `/api/live/session`보다 먼저 이 요청을 열고, 업체가 도는 동안 하나를 열어 둡니다. 서버는 이 호출로 유료 세션의 사용 시간을 쟽니다 |
 
 항목과 그 보기에는 `next`(계약 형태 또는 null)가 붙습니다. 내 차례 줄과 행동 가능한 닫힌 마지막 메시지가 있는 끝남 줄에는 `next: {state, label}` 또는 null이 붙습니다. 대화 보기에는 `handoff`(`{to, via, status, slug, at}` 또는 null)와 `actions`(제공자 행동)가 더해집니다. `/api/here` 는 세션의 상시 감시 수 `watch=<n>` 을 받습니다.
 
