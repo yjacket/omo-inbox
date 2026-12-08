@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,7 @@ import { agentDir, layout, readConfig } from "./paths.mjs";
 import { feedbackMessage } from "./message.mjs";
 import { URGENCIES, validateNotice } from "./notices.mjs";
 import * as client from "./client.mjs";
+import { ORG_USAGE, runOrg } from "./org/cli.mjs";
 
 const NAME = "omo-inbox";
 const DEFAULT_WAIT_SEC = 600;
@@ -34,6 +36,7 @@ const USAGE = [
 	"  takeover",
 	"  handback",
 	"  install [--from-package] [--no-tailscale] [--no-autostart] | uninstall | doctor",
+	...ORG_USAGE.map((line) => `  ${line}`),
 ].join("\n");
 
 const VALUE_FLAGS = new Set([
@@ -687,6 +690,26 @@ async function cmdDoctor(rest, json) {
 	return result.ok ? 0 : 1;
 }
 
+async function cmdOrg(rest, json) {
+	const env = process.env;
+	let ensured = null;
+	return runOrg(json ? [...rest, "--json"] : rest, {
+		// The server is ensured before the first request, so a usage error starts nothing.
+		call: async (method, route, body) => {
+			ensured ??= client.ensure(env);
+			await ensured;
+			return call(method, route, body, env);
+		},
+		out,
+		err,
+		env,
+		cwd: process.cwd(),
+		readFile: (file) => fs.readFileSync(file, "utf8"),
+		uuid: () => crypto.randomUUID(),
+		sessionOf,
+	});
+}
+
 export async function main(argv = []) {
 	const json = argv.includes("--json");
 	const args = argv.filter((token) => token !== "--json");
@@ -733,6 +756,8 @@ export async function main(argv = []) {
 				return await cmdUninstall(rest, json);
 			case "doctor":
 				return await cmdDoctor(rest, json);
+			case "org":
+				return await cmdOrg(rest, json);
 			default:
 				err(USAGE);
 				return 1;
