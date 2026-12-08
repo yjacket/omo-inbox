@@ -101,7 +101,7 @@ function koreanVoice(synthesis) {
 }
 
 function fake(deps, out) {
-	const record = { sent: [], toolResults: [] };
+	const record = { sent: [], toolResults: [], interrupts: 0, stops: 0 };
 	globalThis.__liveFake = record;
 	const timers = [];
 	return {
@@ -110,10 +110,12 @@ function fake(deps, out) {
 			for (const step of deps.script) timers.push(deps.setTimer(() => out.emit(step.event), step.at));
 		},
 		async stop() {
+			record.stops += 1;
 			for (const timer of timers) deps.clearTimer(timer);
 			out.emit(ended("user"));
 		},
 		interrupt() {
+			record.interrupts += 1;
 			out.emit(INTERRUPTED);
 		},
 		async sendText(text, turnId) {

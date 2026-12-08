@@ -690,9 +690,28 @@ test("fake replays its script through the injected timer and records calls on __
 	assert.equal(events.length, 2);
 	assert.equal(await vendor.sendText("typed", "t1"), true);
 	vendor.toolResult("call-9", { ok: true });
-	assert.deepEqual(globalThis.__liveFake, { sent: [{ text: "typed", turnId: "t1" }], toolResults: [{ id: "call-9", result: { ok: true } }] });
+	assert.deepEqual(globalThis.__liveFake, { sent: [{ text: "typed", turnId: "t1" }], toolResults: [{ id: "call-9", result: { ok: true } }], interrupts: 0, stops: 0 });
 	vendor.interrupt();
 	assert.deepEqual(events.at(-1), { type: "interrupted" });
+});
+
+test("fake counts interrupt calls on __liveFake", async () => {
+	const vendor = createVendor("fake", deps());
+	await vendor.start({ convId: "c8", limits: LIMITS });
+	vendor.interrupt();
+	vendor.interrupt();
+	assert.equal(globalThis.__liveFake.interrupts, 2);
+	assert.equal(globalThis.__liveFake.stops, 0);
+});
+
+test("fake counts stop calls on __liveFake", async () => {
+	const vendor = createVendor("fake", deps());
+	await vendor.start({ convId: "c9", limits: LIMITS });
+	await vendor.stop();
+	assert.equal(globalThis.__liveFake.stops, 1);
+	await vendor.stop();
+	assert.equal(globalThis.__liveFake.stops, 2);
+	assert.equal(globalThis.__liveFake.interrupts, 0);
 });
 
 test("every kind emits interrupted on interrupt", async () => {
