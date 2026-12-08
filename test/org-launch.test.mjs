@@ -230,6 +230,42 @@ test("after a restart an unreadable command line counts as running and nothing i
 	assert.equal(spawned.length, 0);
 });
 
+// A restarted launcher that keeps the default pidAlive, over a run file for pid 4242.
+async function withKill(t, kill) {
+	const { launcher, deps, spec, runFile } = setup(t);
+	await launcher.launch(spec({ runtime: "headless" }));
+	const { pidAlive, ...rest } = deps;
+	return { restarted: createOrgLauncher({ ...rest, kill }), runFile };
+}
+
+const killError = (code) => () => { throw Object.assign(new Error(code), { code }); };
+
+test("by default a pid that takes signal 0 is alive", async (t) => {
+	const sent = [];
+	const { restarted } = await withKill(t, (...args) => { sent.push(args); return true; });
+	assert.equal(await restarted.isRunning(SID), true);
+	assert.deepEqual(sent, [[4242, 0]]);
+});
+
+test("by default ESRCH means the process is gone", async (t) => {
+	const { restarted, runFile } = await withKill(t, killError("ESRCH"));
+	assert.equal(await restarted.isRunning(SID), false);
+	assert.equal(fs.existsSync(runFile), false);
+});
+
+test("by default EPERM means the process is alive", async (t) => {
+	const { restarted, runFile } = await withKill(t, killError("EPERM"));
+	assert.equal(await restarted.isRunning(SID), true);
+	assert.equal(fs.existsSync(runFile), true);
+});
+
+test("by default any other kill error reaches the caller", async (t) => {
+	const { restarted, runFile } = await withKill(t, killError("EINVAL"));
+	await assert.rejects(restarted.isRunning(SID), { code: "EINVAL" });
+	await assert.rejects(restarted.stop(SID), { code: "EINVAL" });
+	assert.equal(fs.existsSync(runFile), true);
+});
+
 test("the default command line reader asks PowerShell and gives up after five seconds", async (t) => {
 	const { launcher, deps, spec } = setup(t, { pidAlive: () => true });
 	await launcher.launch(spec({ runtime: "headless" }));

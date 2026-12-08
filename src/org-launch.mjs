@@ -24,9 +24,9 @@ function appendLine(file, text) {
 	fs.appendFileSync(file, text);
 }
 
-function processAlive(pid) {
+function processAlive(pid, kill) {
 	try {
-		process.kill(pid, 0);
+		kill(pid, 0);
 		return true;
 	} catch (error) {
 		if (error.code === "ESRCH") return false;
@@ -104,7 +104,7 @@ export function planOrgLaunch(spec, { env, exists, isDir }) {
 	return { runtime, cwd, cmd: env.ComSpec ?? "cmd.exe", args: ["/d", "/s", "/c", `"${line}"`], verbatim: true };
 }
 
-export function createOrgLauncher({ env = process.env, home, orgHome, exists = pathExists, isDir = isDirectory, spawnImpl = spawn, appendFile = appendLine, pidAlive = processAlive, pidCommandLine, setTimer = setTimeout, clearTimer = clearTimeout, log = () => {}, now = Date.now }) {
+export function createOrgLauncher({ env = process.env, home, orgHome, exists = pathExists, isDir = isDirectory, spawnImpl = spawn, appendFile = appendLine, kill = process.kill, pidAlive = (pid) => processAlive(pid, kill), pidCommandLine, setTimer = setTimeout, clearTimer = clearTimeout, log = () => {}, now = Date.now }) {
 	const commandLineOf = pidCommandLine ?? ((pid) => readCommandLine(pid, { spawnImpl, setTimer, clearTimer, log }));
 	const handles = new Map();
 	const logFile = path.join(home, "logs", "org-sessions.log");
