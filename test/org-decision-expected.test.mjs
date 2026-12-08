@@ -858,4 +858,28 @@ test.describe("pre-gate class: target removed or retired after display", () => {
 		const id = await f.open("conflict", [opt("keep"), opt("drop", { id: item.id })]);
 		await staleDependency(f, id, "drop", () => f.w.ok(OWNER, "calendar.put", { item: { ...item, end: "2026-12-08T03:00:00Z" } }), item.id, { fresh: true });
 	});
+
+	for (const [family, actor, verb, args, target] of [
+		["hire", HEAD, "registry.hirePropose", { persona: { ...candidate, mission: "Old charter", owns: ["sketches"] } }, candidate.id],
+		["retire", OWNER, "registry.retirePropose", { personaId: "dev", successor: "qa" }, "qa"],
+		["merge", OWNER, "registry.mergePropose", { from: "dev", into: "qa" }, "qa"],
+		["succession", OWNER, "registry.retirePropose", { personaId: HEAD.personaId, successor: "qa" }, "qa"],
+	]) {
+		test(`charter fingerprint ${family}: mission and ownership changed after grant`, async (t) => {
+			const f = await fixture(t);
+			const { proposalId } = await f.w.ok(actor, verb, args);
+			const charter = path.join(f.w.homeOf(target), "AGENTS.md");
+			const readCharter = () => fs.existsSync(charter) ? fs.readFileSync(charter, "utf8") : null;
+			let afterUpdate;
+			let commits;
+			await staleDependency(f, proposalId, "accept", async () => {
+				await f.w.ok(OWNER, "registry.update", { personaId: target, patch: { mission: "New charter", owns: ["production"] } });
+				afterUpdate = readCharter();
+				commits = f.w.commits.length;
+			}, `persona ${target}`);
+			assert.equal(readCharter(), afterUpdate);
+			assert.equal(f.w.commits.length, commits);
+			if (family === "hire") assert.equal(afterUpdate, null);
+		});
+	}
 });

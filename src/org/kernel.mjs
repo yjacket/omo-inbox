@@ -330,6 +330,20 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			return record;
 		};
 		const organization = (id, fields = []) => add("organization", id, registry.orgs.find((entry) => entry.id === id), ["id", "remote", ...fields]);
+		const charterPerson = (id, fields = []) => {
+			const record = person(id, [
+				"name", "role", "mission", "owns", "notOwns", "model", "thinking", "budget",
+				"runtime", "home", "predecessors", ...fields,
+			]);
+			if (!record) return null;
+			organization(record.org, ["headId", "name", "finalGoals"]);
+			for (const predecessorId of record.predecessors ?? []) {
+				const predecessor = registry.personas.find((entry) => entry.id === predecessorId);
+				add("predecessor memory", predecessorId, predecessor &&
+					(predecessor.memoryId ?? [predecessor.home ?? null, predecessor.org, predecessor.id]));
+			}
+			return record;
+		};
 		const work = (id, fields = []) => {
 			if (!id) return null;
 			const record = itemOf(id);
@@ -357,18 +371,24 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				}
 				break;
 			}
-			case "hire":
-				person(subject?.id, ["name", "role", "home", "pending"]);
+			case "hire": {
+				const candidate = value === "accept" ? charterPerson(subject?.id, ["pending"])
+					: person(subject?.id, ["name", "role", "home", "pending"]);
 				organization(org, ["headId"]);
+				if (value === "accept" && candidate?.kind === "head") {
+					const head = registry.personas.find((entry) => entry.org === org && entry.kind === "head" && entry.state === "active");
+					add("organization", org, head?.id ?? null);
+				}
 				work(workId, ["hold"]);
 				break;
+			}
 			case "retire":
 			case "merge": {
 				const pending = family === "retire" ? "retirePending" : "pendingMerge";
-				const source = person(subject?.id, value === "accept" ? [pending, "successors"] : [pending]);
+				const source = person(subject?.id, value === "accept" ? [pending, "successors", "runtime", "home"] : [pending]);
 				if (value === "accept") {
 					organization(org, ["headId"]);
-					person(args?.successor ?? args?.into, ["predecessors"]);
+					charterPerson(args?.successor ?? args?.into);
 					for (const item of allItems()) if (item.assignee === source?.id && !CLOSED_WORK.has(item.state)) work(item.id, ["sessionId", "hold"]);
 					for (const docket of allDockets()) if (docket.personaId === source?.id && ["queued", "launched"].includes(docket.state)) {
 						add("docket", docket.id, docket, ["personaId", "state", "sessionId", "subject", "kind"]);
