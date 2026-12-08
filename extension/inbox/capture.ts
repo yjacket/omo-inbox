@@ -39,36 +39,58 @@ const REQUEST_META_LIMIT = 600;
 const QUEUE_LIMIT = 200;
 const STATE_REASONS_MAX = 10;
 const STATE_REASON_LIMIT = 40;
-// omo-health's budget block (omo-health#54): a line-start `<omo-budget kind="estimate|change">`, a JSON body and
-// `</omo-budget>`, outside ``` fences. It is for the health daemon, not the phone, so captured text leaves it out.
-const BUDGET_OPEN = /^<omo-budget\s+kind\s*=\s*"(?:estimate|change)"\s*>\s*$/;
-const BUDGET_CLOSE = /^\s*<\/omo-budget>\s*$/;
-const FENCE_LINE = /^\s*```/;
-
-/** Drops omo-health budget blocks (and one still open at the end) from a message text; fenced examples stay. */
-export function withoutBudgetBlocks(text: string): string {
-	if (!text.includes("<omo-budget")) return text;
-	const kept: string[] = [];
-	let fence = false;
-	let inBlock = false;
-	for (const line of text.split(/\r?\n/)) {
-		if (inBlock) {
-			if (BUDGET_CLOSE.test(line)) inBlock = false;
-			continue;
-		}
-		if (FENCE_LINE.test(line)) fence = !fence;
-		if (!fence && BUDGET_OPEN.test(line)) {
-			inBlock = true;
-			continue;
-		}
-		kept.push(line);
-	}
-	return kept.join("\n").replace(/\n{3,}/g, "\n\n");
-}
 const STATE_BOARDS_MAX = 5;
 /** C8: resolvedBy of an answer that came through the phone bridge. */
 const BRIDGE_RESOLVED_BY = "omo_inbox";
 const ANSWER_PREFIX = "[Answer to question";
+// omo-health's budget block (omo-health#54), the grammar of its src/budget/protocol.mjs extractBlocks: a line-start
+// `<omo-budget kind="estimate|change">`, a JSON body of at most 8192 characters, `</omo-budget>`, outside ``` fences.
+const BUDGET_OPEN = /^<omo-budget\s+kind\s*=\s*"(?:estimate|change)"\s*>\s*$/;
+const BUDGET_CLOSE = /^\s*<\/omo-budget>\s*$/;
+const BUDGET_BODY_MAX = 8192;
+const FENCE_LINE = /^\s*```/;
+
+/**
+ * Drops the omo-health budget blocks from a message text: they are for the health daemon, not the phone. Only what the
+ * daemon reads as a block goes; fenced examples, an unclosed tag and an oversized body stay as written. The blank lines
+ * around a removed block become one, and a text with nothing removed comes back unchanged.
+ */
+export function withoutBudgetBlocks(text: string): string {
+	if (!text.includes("<omo-budget")) return text;
+	const kept: string[] = [];
+	let fence = false;
+	let open: string[] | null = null;
+	let removed = false;
+	let gap = false;
+	for (const line of text.split(/\r?\n/)) {
+		if (open !== null) {
+			open.push(line);
+			if (!BUDGET_CLOSE.test(line)) continue;
+			if (open.slice(1, -1).join("\n").trim().length > BUDGET_BODY_MAX) {
+				kept.push(...open);
+			} else {
+				while (kept.length > 0 && kept[kept.length - 1].trim() === "") kept.pop();
+				removed = true;
+				gap = true;
+			}
+			open = null;
+			continue;
+		}
+		if (FENCE_LINE.test(line)) fence = !fence;
+		if (!fence && BUDGET_OPEN.test(line)) {
+			open = [line];
+			continue;
+		}
+		if (gap) {
+			if (line.trim() === "") continue;
+			if (kept.length > 0) kept.push("");
+			gap = false;
+		}
+		kept.push(line);
+	}
+	if (open !== null) kept.push(...open);
+	return removed ? kept.join("\n") : text;
+}
 
 export type CaptureDeps = {
 	post: (path: string, body: unknown) => Promise<any>,

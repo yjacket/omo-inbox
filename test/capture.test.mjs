@@ -3,7 +3,7 @@
 // Fake clock, fake timers, fake post: nothing here waits on wall-clock time.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createCapture } from "../extension/inbox/capture.ts";
+import { createCapture, withoutBudgetBlocks } from "../extension/inbox/capture.ts";
 
 const SESSION = "s-1";
 const START_AT = 1_000_000;
@@ -876,6 +876,25 @@ test("an omo-health budget block never reaches the phone line or the final; a fe
 	await runLineTurn(kept, ctx, { text: fenced });
 	await kept.flush();
 	assert.equal(kept.items()[0].raw.text, fenced);
+});
+
+test("only what omo-health reads as a budget block is left out: an unclosed tag or an oversized body keeps every line", () => {
+	const open = '<omo-budget kind="estimate">';
+	const unclosed = `요약 줄\n${open}\n{"a":1}\n남은 답장`;
+	assert.equal(withoutBudgetBlocks(unclosed), unclosed);
+	const oversized = `앞\n${open}\n${"x".repeat(8193)}\n</omo-budget>\n뒤`;
+	assert.equal(withoutBudgetBlocks(oversized), oversized);
+	const kind = `앞\n<omo-budget kind="other">\n{}\n</omo-budget>`;
+	assert.equal(withoutBudgetBlocks(kind), kind);
+});
+
+test("removing a budget block closes only its own gap; fenced blank lines and CRLF elsewhere stay", () => {
+	const block = '<omo-budget kind="change">\n{"v":1}\n</omo-budget>';
+	const fence = "```\na\n\n\n\nb\n```";
+	assert.equal(withoutBudgetBlocks(`앞\n\n\n${block}\n\n\n${fence}`), `앞\n\n${fence}`);
+	assert.equal(withoutBudgetBlocks(`끝\n\n${block}\n`), "끝");
+	const untouched = "a\r\nmentions <omo-budget inline\r\n";
+	assert.equal(withoutBudgetBlocks(untouched), untouched);
 });
 
 test("the cache post only fires when warmUntil moves by more than 30 s", async () => {
