@@ -156,6 +156,19 @@ test("every model failing answers unavailable and removes the temp file", async 
 	}
 });
 
+test("a numeric maxCallsPerHour limits the calls of the hour", async () => {
+	const tmp = makeTmpHome("org-model-");
+	try {
+		const spawn = fakeSpawn(() => ({ close: 0, out: "ok" }));
+		const seam = model({ spawnImpl: spawn.impl, tmpDir: tmp.home, now: () => 1_000_000, maxCallsPerHour: 2 });
+		for (let n = 0; n < 2; n += 1) assert.equal((await seam.complete({ purpose: "intake", system: "s", prompt: "p", models: [SONNET] })).ok, true);
+		assert.deepEqual(await seam.complete({ purpose: "intake", system: "s", prompt: "p", models: [SONNET] }), { ok: false, code: "rate" });
+		assert.equal(spawn.calls.length, 2);
+	} finally {
+		tmp.cleanup();
+	}
+});
+
 test("the 121st call inside one hour answers rate without a spawn, and the hour frees the next", async () => {
 	const tmp = makeTmpHome("org-model-");
 	try {

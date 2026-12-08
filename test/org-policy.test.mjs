@@ -93,6 +93,10 @@ test("policy changes name their effect and the confidential key is fixed", () =>
 	// The lists that set what needs a tap and who decides are tapped too, so voice cannot lower that floor.
 	assert.equal(needsTap(policyChangeEffect(policy, "decision.tap"), policy), true);
 	assert.equal(needsTap(policyChangeEffect(policy, "decision.owner"), policy), true);
+	// Also under a tap list the owner has narrowed: the protected keys keep their tap.
+	const narrowed = loadPolicy({ decision: { ...policy.decision, tap: ["spend", "irreversible"] } });
+	for (const key of ["voice.allowed", "export.titles", "decision.tap", "decision.owner"]) assert.equal(needsTap(policyChangeEffect(narrowed, key), narrowed), true, key);
+	assert.equal(needsTap(policyChangeEffect(narrowed, "nudge.minGapMin"), narrowed), false);
 	assert.deepEqual(tappedChanges(policy, loadPolicy({ decision: { ...policy.decision, tap: [] } })), ["decision.tap"]);
 	const plainEffect = policyChangeEffect(policy, "nudge.minGapMin");
 	assert.equal(plainEffect.kind, "plain");
@@ -154,7 +158,7 @@ const ASSENT = [
 ];
 
 test("utteranceVerdict returns null for a whole utterance of assent phrases", () => {
-	const spoken = [...ASSENT, "네 네", "보내줘", "그렇게해주세요", "확정해줘", "  OK  ", "Go ahead!", "네.", "응, 보내", "그래, 보내 줘", "응 그래 맞아 좋아 좋아"];
+	const spoken = [...ASSENT, "네 네", "보내줘", "그렇게해주세요", "확정해줘", "  OK  ", "Go ahead!", "네.", "응, 보내", "그래, 보내 줘", "응 그래 맞아 좋아"];
 	for (const utterance of spoken) assert.equal(utteranceVerdict(utterance), null, utterance);
 });
 
@@ -174,7 +178,8 @@ test("utteranceVerdict returns negated for a negation marker", () => {
 test("utteranceVerdict returns not_affirmed for each reason", () => {
 	const cases = {
 		empty: ["", "   ", undefined, null],
-		question: ["네?", "좋아 보낼까", "yes?"],
+		question: ["네?", "좋아 보낼까", "yes?", "어？", "네？"],
+		fiveWords: ["응 그래 맞아 좋아 좋아"],
 		noMarker: ["알겠습니다"],
 		digit: ["네, 50으로 해"],
 		numberWord: ["응 다섯 명", "yes Five"],

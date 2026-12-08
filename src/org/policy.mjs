@@ -133,7 +133,8 @@ export function utteranceVerdict(utterance) {
 	const text = String(utterance ?? "").trim();
 	const lower = text.toLowerCase();
 	if (NEGATIVE.some((marker) => lower.includes(marker))) return "negated";
-	if (text.includes("?") || hasNumber(text)) return "not_affirmed";
+	// A question mark of any width, a number, or more than four words is never a plain yes.
+	if (/[?？]/.test(text) || hasNumber(text) || text.split(/\s+/).length > 4) return "not_affirmed";
 	return assentOnly(lower.replace(/[\s\p{P}\p{S}]+/gu, "")) ? null : "not_affirmed";
 }
 
@@ -146,7 +147,8 @@ export function classify(effect, policy) {
 
 export function needsTap(effect, policy) {
 	const kind = effect?.kind;
-	return policy.decision.tap.includes(kind) || effect?.reversible !== "yes";
+	// A tapped policy key needs a tap whatever the tap list says, so that list cannot switch off its own protection.
+	return effect?.alwaysTap === true || policy.decision.tap.includes(kind) || effect?.reversible !== "yes";
 }
 
 export function policyFor({ confidential } = {}) {
@@ -159,8 +161,8 @@ export function policyFor({ confidential } = {}) {
 }
 
 export function policyChangeEffect(policy, key) {
-	const kind = TAPPED_KEYS.includes(key) ? "public" : "plain";
-	return { kind, reversible: "yes", withinGoal: true, withinBudget: true };
+	if (TAPPED_KEYS.includes(key)) return { kind: "public", reversible: "yes", withinGoal: true, withinBudget: true, alwaysTap: true };
+	return { kind: "plain", reversible: "yes", withinGoal: true, withinBudget: true };
 }
 
 /** The tapped leaves whose effective value differs between two loaded policies. */
