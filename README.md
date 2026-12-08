@@ -764,7 +764,7 @@ A decision the owner hasn't answered comes back, each time in a different form c
 The conversation keeps a topic tree: open, branch, merge, park, resume, close and promote. A closed topic records its conclusion and its effect (adopted, rejected, conditional, info, deferred); a parked one records when or on what condition it resumes.
 
 ### Budgets
-Cost is read in USD from each session's usage, with tokens as the fallback. Weekly seeds by default (USD-equivalent): organization 100, role persona 25, head 15, chief secretary 10. A persona or organization created without a budget gets the seed of its kind. At 80% the head is told; at 100% no new launch of any kind starts for that persona and one budget proposal opens. Raising the cap resumes held work.
+Cost is read in USD from each session's usage and from the engine's memory reflection runs for that persona, with tokens as the fallback. Weekly seeds by default (USD-equivalent): organization 100, role persona 25, head 15, chief secretary 10. A persona or organization created without a budget gets the seed of its kind. At 80% the head is told; at 100% no new launch of any kind starts for that persona and one budget proposal opens. Raising the cap resumes held work.
 
 ### Goals and calendar
 Each organization has final goals and goals in `<org>/goals.json`; work is ranked by the goal it serves. One calendar holds every organization's items and flags overlaps as a conflict proposal.
