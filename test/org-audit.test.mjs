@@ -288,7 +288,8 @@ test("the default answer the sweep emits settles the proposal, so it is not emit
 
 test("a shown legacy veto without a default returns to the nudge path", () => {
 	const valid = addRevision(shownProposal({ auto: true, signal: "asked_evidence" }), { form: "default-veto", text: "t", speakable: "s" }, { kind: "head" });
-	const legacy = { ...markShown(valid, { at: NOW, via: "push", nextAt: NOW + GAP }), options: [] };
+	const shown = markShown(valid, { at: NOW, via: "push", nextAt: NOW + GAP });
+	const legacy = { ...shown, options: [], revisions: shown.revisions.map(({ options, ...revision }) => revision) };
 	const result = run({ proposals: [legacy], nowMs: NOW + 2 * HOUR });
 	assert.equal(only(result, "proposal.answer").length, 0);
 	assert.equal(result.dockets[0].subject.id, legacy.id);

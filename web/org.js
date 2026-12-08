@@ -293,7 +293,7 @@ const lock = (key) => (busy.has(key) ? "true" : null);
 // --- the confirm sheet ----------------------------------------------------------------------------------
 
 /** The sheet names what the tap does; its button, labelled with the action, is the tap. */
-function confirmTap({ title, lines, action, subject, revision, choice }) {
+function confirmTap({ title, lines, action, subject, revision, choice, text, cardEpoch }) {
 	const sheet = $("confirmSheet");
 	const ok = $("confirmOk");
 	const cancel = $("confirmClose");
@@ -319,7 +319,7 @@ function confirmTap({ title, lines, action, subject, revision, choice }) {
 			if (asking) return;
 			asking = true;
 			ok.setAttribute("aria-disabled", "true");
-			const granted = await post("/api/org/confirm", revision === undefined ? { subject, choice } : { subject, revision, choice });
+			const granted = await post("/api/org/confirm", { subject, revision, choice, text, cardEpoch });
 			asking = false;
 			ok.removeAttribute("aria-disabled");
 			if (typeof granted.token === "string") done(granted.token);
@@ -344,21 +344,29 @@ function effectsOf(effect) {
 
 // --- actions --------------------------------------------------------------------------------------------
 
-function answer(proposalId, choice) {
+function answer(proposalId, revision, cardEpoch, choice, text) {
 	const proposal = data.proposals.items.find((entry) => entry.id === proposalId);
-	const option = proposal.options.find((entry) => entry.value === choice);
-	// The server keeps `via: "screen"` only for a request that carries a confirm token; a press without one is exact input.
-	const args = { proposalId, choice, via: "keyboard" };
-	return run(`proposal:${proposalId}`, () =>
-		send("proposal.answer", args, {
+	if (!proposal || (choice === null && !text?.trim())) return;
+	const shown = proposal.revisions.find((entry) => entry.n === revision);
+	const option = (shown?.options ?? proposal.options).find((entry) => entry.value === choice);
+	const args = { proposalId, revision, choice, text, via: "screen" };
+	const subject = { type: "proposal", id: proposalId };
+	return run(`proposal:${proposalId}`, async () => {
+		const policyTap = data.state.policy.decision.tap.includes(proposal.effect.kind) || proposal.effect.reversible !== "yes";
+		const tap = {
 			title: proposal.question,
-			lines: [option.why, effectsOf(proposal.effect).join(" · ")].filter(Boolean),
-			action: option.label,
-			subject: { type: "proposal", id: proposalId },
-			revision: proposal.revisions.at(-1).n,
+			lines: [...proposalTerms(proposal.question, shown), option?.why, text, effectsOf(proposal.effect).join(" · ")].filter(Boolean),
+			action: option?.label ?? "답변 보내기",
+			subject,
+			revision,
 			choice,
-		}),
-	);
+			text,
+			cardEpoch,
+		};
+		const grant = policyTap ? { token: await confirmTap(tap) } : await post("/api/org/confirm", { subject, revision, choice, text, cardEpoch });
+		if (!grant.token) return policyTap ? null : grant;
+		return command("proposal.answer", args, grant.token);
+	});
 }
 
 function setVendor(kind) {
@@ -553,8 +561,8 @@ function drawHireOrgs() {
 
 const waiting = () => data.proposals.items.filter((proposal) => proposal.asked === "owner" && (proposal.state === "open" || proposal.state === "parked"));
 
-function changeDetail(proposal) {
-	const args = proposal.options.find((option) => option.value === "accept")?.args ?? {};
+function changeDetail(proposal, options) {
+	const args = options.find((option) => option.value === "accept")?.args ?? {};
 	const persona = personaOf(args.personaId ?? args.from);
 	if (!persona) return null;
 	if (proposal.family === "hire") return [persona.role, persona.mission].filter(Boolean).join(" · ");
@@ -562,12 +570,17 @@ function changeDetail(proposal) {
 	return [pending?.successor ? `후임 ${nameOf(pending.successor)}` : null, pending?.reason].filter(Boolean).join(" · ");
 }
 
+function proposalTerms(question, revision) {
+	return [...new Set([revision?.text, revision?.speakable].filter((line) => line?.trim() && line !== question))];
+}
+
 function proposalCard(proposal, waitedMs) {
 	const key = `proposal:${proposal.id}`;
 	const change = CHANGE_FAMILIES.has(proposal.family);
-	const revised = proposal.revisions.at(-1).text;
-	// The first wording repeats the question, at times with record ids after it; a later one is the proposal's new form.
-	const text = change ? changeDetail(proposal) : revised.startsWith(proposal.question) ? null : revised;
+	const revision = proposal.revisions.at(-1);
+	const choices = revision.options ?? proposal.options;
+	const terms = proposalTerms(proposal.question, revision);
+	if (change) terms.push(changeDetail(proposal, choices));
 	const item = proposal.workId ? data.work?.items.find((entry) => entry.id === proposal.workId) : null;
 	const meta = [
 		orgName(proposal.org),
@@ -575,12 +588,13 @@ function proposalCard(proposal, waitedMs) {
 		waitedMs >= MINUTE_MS ? `${span(waitedMs)} 기다림` : null,
 		proposal.state === "parked" ? `${stamp(proposal.nextAt)}에 다시` : null,
 	].filter(Boolean);
-	const options = [...proposal.options].sort((left, right) => Number(right.rec === true) - Number(left.rec === true));
+	const options = [...choices].sort((left, right) => Number(right.rec === true) - Number(left.rec === true));
+	const locked = lock(key) || proposal.state !== "open";
 	return h(
 		"article",
-		{ class: "row decision", id: proposal.id, "data-id": proposal.id, "data-family": proposal.family, "data-state": proposal.state },
+		{ class: "row decision", id: proposal.id, "data-id": proposal.id, "data-family": proposal.family, "data-state": proposal.state, "data-revision": revision.n, "data-card-epoch": proposal.cardEpoch ?? 0 },
 		h("h3", { class: "title" }, proposal.question),
-		text ? h("p", { class: "text" }, text) : null,
+		...terms.filter(Boolean).map((text) => h("p", { class: "text" }, text)),
 		h("div", { class: "row-head" }, ...effectsOf(proposal.effect).map((label) => h("span", { class: "chip chip-working", "data-effect": true }, label)), h("span", { class: "meta" }, meta.join(" · "))),
 		h(
 			"div",
@@ -588,11 +602,13 @@ function proposalCard(proposal, waitedMs) {
 			...options.map((option) =>
 				h(
 					"button",
-					{ type: "button", class: "opt", "data-choice": option.value, "data-fk": `opt:${proposal.id}:${option.value}`, "aria-disabled": lock(key) },
+					{ type: "button", class: "opt", "data-choice": option.value, "data-fk": `opt:${proposal.id}:${option.value}`, "aria-disabled": locked },
 					h("span", { class: "opt-label" }, option.label, option.rec ? h("span", { class: "chip rec" }, "추천") : null),
 					option.why ? h("span", { class: "why" }, option.why) : null,
 				),
 			),
+			options.length ? null : h("input", { type: "text", "data-decision-text": true, "data-fk": `text:${proposal.id}`, "aria-label": "답변", placeholder: "답변" }),
+			options.length ? null : h("button", { type: "button", class: "ctl", "data-text-answer": true, "aria-disabled": locked }, "답변 보내기"),
 		),
 		!change && proposal.state === "open"
 			? h("div", { class: "row-actions" }, h("button", { type: "button", class: "ctl", "data-later": proposal.id, "data-fk": `later:${proposal.id}`, "aria-disabled": lock(key) }, "나중에"))
@@ -1081,8 +1097,13 @@ $("app").addEventListener("click", (event) => {
 		return;
 	}
 	if (hit("[data-retry]")) return void refresh();
-	const option = hit(".opt");
-	if (option) return void answer(option.closest("[data-id]").dataset.id, option.dataset.choice);
+	const option = hit(".opt, [data-text-answer]");
+	if (option) {
+		const card = option.closest("[data-id]");
+		const text = card.querySelector("[data-decision-text]");
+		if (text && !text.value.trim()) return text.focus();
+		return void answer(card.dataset.id, Number(card.dataset.revision), Number(card.dataset.cardEpoch), option.dataset.choice ?? null, text?.value);
+	}
 	const later = hit("[data-later]");
 	if (later) return void run(`proposal:${later.dataset.later}`, () => command("proposal.later", { proposalId: later.dataset.later }));
 	const rename = hit("[data-rename]");

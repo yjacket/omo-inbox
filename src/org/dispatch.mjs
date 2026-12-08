@@ -1,5 +1,6 @@
 import { canLaunch, periodStart } from "./budget.mjs";
 import { tzOffsetMin } from "./policy.mjs";
+import { optionsAt } from "./proposals.mjs";
 import { makeId } from "./store.mjs";
 
 /**
@@ -70,10 +71,11 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 		if (matching.some((docket) => OPEN_DOCKET.has(docket.state))) return;
 		// A docket counts only while the work item has not changed state since it was created.
 		const since = subject.type === "work" ? (history.get(subject.id).findLast((event) => !SAME_STATE_EVENTS.has(event.type))?.seq ?? null) : null;
-		const earlier = proposals.filter((proposal) => proposal.family === "stuck" && proposal.options[0].kind === kind && same(proposal.options[0].subject));
+		const reported = (proposal) => optionsAt(proposal, proposal.revisions?.[0]?.n)[0];
+		const earlier = proposals.filter((proposal) => proposal.family === "stuck" && reported(proposal)?.kind === kind && same(reported(proposal).subject));
 		const choiceOf = (proposal) => proposal.answers.at(-1)?.choice;
 		if (earlier.some((proposal) => choiceOf(proposal) === "stop")) return;
-		const restarted = new Set(earlier.filter((proposal) => choiceOf(proposal) === "again").flatMap((proposal) => proposal.options[0].dockets));
+		const restarted = new Set(earlier.filter((proposal) => choiceOf(proposal) === "again").flatMap((proposal) => reported(proposal).dockets));
 		const fruitless = matching
 			.filter((docket) => ENDED_DOCKET.has(docket.state) && (docket.facts.since ?? null) === since && !restarted.has(docket.id))
 			.map((docket) => docket.id);
@@ -81,7 +83,7 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 			addDocket(kind, { ...fields, facts: { since } });
 			return;
 		}
-		if (earlier.some((proposal) => proposal.options[0].dockets.some((id) => fruitless.includes(id)))) return;
+		if (earlier.some((proposal) => reported(proposal).dockets.some((id) => fruitless.includes(id)))) return;
 		openStuck(kind, fields, title, fruitless);
 	};
 
@@ -248,8 +250,8 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 		for (const { scope, org, name, cap, used } of refused.values()) {
 			const asked = proposals.some((proposal) => {
 				if (proposal.family !== "budget") return false;
-				const [raise] = proposal.options;
-				return raise.period === period && raise.scope.type === scope.type && raise.scope.id === scope.id;
+				const raise = optionsAt(proposal, proposal.revisions?.[0]?.n).find((option) => option.value === "raise");
+				return raise?.period === period && raise.scope?.type === scope.type && raise.scope.id === scope.id;
 			});
 			if (asked) continue;
 			const usd = Math.ceil(used + cap);

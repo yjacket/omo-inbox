@@ -148,7 +148,7 @@ checkout 에서:
 | `org assign <workId> --to <personaId> [--goal <goalId>]`, `org split <workId> --file <children.json>`(파일에는 자식 배열), `org check <workId> --accept` or `--rework <gap>` | `ok <workId> <state>` | 0; 1; 2 |
 | `org demand <id> --to <headId> --defect --want` | `ok` | 0; 1; 2 |
 | `org decide <proposalId> --choice <value> --reason <text>` or `--to-owner` | `ok` (총괄비서의 대리 답은 `proposal.answer`, `--to-owner`는 `proposal.escalate`) | 0; 1; 2 |
-| `org propose-revise <proposalId> --form --file`(파일에는 `{text, speakable}`) | `ok <proposalId> <n>` | 0; 1; 2 |
+| `org propose-revise <proposalId> --form --file`(파일에는 `{text, speakable, options?}`; 실행 조건을 바꾸려면 새 선택지 이름과 `args`를 함께 지정) | `ok <proposalId> <n>` | 0; 1; 2 |
 | `org goal set --org --file`, `org goal rm --org <org> <goalId>` | `ok`, 조직장이 요청하면 `ok <proposalId>` | 0; 1; 2 |
 | `org budget set <orgOrPersonaId> <usd>` | `ok` | 0; 1; 2 |
 | `org calendar put --file`, `org calendar rm <id>`, `org calendar sync --org <id>` | `ok` (`sync`는 그 원격 조직의 내보내기를 바로 가져옴) | 0; 1; 2 |
@@ -734,7 +734,9 @@ pi.events.on("inbox:action", (event) => {
 - 한 번 누르면 시작합니다. 그 뒤로는 문장마다 버튼을 누를 필요 없이 계속 이어집니다. 업체가 지원하면 답하는 중에 말해서 끊을 수 있습니다(barge-in).
 - 입력한 글도 같은 대화로 들어갑니다. 허용된 음성 업체가 없으면 페이지는 글 대화가 됩니다.
 - 지시와 세션에 보낼 말을 대화에서 초안으로 만듭니다. 정확한 초안은 바로 카드에 뜨며, 카드의 `보내기`를 눌러야만 확정됩니다. 대화로 고치거나 취소할 수 있습니다. 말하거나 입력한 “응”은 아무것도 확정하지 않으며, 라이브 `confirm_instruction` 도구는 `needs_tap`으로 답합니다.
-- `/live`의 `next_item`과 `answer`는 결정 자체를 보여 줍니다. 질문, 현재 조건, 그리고 각 선택지의 버튼이 표시됩니다. 말로 선택지를 언급해도 선택되지 않습니다. 버튼을 누르면 해당 제안, 표시된 리비전, 고른 선택지에 묶인 일회용 화면 토큰을 사용합니다. 대화를 이어 가면 미답 결정은 현재 제안에서 다시 불러옵니다.
+- 키 없는 대화에서는 발화 전체가 `취소`, `그만`, `됐어`, `cancel`, `never mind`일 때만 초안을 취소합니다. 부정이나 “instead”가 들어간 다른 말은 취소가 아니라 수정입니다.
+- `/live`의 `next_item`과 `answer`는 결정 자체를 보여 줍니다. `/live`와 `/org` 모두 현재 리비전의 조건과 선택지를 표시합니다. 리비전마다 고유한 공백 아닌 값, 표시 이름, 실행 인자를 가진 선택지가 있습니다. 탭은 화면에 표시된 리비전에서 고른 선택지의 인자만 적용합니다. 선택지 없는 결정에는 답변 입력란과 별도의 답변 버튼이 있습니다.
+- 어느 화면에서든 주인이 답하려면 제안, 표시된 리비전, 정확한 선택지 값 또는 공백이 아닌 답변에 묶인 일회용 토큰이 필요합니다. 선택지를 말하거나 탭하지 않고 입력만 해서는 답이 되지 않습니다. “나중에”는 라이브 카드를 없애고 이전 토큰을 무효로 합니다. 결정이 다시 열려도 이전 토큰은 쓸 수 없습니다. 대화를 이어 갈 때는 이미 표시한 결정 중 아직 열린 결정을 현재 조건으로 모두 복원합니다.
 - 주제 목록은 열린 주제, 세워 둔 주제, 닫힌 주제를 보여 줘서 "어디까지 했지"에 답이 있습니다. 상태 띠는 상태와 업체를, 카드는 말한 내용(보고, 결정, `show` 카드)을 보여 줍니다.
 - 비서는 초안을 한 번 되읽고 카드를 눌러 달라고 합니다. 되읽기와 카드는 부호와 소수점이 있는 수량, 완료 조건, 기한의 날짜와 현지 시각을 보존하며, 정책의 시간대와 다르면 시차도 표시합니다. `policy.voice.maxChars`보다 길거나 음성 정리가 뜻을 바꿀 내용(URL, `#`, `*`, 경로, 긴 해시 등)이 있으면 정확한 내용은 카드에 그대로 두고 음성은 카드로 안내합니다. 세션에 보낼 말을 되읽을 때는 말할 수 있는 세션 제목도 함께 읽습니다. 확정된 말은 서버가 한 번 전달합니다.
 - 주제 이동에는 지금 이야기가 어디 있는지 이름으로 답합니다.

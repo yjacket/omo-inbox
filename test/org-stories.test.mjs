@@ -148,7 +148,11 @@ test("story 4: two asks wait in decide, the deferred one returns once, and the l
 	await w.tick();
 	assert.equal(w.noticesFor(`proposal:${second.id}`).length, 2);
 	assert.equal(w.item(workId).state, "decide");
-	await w.ok(OWNER, "proposal.answer", { proposalId: second.id, choice: "a2-0", via: "screen" });
+	const reopened = w.kernel.query.proposals({ id: second.id })[0];
+	await w.ok(OWNER, "proposal.answer", {
+		proposalId: reopened.id, revision: reopened.revisions.at(-1).n, cardEpoch: reopened.cardEpoch,
+		choice: "a2-0", via: "screen", tap: true,
+	});
 	const item = w.item(workId);
 	assert.equal(item.state, "assigned");
 	assert.equal(item.answers.length, 2);

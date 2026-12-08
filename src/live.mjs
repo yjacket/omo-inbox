@@ -4,6 +4,7 @@ import { redact } from "./redact.mjs";
 import { shapeSpeech } from "./org/digest.mjs";
 import { dueText, readback } from "./org/intake.mjs";
 import { hasNegation, tzOffsetMin } from "./org/policy.mjs";
+import { optionsAt } from "./org/proposals.mjs";
 import { OrgError, appendJsonl, readJson, readJsonl, writeJsonIfChanged } from "./org/store.mjs";
 import { say as topicSay } from "./org/topics.mjs";
 
@@ -134,6 +135,8 @@ const numberPattern = /[+−-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)/g;
 const numberWords = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
 const numberCorrection = /^(?:make (?:it|that)|change (?:it|that) to)\s+([a-z]+)[.!]?$/i;
 const assent = /^(?:yes|yep|ok(?:ay)?|go ahead|sure|네|예|응|그래|좋아요)[.!。]*$/iu;
+const cancelTurn = /^(?:취소|그만|됐어|cancel|never mind)$/iu;
+const laterTurn = /^(?:later|나중에)[.!。]*$/iu;
 const numbersIn = (text) => String(text).match(numberPattern) ?? [];
 const unspaced = (text) => String(text).replace(/\s+/g, "");
 const isSessionMessage = (draft) => typeof draft?.to?.session === "string";
@@ -154,7 +157,15 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	const readTurns = (convId) => readJsonl(turnsFile(convId)).records;
 
 	function loadState(convId) {
-		return { vendor: null, draft: null, tools: {}, turns: {}, ...readJson(stateFile(convId), {}) };
+		const state = { vendor: null, draft: null, tools: {}, turns: {}, ...readJson(stateFile(convId), {}) };
+		if (!state.decisions) {
+			state.decisions = {};
+			for (const result of Object.values(state.tools)) {
+				if (result.card?.decision) state.decisions[result.card.decision.id] = 0;
+				if (result.closedDecision) delete state.decisions[result.closedDecision];
+			}
+		}
+		return state;
 	}
 
 	function serial(convId, task) {
@@ -342,23 +353,27 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return heard === null ? { ...refused("needs_tap"), draft: state.draft } : { ok: true, speech: heard, draft: state.draft };
 	}
 
-	async function decisionCard(id) {
+	async function decisionCard(id, epoch) {
 		if (!id || !org.exists()) return null;
 		const [proposal] = await org.query.proposals({ id });
 		if (!proposal || proposal.state !== "open") return null;
 		const revision = proposal.revisions.at(-1);
+		const cardEpoch = proposal.cardEpoch ?? 0;
+		if (epoch !== undefined && epoch !== cardEpoch) return null;
+		const terms = [...new Set([revision.text, revision.speakable].filter((line) => line?.trim() && line !== proposal.question))];
 		return {
 			title: proposal.question,
-			lines: revision.text ? revision.text.split("\n") : [],
+			lines: terms.flatMap((term) => term.split("\n")),
 			href: `/org#${id}`,
-			decision: { id, revision: revision.n, options: proposal.options.map(({ value, label }) => ({ value, label: label ?? value })) },
+			decision: { id, revision: revision.n, cardEpoch, options: optionsAt(proposal).map(({ value, label }) => ({ value, label })) },
 		};
 	}
 
 	async function showDecision(state, id, choice) {
 		const card = await decisionCard(id);
 		if (!card) return refused("not_found");
-		state.decisionId = id;
+		delete state.decisions[id];
+		state.decisions[id] = card.decision.cardEpoch;
 		const named = card.decision.options.find((option) => option.value === choice);
 		const readBack = [card.title, ...card.lines, named ? `말씀하신 선택지: ${named.label}.` : ""].filter(Boolean).join(" ");
 		return { ...refused("needs_tap"), speech: cardSpeech(readBack), card };
@@ -421,7 +436,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 				return showDecision(state, args.proposalId, args.choice);
 			case "later": {
 				const result = await plain(convId, id, "proposal.later", { proposalId: args.id, when: args.when });
-				if (result.ok && state.decisionId === args.id) state.decisionId = null;
+				if (result.ok) delete state.decisions[args.id];
 				return result.ok ? { ...result, closedDecision: args.id } : result;
 			}
 			case "topic": {
@@ -467,8 +482,10 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 
 	async function renumber(convId, state, turnId, said) {
 		const draft = state.draft;
-		const held = new Set(numbersIn([draft.title, draft.body, ...draft.doneWhen].join("\n")));
-		if (held.size === 1 && said.length === 1) {
+		// The read-back title often mirrors the body; repeated quantities within either field are still ambiguous.
+		const fields = [draft.title, draft.body, ...draft.doneWhen].map(numbersIn);
+		const held = new Set(fields.flat());
+		if (held.size === 1 && fields.every((numbers) => numbers.length <= 1) && said.length === 1) {
 			const swap = (value) => String(value ?? "").replace(numberPattern, () => said[0]);
 			const patch = { title: swap(draft.title), body: swap(draft.body), doneWhen: draft.doneWhen.map(swap) };
 			return runTool(convId, state, { id: `${turnId}-renumber`, name: "revise_instruction", args: { draftId: draft.id, patch } });
@@ -480,14 +497,24 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	async function fallback(convId, state, turnId, text) {
 		const call = (name, args) => runTool(convId, state, { id: `${turnId}-fallback`, name, args });
 		const title = text.split("\n")[0].slice(0, TITLE_CHARS);
+		const words = text.trim();
+		if (laterTurn.test(words)) {
+			for (const [id, epoch] of Object.entries(state.decisions).reverse()) {
+				if (await decisionCard(id, epoch)) return call("later", { id });
+			}
+		}
+		if (assent.test(words)) return refused("needs_tap");
 		if (!state.draft) return call("draft_instruction", { title, body: text });
 		const draftId = state.draft.id;
-		if (hasNegation(text)) return call("cancel_instruction", { draftId });
-		if (assent.test(text.trim())) return refused("needs_tap");
-		if (state.restate === draftId) return call("revise_instruction", { draftId, patch: { title, body: text } });
-		const number = numberWords.indexOf(numberCorrection.exec(text.trim())?.[1]?.toLowerCase());
+		if (cancelTurn.test(words)) return call("cancel_instruction", { draftId });
+		const revise = () => call("revise_instruction", { draftId, patch: { title, body: text } });
+		if (state.restate === draftId || hasNegation(words) || /\binstead\b/iu.test(words)) return revise();
+		const number = numberWords.indexOf(numberCorrection.exec(words)?.[1]?.toLowerCase());
 		const said = number === -1 ? numbersIn(text) : [String(number)];
-		if (said.length) return renumber(convId, state, turnId, said);
+		if (said.length) {
+			if (number !== -1 || words === said[0] || /^(?:make (?:it|that)|change (?:it|that) to|응|네|예)\s/iu.test(words)) return renumber(convId, state, turnId, said);
+			return revise();
+		}
 		return refused("needs_tap");
 	}
 
@@ -496,22 +523,26 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		let prompt = [block, `owner: ${text}`].filter(Boolean).join("\n\n");
 		const cards = [];
 		let last = null;
+		let closedDecision;
+		const result = (say) => ({ say, cards, ...(closedDecision ? { closedDecision } : {}) });
 		for (let hop = 0; ; hop += 1) {
 			const reply = await model.complete({ purpose: "intake", system, prompt });
 			const parsed = reply.ok ? parseReply(reply.text) : null;
 			if (!parsed) {
 				if (hop === 0) last = await fallback(convId, state, turnId, text);
 				if (last?.card) cards.push(last.card);
-				return { say: last?.speech ?? "", cards };
+				closedDecision = last?.closedDecision ?? closedDecision;
+				return result(last?.speech ?? "");
 			}
 			const wanted = isPlain(parsed.tool) && typeof parsed.tool.name === "string" ? parsed.tool : null;
 			if (!wanted || hop === MAX_HOPS) {
 				const own = typeof parsed.say === "string" && parsed.say;
-				return { say: own ? speak(parsed.say) : last?.speech ?? "", cards };
+				return result(own ? speak(parsed.say) : last?.speech ?? "");
 			}
 			last = await runTool(convId, state, { id: `${turnId}-${hop}`, name: wanted.name, args: wanted.args });
 			if (last.card) cards.push(last.card);
-			if (last.draft || last.code === "needs_tap") return { say: last.speech, cards };
+			closedDecision = last.closedDecision ?? closedDecision;
+			if (last.draft || last.code === "needs_tap" || last.closedDecision) return result(last.speech);
 			prompt += `\n\ntool ${wanted.name}: ${JSON.stringify(last)}`;
 		}
 	}
@@ -605,8 +636,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			if (state.turns[turnId]) return state.turns[turnId];
 			const block = await resumeBlock(convId, state);
 			record(convId, { turnId, role: "owner", via: "text", text, final: true });
-			const { say, cards } = await brain(convId, state, turnId, text, block);
-			const answer = { say, cards, draft: state.draft };
+			const answer = { ...await brain(convId, state, turnId, text, block), draft: state.draft };
 			state.turns[turnId] = answer;
 			writeJsonIfChanged(stateFile(convId), state);
 			return answer;
@@ -666,7 +696,8 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 
 	async function conversation(convId) {
 		const state = loadState(convId);
-		return { turns: readTurns(convId), draft: state.draft, topic: await topicOf(), decision: await decisionCard(state.decisionId) };
+		const decisions = (await Promise.all(Object.entries(state.decisions).map(([id, epoch]) => decisionCard(id, epoch)))).filter(Boolean);
+		return { turns: readTurns(convId), draft: state.draft, topic: await topicOf(), decisions, decision: decisions.at(-1) ?? null };
 	}
 
 	return { choose, session, sessionEnded, tool, appendTurn, turn, watch, policyChanged, draftClosed, conversation, close };

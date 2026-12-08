@@ -857,7 +857,7 @@ test("G5 correction: keyless restatements replace title and body without treatin
 	}
 	await turn("numeric", "one", "Book 2 tables");
 	assert.equal((await turn("numeric", "three", "make that three")).draft.body, "Book 3 tables");
-	assert.equal((await turn("numeric", "cancel", "취소해 주세요")).draft, null);
+	assert.equal((await turn("numeric", "cancel", "취소")).draft, null);
 });
 
 test("appended turns come back from conversation, and a repeated turnId is stored once", async () => {

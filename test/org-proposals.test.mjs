@@ -59,7 +59,7 @@ test("openProposal takes its class from the effect and revision 1 is full", () =
 	assert.equal(owner.nextAt, null);
 	assert.deepEqual(owner.answers, []);
 	assert.equal(owner.revisions.length, 1);
-	assert.deepEqual(owner.revisions[0], { n: 1, form: "full", text: "full text", speakable: "full speech", shown: [] });
+	assert.deepEqual(owner.revisions[0], { n: 1, form: "full", text: "full text", speakable: "full speech", options: owner.options, shown: [] });
 	assert.deepEqual(owner.silence, { guess: "unknown", signals: [] });
 
 	const auto = proposal(AUTO_EFFECT);
@@ -138,7 +138,7 @@ test("addRevision accepts a head or role and refuses a chief", () => {
 	const p = proposal();
 	const byHead = addRevision(p, { form: "short", text: "short text", speakable: "short speech" }, HEAD);
 	assert.equal(byHead.revisions.length, 2);
-	assert.deepEqual(byHead.revisions[1], { n: 2, form: "short", text: "short text", speakable: "short speech", shown: [] });
+	assert.deepEqual(byHead.revisions[1], { n: 2, form: "short", text: "short text", speakable: "short speech", options: p.revisions[0].options, shown: [] });
 	const byRole = addRevision(p, { form: "split", text: "a", speakable: "b" }, { kind: "role", personaId: "kim" });
 	assert.equal(byRole.revisions[1].form, "split");
 	for (const actor of [CHIEF, { kind: "owner" }, { kind: "system" }]) {
@@ -211,7 +211,7 @@ test("an answer with no listed choice and no text decides nothing on any channel
 			assert.deepEqual([out.ok, out.code], [false, "bad_choice"], `${via} ${JSON.stringify(input)}`);
 		}
 	}
-	const openText = { ...p, options: [] };
+	const openText = { ...p, revisions: [{ ...p.revisions[0], options: [] }] };
 	assert.equal(answer(openText, { text: "내일 다시", via: "screen", tap: true }, DEPS).ok, true);
 });
 
@@ -312,7 +312,7 @@ test("a settled proposal takes no answer and no postponement", () => {
 		assert.deepEqual(p, before);
 	}
 	const parked = { ...proposal(), state: "parked" };
-	assert.equal(answer(parked, { choice: "wait", via: "screen", tap: true }, DEPS).ok, true);
+	assert.deepEqual(answer(parked, { choice: "wait", via: "screen", tap: true }, DEPS), { ok: false, code: "bad_state" });
 	assert.equal(later(parked, {}, { nowMs: NOW, policy: DEFAULT_POLICY }).state, "parked");
 });
 
@@ -358,8 +358,9 @@ test("G5 veto: legacy missing defaults stay open and new default-veto forms requ
 	const shown = markShown(addRevision(p, form, HEAD), { at: NOW, via: "push" });
 	const expiry = { nowMs: NOW + 60 * MINUTE, vetoMin: 60 };
 	for (const options of [[], [{ value: "raise" }], [{ value: "raise", rec: true }, { value: "wait", rec: true }]]) {
-		assert.equal(expireDefault({ ...shown, options }, expiry).state, "open");
-		assert.throws(() => addRevision({ ...p, options }, form, HEAD), { code: "bad_form" });
+		const legacy = { ...shown, options, revisions: shown.revisions.map(({ options: ignored, ...rev }) => rev) };
+		assert.equal(expireDefault(legacy, expiry).state, "open");
+		assert.throws(() => addRevision(p, { ...form, options }, HEAD), { code: "bad_form" });
 	}
 	assert.equal(expireDefault({ ...shown, options: [...p.options].reverse() }, expiry).answers[0].choice, "raise");
 });

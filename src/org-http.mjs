@@ -324,13 +324,10 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 		for (const [token, grant] of tokens) if (grant.expiresAt <= at) tokens.delete(token);
 	}
 
-	/** What a tap on the screen confirms for this command; revision undefined means the kernel checks it. */
+	/** What a tap on the screen confirms for this command. */
 	function claimOf(verb, args) {
 		if (verb === "work.confirm") return { type: "draft", id: args.draftId, choice: "confirm" };
-		if (verb === "proposal.answer") {
-			const proposal = kernel.query.proposals({ id: args.proposalId })[0];
-			return { type: "proposal", id: args.proposalId, revision: proposal?.revisions.at(-1)?.n ?? null, choice: args.choice ?? null, text: args.text ?? null };
-		}
+		if (verb === "proposal.answer") return { type: "proposal", id: args.proposalId, revision: args.revision, choice: args.choice ?? null, text: args.text ?? null };
 		if (verb === "policy.set") return { type: "policy", id: args.key, revision: null, choice: JSON.stringify(args.value) };
 		return null;
 	}
@@ -356,13 +353,13 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 	async function command(body, access) {
 		const actor = actorFor(body, access);
 		if (!actor) return { status: 403, body: { ok: false, code: "unknown_actor" } };
-		const { tap, ...args } = isPlain(body.args) ? body.args : {};
-		const grant = redeem(body.confirm, body.verb, args);
-		// An attempted proposal tap never falls back to a keyboard answer when its grant is invalid.
-		if (!grant && body.verb === "proposal.answer" && body.confirm !== undefined) args.via = "screen";
-		else if (args.via === "screen" && body.verb !== "proposal.answer") delete args.via;
+		const { tap, cardEpoch, ...args } = isPlain(body.args) ? body.args : {};
+		const grant = actor.kind === "owner" ? redeem(body.confirm, body.verb, args) : null;
+		if (actor.kind === "owner" && body.verb === "proposal.answer" && !grant) return { status: 409, body: { ok: false, code: "needs_tap" } };
+		if (!grant && args.via === "screen" && body.verb !== "proposal.answer") delete args.via;
 		// The kernel checks the granted revision again when the command runs, after anything queued before it.
 		if (grant) Object.assign(args, { tap: true, via: "screen" }, REVISED.has(grant.type) ? { revision: grant.revision } : {});
+		if (grant?.type === "proposal") args.cardEpoch = grant.cardEpoch;
 		const result = await kernel.execute({ commandId: body.commandId, actor, verb: body.verb, args });
 		// A conversation whose open draft was settled here must not take the next words as an answer to it.
 		const settled = result.ok && (body.verb === "work.confirm" || body.verb === "work.cancel") && typeof args.draftId === "string";
@@ -378,10 +375,19 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 		if (!shape || (REVISED.has(subject.type) ? !Number.isInteger(revision) : revision !== null)) {
 			return { status: 400, body: { ok: false, code: "bad_confirm" } };
 		}
+		let cardEpoch;
+		if (proposal) {
+			const [record] = kernel.query.proposals({ id: subject.id });
+			if (!record || record.state !== "open") return { status: 409, body: { ok: false, code: "bad_state" } };
+			cardEpoch = record.cardEpoch ?? 0;
+			if (revision !== record.revisions.at(-1)?.n || (body.cardEpoch !== undefined && body.cardEpoch !== cardEpoch)) {
+				return { status: 409, body: { ok: false, code: "stale_revision" } };
+			}
+		}
 		prune();
 		const token = crypto.randomBytes(18).toString("base64url");
 		const expiresAt = now() + TOKEN_MS;
-		tokens.set(token, { type: subject.type, id: subject.id, revision, choice, text, expiresAt });
+		tokens.set(token, { type: subject.type, id: subject.id, revision, choice, text, cardEpoch, expiresAt });
 		return { body: { token, expiresAt } };
 	}
 

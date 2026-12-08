@@ -13,7 +13,7 @@ import { isDue as improveDue, rollback, runCycle } from "./improve.mjs";
 import { cancel as cancelDraft, confirm as confirmDraft, createDraft, revise as reviseDraft } from "./intake.mjs";
 import { isId, orgPaths } from "./paths.mjs";
 import { loadPolicy, needsTap, policyChangeEffect, policyFor, tappedChanges, tzOffsetMin, validatePolicy, validatePolicyChange } from "./policy.mjs";
-import { addRevision, addSignal, answer, escalate, isUnanswered, later, markShown, openProposal, reopenDue } from "./proposals.mjs";
+import { addRevision, addSignal, answer, answeredOption, escalate, isUnanswered, later, markShown, openProposal, optionsAt, reopenDue, validateOptions } from "./proposals.mjs";
 import { createRegistry } from "./registry.mjs";
 import { conflicts, importSlots, nextNudgeAt, putItem, removeItem } from "./schedule.mjs";
 import { OrgError, appendJsonl, makeId, readJson, readJsonl, writeJsonIfChanged } from "./store.mjs";
@@ -821,20 +821,20 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	}
 
 	/** What an answered proposal does, by family (Contracts FAMILIES). */
-	function carryOut(ctx, proposal, actor) {
+	function carryOut(ctx, proposal) {
 		const { choice } = proposal.answers.at(-1);
-		const option = choice == null ? null : proposal.options.find((entry) => entry.value === choice);
+		const option = answeredOption(proposal);
+		const args = option?.args;
 		const { tx } = ctx;
 		switch (proposal.family) {
 			case "ask": {
 				const item = need(tx.read(P.workFile(proposal.workId), null), `work item ${proposal.workId}`);
 				const last = proposal.answers.at(-1);
-				const answers = [...item.answers, { proposalId: proposal.id, choice: last.choice, text: last.text, next: option?.next ?? null, via: last.via, at: ctx.at }];
+				const answers = [...item.answers, { proposalId: proposal.id, choice: last.choice, text: last.text, next: args?.next ?? null, via: last.via, at: ctx.at }];
 				tx.put(P.workFile(item.id), { ...item, answers, rev: item.rev + 1, updatedAt: ctx.at });
 				const round = askRound(item.id, allProposals(), eventsOf(item.id)).map((entry) => (entry.id === proposal.id ? proposal : entry));
 				if (item.state !== "decide" || round.some((entry) => isUnanswered(entry))) return;
-				const chosen = round.map((entry) => entry.options.find((choiceOption) => choiceOption.value === entry.answers.at(-1)?.choice));
-				const done = chosen.every((entry) => entry?.next === "done");
+				const done = round.every((entry) => answeredOption(entry)?.args?.next === "done");
 				// A round the chief could decide alone closes as system; any owner ask makes it the owner's decision.
 				const closer = roundClass(round) === "auto" ? SYSTEM : OWNER;
 				tx.cascade("decide", closer, "work.decide", done ? { workId: item.id, done: true } : { workId: item.id, rework: true, answers });
@@ -844,29 +844,29 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			case "retire":
 			case "merge": {
 				if (!option || (choice !== "accept" && choice !== "reject")) return;
-				if (choice === "accept") tx.cascade("approve", OWNER, APPROVE_VERB[proposal.family], option.args);
-				else tx.cascade("reject", OWNER, "registry.reject", option.args);
+				if (choice === "accept") tx.cascade("approve", OWNER, APPROVE_VERB[proposal.family], args);
+				else tx.cascade("reject", OWNER, "registry.reject", args);
 				for (const item of allItems()) {
 					if (item.state === "hold" && item.hold?.wake === proposal.id) tx.cascade(`resume-${item.id}`, SYSTEM, "work.resume", { workId: item.id });
 				}
 				return;
 			}
 			case "goal":
-				if (choice === "accept") tx.cascade("goal", OWNER, option.args.verb, option.args.args);
+				if (choice === "accept") tx.cascade("goal", OWNER, args.verb, args.args);
 				return;
 			case "budget":
-				if (choice === "raise") tx.cascade("budget", OWNER, "budget.set", { id: option.scope.id, usd: option.usd });
+				if (choice === "raise") tx.cascade("budget", OWNER, "budget.set", args);
 				return;
 			case "rework":
-				if (choice === "again" || choice === "reroute") tx.cascade("resume", SYSTEM, "work.resume", { workId: proposal.workId });
-				if (choice === "reroute") tx.cascade("reroute", SYSTEM, "work.reassign", { workId: proposal.workId, assignee: null });
-				if (choice === "cancel") tx.cascade("cancel", OWNER, "work.cancel", { workId: proposal.workId });
+				if (choice === "again" || choice === "reroute") tx.cascade("resume", SYSTEM, "work.resume", { workId: args.workId });
+				if (choice === "reroute") tx.cascade("reroute", SYSTEM, "work.reassign", args);
+				if (choice === "cancel") tx.cascade("cancel", OWNER, "work.cancel", args);
 				return;
 			case "stuck":
-				if (choice === "cancel") tx.cascade("cancel", OWNER, "work.cancel", { workId: proposal.workId });
+				if (choice === "cancel") tx.cascade("cancel", OWNER, "work.cancel", args);
 				return;
 			case "conflict":
-				if (choice === "drop") tx.cascade("drop", OWNER, "calendar.remove", { id: option.itemId });
+				if (choice === "drop") tx.cascade("drop", OWNER, "calendar.remove", args);
 				return;
 			default:
 				return;
@@ -901,7 +901,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		const shownAt = firstShown(proposal);
 		ctx.tx.telemetry.push({
 			event: "proposal.answered",
-			reason: proposal.options.some((option) => option.value === choice) ? "accept" : "rework",
+			reason: optionsAt(proposal).some((option) => option.value === choice) ? "accept" : "rework",
 			measures: { waitedMs: shownAt === null ? 0 : ctx.at - shownAt },
 		});
 	}
@@ -913,7 +913,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	 */
 	function settleApproval(ctx, family, subjectId, choice) {
 		const proposal = allProposals().find(
-			(entry) => entry.family === family && isUnanswered(entry) && entry.options.find((option) => option.value === "reject")?.args?.id === subjectId,
+			(entry) => entry.family === family && isUnanswered(entry) && optionsAt(entry).find((option) => option.value === "reject")?.args?.id === subjectId,
 		);
 		if (!proposal) return;
 		const answered = answer(proposal, { choice, via: "keyboard" }, { now: ctx.at, policy: ctx.policy });
@@ -1068,7 +1068,11 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		"work.ack": workVerb("ack"),
 		"work.progress": workVerb("progress"),
 		"work.coord": workVerb("coord"),
-		"work.report": workVerb("report"),
+		"work.report"(ctx) {
+			const asks = ctx.args.report?.asks;
+			if (Array.isArray(asks)) for (const ask of asks) validateOptions(ask?.options);
+			return workVerb("report")(ctx);
+		},
 		"work.note": workVerb("note"),
 		"work.demand": workVerb("demand"),
 		"work.heard": workVerb("heard"),
@@ -1203,8 +1207,11 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			} else if (via === "proxy" || via === "default") {
 				fail("forbidden", `the owner does not answer by ${via}`);
 			}
-			// A screen answer settles the revision its card showed, never one written while it waited in the queue.
-			if ((via === "screen" || args.revision !== undefined) && args.revision !== proposal.revisions.at(-1)?.n) fail("stale_revision", `${proposal.id} was revised`);
+			if (actor.kind === "owner") {
+				if (via !== "screen" || args.tap !== true) fail("needs_tap");
+				if (proposal.state !== "open") fail("bad_state");
+				if (args.revision !== proposal.revisions.at(-1)?.n || (args.cardEpoch ?? 0) !== (proposal.cardEpoch ?? 0)) fail("stale_revision", `${proposal.id} changed since the card was shown`);
+			}
 			const answered = answer(proposal, { choice: args.choice, text: args.text, via, tap: args.tap === true }, { now: ctx.at, policy: ctx.policy });
 			if (!answered.ok) fail(answered.code);
 			const next = answered.proposal;
@@ -1215,7 +1222,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			}
 			const chosen = next.answers.at(-1).choice;
 			answeredTelemetry(ctx, proposal, chosen);
-			carryOut(ctx, next, actor);
+			carryOut(ctx, next);
 			return { proposalId: proposal.id, state: next.state, choice: chosen };
 		},
 

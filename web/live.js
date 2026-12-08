@@ -472,6 +472,7 @@ async function liveFetch(url, init) {
 	if (reply.cards.length > 0 || reply.draft?.id !== state.draft?.id || reply.draft?.revision !== state.draft?.revision) resumeSettled();
 	pageResult({ draft: reply.draft, card: reply.cards[0] });
 	for (const card of reply.cards.slice(1)) pageResult({ card });
+	if (reply.closedDecision) pageResult({ closedDecision: reply.closedDecision });
 	if (organized) void refreshTopic();
 	return new Response(JSON.stringify(reply), { headers: { "content-type": "application/json" } });
 }
@@ -792,7 +793,7 @@ function restored(saved) {
 	const all = [...turns, ...state.turns.filter((turn) => !stored.has(turn.turnId))];
 	// The core numbers new turns on from here: a number used twice would be taken by the server for the earlier turn.
 	const turnCount = all.reduce((most, turn) => Math.max(most, Number(/-t(\d+)$/.exec(turn.turnId)?.[1] ?? 0)), all.length);
-	return { ...state, turns: all, outbox, turnCount, draft: saved.draft, topic: saved.topic, cards: saved.decision ? [saved.decision] : [] };
+	return { ...state, turns: all, outbox, turnCount, draft: saved.draft, topic: saved.topic, cards: saved.decisions ?? [] };
 }
 
 async function restore() {
@@ -811,7 +812,7 @@ async function restore() {
 	restoring = false;
 	for (const turn of saved.turns) if (turn.role === "assistant") posted.add(turn.turnId);
 	noteTurns();
-	if (saved.decision) runEffect({ type: "show_card", card: saved.decision });
+	for (const card of state.cards) runEffect({ type: "show_card", card });
 	if (saved.turns.length > 0) resumedUtterances = 0;
 	els.send.disabled = els.text.value.trim() === "";
 	render();
@@ -841,11 +842,11 @@ async function withDraft(action) {
 }
 
 /** A command that needs the owner's tap: a one-time token for exactly this subject, revision and choice, then the command. */
-async function tapCommand(subject, revision, choice, verb, args) {
-	const grant = await postJson("/api/org/confirm", { subject, revision, choice, ...(subject.type === "proposal" ? { text: args.text } : {}) });
+async function tapCommand(subject, revision, choice, verb, args, cardEpoch) {
+	const grant = await postJson("/api/org/confirm", { subject, revision, choice, ...(subject.type === "proposal" ? { text: args.text, cardEpoch } : {}) });
 	if (!grant.ok) return { ok: false };
 	const { token } = await grant.json();
-	const key = JSON.stringify([subject, revision, choice, args.text]);
+	const key = JSON.stringify([subject, revision, choice, args.text, cardEpoch]);
 	if (!commandIds.has(key)) commandIds.set(key, `page-${convId}-${randomId()}`);
 	const res = await postJson("/api/org/cmd", { commandId: commandIds.get(key), verb, args, confirm: token });
 	const body = await res.json();
@@ -951,15 +952,23 @@ function removeDecision(id) {
 }
 
 // Each button closes over the option and the proposal revision displayed on this card.
-function decisionButtons({ id, revision, options }) {
+function decisionButtons({ id, revision, cardEpoch, options }) {
 	const status = h("span", { role: "status" });
-	const buttons = options.map(({ value, label }) => {
+	const input = options.length ? null : h("input", { type: "text", "data-decision-text": true, "aria-label": "답변", placeholder: "답변" });
+	const choices = options.length ? options : [{ value: null, label: "답변 보내기" }];
+	const buttons = choices.map(({ value, label }) => {
 		const button = h("button", { type: "button", "data-decision-confirm": id, "data-choice": value }, label);
 		button.addEventListener("click", async () => {
+			const text = input?.value;
+			if (input && !text.trim()) {
+				input.focus();
+				return;
+			}
 			for (const entry of buttons) entry.disabled = true;
+			if (input) input.disabled = true;
 			status.textContent = SENDING_TEXT;
 			try {
-				const result = await tapCommand({ type: "proposal", id }, revision, value, "proposal.answer", { proposalId: id, choice: value, via: "screen" });
+				const result = await tapCommand({ type: "proposal", id }, revision, value, "proposal.answer", { proposalId: id, revision, choice: value, text, via: "screen" }, cardEpoch);
 				if (result.ok) {
 					pageResult({ closedDecision: id });
 					note("답을 전했습니다");
@@ -970,10 +979,11 @@ function decisionButtons({ id, revision, options }) {
 			}
 			status.textContent = FAILED_TEXT;
 			for (const entry of buttons) entry.disabled = false;
+			if (input) input.disabled = false;
 		});
 		return button;
 	});
-	return h("div", { class: "card-foot" }, ...buttons, status);
+	return h("div", { class: "card-foot" }, input, ...buttons, status);
 }
 // ---------- the roster ----------
 
@@ -1131,7 +1141,7 @@ function cardNode(card) {
 	return h(
 		"article",
 		{ class: "msg agent card", "data-card": true },
-		h("div", { class: "bubble" }, h("p", { class: card.failed ? "card-title error" : "card-title", "data-user-content": true }, card.title), lines.length ? h("ul", { class: "card-lines", "data-user-content": true }, lines.map((line) => h("li", null, line))) : null, card.decision?.options.length ? decisionButtons(card.decision) : open),
+		h("div", { class: "bubble" }, h("p", { class: card.failed ? "card-title error" : "card-title", "data-user-content": true }, card.title), lines.length ? h("ul", { class: "card-lines", "data-user-content": true }, lines.map((line) => h("li", null, line))) : null, card.decision ? decisionButtons(card.decision) : open),
 	);
 }
 

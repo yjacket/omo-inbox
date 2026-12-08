@@ -528,7 +528,12 @@ test("deferring one of two asks and answering the other keeps the item in decide
 	await tick(ctx);
 
 	ctx.clock.at += 20 * MIN;
-	await ok(ctx, "proposal.answer", { proposalId: first.id, choice: first.options[0].value, via: "keyboard" });
+	const choice = first.revisions.at(-1).options[0].value;
+	const revision = first.revisions.at(-1).n;
+	const { token } = (await postJson(ctx, "/api/org/confirm", { subject: { type: "proposal", id: first.id }, revision, choice })).body;
+	assert.ok(token);
+	const answered = (await postJson(ctx, "/api/org/cmd", { commandId: "tap-first-ask", verb: "proposal.answer", args: { proposalId: first.id, revision, choice }, confirm: token })).body;
+	assert.equal(answered.ok, true, answered.code);
 	const when = ctx.clock.at + 90 * MIN;
 	await ok(ctx, "proposal.later", { proposalId: second.id, when });
 	await tick(ctx);

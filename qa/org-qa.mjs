@@ -482,22 +482,36 @@ try {
 	await waitFor(`document.getElementById(${fmt(plain.id)}) === null`, "the answered card leaves");
 	let made = await posts(mark);
 	const plainNow = (await get("/api/org/proposals")).items.find((proposal) => proposal.id === plain.id);
-	check("S4: tapping a listed option records exactly its value and removes the card", made.length === 1 && made[0].body.verb === "proposal.answer" && made[0].status === 200 && plainNow.state === "accepted" && plainNow.answers.length === 1 && plainNow.answers[0].choice === "post", fmt({ posts: made.map((entry) => [entry.url, entry.body.verb, entry.status]), answers: plainNow.answers }));
+	check("S4: every listed option obtains a grant for the shown revision and records exactly its value", made.length === 2 && made[0].url === "/api/org/confirm" && made[0].body.choice === "post" && made[1].body.confirm === made[0].answer.token && made[1].body.args.revision === made[0].body.revision && made[1].status === 200 && plainNow.state === "accepted" && plainNow.answers.length === 1 && plainNow.answers[0].choice === "post", fmt({ posts: made.map((entry) => [entry.url, entry.body.verb, entry.status]), answers: plainNow.answers }));
 	mark = (await posts()).length;
 	await click(`#decideBody [data-id="${tap.id}"] .opt[data-choice="buy"]`);
 	await waitFor("document.getElementById('confirmSheet').open", "the confirm sheet");
 	made = await posts(mark);
 	const stillOpen = (await get("/api/org/proposals")).items.find((proposal) => proposal.id === tap.id);
-	check("S4: a proposal that needs a tap is refused with needs_tap and opens the confirm sheet, still open", made.length === 1 && made[0].status === 409 && made[0].answer.code === "needs_tap" && made[0].body.confirm === undefined && stillOpen.state === "open", fmt(made.map((entry) => [entry.url, entry.status, entry.answer?.code])));
+	check("S4: a spend option opens the warning sheet without sending a command or grant", made.length === 0 && stillOpen.state === "open", fmt(made.map((entry) => [entry.url, entry.status, entry.answer?.code])));
 	await click("#confirmOk");
 	await waitFor(`document.getElementById(${fmt(tap.id)}) === null`, "the confirmed card leaves");
 	made = await posts(mark);
 	const tapNow = (await get("/api/org/proposals")).items.find((proposal) => proposal.id === tap.id);
 	check(
 		"S4: accepting the sheet asks a token for that choice and the answer with it is accepted as a screen tap",
-		made.length === 3 && made[1].url === "/api/org/confirm" && made[1].body.choice === "buy" && made[2].body.confirm === made[1].answer.token && made[2].status === 200 && tapNow.state === "accepted" && tapNow.answers.at(-1).via === "screen",
+		made.length === 2 && made[0].url === "/api/org/confirm" && made[0].body.choice === "buy" && made[1].body.confirm === made[0].answer.token && made[1].body.args.revision === made[0].body.revision && made[1].status === 200 && tapNow.state === "accepted" && tapNow.answers.at(-1).via === "screen",
 		fmt(made.map((entry) => [entry.url, entry.status])),
 	);
+	const textWork = await work("보라", "role-7", "head-2", "날짜 묻기", report("날짜를 정해 주세요.", [ask("date", "Which date works?", [], "plain")]));
+	const textProposal = await until(async () => (await asksOf(textWork.workId))[0], "optionless proposal");
+	await open(PHONE);
+	await boardDrawn();
+	const textCard = `#decideBody [data-id="${textProposal.id}"]`;
+	const text = "  Tuesday 15:30  ";
+	await ev(`(document.querySelector(${fmt(`${textCard} [data-decision-text]`)}).value = ${fmt(text)}, true)`);
+	await shot("s4-text");
+	mark = (await posts()).length;
+	await click(`${textCard} [data-text-answer]`);
+	await waitFor(`!document.querySelector(${fmt(textCard)})`, "text decision removed");
+	const textPosts = await posts(mark);
+	const textResult = (await item(textWork.workId)).answers[0];
+	check("S4: the optionless card grants and records the exact text of the explicit answer", textPosts[0]?.url === "/api/org/confirm" && textPosts[0].body.text === text && textPosts[1]?.body.args.revision === textPosts[0].body.revision && textResult?.text === text && textResult.choice === null && textResult.via === "screen", fmt({ textPosts, textResult }));
 
 	// ===== S9: a report with two asks =================================================================
 	console.log("\n== S9 two asks");

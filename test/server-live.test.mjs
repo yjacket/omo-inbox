@@ -166,11 +166,11 @@ test("a session message that cannot be delivered is still confirmed and answers 
 async function cardCommand(ctx, subject, revision, choice, verb, args) {
 	const { token } = (await postJson(ctx, "/api/org/confirm", { subject, revision, choice, ...(subject.type === "proposal" ? { text: args.text } : {}) })).body;
 	assert.ok(token);
-	const send = (commandId) => postJson(ctx, "/api/org/cmd", { commandId, verb, args, confirm: token });
+	const send = (commandId) => postJson(ctx, "/api/org/cmd", { commandId, verb, args: { ...args, revision }, confirm: token });
 	const first = await send("card-tap");
 	assert.equal(first.body.ok, true, first.body.code);
 	const duplicate = await send("card-tap");
-	assert.deepEqual(duplicate.body, first.body);
+	assert.deepEqual(duplicate.body, subject.type === "proposal" ? { ok: false, code: "needs_tap" } : first.body);
 	assert.equal((await send("reused-grant")).body.ok, false);
 	return first.body.result;
 }

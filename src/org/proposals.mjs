@@ -28,6 +28,47 @@ function latestRevision(proposal) {
 	return revisions[revisions.length - 1] ?? null;
 }
 
+export function optionsAt(proposal, n = latestRevision(proposal)?.n) {
+	const revision = proposal.revisions?.find((entry) => entry.n === n);
+	return revision?.options ?? (revision || n === undefined ? decisionOptions(proposal, proposal.options, false) : []);
+}
+
+function legacyArgs({ family, workId }, option) {
+	switch (family) {
+		case "ask": return { next: option.next ?? null };
+		case "budget": return option.value === "raise" ? { id: option.scope?.id, usd: option.usd } : null;
+		case "rework":
+		case "stuck": return { workId, ...(option.value === "reroute" ? { assignee: null } : {}) };
+		case "conflict": return option.value === "drop" ? { id: option.itemId } : null;
+		default: return null;
+	}
+}
+
+export function validateOptions(options) {
+	if (options === undefined) return;
+	if (!Array.isArray(options)) fail("bad_options", "options must be a list");
+	const values = new Set();
+	for (const option of options) {
+		const value = option?.value;
+		if (typeof value !== "string" || value.trim() === "" || values.has(value)) fail("bad_options", "option values must be non-blank and unique");
+		values.add(value);
+	}
+}
+
+function decisionOptions(proposal, options, validate = true) {
+	if (validate) validateOptions(options);
+	return (options ?? []).map((option) => ({
+		...option,
+		label: typeof option.label === "string" && option.label.trim() ? option.label : option.value,
+		args: structuredClone(option.args === undefined ? legacyArgs(proposal, option) : option.args),
+	}));
+}
+
+export function answeredOption(proposal) {
+	const answer = proposal.answers.at(-1);
+	return answer?.choice != null ? optionsAt(proposal, answer.revision).find((option) => option.value === answer.choice) : undefined;
+}
+
 function lastShown(proposal) {
 	const revisions = proposal.revisions ?? [];
 	for (let index = revisions.length - 1; index >= 0; index -= 1) {
@@ -54,9 +95,10 @@ function formAllowed(proposal, form) {
 }
 
 function defaultChoice(proposal) {
-	const recommended = (proposal.options ?? []).filter((option) => option.rec === true);
+	const options = optionsAt(proposal);
+	const recommended = options.filter((option) => option.rec === true);
 	const value = recommended.length === 1 ? recommended[0].value : null;
-	return typeof value === "string" && value.trim() !== "" && proposal.options.filter((option) => option.value === value).length === 1 ? value : null;
+	return typeof value === "string" && value.trim() !== "" && options.filter((option) => option.value === value).length === 1 ? value : null;
 }
 
 export function openProposal(input, { now, makeId, policy }) {
@@ -71,6 +113,7 @@ export function openProposal(input, { now, makeId, policy }) {
 		withinBudget: input.effect.withinBudget,
 	};
 	const proposalClass = classify(effect, policy);
+	const options = decisionOptions(input, input.options);
 	return {
 		v: 1,
 		id: makeId("p", now),
@@ -78,7 +121,7 @@ export function openProposal(input, { now, makeId, policy }) {
 		org: input.org,
 		workId: input.workId ?? null,
 		question: input.question ?? "",
-		options: Array.isArray(input.options) ? input.options.map((option) => ({ ...option })) : [],
+		options,
 		effect,
 		class: proposalClass,
 		asked: proposalClass === "auto" ? "chief" : "owner",
@@ -89,6 +132,7 @@ export function openProposal(input, { now, makeId, policy }) {
 				form: "full",
 				text: input.text ?? "",
 				speakable: input.speakable ?? "",
+				options,
 				shown: [],
 			},
 		],
@@ -150,15 +194,20 @@ export function demandFor(proposal, form, guess, headId) {
 	};
 }
 
-export function addRevision(proposal, { form, text, speakable }, actor) {
+export function addRevision(proposal, { form, text, speakable, options }, actor) {
 	if (!actor || (actor.kind !== "head" && actor.kind !== "role")) {
 		fail("forbidden", `${actor?.kind ?? "nobody"} may not revise a proposal`);
 	}
-	if (!FORMS.includes(form) || !formAllowed(proposal, form)) fail("bad_form", `${form} is not available for this proposal`);
+	const revisedOptions = decisionOptions(proposal, options === undefined ? optionsAt(proposal) : options);
 	const revision = latestRevision(proposal);
 	const next = revision ? revision.n + 1 : 1;
-	const revisions = [...(proposal.revisions ?? []), { n: next, form, text: text ?? "", speakable: speakable ?? "", shown: [] }];
-	return { ...proposal, revisions };
+	const revisions = [
+		...(proposal.revisions ?? []).map((entry) => entry.options ? entry : { ...entry, options: optionsAt(proposal, entry.n) }),
+		{ n: next, form, text: text ?? "", speakable: speakable ?? "", options: revisedOptions, shown: [] },
+	];
+	const revised = { ...proposal, options: revisedOptions, revisions };
+	if (!FORMS.includes(form) || !formAllowed(revised, form)) fail("bad_form", `${form} is not available for this proposal`);
+	return revised;
 }
 
 /** `nextNudgeAt(nowMs)` returns the earliest allowed nudge from now and
@@ -198,14 +247,15 @@ export function addSignal(proposal, { kind, value }) {
 
 function validAnswer(proposal, choice, text) {
 	if (text != null && typeof text !== "string") return false;
-	const options = proposal.options ?? [];
+	const options = optionsAt(proposal);
 	if (options.length === 0) return choice == null && typeof text === "string" && text.trim() !== "";
-	return typeof choice === "string" && choice.trim() !== "" && options.some((option) => option.value === choice);
+	return typeof choice === "string" && choice.trim() !== "" && options.filter((option) => option.value === choice).length === 1;
 }
 
 export function answer(proposal, { choice, text, via, tap }, { now, policy }) {
 	if (!isUnanswered(proposal)) return { ok: false, code: "bad_state" };
 	const proxy = via === "proxy";
+	if (!proxy && via !== "default" && proposal.state !== "open") return { ok: false, code: "bad_state" };
 	if (!proxy && via !== "default" && via !== "keyboard" && via !== "screen") return { ok: false, code: "needs_tap" };
 	if ((via === "screen" || needsTap(proposal.effect, policy)) && tap !== true) return { ok: false, code: "needs_tap" };
 	if (via === "default") {
@@ -230,7 +280,7 @@ export function answer(proposal, { choice, text, via, tap }, { now, policy }) {
 export function later(proposal, { when }, { nowMs, policy }) {
 	if (!isUnanswered(proposal)) fail("bad_state", `${proposal.id} is ${proposal.state}`);
 	const nextAt = when ?? nowMs + policy.nudge.laterMin * MINUTE_MS;
-	return { ...proposal, state: "parked", nextAt };
+	return { ...proposal, state: "parked", nextAt, cardEpoch: (proposal.cardEpoch ?? 0) + 1 };
 }
 
 export function reopenDue(proposal, nowMs) {
