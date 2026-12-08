@@ -13,6 +13,7 @@ import {
 	pushPlan,
 	topicFor,
 } from "../src/policy.mjs";
+import { noticeItemInput, validateNotice } from "../src/notices.mjs";
 
 const NOW = Date.parse("2026-01-01T00:00:00Z");
 const SID = "01a14658-5241-79c1-a5c6-fc15b8380a83";
@@ -338,4 +339,18 @@ test("summaryWaitDeadline parks a push only while a model summary is pending beh
 	assert.equal(summaryWaitDeadline(model, 1000, 31_000, 30_000), null, "the model summary is already there");
 	assert.equal(summaryWaitDeadline(heuristic, 1000, 100_000, 30_000), null, "asked long ago");
 	assert.equal(summaryWaitDeadline(heuristic, 1000, 1000, 0), null, "a zero-hold item (notice, board) never waits");
+});
+
+test("an organization notice's push opens the notice's own page, every other item its thread", () => {
+	const noticeOf = (producer, url) => {
+		const fields = { v: 1, producer, dedupeKey: "proposal:p-1", title: "결정", body: "", urgency: "now", ...(url ? { url } : {}) };
+		return makeItem("notice", noticeItemInput(validateNotice(fields).notice, NOW));
+	};
+	const urlOf = (item) => buildPushPayload(item, threadThread(), { headline: "결정" }).url;
+	const threadUrl = `/s/${SID}#${ITEM_ID}`;
+
+	for (const url of ["/org#w-1", "/org", "/live"]) assert.equal(urlOf(noticeOf("omo-org", url)), url);
+	for (const url of [undefined, "/boards", "/organic", "https://example.com/org"]) assert.equal(urlOf(noticeOf("omo-org", url)), threadUrl, String(url));
+	assert.equal(urlOf(noticeOf("keepwarm", "/org#w-1")), threadUrl);
+	assert.equal(urlOf(makeItem("turn")), threadUrl);
 });
