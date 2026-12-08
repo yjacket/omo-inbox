@@ -27,6 +27,8 @@ import { applyWork, createItem } from "./work.mjs";
  */
 
 const MINUTE_MS = 60000;
+// A tick plans again after a round that changed something, so a routed item's docket launches in the same tick.
+const PLAN_ROUNDS = 4;
 const EXPORT_MAX_BYTES = 64 * 1024;
 const RECORD_ID = /^[a-z]-\d{6}-[a-z0-9]{6}$/;
 const REMINDER_KEY = /^[a-z][a-z0-9-]{0,99}$/;
@@ -1387,17 +1389,50 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		}
 	}
 
-	/** A planned launch is a command named by what it launches, so the same plan never applies twice. */
-	async function launch(action, at) {
+	/** A planned action as the command that carries it out, named by what it does so the same plan never applies twice. */
+	function commandFor(action, at) {
+		if (action.type === "command") {
+			const { verb, args } = action.command;
+			const rev = args.workId ? itemOf(args.workId)?.rev ?? null : null;
+			return { ...action.command, commandId: `plan-${digest([at, verb, args, rev])}` };
+		}
+		if (action.type === "docket") return { commandId: `docket-${action.docket.id}`, actor: SYSTEM, verb: "docket.create", args: { docket: action.docket } };
 		const { spec } = action;
 		if (action.workId) {
 			const item = itemOf(action.workId);
-			const commandId = `launch-${digest([at, item.id, item.rev])}`;
-			await runLogged({ commandId, actor: SYSTEM, verb: "work.deliver", args: { workId: item.id, resume: spec.resume, launch: spec } });
-		} else {
-			const docket = docketOf(action.docketId);
-			const commandId = `launch-${digest([at, docket.id, docket.attempt])}`;
-			await runLogged({ commandId, actor: SYSTEM, verb: "docket.launched", args: { docketId: docket.id, launch: spec } });
+			return { commandId: `launch-${digest([at, item.id, item.rev])}`, actor: SYSTEM, verb: "work.deliver", args: { workId: item.id, resume: spec.resume, launch: spec } };
+		}
+		const docket = docketOf(action.docketId);
+		return { commandId: `launch-${digest([at, docket.id, docket.attempt])}`, actor: SYSTEM, verb: "docket.launched", args: { docketId: docket.id, launch: spec } };
+	}
+
+	/**
+	 * Plans and applies until a round changes nothing, at most PLAN_ROUNDS times. A command tried once in this
+	 * tick is not tried again, so a refused launch calls the launcher once.
+	 */
+	async function dispatch(policy, at) {
+		const tried = new Set();
+		for (let round = 0; round < PLAN_ROUNDS; round += 1) {
+			const registry = registryData();
+			const snap = { items: allItems(), events: allEvents(), dockets: allDockets(), proposals: allProposals(), sessions: sessionList() };
+			const actions = planDispatch({
+				...snap,
+				registry,
+				usage: usageFor(registry, policy, at, snap.sessions),
+				policy,
+				nowMs: at,
+				uuid: crypto.randomUUID,
+				memoryExists,
+				running: await runningSet(snap.items, snap.dockets),
+			});
+			let applied = false;
+			for (const action of actions) {
+				const command = commandFor(action, at);
+				if (tried.has(command.commandId)) continue;
+				tried.add(command.commandId);
+				if ((await runLogged(command)).ok) applied = true;
+			}
+			if (!applied) return;
 		}
 	}
 
@@ -1424,33 +1459,11 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		if (!exists() || paused()) return;
 		const at = now();
 		const policy = policyNow();
-		let registry = registryData();
-		await closeFinished(registry);
+		await closeFinished(registryData());
+		await dispatch(policy, at);
 
-		let snap = { items: allItems(), events: allEvents(), dockets: allDockets(), proposals: allProposals(), sessions: sessionList() };
-		const running = await runningSet(snap.items, snap.dockets);
-		const actions = planDispatch({
-			...snap,
-			registry,
-			usage: usageFor(registry, policy, at, snap.sessions),
-			policy,
-			nowMs: at,
-			uuid: crypto.randomUUID,
-			memoryExists,
-			running,
-		});
-		for (const action of actions) {
-			if (action.type === "command") {
-				const { verb, args } = action.command;
-				const rev = args.workId ? itemOf(args.workId)?.rev ?? null : null;
-				await runLogged({ ...action.command, commandId: `plan-${digest([at, verb, args, rev])}` });
-			}
-			else if (action.type === "docket") await runLogged({ commandId: `docket-${action.docket.id}`, actor: SYSTEM, verb: "docket.create", args: { docket: action.docket } });
-			else await launch(action, at);
-		}
-
-		registry = registryData();
-		snap = { items: allItems(), events: allEvents(), dockets: allDockets(), proposals: allProposals(), sessions: sessionList() };
+		const registry = registryData();
+		const snap = { items: allItems(), events: allEvents(), dockets: allDockets(), proposals: allProposals(), sessions: sessionList() };
 		const usage = usageFor(registry, policy, at, snap.sessions);
 		const last = readJson(P.auditLast, null);
 		const swept = sweep({

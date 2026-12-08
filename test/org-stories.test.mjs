@@ -23,9 +23,9 @@ test("story 1: a spoken instruction walks from draft to a heard report", async (
 	const { workId } = await w.ok(OWNER, "work.confirm", { draftId: draft.id, utterance: "응", via: "voice" });
 	assert.equal(w.item(workId).state, "ready");
 
+	// One tick routes the item and launches the head's route docket.
 	await w.tick();
 	assert.equal(w.item(workId).state, "routed");
-	await w.tick();
 	const route = w.dockets().filter((docket) => docket.kind === "route" && docket.workId === workId);
 	assert.equal(route.length, 1);
 	assert.equal(w.launches.at(-1).message, `org-docket ${route[0].id}`);

@@ -48,7 +48,8 @@ export function mtimes(dir) {
  * happens); `w.crash = "after-launch"` lets the next launch happen and makes the next file write throw;
  * `w.crashBeforeReceipt(commandId)` makes the receipt of that command throw. `w.launchThrows = n` makes the
  * next n launches throw, as a launcher that cannot spawn does (a throw, not a crash); `w.stopThrows = n`
- * does the same for the next n session stops.
+ * does the same for the next n session stops; `w.launchRefuses = n` makes the next n launches answer an error.
+ * `w.launchCalls` and `w.runningChecks` count every call of launch and isRunning.
  */
 export function world({ fetchImpl, model } = {}) {
 	const tmp = makeTmpHome("org-world-");
@@ -73,6 +74,9 @@ export function world({ fetchImpl, model } = {}) {
 		crash: null,
 		snapshot: null,
 		launchThrows: 0,
+		launchRefuses: 0,
+		launchCalls: 0,
+		runningChecks: 0,
 		stopThrows: 0,
 		patches: [],
 	};
@@ -101,6 +105,11 @@ export function world({ fetchImpl, model } = {}) {
 	};
 	w.launcher = {
 		async launch(spec) {
+			w.launchCalls += 1;
+			if (w.launchRefuses > 0) {
+				w.launchRefuses -= 1;
+				return { error: "bad_cwd" };
+			}
 			if (w.launchThrows > 0) {
 				w.launchThrows -= 1;
 				throw new Error("spawn EPERM");
@@ -125,6 +134,7 @@ export function world({ fetchImpl, model } = {}) {
 			return spec.runtime === "tab" ? { via: "wt", pid: null } : { via: "headless", pid: 1 };
 		},
 		async isRunning(sessionId) {
+			w.runningChecks += 1;
 			return w.running.has(sessionId);
 		},
 		async stop(sessionId) {
@@ -269,9 +279,8 @@ export async function finishDockets(w, kind, workId) {
 	}
 }
 
-/** ready -> routed -> route docket -> assigned (with the goal, when one is given) -> order launch -> active */
+/** ready -> routed -> route docket (one tick) -> assigned (with the goal, when one is given) -> order launch -> active */
 export async function activate(w, workId, { assignee = "dev", goalId } = {}) {
-	await w.tick();
 	await w.tick();
 	await w.ok(HEAD, "work.assign", goalId ? { workId, assignee, goalId } : { workId, assignee });
 	await finishDockets(w, "route", workId);

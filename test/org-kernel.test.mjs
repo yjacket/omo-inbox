@@ -397,12 +397,15 @@ test("an active item whose session ends silently is resumed twice, then its head
 	w.clock += 11 * MIN;
 	const launches = w.launches.length;
 	await w.tick();
-	assert.equal(w.launches.length, launches);
-	await w.tick();
-	await w.tick();
+	// The third tick resumes nothing; the demand it issues reaches the head as a docket in the same tick.
+	assert.equal(w.launches.slice(launches).filter((launch) => launch.message === `org-order ${workId}`).length, 0);
 	const demand = w.dockets().filter((docket) => docket.kind === "demand");
 	assert.equal(demand.length, 1);
 	assert.equal(demand[0].personaId, "vlay-head");
+	assert.deepEqual(w.launches.slice(launches).map((launch) => launch.message), [`org-docket ${demand[0].id}`]);
+	await w.tick();
+	await w.tick();
+	assert.equal(w.dockets().filter((docket) => docket.kind === "demand").length, 1);
 });
 
 test("when the last child of a split item is done the parent reaches check", async (t) => {
@@ -632,7 +635,6 @@ test("round 2 A2: a docket launch that crashed after the launch is not launched 
 	const w = await setup();
 	t.after(w.cleanup);
 	await order(w);
-	await w.tick();
 	w.crash = "after-launch";
 	await assert.rejects(w.tick(), /crash at renameSync/);
 	w.restart();
@@ -790,7 +792,6 @@ test("round 3 N1: a launcher that throws on a tick gives a refused receipt and t
 	const w = await setup();
 	t.after(w.cleanup);
 	await order(w);
-	await w.tick();
 	w.launchThrows = 1;
 	await w.tick();
 	const refused = w.commandLines().filter((line) => line.result?.code === "launch_failed");
@@ -882,4 +883,57 @@ test("round 4: a work.cancel whose stop throws once still succeeds and cancels t
 	assert.equal(result.ok, true);
 	assert.equal(w.item(workId).state, "cancelled");
 	assert.ok(w.logs.some((line) => line.includes("stop EPERM")));
+});
+
+test("round 5: one tick after a confirmed order routes it, creates the head's route docket and launches it", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await w.tick();
+	assert.equal(w.item(workId).state, "routed");
+	const route = w.dockets().filter((docket) => docket.kind === "route" && docket.workId === workId);
+	assert.equal(route.length, 1);
+	assert.equal(route[0].state, "launched");
+	assert.equal(w.launches.length, 1);
+	assert.equal(w.launches[0].message, `org-docket ${route[0].id}`);
+	assert.equal(w.launches[0].cwd, w.homeOf("vlay-head"));
+});
+
+test("round 5: one tick after a report creates the check docket and launches it", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await activate(w, workId);
+	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"]) });
+	const before = w.launches.length;
+	await w.tick();
+	const check = w.dockets().filter((docket) => docket.kind === "check" && docket.workId === workId);
+	assert.equal(check.length, 1);
+	assert.deepEqual(w.newLaunches(before).map((launch) => [launch.message, launch.cwd]), [[`org-docket ${check[0].id}`, w.homeOf("vlay-head")]]);
+});
+
+test("round 5: a launcher that refuses is called once in a tick, not once per plan round", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	w.launchRefuses = Infinity;
+	await w.tick();
+	assert.equal(w.item(workId).state, "routed");
+	assert.equal(w.launchCalls, 1);
+	const refused = w.commandLines().filter((line) => line.verb === "docket.launched" && line.result?.code === "bad_cwd");
+	assert.equal(refused.length, 1);
+	assert.equal(w.dockets()[0].state, "queued");
+});
+
+test("round 5: after one tick has settled an order, a tick with nothing to do runs one plan round", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	await order(w);
+	await w.tick();
+	assert.equal(w.launches.length, 1);
+	const held = w.running.size;
+	w.runningChecks = 0;
+	await w.tick();
+	assert.equal(w.launches.length, 1);
+	assert.equal(w.runningChecks, held);
 });
