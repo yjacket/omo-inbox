@@ -180,7 +180,11 @@ const HANDLERS = {
 		requireAssigned(item, actor);
 		requireState(item, ["active"]);
 		const changes = { state: "active" };
-		if (Object.prototype.hasOwnProperty.call(args, "nextCheck")) changes.nextCheck = args.nextCheck ?? null;
+		if (Object.prototype.hasOwnProperty.call(args, "nextCheck")) {
+			// The planner compares this time with the clock, so it is epoch milliseconds like every time of a record.
+			changes.nextCheck = args.nextCheck ?? null;
+			if (changes.nextCheck !== null && !Number.isFinite(changes.nextCheck)) fail("bad_next_check", "nextCheck must be epoch milliseconds or null");
+		}
 		return commit(item, actor, args.command ?? {}, ctx, [["progress", { text: args.text ?? null, nextCheck: changes.nextCheck ?? item.nextCheck }]], changes);
 	},
 	coord(item, args, actor, ctx) {

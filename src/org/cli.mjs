@@ -225,9 +225,11 @@ const VERBS = {
 		need: ["text"],
 		may: ["next-check"],
 		run(c) {
+			// A record keeps its times as epoch milliseconds; the flag takes the ISO time a person or an agent writes.
 			const next = c.opts["next-check"];
-			if (next !== undefined && Number.isNaN(Date.parse(next))) throw new Usage("--next-check needs an ISO time");
-			return c.command("work.progress", { workId: c.pos[0], ...given(c.opts, { text: "text", "next-check": "nextCheck" }) }, okWork);
+			const nextCheck = next === undefined ? undefined : Date.parse(next);
+			if (Number.isNaN(nextCheck)) throw new Usage("--next-check needs an ISO time");
+			return c.command("work.progress", { workId: c.pos[0], ...given(c.opts, { text: "text" }), ...(nextCheck === undefined ? {} : { nextCheck }) }, okWork);
 		},
 	},
 	"order coord": {

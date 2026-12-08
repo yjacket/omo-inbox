@@ -100,8 +100,12 @@ async function bin(ctx, args, sessionEnv = {}) {
 	const child = spawn(process.execPath, [BIN, ...args], { env: { ...env, ...sessionEnv }, windowsHide: true });
 	let stdout = "";
 	let stderr = "";
-	child.stdout.setEncoding("utf8").on("data", (chunk) => (stdout += chunk));
-	child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
+	child.stdout.setEncoding("utf8").on("data", (chunk) => {
+		stdout += chunk;
+	});
+	child.stderr.setEncoding("utf8").on("data", (chunk) => {
+		stderr += chunk;
+	});
 	const [code] = await once(child, "close");
 	return { code, stdout: stdout.trim(), stderr: stderr.trim() };
 }
@@ -222,7 +226,7 @@ test("an order runs through the CLI under the sessions the organization launched
 
 	const next = new Date(ctx.clock.at + 60 * MIN).toISOString();
 	assert.equal(await good(ctx, ["order", "progress", workId, "--text", "빌드 중", "--next-check", next], { session: sessionId }), `ok ${workId} active`);
-	assert.equal((await read(ctx, `/api/org/work/${workId}`)).nextCheck, next);
+	assert.equal((await read(ctx, `/api/org/work/${workId}`)).nextCheck, ctx.clock.at + 60 * MIN);
 	const report = { summary: "고침", evidence: [], doneWhen: [{ criterion: "오타 없음", met: true, evidence: "diff" }], asks: [] };
 	await refused(ctx, ["order", "report", workId, "--file", file(ctx, "silent.json", report)], "bad_report", { session: sessionId });
 	const full = file(ctx, "report.json", { ...report, speakable: "오타를 고쳤습니다." });

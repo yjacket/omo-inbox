@@ -476,6 +476,14 @@ test("a progress event keeps the assignee's text", () => {
 	assert.deepEqual(result.events[0].data, { text: "halfway", nextCheck: NOW + 60_000 });
 });
 
+test("progress refuses a nextCheck that is not epoch milliseconds", () => {
+	assert.throws(
+		() => run(atActive(), "progress", { nextCheck: "2026-12-08T12:00:01.000Z" }, roleA),
+		(error) => error.code === "bad_next_check",
+	);
+	assert.equal(run(atActive(), "progress", { nextCheck: null }, roleA).item.nextCheck, null);
+});
+
 test("an assign may name the goal the item serves", () => {
 	const assigned = run(atRouted(), "assign", { assignee: "role-a", goalId: "g1" }, head);
 	assert.equal(assigned.item.goalId, "g1");
