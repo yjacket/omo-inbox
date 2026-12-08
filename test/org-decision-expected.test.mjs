@@ -667,3 +667,109 @@ test("positive budget: a valid displayed $25 offer applies 25 beside a seeded su
 	verify();
 	assert.deepEqual(await f.snapshot(except), before);
 });
+
+test.describe("pre-gate class: target removed or retired after display", () => {
+	const retire = async (f, personaId, successor) => {
+		const { proposalId } = await f.w.ok(OWNER, "registry.retirePropose", { personaId, successor });
+		assert.equal((await f.tap(proposalId, "accept")).ok, true);
+	};
+	const expectRefusal = async (f, id, choice, invalidate, page = "org") => {
+		const card = await f.shown(id, page);
+		const { token } = await f.grant(card, choice);
+		assert.ok(token, "the original displayed card can receive its grant");
+		await invalidate();
+		const before = await f.snapshot();
+		const stops = [...f.w.stops];
+		const receipt = await f.submit(card, choice, token);
+		assert.equal(receipt.ok, false, JSON.stringify(receipt));
+		assert.deepEqual(await f.snapshot(), before);
+		assert.deepEqual(f.w.stops, stops);
+		assert.match(receipt.message ?? "", /^decision target /, `expected a target refusal, got ${JSON.stringify(receipt)}`);
+	};
+
+	test("ask: removed work cannot receive a recorded answer", async (t) => {
+		const f = await fixture(t);
+		const { workId, cards: [card] } = await checked(f.w, ["answer-only"]);
+		await expectRefusal(f, card.id, "answer-only", () => fs.unlinkSync(path.join(f.w.home, "ledger", "work", `${workId}.json`)), "live");
+	});
+
+	test("report: cancelled work cannot receive the closing disposition", async (t) => {
+		const f = await fixture(t);
+		const { workId, cards: [card] } = await checked(f.w, ["answer-only"]);
+		assert.equal((await f.tap(card.id, "answer-only")).ok, true);
+		const [closing] = openRound(f, workId);
+		await expectRefusal(f, closing.id, "finish", () => f.w.ok(OWNER, "work.cancel", { workId }));
+	});
+
+	test("hire: cancelled linked work cannot wake or activate a candidate", async (t) => {
+		const f = await fixture(t);
+		const workId = await order(f.w);
+		await f.w.ok(SYSTEM, "work.route", { workId });
+		const { proposalId } = await f.w.ok(HEAD, "registry.hirePropose", { persona: candidate, workId });
+		await expectRefusal(f, proposalId, "accept", () => f.w.ok(OWNER, "work.cancel", { workId }), "live");
+		assert.equal(fs.existsSync(path.join(f.w.homeOf(candidate.id), "AGENTS.md")), false);
+	});
+
+	for (const [family, verb, args] of [
+		["retire", "registry.retirePropose", { personaId: "dev", successor: "qa" }],
+		["merge", "registry.mergePropose", { from: "dev", into: "qa" }],
+		["succession", "registry.retirePropose", { personaId: HEAD.personaId, successor: "qa" }],
+	]) {
+		test(`${family}: a retired successor cannot receive work or headship`, async (t) => {
+			const f = await fixture(t);
+			const { proposalId } = await f.w.ok(OWNER, verb, args);
+			await expectRefusal(f, proposalId, "accept", () => retire(f, "qa"), "live");
+		});
+	}
+
+	test("goal set: a create card cannot overwrite a goal since created by the owner", async (t) => {
+		const f = await fixture(t);
+		const { proposalId } = await f.w.ok(HEAD, "goal.set", { org: "vlay", goal: { ...GOAL, weight: 4 } });
+		await expectRefusal(f, proposalId, "accept", () => f.w.ok(OWNER, "goal.set", { org: "vlay", goal: GOAL }));
+	});
+
+	test("goal update: an update card cannot recreate a goal the owner deleted", async (t) => {
+		const f = await fixture(t);
+		await f.w.ok(OWNER, "goal.set", { org: "vlay", goal: GOAL });
+		const { proposalId } = await f.w.ok(HEAD, "goal.set", { org: "vlay", goal: { ...GOAL, weight: 4 } });
+		await expectRefusal(f, proposalId, "accept", () => f.w.ok(OWNER, "goal.remove", { org: "vlay", id: GOAL.id }), "live");
+	});
+
+	test("goal remove: a card cannot remove different goal content under the same ID", async (t) => {
+		const f = await fixture(t);
+		await f.w.ok(OWNER, "goal.set", { org: "vlay", goal: GOAL });
+		const { proposalId } = await f.w.ok(HEAD, "goal.remove", { org: "vlay", id: GOAL.id });
+		await expectRefusal(f, proposalId, "accept", () => f.w.ok(OWNER, "goal.set", { org: "vlay", goal: { ...GOAL, title: "Replacement" } }));
+	});
+
+	test("budget: the captured offer cannot change a retired persona's cap", async (t) => {
+		const f = await fixture(t);
+		const id = await f.open("budget", [opt("raise", { id: "qa", usd: 37 }), opt("wait")]);
+		await expectRefusal(f, id, "raise", () => retire(f, "qa", "dev"), "live");
+	});
+
+	test("rework: retired replacement assignee cannot take the work", async (t) => {
+		const f = await fixture(t);
+		const workId = await active(f.w, "Held for rerouting");
+		await f.w.ok(SYSTEM, "work.hold", { workId, reason: "rework" });
+		const id = await f.open("rework", [opt("reroute", { workId, assignee: "qa" })], { workId });
+		await expectRefusal(f, id, "reroute", () => retire(f, "qa"));
+	});
+
+	for (const choice of ["again", "stop"]) {
+		test(`stuck ${choice}: a cancelled order cannot be retried or acquire a barrier`, async (t) => {
+			const f = await fixture(t);
+			const { options, workId, subject } = await stuck(f, "route");
+			const id = await f.open("stuck", options, { workId, subject });
+			await expectRefusal(f, id, choice, () => f.w.ok(OWNER, "work.cancel", { workId }));
+		});
+	}
+
+	test("conflict/calendar: Drop cannot remove a replacement slot sharing the original ID", async (t) => {
+		const f = await fixture(t);
+		const item = slot("changed");
+		await f.w.ok(OWNER, "calendar.put", { item });
+		const id = await f.open("conflict", [opt("keep"), opt("drop", { id: item.id })]);
+		await expectRefusal(f, id, "drop", () => f.w.ok(OWNER, "calendar.put", { item: { ...item, title: "New slot" } }), "live");
+	});
+});
