@@ -286,7 +286,7 @@ One page for talking with the voice assistant. A single tap on the big button st
 
 ### Organization (`/org`)
 
-The organization board. Before `<org home>/registry.json` exists it shows a start form: the chief's name, one row per organization with its head's name, and a switch that creates the home as confidential. After that: one block per organization with its head, budget use and goals; the personas with their budget use; the owner's open decisions with their buttons, first on a phone; open work orders by state, in priority order; the calendar with conflicts; hire, retire and merge proposals; the latest improvement cycles; and the settings with a pause control. Taps that spend money, can't be undone or go public first get a confirm token from `POST /api/org/confirm`.
+The organization board. Before `<org home>/registry.json` exists it shows a start form: the chief's name, one row per organization with its head's name, and a switch that creates the home as confidential. After that: one block per organization with its head, budget use and goals; the personas with their budget use; the owner's open decisions with their buttons, first on a phone while one is open; open work orders by state, in priority order; the calendar with conflicts; hire, retire and merge proposals; the latest improvement cycles; and the settings with a pause control. Taps that spend money, can't be undone or go public first get a confirm token from `POST /api/org/confirm`.
 
 ## Brief
 The brief answers three things in a few short lines, written to be read on the phone or heard: where each session stands, what waits on your decision, and what was put off. `inbox brief`, `GET /api/brief` and the card on `/` show the same text.
