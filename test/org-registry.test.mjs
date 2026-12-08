@@ -284,3 +284,18 @@ test("every mutation increments rev", (t) => {
 	registry.rename("acme-head", "Mina Two");
 	assert.equal(registry.load().rev, 3);
 });
+
+test("setOrgBudget sets an organization's cap, validates it and bumps rev", (t) => {
+	const { registry } = setup(t);
+	initOrg(registry);
+	const org = registry.setOrgBudget("acme", { period: "week", usd: 250 });
+	assert.equal(org.budget.usd, 250);
+	const loaded = registry.load();
+	assert.equal(loaded.orgs[0].budget.usd, 250);
+	assert.equal(loaded.rev, 2);
+	assert.deepEqual(registry.validate(loaded), []);
+	assert.equal(codeOf(() => registry.setOrgBudget("acme", { period: "month", usd: 1 })), "bad_budget");
+	assert.equal(codeOf(() => registry.setOrgBudget("acme", { period: "week", usd: -1 })), "bad_budget");
+	assert.equal(codeOf(() => registry.setOrgBudget("nowhere", { period: "week", usd: 1 })), "unknown_org");
+	assert.equal(registry.load().orgs[0].budget.usd, 250);
+});

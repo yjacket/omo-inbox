@@ -497,6 +497,15 @@ export function createRegistry({ home, now = Date.now, store, seeds } = {}) {
 		return persona;
 	}
 
+	function setOrgBudget(orgId, budget) {
+		ensure();
+		const org = orgOf(orgId);
+		checkBudget(budget);
+		org.budget = { ...budget };
+		persist();
+		return org;
+	}
+
 	function addRemote({ id, name, base } = {}) {
 		ensure();
 		checkIdFree(id);
@@ -548,6 +557,7 @@ export function createRegistry({ home, now = Date.now, store, seeds } = {}) {
 		mergeApprove,
 		update,
 		addRemote,
+		setOrgBudget,
 		get,
 		head,
 		personasOf,
