@@ -916,3 +916,15 @@ test("watch answers false at once when the vendor leaves the allow list and true
 	assert.deepEqual(await kept, { vendorAllowed: true });
 	ctx.cleanup();
 });
+
+test("close answers every held watch with the current choice and clears its timer", async () => {
+	const ctx = setup({ keys: { openai: OPENAI_KEY } });
+	const held = ctx.live.watch({ convId: "c1", vendor: "openai-live" });
+	const other = ctx.live.watch({ convId: "c2", vendor: "openai-live" });
+	ctx.box.policy = { ...ctx.box.policy, voice: { ...ctx.box.policy.voice, allowed: ["webspeech"] } };
+	ctx.live.close();
+	assert.deepEqual(await held, { vendorAllowed: false });
+	assert.deepEqual(await other, { vendorAllowed: false });
+	assert.deepEqual(ctx.timers.map((timer) => timer.cleared), [true, true]);
+	ctx.cleanup();
+});

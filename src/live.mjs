@@ -683,10 +683,15 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		for (const entry of [...watchers]) if (entry.vendor !== current) entry.settle({ vendorAllowed: false });
 	}
 
+	// A server that stops answers every held watch at once, so none keeps its connection open.
+	function close() {
+		for (const entry of [...watchers]) entry.settle({ vendorAllowed: vendorAllowed(entry.vendor) });
+	}
+
 	async function conversation(convId) {
 		const state = loadState(convId);
 		return { turns: readTurns(convId), draft: state.draft, topic: await topicOf() };
 	}
 
-	return { choose, session, sessionEnded, tool, appendTurn, turn, watch, policyChanged, conversation };
+	return { choose, session, sessionEnded, tool, appendTurn, turn, watch, policyChanged, conversation, close };
 }
