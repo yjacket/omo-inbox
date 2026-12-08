@@ -476,15 +476,18 @@ test("a tool_result sets the draft, clears it with null, shows a card, sets the 
 	assert.equal(typedOnly.state.draft, null);
 });
 
-test("the show tool emits show_card and keeps the card; the topic tool no longer sets the topic", () => {
+test("the show tool's card comes from its result, once; the topic tool no longer sets the topic", () => {
 	const shown = reduce(started(), {
 		type: "vendor",
 		event: { type: "tool_call", id: "call-4", name: "show", args: { title: "Status", lines: ["ok"] } },
 	});
-	const cards = only(shown.effects, "show_card");
+	assert.equal(only(shown.effects, "show_card").length, 0);
+	assert.equal(shown.state.cards.length, 0);
+	const result = reduce(shown.state, { type: "tool_result", id: "call-4", result: { ok: true, speech: "", card: { title: "Status", lines: ["ok"], href: null } } });
+	const cards = only(result.effects, "show_card");
 	assert.equal(cards.length, 1);
 	assert.equal(cards[0].card.title, "Status");
-	assert.equal(shown.state.cards.length, 1);
+	assert.equal(result.state.cards.length, 1);
 
 	const topic = reduce(started(), {
 		type: "vendor",

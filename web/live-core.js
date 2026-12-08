@@ -309,10 +309,6 @@ function handleVendor(state, effects, vendor) {
 			const args = vendor.args && typeof vendor.args === "object" ? vendor.args : {};
 			state.pendingTools.push({ id, name, args });
 			effects.push({ type: "call_tool", id, name, args });
-			if (name === "show") {
-				state.cards.push(args);
-				effects.push({ type: "show_card", card: args });
-			}
 			return;
 		}
 		case "interrupted": {
