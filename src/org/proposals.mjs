@@ -28,21 +28,7 @@ function latestRevision(proposal) {
 	return revisions[revisions.length - 1] ?? null;
 }
 
-export function optionsAt(proposal, n = latestRevision(proposal)?.n) {
-	const revision = proposal.revisions?.find((entry) => entry.n === n);
-	return revision || n === undefined ? decisionOptions(proposal, revision?.options ?? proposal.options, false) : [];
-}
-
-function legacyArgs({ family, workId }, option) {
-	switch (family) {
-		case "ask": return { next: option.next ?? null };
-		case "budget": return option.value === "raise" ? { id: option.scope?.id, usd: option.usd } : null;
-		case "rework": return { workId, ...(option.value === "reroute" ? { assignee: null } : {}) };
-		case "stuck": return { workId, kind: option.kind, subject: option.subject, dockets: option.dockets };
-		case "conflict": return option.value === "drop" ? { id: option.itemId } : null;
-		default: return null;
-	}
-}
+export const optionsOf = (proposal) => proposal.options ?? [];
 
 export function validateOptions(options) {
 	if (options === undefined) return;
@@ -55,18 +41,87 @@ export function validateOptions(options) {
 	}
 }
 
-function decisionOptions(proposal, options, validate = true) {
-	if (validate) validateOptions(options);
+function decisionOptions(options) {
+	validateOptions(options);
 	return (options ?? []).map((option) => ({
 		...option,
 		label: typeof option.label === "string" && option.label.trim() ? option.label : option.value,
-		args: structuredClone(option.args === undefined ? legacyArgs(proposal, option) : option.args),
+		args: structuredClone(option.args ?? null),
 	}));
+}
+
+const target = (type, id) => typeof id === "string" && id.length > 0 ? { type, id } : fail("bad_options", "missing effect target");
+const matches = (a, b) => a?.type === b?.type && a?.id === b?.id;
+const exactArgs = (args, keys) => args !== null && typeof args === "object" &&
+	Object.keys(args).length === keys.length && keys.every((key) => Object.hasOwn(args, key));
+const OPTION_FAMILIES = new Set(["hire", "retire", "merge", "goal", "budget", "rework", "stuck", "conflict"]);
+const STUCK_KIND = { route: "work", coord: "work", check: "work", decide: "proposal", onboard: "persona" };
+export const REPORT_CHOICES = ["finish", "continue", "answer-only"];
+
+function optionTarget(proposal, option) {
+	const { value, args } = option;
+	const { family, workId, org } = proposal;
+	const bad = () => fail("bad_options", `invalid ${family} option ${value}`);
+	const work = () => args?.workId === workId ? target("work", args.workId) : bad();
+	const none = () => args === null ? null : bad();
+	switch (family) {
+		case "ask":
+			return REPORT_CHOICES.includes(value) && exactArgs(args, ["workId"]) && !Object.hasOwn(option, "next") ? work() : bad();
+		case "hire":
+		case "retire":
+		case "merge":
+			if (!args) return bad();
+			if (value === "reject" && exactArgs(args, ["kind", "id"]) && args.kind === family) return target("persona", args.id);
+			if (value !== "accept") return bad();
+			if (family === "hire" && exactArgs(args, ["personaId"])) return target("persona", args.personaId);
+			if (family === "merge" && exactArgs(args, ["from", "into"]) && typeof args.into === "string") return target("persona", args.from);
+			if (family === "retire" && exactArgs(args, ["personaId", "successor"]) &&
+				(args.successor === null || typeof args.successor === "string")) return target("persona", args.personaId);
+			return bad();
+		case "goal":
+			if (value === "reject") return none();
+			if (value !== "accept" || !exactArgs(args, ["verb", "args"]) || args.args?.org !== org) return bad();
+			if (args.verb === "goal.set" && exactArgs(args.args, ["org", "goal"])) return target("goal", args.args.goal?.id);
+			if (args.verb === "goal.remove" && exactArgs(args.args, ["org", "id"])) return target("goal", args.args.id);
+			return bad();
+		case "budget":
+			if (value === "wait") return none();
+			return value === "raise" && exactArgs(args, ["id", "usd"]) && Number.isFinite(args.usd) && args.usd >= 0 ? target("budget", args.id) : bad();
+		case "rework":
+			if (value === "reroute" && exactArgs(args, ["workId", "assignee"]) && (args.assignee === null || typeof args.assignee === "string")) return work();
+			return ["again", "cancel"].includes(value) && exactArgs(args, ["workId"]) ? work() : bad();
+		case "stuck": {
+			if (!["again", "stop", "cancel"].includes(value) || !exactArgs(args, ["kind", "subject", "dockets", "workId"]) ||
+				!Array.isArray(args.dockets) || args.dockets.length === 0 || args.dockets.some((id) => typeof id !== "string") ||
+				args.workId !== workId || !exactArgs(args.subject, ["type", "id"]) ||
+				!Object.hasOwn(STUCK_KIND, args.kind) || args.subject.type !== STUCK_KIND[args.kind]) return bad();
+			const subject = target(args.subject.type, args.subject.id);
+			if (subject.type === "work" ? subject.id !== workId : value === "cancel") return bad();
+			return subject;
+		}
+		case "conflict":
+			if (value === "keep") return none();
+			return value === "drop" && exactArgs(args, ["id"]) ? target("calendar", args.id) : bad();
+		default: return none();
+	}
+}
+
+export function validateDecision(proposal) {
+	const options = optionsOf(proposal);
+	validateOptions(options);
+	if ((options.length === 0 && OPTION_FAMILIES.has(proposal.family)) ||
+		proposal.revisions?.some((revision) => Object.hasOwn(revision, "options"))) fail("bad_options");
+	for (const option of options) {
+		if (!Object.hasOwn(option, "args")) fail("bad_options", "missing option arguments");
+		const subject = optionTarget(proposal, option);
+		if (subject && !matches(subject, proposal.subject)) fail("bad_options", "option target does not match the proposal subject");
+	}
+	if (proposal.family === "ask" && !matches(target("work", proposal.workId), proposal.subject)) fail("bad_options");
 }
 
 export function answeredOption(proposal) {
 	const answer = proposal.answers.at(-1);
-	return answer?.choice != null ? optionsAt(proposal, answer.revision).find((option) => option.value === answer.choice) : undefined;
+	return answer?.choice != null ? optionsOf(proposal).find((option) => option.value === answer.choice) : undefined;
 }
 
 export const REGISTRY_APPROVAL = { hire: "registry.hireApprove", retire: "registry.retireApprove", merge: "registry.mergeApprove" };
@@ -79,11 +134,11 @@ export function registryDecision(proposal, option) {
 	return null;
 }
 
-export function decisionEffectLine({ family, workId }, option = { value: null, args: null }) {
+export function decisionEffectLine({ family }, option = { value: null, args: null }) {
 	const { value, args } = option;
 	if (!args) return value === null ? "답변만 기록" : "변경 없음";
 	switch (family) {
-		case "ask": return `${workId ?? ""} ${args.next === "done" ? "작업 완료" : "작업 계속"}`.trim();
+		case "ask": return value === "answer-only" ? "답변만 기록" : `${args.workId} ${value === "finish" ? "작업 완료" : "작업 계속"}`;
 		case "hire": return value === "accept" ? `${args.personaId} 채용` : `${args.id} 채용 거부`;
 		case "retire": return value === "accept" ? `${args.personaId} 퇴임 · ${args.successor ? `후임자 ${args.successor} 지정` : "후임자 없음"}` : `${args.id} 퇴임 거부`;
 		case "merge": return value === "accept" ? `${args.from}을(를) ${args.into}에 병합` : `${args.id} 병합 거부`;
@@ -103,7 +158,7 @@ export function decisionEffectLine({ family, workId }, option = { value: null, a
 	}
 }
 
-export const displayOptions = (proposal, revision) => optionsAt(proposal, revision)
+export const displayOptions = (proposal) => optionsOf(proposal)
 	.map((option) => ({ ...option, effectLine: decisionEffectLine(proposal, option) }));
 
 function lastShown(proposal) {
@@ -132,7 +187,7 @@ function formAllowed(proposal, form) {
 }
 
 function defaultChoice(proposal) {
-	const options = optionsAt(proposal);
+	const options = optionsOf(proposal);
 	const recommended = options.filter((option) => option.rec === true);
 	const value = recommended.length === 1 ? recommended[0].value : null;
 	return typeof value === "string" && value.trim() !== "" && options.filter((option) => option.value === value).length === 1 ? value : null;
@@ -150,13 +205,20 @@ export function openProposal(input, { now, makeId, policy }) {
 		withinBudget: input.effect.withinBudget,
 	};
 	const proposalClass = classify(effect, policy);
-	const options = decisionOptions(input, input.options);
-	return {
+	const options = decisionOptions(input.options);
+	const identity = { ...input, workId: input.workId ?? null };
+	const targets = options.map((option) => optionTarget(identity, option));
+	const subject = input.subject === undefined
+		? targets.find(Boolean) ?? (input.family === "ask" ? target("work", identity.workId) : null)
+		: structuredClone(input.subject);
+	const proposal = {
 		v: 1,
 		id: makeId("p", now),
 		family: input.family,
 		org: input.org,
 		workId: input.workId ?? null,
+		subject,
+		...(input.supersedes ? { supersedes: input.supersedes } : {}),
 		question: input.question ?? "",
 		options,
 		effect,
@@ -169,7 +231,6 @@ export function openProposal(input, { now, makeId, policy }) {
 				form: "full",
 				text: input.text ?? "",
 				speakable: input.speakable ?? "",
-				options,
 				shown: [],
 			},
 		],
@@ -177,6 +238,8 @@ export function openProposal(input, { now, makeId, policy }) {
 		nextAt: null,
 		answers: [],
 	};
+	validateDecision(proposal);
+	return proposal;
 }
 
 export function guessSilence(obs) {
@@ -231,24 +294,22 @@ export function demandFor(proposal, form, guess, headId) {
 	};
 }
 
-export function addRevision(proposal, { form, text, speakable, options }, actor) {
+export function addRevision(proposal, wording, actor) {
 	if (!actor || (actor.kind !== "head" && actor.kind !== "role")) {
 		fail("forbidden", `${actor?.kind ?? "nobody"} may not revise a proposal`);
 	}
-	if (optionsAt(proposal).some((option) => option.args !== null) &&
-		(!Array.isArray(options) || options.length === 0 || options.some((option) => option && !Object.hasOwn(option, "args")))) {
-		// Keep invalid identifiers diagnosable even when the payload is also missing arguments.
-		validateOptions(options);
-		fail("bad_revision", "restate the executable options and their arguments");
+	if (!isUnanswered(proposal)) fail("bad_state");
+	if (Object.keys(wording).some((key) => !["proposalId", "question", "form", "text", "speakable"].includes(key))) {
+		fail("bad_revision", "a revision can change only wording; open a proposal that supersedes this one to change its effect");
 	}
-	const revisedOptions = decisionOptions(proposal, options === undefined ? optionsAt(proposal) : options);
 	const revision = latestRevision(proposal);
+	const { form = revision?.form, text = revision?.text ?? "", speakable = revision?.speakable ?? "", question = proposal.question } = wording;
 	const next = revision ? revision.n + 1 : 1;
 	const revisions = [
-		...(proposal.revisions ?? []).map((entry) => entry.options ? entry : { ...entry, options: optionsAt(proposal, entry.n) }),
-		{ n: next, form, text: text ?? "", speakable: speakable ?? "", options: revisedOptions, shown: [] },
+		...(proposal.revisions ?? []),
+		{ n: next, form, text, speakable, shown: [] },
 	];
-	const revised = { ...proposal, options: revisedOptions, revisions };
+	const revised = { ...proposal, question, revisions };
 	if (!FORMS.includes(form) || !formAllowed(revised, form)) fail("bad_form", `${form} is not available for this proposal`);
 	return revised;
 }
@@ -290,7 +351,7 @@ export function addSignal(proposal, { kind, value }) {
 
 function validAnswer(proposal, choice, text) {
 	if (text != null && typeof text !== "string") return false;
-	const options = optionsAt(proposal);
+	const options = optionsOf(proposal);
 	if (options.length === 0) return choice == null && typeof text === "string" && text.trim() !== "";
 	return typeof choice === "string" && choice.trim() !== "" && options.filter((option) => option.value === choice).length === 1;
 }

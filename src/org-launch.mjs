@@ -188,9 +188,9 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 		async stop(sessionId) {
 			const run = await findRun(sessionId);
 			if (!run?.verified) return false;
-			const killer = spawnImpl("taskkill", ["/pid", String(run.pid), "/t", "/f"], { windowsHide: true, stdio: "ignore" });
-			killer.on("error", (error) => log(`org stop ${sessionId} failed ${error.message}`));
-			return true;
+			const stopped = await runAttempts([{ via: "taskkill", cmd: "taskkill", args: ["/pid", String(run.pid), "/t", "/f"] }], { spawnImpl, setTimer, clearTimer });
+			if (!stopped.ok) log(`org stop ${sessionId} failed ${JSON.stringify(stopped.tried)}`);
+			return stopped.ok;
 		},
 	};
 }

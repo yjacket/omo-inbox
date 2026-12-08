@@ -298,7 +298,7 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 				return { body: { items: kernel.query.proposals(filter(["state", "org", "workId", "family"])).map((proposal) => ({
 					...proposal,
 					textEffectLine: decisionEffectLine(proposal),
-					revisions: proposal.revisions.map((revision) => ({ ...revision, options: displayOptions(proposal, revision.n) })),
+					options: displayOptions(proposal),
 				})) } };
 			case "calendar":
 				return { body: kernel.query.calendar({ from: q("from"), to: q("to") }) };
@@ -374,9 +374,10 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 		if (grant) Object.assign(args, { tap: true, via: "screen" }, REVISED.has(grant.type) ? { revision: grant.revision } : {});
 		if (grant?.type === "proposal") Object.assign(args, { cardEpoch: grant.cardEpoch, tapGrant: true });
 		const result = await kernel.execute({ commandId: body.commandId, actor, verb, args });
+		if (grant && result.code === "session_stop_failed") tokens.set(body.confirm, grant);
 		// A conversation whose open draft was settled here must not take the next words as an answer to it.
-		const settled = result.ok && (body.verb === "work.confirm" || body.verb === "work.cancel") && typeof args.draftId === "string";
-		if (settled) await live.draftClosed(args.draftId);
+		const settledDraft = result.ok && (verb === "work.confirm" || verb === "work.cancel") && result.result?.draftId;
+		if (settledDraft) await live.draftClosed(settledDraft);
 		return { status: result.ok ? 200 : statusOf(result.code), body: result };
 	}
 
@@ -601,7 +602,7 @@ export function createOrgRuntime({
 			if (command.verb === "policy.set") live.policyChanged();
 			const message = command.verb === "work.confirm" ? result.result?.message : undefined;
 			if (!message) return result;
-			return { ...result, result: { ...result.result, delivered: await deliver(command.args.draftId, message) } };
+			return { ...result, result: { ...result.result, delivered: await deliver(result.result.draftId, message) } };
 		},
 	};
 

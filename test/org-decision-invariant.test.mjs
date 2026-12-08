@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { createLive } from "../src/live.mjs";
@@ -42,13 +43,13 @@ async function fixture(t) {
 	const open = (family, options, extra) => w.ok(SYSTEM, "proposal.open", {
 		family, org: "vlay", question: "Proceed?", text: "Initial terms", effect, options, ...extra,
 	}).then(({ proposalId }) => proposalId);
-	const revise = (proposalId, options, extra) =>
-		w.ok(HEAD, "proposal.revise", { proposalId, form: "full", text: "Revised terms", options, ...extra });
+	const revise = (proposalId, extra) =>
+		w.ok(HEAD, "proposal.revise", { proposalId, form: "full", text: "Revised terms", ...extra });
 	const screen = async (page, id) => {
 		if (page === "live") return (await tool("answer", { proposalId: id })).card.decision;
 		const item = (await get("org", "proposals")).items.find((entry) => entry.id === id);
 		const { n, options } = item.revisions.at(-1);
-		return { id, revision: n, options: options ?? item.options, cardEpoch: item.cardEpoch ?? 0 };
+		return { id, revision: n, options: options ?? item.options, textEffectLine: item.textEffectLine, cardEpoch: item.cardEpoch ?? 0 };
 	};
 	const grant = ({ id, revision, cardEpoch }, choice, text) =>
 		post("org", "confirm", { subject: { type: "proposal", id }, revision, cardEpoch, choice, text });
@@ -64,136 +65,322 @@ async function active(w, title) {
 }
 
 const slot = (id) => ({ id, org: "vlay", start: "2026-12-08T01:00:00Z", end: "2026-12-08T02:00:00Z", title: id });
-const notice = (choice, args) => [choice, args];
 const approvalOptions = (accept, reject) => [option("accept", "Approve", accept), option("reject", "Reject", reject)];
-const approvalEffect = (family, options) => ({
-	accept: [[`registry.${family}Approve`, options[0].args]],
-	reject: [["registry.reject", options[1].args]],
-});
+const persona = (w, id) => w.registry().personas.find((entry) => entry.id === id);
+const candidate = (id) => ({ persona: { id, org: "vlay", name: id, role: "design" } });
+
+function replaceOptions(w, proposal, options) {
+	const file = path.join(w.home, "proposals", `${proposal.id}.json`);
+	const revs = proposal.revisions.map((revision) => Object.hasOwn(revision, "options") ? { ...revision, options } : revision);
+	fs.writeFileSync(file, JSON.stringify({ ...proposal, options, revisions: revs }));
+}
+
+function saveDockets(w, dockets) {
+	const dir = path.join(w.home, "dockets");
+	fs.mkdirSync(dir, { recursive: true });
+	for (const docket of dockets) fs.writeFileSync(path.join(dir, `${docket.id}.json`), JSON.stringify(docket));
+}
+
+async function tap(f, id, choice, text, page = "live") {
+	const card = await f.screen(page, id);
+	const { token } = await f.grant(card, choice, text);
+	assert.ok(token);
+	return { card, response: await f.submit(card, choice, token, text) };
+}
+
+async function checked(w, asks, title = "Report") {
+	const workId = await active(w, title);
+	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"], asks) });
+	await w.ok(HEAD, "work.check", { workId, accept: true });
+	return { workId, cards: w.proposals().filter((item) => item.workId === workId).sort((a, b) => a.question.localeCompare(b.question)) };
+}
 
 const cases = {
-	async ask({ w }) {
-		const workId = await active(w, "Report");
-		const question = ask("decision");
-		await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"], [question]) });
-		await w.ok(HEAD, "work.check", { workId, accept: true });
-		const id = w.proposals().find((item) => item.workId === workId).id;
-		const options = [option("decision-0", "Finish now", { next: "done" }), option("decision-1", "Continue now", { next: "continue" })];
-		return { id, options, effects: {
-			"decision-0": [["work.decide", { workId, done: true }]],
-			"decision-1": [["work.decide", { workId, rework: true }]],
-		}, verify(choice) {
-			assert.equal(w.item(workId).answers.length, 1);
-			assert.equal(w.item(workId).answers[0].next, choice.args.next);
+	async ask({ w }, value) {
+		const { workId, cards: [card] } = await checked(w, [ask("decision")]);
+		return { id: card.id, resultLine() {
+			const item = w.item(workId);
+			assert.deepEqual(item.answers.map(({ choice }) => choice), [value]);
+			assert.equal(item.state, value === "finish" ? "done" : "assigned");
+			return item.id + (item.state === "done" ? " 작업 완료" : " 작업 계속");
 		} };
 	},
-	async hire({ w, open }) {
-		const p = (id) => ({ persona: { id, org: "vlay", name: id, role: "design" } });
-		await w.ok(HEAD, "registry.hirePropose", p("old-designer"));
-		await w.ok(HEAD, "registry.hirePropose", p("new-designer"));
-		const options = approvalOptions({ personaId: "new-designer" }, { kind: "hire", id: "new-designer" });
-		const id = await open("hire", approvalOptions({ personaId: "old-designer" }, { kind: "hire", id: "old-designer" }));
-		return { id, options, effects: approvalEffect("hire", options), verify(choice) {
-			const state = (id) => w.registry().personas.find((item) => item.id === id)?.state;
-			assert.equal(state("old-designer"), "proposed");
-			assert.equal(state("new-designer"), choice.value === "accept" ? "active" : undefined);
+	async hire({ w }, value) {
+		await w.ok(HEAD, "registry.hirePropose", candidate("bystander"));
+		const { proposalId: id } = await w.ok(HEAD, "registry.hirePropose", candidate("designer"));
+		return { id, resultLine() {
+			assert.equal(persona(w, "bystander").state, "proposed");
+			const hired = persona(w, "designer");
+			assert.equal(hired?.state, value === "accept" ? "active" : undefined);
+			assert.equal(w.dockets().filter((entry) => entry.personaId === "designer" && entry.kind === "onboard").length, hired ? 1 : 0);
+			return hired ? hired.id + " 채용" : "designer 채용 거부";
 		} };
 	},
-	async retire({ w, open }) {
-		await w.ok(OWNER, "registry.retirePropose", { personaId: "dev", reason: "Hand off" });
-		await w.ok(OWNER, "registry.retirePropose", { personaId: "qa", reason: "Role completed" });
-		const options = approvalOptions({ personaId: "qa" }, { kind: "retire", id: "qa" });
-		const id = await open("retire", approvalOptions({ personaId: "dev" }, { kind: "retire", id: "dev" }));
-		return { id, options, effects: approvalEffect("retire", options), verify(choice) {
-			const qa = w.registry().personas.find((item) => item.id === "qa");
-			assert.equal(qa.state, choice.value === "accept" ? "retired" : "active");
-			assert.equal(w.registry().personas.find((item) => item.id === "dev").state, "active");
+	async retire({ w }, value) {
+		const workId = await active(w, "Successor's task");
+		const session = w.item(workId).sessionId;
+		const { proposalId: id } = await w.ok(OWNER, "registry.retirePropose", { personaId: "dev", successor: "qa" });
+		return { id, resultLine() {
+			const dev = persona(w, "dev");
+			assert.equal(dev.state, value === "accept" ? "retired" : "active");
+			assert.equal(w.running.has(session), value !== "accept");
+			assert.equal(w.item(workId).assignee, value === "accept" ? "qa" : dev.id);
+			return dev.state === "retired" ? dev.id + " 퇴임 · 후임자 " + dev.successors.at(-1) + " 지정" : dev.id + " 퇴임 거부";
 		} };
 	},
-	async merge({ w, open }) {
-		await w.ok(OWNER, "registry.mergePropose", { from: "dev", into: "qa" });
-		await w.ok(OWNER, "registry.mergePropose", { from: "qa", into: "dev" });
-		const options = approvalOptions({ from: "qa", into: "dev" }, { kind: "merge", id: "qa" });
-		const id = await open("merge", approvalOptions({ from: "dev", into: "qa" }, { kind: "merge", id: "dev" }));
-		return { id, options, effects: approvalEffect("merge", options), verify(choice) {
-			const qa = w.registry().personas.find((item) => item.id === "qa");
-			assert.equal(qa.state, choice.value === "accept" ? "retired" : "active");
-			assert.equal(w.registry().personas.find((item) => item.id === "dev").state, "active");
+	async merge({ w }, value) {
+		const { proposalId: id } = await w.ok(OWNER, "registry.mergePropose", { from: "dev", into: "qa" });
+		return { id, resultLine() {
+			const dev = persona(w, "dev");
+			assert.equal(dev.state, value === "accept" ? "retired" : "active");
+			assert.equal(persona(w, "qa").state, "active");
+			return dev.state === "retired" ? dev.id + "을(를) " + dev.successors.at(-1) + "에 병합" : dev.id + " 병합 거부";
 		} };
 	},
-	async goal({ w, open }) {
-		const old = { org: "vlay", goal: { ...GOAL, weight: 1 } };
-		const revised = { org: "vlay", goal: { ...GOAL, weight: 4 } };
-		const choose = (args) => approvalOptions({ verb: "goal.set", args }, null);
-		return {
-			id: await open("goal", choose(old)), options: choose(revised), effects: { accept: [["goal.set", revised]] },
-			async verify(choice) {
-				const { orgs } = await w.kernel.query.state();
-				assert.deepEqual(orgs[0].goals.map((item) => item.weight), choice.value === "accept" ? [4] : []);
-			},
-		};
+	async goal({ w }, value) {
+		const goal = { ...GOAL, weight: 4 };
+		const { proposalId: id } = await w.ok(HEAD, "goal.set", { org: "vlay", goal });
+		return { id, async resultLine() {
+			const { orgs: [org] } = await w.kernel.query.state();
+			const [saved] = org.goals;
+			assert.equal(saved?.weight, value === "accept" ? 4 : undefined);
+			if (!saved) return "변경 없음";
+			assert.deepEqual(saved, { ...goal, state: "open", target: null, due: null, parent: null });
+			const { id, period, weight, title } = saved;
+			return org.id + " 목표 '" + id + "' 설정: " + JSON.stringify({ id, period, weight, title });
+		} };
 	},
-	async budget({ w, open }) {
-		const id = await open("budget", [option("raise", "$50", { id: "vlay", usd: 50 }), option("wait", "Wait")]);
-		const changed = { id: "vlay", usd: 25 };
+	async budget({ w, open }, value) {
 		const before = w.registry().orgs[0].budget.usd;
-		return {
-			id, options: [option("raise", "$25", changed), option("wait", "Wait until next week")],
-			effects: { raise: [["budget.set", changed]] },
-			verify(choice) { assert.equal(w.registry().orgs[0].budget.usd, choice.value === "raise" ? 25 : before); },
-		};
+		const id = await open("budget", [option("raise", "$25", { id: "vlay", usd: 25 }), option("wait", "Wait")]);
+		return { id, resultLine() {
+			const [org] = w.registry().orgs;
+			assert.equal(org.budget.usd, value === "raise" ? 25 : before);
+			return org.budget.usd === before ? "변경 없음" : org.id + " 주간 한도 $" + org.budget.usd + "로 변경";
+		} };
 	},
-	async rework({ w, open }) {
-		const first = await active(w, "Older task");
-		const workId = await active(w, "Revised task");
+	async rework({ w, open }, value) {
+		const first = await active(w, "Other task");
+		const workId = await active(w, "Held task");
 		await w.ok(SYSTEM, "work.hold", { workId, reason: "rework" });
-		const choices = (id) => [option("again", "Resume", { workId: id }), option("reroute", "Reassign", { workId: id, assignee: null }), option("cancel", "Cancel", { workId: id })];
-		return { id: await open("rework", choices(first), { workId: first }), options: choices(workId), effects: {
-			again: [["work.resume", { workId }]],
-			reroute: [["work.resume", { workId }], ["work.reassign", { workId, assignee: null }]],
-			cancel: [["work.cancel", { workId }]],
-		}, verify(choice) {
+		const id = await open("rework", [option("again", "Resume", { workId }), option("reroute", "Reassign", { workId, assignee: null }), option("cancel", "Cancel", { workId })], { workId });
+		return { id, resultLine() {
+			const item = w.item(workId);
 			assert.equal(w.item(first).state, "active");
-			assert.notEqual(w.item(workId).state, "hold");
-			if (choice.value === "cancel") assert.equal(w.item(workId).state, "cancelled");
-			if (choice.value === "reroute") assert.equal(w.item(workId).assignee, null);
+			assert.equal(item.state, value === "cancel" ? "cancelled" : value === "reroute" ? "routed" : "active");
+			return item.id + (item.state === "cancelled" ? " 취소" : item.assignee === null ? " 재개 후 새 담당자에게 재배정" : " 재개");
 		} };
 	},
-	async stuck({ w, open }) {
-		const first = await active(w, "Older task");
-		const workId = await active(w, "Revised task");
-		const choices = (id) => [option("again", "Try again", { workId: id }), option("stop", "Stop"), option("cancel", "Cancel", { workId: id })];
-		return { id: await open("stuck", choices(first), { workId: first }), options: choices(workId), effects: {
-			cancel: [["work.cancel", { workId }]],
-		}, verify(choice) {
-			assert.equal(w.item(first).state, "active");
-			assert.equal(w.item(workId).state, choice.value === "cancel" ? "cancelled" : "active");
+	async stuck({ w, open, proposal }, value) {
+		const workId = await order(w, { title: "Stuck task" });
+		await w.ok(SYSTEM, "work.route", { workId });
+		const subject = { type: "work", id: workId };
+		const events = w.events();
+		const dockets = Array.from({ length: 3 }, (_, i) => ({ id: "failed-" + i, kind: "route", state: "failed", subject,
+			facts: { since: events.find((event) => event.type === "routed").seq } }));
+		saveDockets(w, dockets);
+		const args = { workId, subject, kind: "route", dockets: dockets.map((entry) => entry.id) };
+		const id = await open("stuck", [option("again", "Retry", args), option("stop", "Stop", args), option("cancel", "Cancel", args)], { workId, subject });
+		return { id, resultLine() {
+			const pending = planDispatch({ items: w.items(), events: w.events(), dockets, proposals: [proposal(id)], registry: w.registry(),
+				usage: { orgs: {}, personas: {} }, policy: DEFAULT_POLICY, nowMs: w.clock, memoryExists: () => true, running: new Set(), uuid: () => "session" });
+			const retry = pending.find(({ docket }) => docket?.kind === "route");
+			assert.equal(retry?.docket.subject.id, value === "again" ? workId : undefined);
+			assert.equal(pending.some(({ command }) => command?.args.family === "stuck"), false);
+			const item = w.item(workId);
+			assert.equal(item.state, value === "cancel" ? "cancelled" : "routed");
+			return "route " + item.id + (retry ? " 다시 실행" : item.state === "cancelled" ? " 취소" : " 재시도 중지");
 		} };
 	},
-	async conflict({ w, open }) {
+	async conflict({ w, open }, value) {
 		for (const id of ["slot-a", "slot-b"]) await w.ok(OWNER, "calendar.put", { item: slot(id) });
-		const choices = (id) => [option("keep", "Keep"), option("drop", `Remove ${id}`, { id })];
-		return { id: await open("conflict", choices("slot-a")), options: choices("slot-b"), effects: {
-			drop: [["calendar.remove", { id: "slot-b" }]],
-		}, verify(choice) {
-			assert.deepEqual(w.kernel.query.calendar({}).items.map((item) => item.id), choice.value === "drop" ? ["slot-a"] : ["slot-a", "slot-b"]);
+		const id = await open("conflict", [option("keep", "Keep"), option("drop", "Remove slot-b", { id: "slot-b" })]);
+		return { id, resultLine() {
+			const remaining = w.kernel.query.calendar({}).items.map((item) => item.id);
+			assert.deepEqual(remaining, value === "drop" ? ["slot-a"] : ["slot-a", "slot-b"]);
+			return remaining.includes("slot-b") ? "변경 없음" : "일정 'slot-b' 삭제";
 		} };
 	},
 };
 
 const values = {
-	ask: ["decision-0", "decision-1"], hire: ["accept", "reject"], retire: ["accept", "reject"],
+	ask: ["finish", "continue"], hire: ["accept", "reject"], retire: ["accept", "reject"],
 	merge: ["accept", "reject"], goal: ["accept", "reject"], budget: ["raise", "wait"],
 	rework: ["again", "reroute", "cancel"], stuck: ["again", "stop", "cancel"], conflict: ["keep", "drop"],
 };
 
-test("gate 7 refuses a prose-only budget revision", async (t) => {
+test("gate 8 finding 1: reject a stuck card whose subject and work ID disagree", async (t) => {
 	const f = await fixture(t);
-	const proposalId = await f.open("budget", [option("raise", "Apply", { id: "vlay", usd: 50 })]);
-	const out = await f.w.exec(HEAD, "proposal.revise", { proposalId, form: "full", text: "Apply $25" });
-	assert.equal(out.code, "bad_revision");
-	assert.equal(f.proposal(proposalId).revisions.length, 1);
+	const a = await active(f.w, "Task A");
+	const b = await active(f.w, "Task B");
+	const subject = { type: "work", id: a };
+	const outcome = await f.w.exec(SYSTEM, "proposal.open", {
+		family: "stuck", org: "vlay", workId: b, subject, effect,
+		options: [option("cancel", "Cancel A", { workId: b, subject, kind: "route", dockets: ["docket-a"] })],
+	});
+	assert.equal(outcome.code, "bad_options");
+	assert.equal(f.w.proposals().length, 0);
+	assert.equal(f.w.item(a).state, "active");
+	assert.equal(f.w.item(b).state, "active");
 });
+
+test("gate 8 finding 2: hire cannot move an accept target to a different persona", async (t) => {
+	const f = await fixture(t);
+	const { w } = f;
+	await w.ok(HEAD, "registry.hirePropose", candidate("designer-b"));
+	const { proposalId } = await w.ok(HEAD, "registry.hirePropose", candidate("designer-a"));
+	const mixed = approvalOptions({ personaId: "designer-b" }, { kind: "hire", id: "designer-a" });
+	assert.equal((await w.exec(HEAD, "proposal.revise", { proposalId, form: "short", options: mixed })).code, "bad_revision");
+	assert.equal((await w.exec(SYSTEM, "proposal.open", { family: "hire", org: "vlay", effect, options: mixed, supersedes: proposalId })).code, "bad_options");
+	assert.equal(f.proposal(proposalId).state, "open");
+	const { card, response } = await tap(f, proposalId, "accept");
+	assert.equal(response.ok, true);
+	assert.deepEqual(response.result.effect, { personaId: "designer-a", state: "active" });
+	assert.equal(card.options[0].effectLine, `${persona(w, "designer-a").id} 채용`);
+	assert.equal(persona(w, "designer-b").state, "proposed");
+});
+
+test("gate 8 finding 3: a text-only report answer records exact text without rework", async (t) => {
+	const f = await fixture(t);
+	const { workId, cards: [proposal] } = await checked(f.w, [{ id: "date", question: "Which date works?", options: [] }]);
+	const text = " Tuesday ";
+	const { card, response } = await tap(f, proposal.id, null, text, "org");
+	assert.equal(response.ok, true);
+	const item = f.w.item(workId);
+	assert.equal(item.state, "decide");
+	assert.deepEqual(item.answers.map(({ choice, text }) => [choice, text]), [[null, text]]);
+	assert.equal(card.textEffectLine, "답변만 기록");
+});
+
+test("gate 8 finding 3: an explicit answer-only option records without moving the work", async (t) => {
+	const f = await fixture(t);
+	const { workId, cards: [proposal] } = await checked(f.w, [{ id: "answer", question: "Record only?", options: [{ value: "answer-only", label: "Record only" }] }]);
+	const { card, response } = await tap(f, proposal.id, "answer-only", "Tuesday");
+	assert.equal(response.ok, true);
+	const item = f.w.item(workId);
+	assert.equal(item.state, "decide");
+	assert.deepEqual(item.answers.map(({ choice, text }) => [choice, text]), [["answer-only", "Tuesday"]]);
+	assert.equal(card.options[0].effectLine, "답변만 기록");
+});
+
+test("gate 8 finding 3: finish after continue completes the round", async (t) => {
+	const f = await fixture(t);
+	const asks = ["continue", "finish"].map((value, index) => ({ id: value, question: `${index} ${value}?`, options: [{ value, label: value }] }));
+	const { workId, cards: [first, second] } = await checked(f.w, asks);
+	assert.equal((await tap(f, first.id, "continue")).response.ok, true);
+	assert.equal(f.w.item(workId).state, "decide");
+	const { card, response } = await tap(f, second.id, "finish");
+	assert.equal(response.ok, true);
+	const item = f.w.item(workId);
+	assert.equal(item.state, "done");
+	assert.equal(card.options[0].effectLine, `${item.id} 작업 완료`);
+	assert.deepEqual(item.answers.map(({ choice }) => choice), ["continue", "finish"]);
+});
+
+test("gate 8: finishing the last split child puts its parent in check", async (t) => {
+	const f = await fixture(t);
+	const { w } = f;
+	const parent = await order(w, { doneWhen: ["a", "b"] });
+	await w.tick();
+	const { children: [first, last] } = await w.ok(HEAD, "work.split", { workId: parent, children: [
+		{ title: "A", covers: ["a"], doneWhen: ["a"] }, { title: "B", covers: ["b"], doneWhen: ["b"] },
+	] });
+	for (const [workId, criterion] of [[first, "a"], [last, "b"]]) {
+		await w.ok(HEAD, "work.assign", { workId, assignee: "dev" });
+		await w.ok(DEV, "work.ack", { workId });
+		const asks = criterion === "a" ? [] : [{ id: "finish", question: "Finish B?", options: [{ value: "finish" }] }];
+		await w.ok(DEV, "work.report", { workId, report: report([criterion], asks) });
+		await w.ok(HEAD, "work.check", { workId, accept: true });
+	}
+	assert.equal(w.item(parent).state, "hold");
+	const decision = w.proposals().find(({ workId }) => workId === last);
+	const { card, response } = await tap(f, decision.id, "finish");
+	assert.equal(response.ok, true);
+	assert.equal(w.item(last).state, "done");
+	assert.equal(w.item(parent).state, "check");
+	assert.equal(card.options[0].effectLine, `${w.item(last).id} 작업 완료`);
+});
+
+test("gate 8 finding 4: failed retirement keeps the same card grant retryable", async (t) => {
+	const f = await fixture(t);
+	const { w } = f;
+	const first = await active(w, "First task");
+	const second = await active(w, "Second task");
+	const sid = w.item(first).sessionId;
+	const failed = w.item(second).sessionId;
+	const { proposalId } = await w.ok(OWNER, "registry.retirePropose", { personaId: "dev", successor: "qa" });
+	const card = await f.screen("live", proposalId);
+	const { token } = await f.grant(card, "accept");
+	const before = [w.registry(), w.items(), f.proposal(proposalId)];
+	w.stopFails.add(failed);
+	assert.deepEqual(await f.submit(card, "accept", token, undefined, "retry-tap"), {
+		ok: false, code: "session_stop_failed", stoppedSessionIds: [sid], failedSessionId: failed,
+	});
+	assert.deepEqual([w.registry(), w.items(), f.proposal(proposalId)], before);
+	assert.deepEqual([w.running.has(sid), w.running.has(failed)], [false, true]);
+	w.stopFails.delete(failed);
+	assert.equal((await f.submit(card, "accept", token, undefined, "retry-tap")).ok, true);
+	assert.deepEqual(w.stops, [sid, failed]);
+	assert.deepEqual([w.item(first).assignee, w.item(second).assignee], ["qa", "qa"]);
+	const dev = persona(w, "dev");
+	assert.equal(dev.state, "retired");
+	assert.equal(card.options[0].effectLine, `${dev.id} 퇴임 · 후임자 ${dev.successors.at(-1)} 지정`);
+	assert.equal((await f.submit(card, "accept", token)).ok, false);
+});
+
+test("gate 8 finding 5: a rework revision cannot replace again with resume", async (t) => {
+	const f = await fixture(t);
+	const workId = await active(f.w, "Held work");
+	await f.w.ok(SYSTEM, "work.hold", { workId, reason: "rework" });
+	const id = await f.open("rework", [option("again", "Try again", { workId })], { workId });
+	assert.equal((await f.w.exec(HEAD, "proposal.revise", {
+		proposalId: id, form: "short", options: [option("resume", "Resume", { workId })],
+	})).code, "bad_revision");
+	const { card, response } = await tap(f, id, "again");
+	assert.equal(response.ok, true);
+	assert.equal(f.w.item(workId).state, "active");
+	assert.equal(card.options[0].effectLine, `${f.w.item(workId).id} 재개`);
+});
+
+test("gate 8 finding 6: stored stuck metadata outside args cannot be accepted", async (t) => {
+	const f = await fixture(t);
+	const workId = await order(f.w, { title: "Stuck route" });
+	await f.w.ok(SYSTEM, "work.route", { workId });
+	const subject = { type: "work", id: workId };
+	const id = await f.open("stuck", [option("stop", "Stop", { workId, kind: "route", subject, dockets: ["d1", "d2", "d3"] })], { workId, subject });
+	replaceOptions(f.w, f.proposal(id), [{ ...option("stop", "Stop", { workId }), kind: "route", subject, dockets: ["d1", "d2", "d3"] }]);
+	const { response } = await tap(f, id, "stop");
+	assert.equal(response.code, "bad_options");
+	assert.equal(f.proposal(id).state, "open");
+	assert.deepEqual(f.proposal(id).answers, []);
+	assert.equal(f.w.item(workId).state, "routed");
+});
+
+for (const family of ["goal", "calendar"]) {
+	test(`gate 8 finding 7: an already removed ${family} cannot settle a deletion`, async (t) => {
+		const f = await fixture(t);
+		const { w } = f;
+		let proposalId, choice;
+		if (family === "goal") {
+			await w.ok(OWNER, "goal.set", { org: "vlay", goal: GOAL });
+			({ proposalId } = await w.ok(HEAD, "goal.remove", { org: "vlay", id: GOAL.id }));
+			await w.ok(OWNER, "goal.remove", { org: "vlay", id: GOAL.id });
+			choice = "accept";
+		} else {
+			await w.ok(OWNER, "calendar.put", { item: slot("slot-a") });
+			proposalId = await f.open("conflict", [option("drop", "Delete", { id: "slot-a" })]);
+			await w.ok(OWNER, "calendar.remove", { id: "slot-a" });
+			choice = "drop";
+		}
+		const { card, response } = await tap(f, proposalId, choice);
+		assert.match(card.options[0].effectLine, /삭제/);
+		assert.equal(response.code, "not_found");
+		assert.equal(f.proposal(proposalId).state, "open");
+		assert.deepEqual(f.proposal(proposalId).answers, []);
+		if (family === "goal") assert.deepEqual((await w.kernel.query.state()).orgs[0].goals, []);
+		else assert.deepEqual(w.kernel.query.calendar({}).items, []);
+	});
+}
 
 test("gate 7 a second preissued grant cannot settle a completed proposal using the same command id", async (t) => {
 	const f = await fixture(t);
@@ -252,7 +439,7 @@ for (const [verb, choice] of [["registry.reject", "reject"], ["registry.retireAp
 		};
 		await rejected(prior);
 		const stale = (await f.grant(prior, choice)).token;
-		await f.revise(proposalId, prior.options);
+		await f.revise(proposalId);
 		const current = await f.screen("org", proposalId);
 		assert.match(current.options.find(({ value }) => value === choice).effectLine, new RegExp(personaId));
 		await rejected(prior, stale);
@@ -299,13 +486,13 @@ test("gate 7 a newer succession supersedes the old card without accepting it", a
 test("gate 7 a failing merge follow-up leaves the proposal open and registry unchanged", async (t) => {
 	const f = await fixture(t);
 	const { proposalId } = await f.w.ok(OWNER, "registry.mergePropose", { from: "dev", into: "qa" });
-	await f.revise(proposalId, approvalOptions({ from: "dev", into: HEAD.personaId }, { kind: "merge", id: "dev" }));
-	const card = await f.screen("live", proposalId);
+	const divergent = await f.open("merge", approvalOptions({ from: "dev", into: HEAD.personaId }, { kind: "merge", id: "dev" }), { supersedes: proposalId });
+	const card = await f.screen("live", divergent);
 	const prior = f.w.registry();
 	assert.equal((await f.submit(card, "accept", (await f.grant(card, "accept")).token)).code, "no_pending");
 	assert.deepEqual(f.w.registry(), prior);
-	assert.equal(f.proposal(proposalId).state, "open");
-	assert.deepEqual(f.proposal(proposalId).answers, []);
+	assert.equal(f.proposal(divergent).state, "open");
+	assert.deepEqual(f.proposal(divergent).answers, []);
 });
 
 test("gate 7 goal deletion has a distinct effect line and changes only the named goal", async (t) => {
@@ -323,7 +510,7 @@ test("gate 7 goal deletion has a distinct effect line and changes only the named
 });
 
 for (const choice of ["again", "stop"]) {
-	test(`gate 7 deferred ${choice} uses B's revised args, never A's first revision`, async (t) => {
+	test(`gate 7 deferred ${choice} uses the new proposal and never the superseded target`, async (t) => {
 		const f = await fixture(t);
 		const { w } = f;
 		const ids = [await order(w, { title: "Task A" }), await order(w, { title: "Task B" })];
@@ -333,6 +520,7 @@ for (const choice of ["again", "stop"]) {
 			id: `${id}-${i}`, kind: "route", state: "failed", subject: { type: "work", id },
 			facts: { since: events.find((event) => event.workId === id && event.type === "routed").seq },
 		})));
+		saveDockets(w, dockets);
 		const plan = (proposals) => planDispatch({
 			items: w.items(), events, dockets, proposals, registry: w.registry(), usage: { orgs: {}, personas: {} },
 			policy: DEFAULT_POLICY, nowMs: w.clock, memoryExists: () => true, running: new Set(), uuid: () => "session",
@@ -345,8 +533,8 @@ for (const choice of ["again", "stop"]) {
 				kind: "route", subject, dockets: affected,
 			}));
 		};
-		const proposalId = await f.open("stuck", choices(ids[0]), { workId: ids[0] });
-		await f.revise(proposalId, choices(ids[1]));
+		const oldId = await f.open("stuck", choices(ids[0]), { workId: ids[0] });
+		const proposalId = await f.open("stuck", choices(ids[1]), { workId: ids[1], supersedes: oldId });
 		const shown = await f.screen("live", proposalId);
 		assert.equal((await f.submit(shown, choice, (await f.grant(shown, choice)).token)).ok, true);
 		const actions = plan([f.proposal(proposalId)]);
@@ -392,51 +580,17 @@ for (const [family, prepare] of Object.entries(cases)) {
 	for (const page of ["live", "org"]) for (const value of values[family]) {
 		test(`decision invariant /${page}: ${family}/${value}`, async (t) => {
 			const f = await fixture(t);
-			const { w, proposal, open, revise, screen, grant, submit } = f;
-			const { id, options, effects, verify } = await prepare(f);
-			const chosen = options.find((entry) => entry.value === value);
-			const other = options.find((entry) => entry.value !== value).value;
-			const wrongId = await open("survey", options);
-			const prior = await screen(page, id);
-			const older = (await grant(prior, value)).token;
-			assert.ok(older);
-			await revise(id, options);
-			const current = await screen(page, id);
-			assert.equal(current.revision, prior.revision + 1);
-			assert.deepEqual(current.options.map(({ value, label }) => [value, label]), options.map(({ value, label }) => [value, label]));
-			assert.deepEqual(proposal(id).revisions.at(-1).options.map(({ args }) => args), options.map(({ args }) => args));
-			const currentToken = (await grant(current, value)).token;
-			assert.ok(currentToken);
-			const snapshot = () => ({ registry: w.registry(), work: w.items(), calendar: w.kernel.query.calendar({}) });
-			const baseline = snapshot();
-			const refused = async (pending, selected, token, commandId) => {
-				assert.equal((await submit(pending, selected, token, undefined, commandId)).ok, false);
-				assert.deepEqual(snapshot(), baseline);
-				assert.deepEqual(proposal(id).answers, []);
-				assert.deepEqual(proposal(wrongId).answers, []);
-			};
-			await refused(prior, value, older);
-			await refused(current, other, currentToken);
-			await refused({ ...current, id: wrongId }, value, currentToken);
-			await w.ok(OWNER, "proposal.later", { proposalId: id, when: w.clock });
-			const start = w.commandLines().length;
-			const parkedToken = (await grant(current, value)).token;
-			assert.equal(parkedToken, undefined);
-			await refused(current, value, currentToken);
-			await w.ok(SYSTEM, "proposal.reopen", { proposalId: id });
-			const shown = await screen(page, id);
-			const fresh = (await grant(shown, value)).token;
-			assert.ok(fresh);
-			assert.equal((await submit(shown, value, fresh, undefined, "chosen-tap")).ok, true);
-			assert.equal((await submit(shown, value, fresh, undefined, "chosen-tap")).ok, false);
-			assert.equal((await submit(shown, value, fresh)).ok, false);
-			assert.deepEqual(proposal(id).answers.map((answer) => [answer.revision, answer.choice, answer.via]), [[shown.revision, value, "screen"]]);
-			assert.deepEqual(proposal(wrongId).answers, []);
-			const applied = w.commandLines().slice(start);
-			const parent = applied.find((entry) => entry.commandId === "chosen-tap" && entry.intent);
-			assert.deepEqual(parent.intent.applied.map(({ verb, args }) => notice(verb, verb === "work.decide" && args.rework ? { workId: args.workId, rework: args.rework } : args)), effects[value] ?? []);
-			assert.equal(applied.filter((entry) => entry.commandId === "chosen-tap" && entry.result?.ok).length, 1);
-			await verify(chosen);
+			const { id, resultLine } = await prepare(f, value);
+			const prior = await f.screen(page, id);
+			await f.revise(id);
+			const shown = await f.screen(page, id);
+			assert.equal(shown.revision, prior.revision + 1);
+			const chosen = shown.options.find((entry) => entry.value === value);
+			const { token } = await f.grant(shown, value);
+			const response = await f.submit(shown, value, token);
+			assert.equal(response.ok, true, response.code);
+			assert.equal(chosen.effectLine, await resultLine());
+			assert.deepEqual(f.proposal(id).answers.map((answer) => [answer.revision, answer.choice, answer.via]), [[shown.revision, value, "screen"]]);
 		});
 	}
 }
@@ -446,33 +600,41 @@ test("gate 6 option identity: report and revision reject duplicate or blank valu
 	const { w, open, screen, grant, submit } = f;
 	const workId = await active(w, "Two report options");
 	const send = (options) => w.exec(DEV, "work.report", { workId, report: report(["오타 없음"], [{ ...ask("reply"), options }]) });
-	const finish = { value: "finish", label: "Finish", next: "done" };
-	const continueWork = { value: "continue", label: "Continue", next: "continue" };
+	const finish = { value: "finish", label: "Finish" };
+	const continueWork = { value: "continue", label: "Continue" };
 	assert.equal((await send([finish, { ...continueWork, value: finish.value }])).code, "bad_options");
 	assert.equal((await send([finish, { ...continueWork, value: " " }])).code, "bad_options");
 	assert.equal((await send([finish, continueWork])).ok, true);
 	await w.ok(HEAD, "work.check", { workId, accept: true });
 	const id = w.proposals().find((entry) => entry.workId === workId).id;
 	const { code } = await w.exec(HEAD, "proposal.revise", { proposalId: id, form: "short", options: [finish, finish] });
-	assert.equal(code, "bad_options");
+	assert.equal(code, "bad_revision");
 	await assert.rejects(open("survey", [{ value: "" }]), /bad_options/);
 	const card = await screen("live", id);
 	const choice = card.options.find(({ label }) => label === "Continue").value;
 	assert.equal((await submit(card, choice, (await grant(card, choice)).token)).ok, true);
-	assert.equal(w.item(workId).answers[0].next, "continue");
+	assert.equal(w.item(workId).answers[0].choice, "continue");
 	assert.notEqual(w.item(workId).state, "done");
 });
 
-test("gate 6 money: the $25 button applies $25, not the original $50", async (t) => {
+test("gate 8: a replacement invalidates the old grant and its displayed $25 cap is applied", async (t) => {
 	const f = await fixture(t);
 	const opts = (usd) => [{ ...option("raise", `Apply $${usd}`, { id: "vlay", usd }), usd, scope: { id: "vlay" } }];
-	const id = await f.open("budget", opts(50), { text: "Weekly limit $50" });
-	await f.revise(id, opts(25), { text: "Set weekly cap to $25" });
+	const oldId = await f.open("budget", opts(50), { text: "Weekly limit $50" });
+	const old = await f.screen("org", oldId);
+	const { token } = await f.grant(old, "raise");
+	const id = await f.open("budget", opts(25), { text: "Set weekly cap to $25", supersedes: oldId });
+	assert.equal(f.proposal(oldId).state, "superseded");
+	assert.equal(f.proposal(id).supersedes, oldId);
+	assert.equal((await f.submit(old, "raise", token)).ok, false);
+	assert.deepEqual(f.proposal(oldId).answers, []);
 	const { card } = await f.tool("answer", { proposalId: id });
 	assert.ok(card.lines.includes("Set weekly cap to $25"));
 	const grant = await f.grant(card.decision, "raise");
 	const result = await f.submit(card.decision, "raise", grant.token);
-	assert.deepEqual([result.ok, f.w.registry().orgs[0].budget.usd, card.decision.options[0].label], [true, 25, "Apply $25"]);
+	const [org] = f.w.registry().orgs;
+	assert.deepEqual([result.ok, org.budget.usd, card.decision.options[0].label], [true, 25, "Apply $25"]);
+	assert.equal(card.decision.options[0].effectLine, `${org.id} 주간 한도 $${org.budget.usd}로 변경`);
 });
 
 test("gate 6 owner authority: keyboard answers and the old /org revision cannot settle", async (t) => {
@@ -482,7 +644,7 @@ test("gate 6 owner authority: keyboard answers and the old /org revision cannot 
 	assert.equal(reply.code, "needs_tap");
 	const prior = await f.screen("org", id);
 	const token = (await f.grant(prior, "yes")).token;
-	await f.revise(id, [option("yes", "Yes, revised")]);
+	await f.revise(id);
 	assert.equal((await f.submit(prior, "yes", token)).ok, false);
 	assert.deepEqual(f.proposal(id).answers, []);
 });
@@ -526,7 +688,7 @@ test("gate 6 speakable-only revision: next_item and answer expose the new condit
 	const f = await fixture(t);
 	const id = await f.open("survey", [option("yes", "Yes")]);
 	const condition = "Only if the deposit is refunded.";
-	await f.revise(id, undefined, { text: "", speakable: condition });
+	await f.revise(id, { text: "", speakable: condition });
 	for (const [name, args] of [["next_item", {}], ["answer", { proposalId: id }]]) {
 		const result = await f.tool(name, args);
 		assert.ok(result.card.lines.includes(condition));
@@ -555,7 +717,7 @@ test("gate 6 resume: restore every shown decision still open, not the last parke
 		await f.screen("live", id);
 	}
 	const [first, second, third, last] = ids;
-	await f.revise(first, [option("yes", "Yes after revision")]);
+	await f.revise(first, { text: "Yes after revision" });
 	const settled = await f.screen("live", third);
 	await f.submit(settled, "yes", (await f.grant(settled, "yes")).token);
 	await f.tool("later", { id: last });

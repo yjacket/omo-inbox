@@ -5,7 +5,7 @@ import { periodStart } from "../src/org/budget.mjs";
 import { classify, DEFAULT_POLICY, needsTap } from "../src/org/policy.mjs";
 import { addRevision, addSignal, answer, later, markShown, openProposal, reopenDue } from "../src/org/proposals.mjs";
 
-const restate = (proposal, revision, actor) => addRevision(proposal, { ...revision, options: proposal.options }, actor);
+const restate = addRevision;
 
 const MIN = 60000;
 const HOUR = 60 * MIN;
@@ -57,7 +57,7 @@ function ev(seq, type, at, workId = "w-261209-aaaaaa") {
 	return { seq, at, workId, type, by: "system", commandId: null, data: {} };
 }
 
-function proposal(extra = {}, { id = "p-261209-aaaaaa", auto = false, family = "ask" } = {}) {
+function proposal(extra = {}, { id = "p-261209-aaaaaa", auto = false, family = "survey" } = {}) {
 	const made = openProposal(
 		{
 			family,
@@ -65,7 +65,7 @@ function proposal(extra = {}, { id = "p-261209-aaaaaa", auto = false, family = "
 			question: "q",
 			text: "long text",
 			speakable: "first words",
-			options: [{ value: "yes", rec: true }],
+			options: [{ value: family === "conflict" ? "keep" : "yes", rec: true }],
 			effect: { kind: "plain", reversible: "yes", withinGoal: auto, withinBudget: true },
 		},
 		{ now: NOW - DAY, makeId: () => id, policy: DEFAULT_POLICY },
@@ -405,7 +405,7 @@ test("a calendar conflict across organizations opens one owner proposal per pair
 	for (const { args } of first.commands) {
 		assert.equal(args.family, "conflict");
 		assert.deepEqual(args.options.map((option) => option.value), ["keep", "drop"]);
-		assert.equal(args.options[1].itemId, "b1");
+		assert.equal(args.options[1].args.id, "b1");
 		assert.equal(classify(args.effect, DEFAULT_POLICY), "owner");
 	}
 	assert.notEqual(first.commands[0].commandId, first.commands[1].commandId);

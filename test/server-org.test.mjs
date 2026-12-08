@@ -517,7 +517,7 @@ test("deferring one of two asks and answering the other keeps the item in decide
 	const orderLaunch = await tickUntilLaunch(ctx, new RegExp(`^org-order ${workId}$`));
 	const asDev = { sessionId: orderLaunch.sessionId };
 	await ok(ctx, "work.ack", { workId }, asDev);
-	const ask = (id) => ({ id, question: `${id} 어떻게 할까요?`, options: [{ value: `${id}-0`, label: "계속", why: "이유", rec: true, next: "continue" }, { value: `${id}-1`, label: "끝", why: "이유", rec: false, next: "done" }], effectKind: "plain", reversible: "yes" });
+	const ask = (id) => ({ id, question: `${id} 어떻게 할까요?`, options: [{ value: "continue", label: "계속", why: "이유", rec: true }, { value: "finish", label: "끝", why: "이유", rec: false }], effectKind: "plain", reversible: "yes" });
 	const report = { summary: "고쳤습니다", speakable: "오타를 고쳤습니다.", evidence: [{ kind: "commit", ref: "abc" }], doneWhen: [{ criterion: "오타 없음", met: true, evidence: "commit abc" }], asks: [ask("a1"), ask("a2")] };
 	await ok(ctx, "work.report", { workId, report }, asDev);
 	await ok(ctx, "work.check", { workId, accept: true }, asHead);
@@ -528,7 +528,7 @@ test("deferring one of two asks and answering the other keeps the item in decide
 	await tick(ctx);
 
 	ctx.clock.at += 20 * MIN;
-	const choice = first.revisions.at(-1).options[0].value;
+	const choice = first.options[0].value;
 	const revision = first.revisions.at(-1).n;
 	const { token } = (await postJson(ctx, "/api/org/confirm", { subject: { type: "proposal", id: first.id }, revision, choice })).body;
 	assert.ok(token);

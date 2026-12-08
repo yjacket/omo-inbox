@@ -1,6 +1,6 @@
 import { canLaunch, periodStart } from "./budget.mjs";
 import { tzOffsetMin } from "./policy.mjs";
-import { answeredOption, isUnanswered, optionsAt } from "./proposals.mjs";
+import { answeredOption, isUnanswered, optionsOf } from "./proposals.mjs";
 import { makeId } from "./store.mjs";
 
 /**
@@ -16,6 +16,31 @@ const SAME_STATE_EVENTS = new Set(["delivered", "progress", "demand", "reminded"
 const ADDRESSED_EVENTS = new Set(["demand", "reminded", "noted"]);
 // `reassigned` hands the item to a new session, so it restarts the count as an assign does.
 const ANSWERING_EVENTS = new Set(["acked", "progress", "reported", "assigned", "reassigned"]);
+
+const sameSubject = (a, b) => a.type === b.type && a.id === b.id;
+const appliesTo = ({ kind, subject }, option) => option?.args?.kind === kind && option.args.subject && sameSubject(subject, option.args.subject);
+
+function retryBarrier(kind, subject, events, dockets, proposals) {
+	const matching = dockets.filter((docket) => docket.kind === kind && sameSubject(subject, docket.subject));
+	const since = subject.type === "work" ? events.findLast((event) => !SAME_STATE_EVENTS.has(event.type))?.seq ?? null : null;
+	const settled = proposals.filter((proposal) => proposal.family === "stuck" && proposal.state === "accepted")
+		.map(answeredOption).filter((option) => appliesTo({ kind, subject }, option));
+	const restarted = new Set(settled.filter(({ value }) => value === "again").flatMap(({ args }) => args.dockets ?? []));
+	return {
+		active: matching.some((docket) => OPEN_DOCKET.has(docket.state)),
+		stopped: settled.some(({ value }) => value === "stop"),
+		since,
+		fruitless: matching.filter((docket) => ENDED_DOCKET.has(docket.state) && (docket.facts.since ?? null) === since && !restarted.has(docket.id))
+			.map(({ id }) => id),
+	};
+}
+
+export function canChangeRetryBarrier(args, events, dockets, proposals) {
+	const { active, stopped, fruitless } = retryBarrier(args.kind, args.subject, events, dockets, proposals);
+	return !active && !stopped && fruitless.length >= STUCK_LIMIT &&
+		new Set(args.dockets).size === args.dockets.length && args.dockets.every((id) => fruitless.includes(id)) &&
+		fruitless.length - args.dockets.length < STUCK_LIMIT;
+}
 
 export function planDispatch({ items, events, dockets, proposals, registry, usage, policy, nowMs, uuid, memoryExists, running }) {
 	const personas = new Map(registry.personas.map((persona) => [persona.id, persona]));
@@ -66,25 +91,15 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 	/** Rules 3, 9, 10, 12 and 1 create through here, so that rule 18 holds for each. */
 	const ensureDocket = (kind, fields, title) => {
 		const { subject } = fields;
-		const same = (other) => other.type === subject.type && other.id === subject.id;
-		const matching = dockets.filter((docket) => docket.kind === kind && same(docket.subject));
-		if (matching.some((docket) => OPEN_DOCKET.has(docket.state))) return;
-		// A docket counts only while the work item has not changed state since it was created.
-		const since = subject.type === "work" ? (history.get(subject.id).findLast((event) => !SAME_STATE_EVENTS.has(event.type))?.seq ?? null) : null;
-		const applies = (option) => option?.args?.kind === kind && option.args.subject && same(option.args.subject);
+		const { active, stopped, since, fruitless } = retryBarrier(kind, subject, history.get(subject.id) ?? [], dockets, proposals);
 		const barriers = proposals.filter((proposal) => proposal.family === "stuck");
-		const settled = barriers.filter((proposal) => proposal.state === "accepted").map(answeredOption).filter(applies);
-		if (settled.some(({ value }) => value === "stop")) return;
-		const restarted = new Set(settled.filter(({ value }) => value === "again").flatMap(({ args }) => args.dockets ?? []));
-		const fruitless = matching
-			.filter((docket) => ENDED_DOCKET.has(docket.state) && (docket.facts.since ?? null) === since && !restarted.has(docket.id))
-			.map((docket) => docket.id);
+		if (active || stopped) return;
 		if (fruitless.length < STUCK_LIMIT) {
 			addDocket(kind, { ...fields, facts: { since } });
 			return;
 		}
-		if (barriers.some((proposal) => isUnanswered(proposal) && optionsAt(proposal).some((option) =>
-			applies(option) && option.args.dockets?.some((id) => fruitless.includes(id))))) return;
+		if (barriers.some((proposal) => isUnanswered(proposal) && optionsOf(proposal).some((option) =>
+			appliesTo({ kind, subject }, option) && option.args.dockets?.some((id) => fruitless.includes(id))))) return;
 		openStuck(kind, fields, title, fruitless);
 	};
 
@@ -104,7 +119,7 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 			text: `${speakable} (${kind} ${subject.type} ${subject.id})`,
 			speakable,
 			options,
-			// Outside the goal makes the class owner: the chief must not answer this one, and no tap is needed.
+			// Outside the goal makes the class owner: the chief must not answer this one.
 			effect: { kind: "plain", reversible: "yes", withinGoal: false, withinBudget: true },
 		});
 	};
@@ -251,7 +266,7 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 		for (const { scope, org, name, cap, used } of refused.values()) {
 			const asked = proposals.some((proposal) => {
 				if (proposal.family !== "budget") return false;
-				const raise = optionsAt(proposal, proposal.revisions?.[0]?.n).find((option) => option.value === "raise");
+				const raise = optionsOf(proposal).find((option) => option.value === "raise");
 				return raise?.period === period && raise.scope?.type === scope.type && raise.scope.id === scope.id;
 			});
 			if (asked) continue;
@@ -265,7 +280,7 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 				text: speakable,
 				speakable,
 				options: [
-					{ value: "raise", label: `상한을 ${usd}달러로 올리기`, why: "멈춘 일이 바로 다시 시작됩니다", rec: false, usd, scope, period },
+					{ value: "raise", label: `상한을 ${usd}달러로 올리기`, why: "멈춘 일이 바로 다시 시작됩니다", rec: false, args: { id: scope.id, usd }, scope, period },
 					{ value: "wait", label: "다음 주까지 기다리기", why: "추가 비용이 없습니다", rec: true },
 				],
 				effect: { kind: "budget_change", reversible: "yes", withinGoal: true, withinBudget: false },

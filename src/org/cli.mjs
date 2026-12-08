@@ -3,7 +3,7 @@ import { parseArgs } from "node:util";
 import { renderPersona } from "./charter.mjs";
 import { orgHome, orgPaths } from "./paths.mjs";
 import { DEFAULT_POLICY, loadPolicy, validatePolicy } from "./policy.mjs";
-import { decisionEffectLine, optionsAt, registryDecision } from "./proposals.mjs";
+import { decisionEffectLine, optionsOf, registryDecision } from "./proposals.mjs";
 import { createRegistry } from "./registry.mjs";
 
 /**
@@ -151,7 +151,7 @@ async function settleApproval(c, choice) {
 	const [kind, id] = [kindOf(c.pos[0]), c.pos[1]];
 	const { items } = await c.get(`/api/org/proposals?family=${kind}&state=open`);
 	for (const proposal of items) {
-		const choices = optionsAt(proposal);
+		const choices = optionsOf(proposal);
 		if (choices.find((option) => option.value === "reject")?.args?.id !== id) continue;
 		const option = choices.find((entry) => entry.value === choice);
 		const effect = registryDecision(proposal, option);
@@ -161,8 +161,7 @@ async function settleApproval(c, choice) {
 		const cardEpoch = proposal.cardEpoch ?? 0;
 		c.out(`${decisionEffectLine(proposal, option)} (rev ${revision})`);
 		const { token } = await c.confirm({ subject: { type: "proposal", id: proposalId }, choice, revision, cardEpoch });
-		const state = choice === "reject" ? "rejected" : kind === "hire" ? "active" : "retired";
-		return c.command(effect.verb, { proposalId, revision, ...effect.args }, () => `ok ${id} ${state}`, token);
+		return c.command(effect.verb, { proposalId, revision, ...effect.args }, ({ effect: applied }) => `ok ${applied.personaId} ${applied.state}`, token);
 	}
 	throw new Refused({ status: 404, json: { code: "not_found" } });
 }

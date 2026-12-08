@@ -4,7 +4,7 @@ import { redact } from "./redact.mjs";
 import { shapeSpeech } from "./org/digest.mjs";
 import { dueText, readback } from "./org/intake.mjs";
 import { hasNegation, tzOffsetMin } from "./org/policy.mjs";
-import { decisionEffectLine, displayOptions, optionsAt } from "./org/proposals.mjs";
+import { decisionEffectLine, displayOptions } from "./org/proposals.mjs";
 import { OrgError, appendJsonl, readJson, readJsonl, writeJsonIfChanged } from "./org/store.mjs";
 import { say as topicSay } from "./org/topics.mjs";
 

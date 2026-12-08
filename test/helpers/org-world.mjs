@@ -82,6 +82,7 @@ export function world({ fetchImpl, model } = {}) {
 		launchCalls: 0,
 		runningChecks: 0,
 		stopThrows: 0,
+		stopFails: new Set(),
 		patches: [],
 	};
 	const patch = (name, fails) => {
@@ -174,12 +175,14 @@ export function world({ fetchImpl, model } = {}) {
 				w.closes.push(sessionId);
 			},
 			stopSession: async (sessionId) => {
+				if (w.stopFails.has(sessionId)) return false;
 				if (w.stopThrows > 0) {
 					w.stopThrows -= 1;
 					throw new Error("stop EPERM");
 				}
 				w.stops.push(sessionId);
 				w.running.delete(sessionId);
+				return true;
 			},
 			readFeedback: async () => w.feedback,
 			fetch:
@@ -320,7 +323,7 @@ export function ask(id, nexts = ["continue", "done"], effectKind = "plain") {
 	return {
 		id,
 		question: `${id} 어떻게 할까요?`,
-		options: nexts.map((next, index) => ({ value: `${id}-${index}`, label: `선택 ${index}`, why: "이유", rec: index === 0, next })),
+		options: nexts.map((next, index) => ({ value: next === "done" ? "finish" : next, label: `선택 ${index}`, why: "이유", rec: index === 0 })),
 		effectKind,
 		reversible: "yes",
 	};

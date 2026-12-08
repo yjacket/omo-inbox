@@ -618,7 +618,7 @@ async function s12() {
 	const head = (await routeDocket(item.id)).sessionId;
 	await asSession(head, "work.assign", { workId: item.id, assignee: "design" });
 	const order = (await orderLaunch(item.id)).sessionId;
-	const ask = { id: "a1", question: "현수막을 지금 주문할까요?", options: [{ value: "buy", label, why: "행사가 다음 주입니다", rec: true, next: "done" }, { value: "skip", label: "보류", why: "", rec: false, next: "continue" }], effectKind: "spend", reversible: "yes" };
+	const ask = { id: "a1", question: "현수막을 지금 주문할까요?", options: [{ value: "finish", label, why: "행사가 다음 주입니다", rec: true }, { value: "continue", label: "보류", why: "", rec: false }], effectKind: "spend", reversible: "yes" };
 	const report = { summary: "견적 50건을 표로 정리했습니다.", speakable: "견적 50건을 표로 정리했습니다.", evidence: [], doneWhen: [], asks: [ask] };
 	const steps = [
 		await asSession(order, "work.ack", { workId: item.id }),
@@ -628,8 +628,8 @@ async function s12() {
 	const proposal = await until(async () => (await api("GET", `/api/org/proposals?workId=${item.id}`)).body.items.find((entry) => entry.family === "ask"), "ask opened");
 	if (!steps.every(Boolean) || proposal.effect.kind !== "spend") throw new Error(`ask not opened: ${fmt({ steps, effect: proposal.effect })}`);
 	await say("현수막 주문해");
-	const answer = await callTool("answer", { proposalId: proposal.id, choice: "buy" });
-	const selector = `[data-decision-confirm="${proposal.id}"][data-choice="buy"]`;
+	const answer = await callTool("answer", { proposalId: proposal.id, choice: "finish" });
+	const selector = `[data-decision-confirm="${proposal.id}"][data-choice="finish"]`;
 	await waitFor(`document.querySelector(${fmt(selector)})`, "decision card");
 	const card = await ev(`document.querySelector(${fmt(selector)}).closest("[data-card]").textContent`);
 	const open = (await proposalOf(proposal.id)).state;
@@ -643,7 +643,7 @@ async function s12() {
 async function s13() {
 	const proposal = writeProposal({
 		family: "budget", org: "shop", workId: null, question: "상점 예산을 올릴까요?", text: "상점 주간 예산을 150달러로 올릴지 정해 주세요.", speakable: "상점 주간 예산을 150달러로 올릴지 정해 주세요.",
-		options: [{ value: "raise", label: "150달러로 올리기", usd: 150, scope: { type: "org", id: "shop" }, period: "week" }, { value: "wait", label: "기다리기" }],
+		options: [{ value: "raise", label: "150달러로 올리기", args: { id: "shop", usd: 150 } }, { value: "wait", label: "기다리기" }],
 		effect: { kind: "budget_change", reversible: "yes", withinGoal: true, withinBudget: false },
 	}, "p-261208-qabudg");
 	await say("예산 올려");
@@ -663,12 +663,11 @@ async function s13() {
 	check("S13 a spoken yes still leaves the decision open", (await proposalOf(proposal.id)).state === "open");
 	const head = sinkLines().find((line) => line.cwd === personas["shop-head"].home);
 	const revised = await asSession(head.sessionId, "proposal.revise", {
-		proposalId: proposal.id, form: "short", speakable: "상점 주간 예산의 새 상한은 125달러입니다.",
-		options: [{ value: "raise", label: "125달러로 설정", args: { id: "shop", usd: 125 } }, { value: "wait", label: "기다리기", args: null }],
+		proposalId: proposal.id, form: "short", text: "", speakable: "상점 주간 예산: 이번 주 상한은 그대로 150달러입니다.",
 	});
 	if (!revised.body.ok) throw new Error(fmt(revised.body));
 	const newCard = await callTool("answer", { proposalId: proposal.id });
-	check("S13 a speakable-only revision exposes the new terms in the card and speech", newCard.card.decision.revision === 2 && newCard.card.lines.includes("상점 주간 예산의 새 상한은 125달러입니다.") && newCard.speech.includes("125달러"), fmt(newCard));
+	check("S13 a speakable-only revision exposes the new wording in the card and speech", newCard.card.decision.revision === 2 && newCard.card.lines.includes("상점 주간 예산: 이번 주 상한은 그대로 150달러입니다.") && newCard.speech.includes("150달러"), fmt(newCard));
 	const textDecision = writeProposal({ family: "survey", org: "shop", question: "Which date works?", effect: { kind: "plain", reversible: "yes", withinGoal: false, withinBudget: true } }, "p-261208-qatext");
 	const parked = writeProposal({ family: "survey", org: "shop", question: "Ask again later?", options: [{ value: "wait", label: "Wait" }], effect: { kind: "plain", reversible: "yes", withinGoal: false, withinBudget: true } }, "p-261208-qapark");
 	await callTool("answer", { proposalId: textDecision.id });
@@ -684,7 +683,7 @@ async function s13() {
 	const textButton = `[data-decision-confirm="${textDecision.id}"]`;
 	const field = `[data-card]:has(${textButton}) [data-decision-text]`;
 	await waitFor(`document.querySelector(${fmt(field)})`, "restored optionless decision field");
-	check("S13 reload restores both open cards with current terms, but not the parked card", fmt(restored.choices) === fmt(["raise", "wait"]) && restored.terms.includes("125달러") && !restored.terms.includes("150달러") && !(await ev(`!!document.querySelector(${fmt(parkedSelector)})`)), fmt(restored));
+	check("S13 reload restores both open cards with current wording, but not the parked card", fmt(restored.choices) === fmt(["raise", "wait"]) && restored.terms.includes("이번 주 상한은") && !restored.terms.includes("올릴지 정해 주세요") && !(await ev(`!!document.querySelector(${fmt(parkedSelector)})`)), fmt(restored));
 	await waitChip("듣는 중");
 	await shots("S13");
 	const exact = "  Tuesday 15:30  ";
@@ -696,7 +695,7 @@ async function s13() {
 	const after = await until(async () => { const p = await proposalOf(proposal.id); return p.state === "accepted" && p; }, "budget accepted after tap");
 	await waitFor(`!document.querySelector(${fmt(selector)}) && [...document.querySelectorAll("#log .msg.sys")].some((node) => node.textContent === "답을 전했습니다")`, "browser acknowledged the budget decision");
 	const shop = (await orgState()).orgs.find((entry) => entry.id === "shop");
-	check("S13 the card tap accepts revision 2 and applies the displayed budget exactly once", after.answers.length === 1 && after.answers[0].revision === 2 && after.answers[0].via === "screen" && shop.budget.usd === 125, fmt({ state: after.state, budget: shop.budget }));
+	check("S13 the card tap accepts revision 2 and applies the displayed budget exactly once", after.answers.length === 1 && after.answers[0].revision === 2 && after.answers[0].via === "screen" && shop.budget.usd === 150, fmt({ state: after.state, budget: shop.budget }));
 }
 
 async function s15() {

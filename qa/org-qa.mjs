@@ -232,7 +232,7 @@ async function tickRan() {
 	await until(() => launches().some((line) => line.message === `org-docket ${docket.id}`), `the marker launch line of ${workId}`);
 }
 
-const ask = (id, question, options, effectKind) => ({ id, question, options: options.map(([value, label, why, rec, next]) => ({ value, label, why, rec, next })), effectKind, reversible: "yes" });
+const ask = (id, question, options, effectKind) => ({ id, question, options: options.map(([label, why, rec, value]) => ({ value, label, why, rec })), effectKind, reversible: "yes" });
 const report = (summary, asks = []) => ({ summary, speakable: summary, evidence: [{ kind: "commit", ref: "a1b2c3d" }], doneWhen: [{ criterion: "끝남", met: true, evidence: "commit a1b2c3d" }], asks });
 
 // ===== the browser ====================================================================================
@@ -451,8 +451,8 @@ try {
 	// ===== S4: waiting decisions, an answer by tap and one that needs the confirm sheet ===============
 	console.log("\n== S4 decisions");
 	const decision = await work("보라", "role-7", "head-2", "서버 응답 줄이기", report("서버가 한 대라 느립니다.", [
-		ask("notice", "점검 공지를 올릴까요?", [["post", "공지 올리기", "고객이 미리 압니다", true, "continue"], ["skip", "올리지 않기", "조용히 진행합니다", false, "done"]], "plain"),
-		ask("server", "서버를 한 대 더 살까요?", [["buy", "한 대 더 사기", "월 40달러가 더 듭니다", true, "continue"], ["hold", "지금 그대로", "응답이 느린 채로 둡니다", false, "done"]], "spend"),
+		ask("notice", "점검 공지를 올릴까요?", [["공지 올리기", "고객이 미리 압니다", true, "continue"], ["올리지 않기", "조용히 진행합니다", false, "finish"]], "plain"),
+		ask("server", "서버를 한 대 더 살까요?", [["한 대 더 사기", "월 40달러가 더 듭니다", true, "continue"], ["지금 그대로", "응답이 느린 채로 둡니다", false, "finish"]], "spend"),
 	]));
 	const asksOf = async (workId) => (await get("/api/org/proposals")).items.filter((proposal) => proposal.family === "ask" && proposal.workId === workId);
 	const pair = await until(async () => {
@@ -465,8 +465,8 @@ try {
 	const backdated = readJson(proposalFile);
 	backdated.revisions.find((revision) => revision.shown.length > 0).shown[0].at = Date.now() - 3 * HOUR;
 	writeJson(proposalFile, backdated);
-	const plain = pair.find((proposal) => proposal.options.some((option) => option.value === "post"));
-	const tap = pair.find((proposal) => proposal.options.some((option) => option.value === "buy"));
+	const plain = pair.find((proposal) => proposal.effect.kind === "plain");
+	const tap = pair.find((proposal) => proposal.effect.kind === "spend");
 	await open(PHONE);
 	await boardDrawn();
 	const waitingState = await get("/api/org/state");
@@ -478,13 +478,13 @@ try {
 	}
 	await resize(PHONE);
 	mark = (await posts()).length;
-	await click(`#decideBody [data-id="${plain.id}"] .opt[data-choice="post"]`);
+	await click(`#decideBody [data-id="${plain.id}"] .opt[data-choice="continue"]`);
 	await waitFor(`document.getElementById(${fmt(plain.id)}) === null`, "the answered card leaves");
 	let made = await posts(mark);
 	const plainNow = (await get("/api/org/proposals")).items.find((proposal) => proposal.id === plain.id);
-	check("S4: every listed option obtains a grant for the shown revision and records exactly its value", made.length === 2 && made[0].url === "/api/org/confirm" && made[0].body.choice === "post" && made[1].body.confirm === made[0].answer.token && made[1].body.args.revision === made[0].body.revision && made[1].status === 200 && plainNow.state === "accepted" && plainNow.answers.length === 1 && plainNow.answers[0].choice === "post", fmt({ posts: made.map((entry) => [entry.url, entry.body.verb, entry.status]), answers: plainNow.answers }));
+	check("S4: every listed option obtains a grant for the shown revision and records exactly its value", made.length === 2 && made[0].url === "/api/org/confirm" && made[0].body.choice === "continue" && made[1].body.confirm === made[0].answer.token && made[1].body.args.revision === made[0].body.revision && made[1].status === 200 && plainNow.state === "accepted" && plainNow.answers.length === 1 && plainNow.answers[0].choice === "continue", fmt({ posts: made.map((entry) => [entry.url, entry.body.verb, entry.status]), answers: plainNow.answers }));
 	mark = (await posts()).length;
-	await click(`#decideBody [data-id="${tap.id}"] .opt[data-choice="buy"]`);
+	await click(`#decideBody [data-id="${tap.id}"] .opt[data-choice="continue"]`);
 	await waitFor("document.getElementById('confirmSheet').open", "the confirm sheet");
 	made = await posts(mark);
 	const stillOpen = (await get("/api/org/proposals")).items.find((proposal) => proposal.id === tap.id);
@@ -495,7 +495,7 @@ try {
 	const tapNow = (await get("/api/org/proposals")).items.find((proposal) => proposal.id === tap.id);
 	check(
 		"S4: accepting the sheet asks a token for that choice and the answer with it is accepted as a screen tap",
-		made.length === 2 && made[0].url === "/api/org/confirm" && made[0].body.choice === "buy" && made[1].body.confirm === made[0].answer.token && made[1].body.args.revision === made[0].body.revision && made[1].status === 200 && tapNow.state === "accepted" && tapNow.answers.at(-1).via === "screen",
+		made.length === 2 && made[0].url === "/api/org/confirm" && made[0].body.choice === "continue" && made[1].body.confirm === made[0].answer.token && made[1].body.args.revision === made[0].body.revision && made[1].status === 200 && tapNow.state === "accepted" && tapNow.answers.at(-1).via === "screen",
 		fmt(made.map((entry) => [entry.url, entry.status])),
 	);
 	const textWork = await work("보라", "role-7", "head-2", "날짜 묻기", report("날짜를 정해 주세요.", [ask("date", "Which date works?", [], "plain")]));
@@ -515,15 +515,18 @@ try {
 
 	const budgetFile = readJson(path.join(orgDir, "registry.json"));
 	const budgetOrg = budgetFile.orgs.find(({ id }) => id === "org-2");
-	const budgetId = "p-000000-qacap1";
 	const capOptions = (usd) => [{ value: "raise", label: "한도 적용", args: { id: budgetOrg.id, usd } }];
-	const initial = { n: 1, form: "full", text: "$50", speakable: "", options: capOptions(50), shown: [] };
-	writeJson(path.join(orgDir, "proposals", `${budgetId}.json`), {
-		v: 1, id: budgetId, family: "budget", org: budgetOrg.id, workId: null, question: "주간 한도를 바꿀까요?",
-		options: initial.options, effect: { kind: "spend", reversible: "yes", withinGoal: true, withinBudget: false },
-		class: "owner", asked: "owner", state: "open", revisions: [initial], silence: { guess: "unknown", signals: [] }, nextAt: null, answers: [],
+	const budget = (id, usd, supersedes) => ({
+		v: 1, id, family: "budget", org: budgetOrg.id, workId: null, subject: { type: "budget", id: budgetOrg.id }, supersedes, question: "주간 한도를 바꿀까요?",
+		options: capOptions(usd), effect: { kind: "spend", reversible: "yes", withinGoal: true, withinBudget: false },
+		class: "owner", asked: "owner", state: "open", revisions: [{ n: 1, form: "full", text: `$${usd}`, speakable: "", shown: [] }],
+		silence: { guess: "unknown", signals: [] }, nextAt: null, answers: [],
 	});
-	await ok(main, "proposal.revise", { proposalId: budgetId, form: "full", text: "수정된 한도", options: capOptions(25) }, { sessionId: textWork.headSession });
+	const previous = budget("p-000000-qacap1", 50);
+	const { id: budgetId, ...newer } = budget("p-000000-qacap2", 25, previous.id);
+	writeJson(path.join(orgDir, "proposals", `${previous.id}.json`), { ...previous, state: "superseded" });
+	writeJson(path.join(orgDir, "proposals", `${budgetId}.json`), { ...newer, id: budgetId });
+	await ok(main, "proposal.revise", { proposalId: budgetId, form: "full", text: "새 $25 한도" }, { sessionId: textWork.headSession });
 	await open(PHONE);
 	await boardDrawn();
 	const budgetButton = `[data-id="${budgetId}"] [data-choice="raise"]`;
@@ -534,14 +537,14 @@ try {
 	await click("#confirmOk");
 	await waitFor(`document.getElementById(${fmt(budgetId)}) === null`, "the revised budget card leaves");
 	const stored = readJson(path.join(orgDir, "registry.json")).orgs.find(({ id }) => id === budgetOrg.id).budget.usd;
-	check("S4: tapping the displayed revised budget stores its $25 cap, not the original $50", displayed?.includes("$25") && budgetOrg.budget.usd !== 25 && stored === 25, fmt({ displayed, stored }));
+	check("S4: tapping the replacement budget stores its $25 cap, not the superseded $50", displayed?.includes("$25") && budgetOrg.budget.usd !== 25 && stored === 25, fmt({ displayed, stored }));
 	await ok(main, "budget.set", { id: budgetOrg.id, usd: budgetOrg.budget.usd });
 
 	// ===== S9: a report with two asks =================================================================
 	console.log("\n== S9 two asks");
 	const twoAsks = await work("보라", "role-7", "head-2", "안내 문구 다듬기", report("문구 초안을 만들었습니다.", [
-		ask("tone", "안내 문구를 짧게 바꿀까요?", [["short", "짧게 바꾸기", "읽기 쉬워집니다", true, "continue"], ["keep", "그대로 두기", "지금과 같습니다", false, "done"]], "plain"),
-		ask("color", "버튼 색을 바꿀까요?", [["blue", "파란색", "눈에 잘 띕니다", true, "continue"], ["gray", "회색 유지", "지금과 같습니다", false, "done"]], "plain"),
+		ask("tone", "안내 문구를 짧게 바꿀까요?", [["짧게 바꾸기", "읽기 쉬워집니다", true, "continue"], ["그대로 두기", "지금과 같습니다", false, "finish"]], "plain"),
+		ask("color", "버튼 색을 바꿀까요?", [["파란색", "눈에 잘 띕니다", true, "continue"], ["회색 유지", "지금과 같습니다", false, "finish"]], "plain"),
 	]));
 	const [first, second] = await until(async () => {
 		const list = await asksOf(twoAsks.workId);
@@ -570,7 +573,7 @@ try {
 	await tickRan();
 	const afterSecond = await item(twoAsks.workId);
 	const resumed = ordersOf(twoAsks.workId).slice(baseline);
-	check("S9: after the second answer the item is assigned with both answers", afterSecond.state === "assigned" && afterSecond.answers.length === 2 && fmt(afterSecond.answers.map((entry) => entry.choice).sort()) === fmt(["blue", "short"]), fmt({ state: afterSecond.state, answers: afterSecond.answers.map((entry) => entry.choice) }));
+	check("S9: after the second answer the item is assigned with both answers", afterSecond.state === "assigned" && afterSecond.answers.length === 2 && fmt(afterSecond.answers.map((entry) => entry.choice).sort()) === fmt(["continue", "continue"]), fmt({ state: afterSecond.state, answers: afterSecond.answers.map((entry) => entry.choice) }));
 	check("S9: after one more tick the launch sink still has exactly one resume line, for the assignee's session", resumed.length === 1 && resumed[0].resume === true && resumed[0].sessionId === twoAsks.session && resumed[0].cwd === (await personaById("role-7")).home, fmt(resumed));
 
 	// ===== S12: goals by period and the rank they give ================================================

@@ -117,7 +117,7 @@ test("story 4: two asks wait in decide, the deferred one returns once, and the l
 	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"], [ask("a1", ["continue", "done"]), ask("a2", ["continue", "done"])]) });
 	await w.ok(HEAD, "work.check", { workId, accept: true });
 	assert.equal(w.item(workId).state, "decide");
-	const [first, second] = w.proposals().filter((proposal) => proposal.family === "ask").sort((a, b) => a.options[0].value.localeCompare(b.options[0].value));
+	const [first, second] = w.proposals().filter((proposal) => proposal.family === "ask").sort((a, b) => a.question.localeCompare(b.question));
 	assert.ok(first && second);
 	const telemetry = path.join(w.home, "telemetry");
 	const opened = fs.readdirSync(telemetry).flatMap((name) => jsonLines(path.join(telemetry, name))).filter((line) => line.event === "proposal.open");
@@ -135,7 +135,7 @@ test("story 4: two asks wait in decide, the deferred one returns once, and the l
 
 	w.running.delete(sessionId);
 	const before = w.launches.length;
-	await w.ok(OWNER, "proposal.answer", { proposalId: first.id, choice: "a1-0", via: "screen" });
+	await w.ok(OWNER, "proposal.answer", { proposalId: first.id, choice: "continue", via: "screen" });
 	const when = w.clock + 90 * MIN;
 	await w.ok(OWNER, "proposal.later", { proposalId: second.id, when });
 	await w.tick();
@@ -151,7 +151,7 @@ test("story 4: two asks wait in decide, the deferred one returns once, and the l
 	const reopened = w.kernel.query.proposals({ id: second.id })[0];
 	await w.ok(OWNER, "proposal.answer", {
 		proposalId: reopened.id, revision: reopened.revisions.at(-1).n, cardEpoch: reopened.cardEpoch,
-		choice: "a2-0", via: "screen", tap: true,
+		choice: "continue", via: "screen", tap: true,
 	});
 	const item = w.item(workId);
 	assert.equal(item.state, "assigned");
@@ -304,7 +304,7 @@ test("story 8: the chief decides a class-auto proposal without bothering the own
 	assert.equal(w.launches.at(-1).message, `org-docket ${decide[0].id}`);
 	assert.equal(w.launches.at(-1).cwd, path.join(w.home, "office", "chief"));
 
-	await w.ok(CHIEF, "proposal.answer", { proposalId: proposal.id, choice: "a1-0", reason: "문서 목표 안의 되돌릴 수 있는 일" });
+	await w.ok(CHIEF, "proposal.answer", { proposalId: proposal.id, choice: "finish", reason: "문서 목표 안의 되돌릴 수 있는 일" });
 	assert.equal(w.item(workId).state, "done");
 	assert.equal(w.events().filter((event) => event.workId === workId && event.type === "decided" && event.by === "system").length, 1);
 	const reminders = w.reminders();

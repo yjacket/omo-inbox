@@ -373,7 +373,7 @@ test("rule 15: a budget stop holds orders, launches nothing and proposes once pe
 	assert.equal(classify(effect, DEFAULT_POLICY), "owner");
 	assert.deepEqual(options.map((option) => option.value), ["raise", "wait"]);
 	assert.deepEqual(options[0].scope, { type: "persona", id: "role-a" });
-	assert.equal(options[0].usd, 50);
+	assert.equal(options[0].args.usd, 50);
 	assert.equal(options[0].period, periodStart(NOW, 540));
 
 	const proposals = [opened(budget[0], { state: "accepted", answers: [{ choice: "wait" }] })];

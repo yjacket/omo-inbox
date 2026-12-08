@@ -1,6 +1,6 @@
 import { level } from "./budget.mjs";
 import { classify } from "./policy.mjs";
-import { optionsAt } from "./proposals.mjs";
+import { optionsOf } from "./proposals.mjs";
 
 /**
  * Who may run which command, the chief's proxy decisions and the facts a docket
@@ -109,7 +109,7 @@ export function proxyDecision({ item, proposal, choice, reason, registry, usage 
 	// The chief's office is no registered organization and an item may have no assignee yet.
 	const withinBudget = scopes.every(([used, record]) => !record || level(used[record.id] ?? 0, record.budget.usd).level !== "stop");
 	if (classify({ ...proposal.effect, withinBudget }, policy) !== "auto") return { ok: false, code: "needs_owner" };
-	const option = optionsAt(proposal).find((entry) => entry.value === choice);
+	const option = optionsOf(proposal).find((entry) => entry.value === choice);
 	if (!option) return { ok: false, code: "bad_choice" };
 	const chief = registry.personas.find((persona) => persona.kind === "chief");
 	const label = option.label ?? choice;

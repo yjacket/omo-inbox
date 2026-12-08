@@ -257,14 +257,14 @@ test("the head's, the chief's and a role's verbs reach their commands", async (t
 	assert.equal(await good(ctx, ["split", workId, "--file", children], head), `ok ${workId} hold`);
 	assert.equal(await good(ctx, ["demand", workId, "--to", "vlay-head", "--defect", "late", "--want", "오늘"], chief), "ok");
 
-	const ask = { family: "ask", org: "vlay", workId, question: "어느 쪽?", text: "어느 쪽?", speakable: "어느 쪽으로 할까요?", options: [{ value: "a", label: "A", rec: true }, { value: "b", label: "B" }], effect: PLAIN };
+	const ask = { family: "ask", org: "vlay", workId, question: "어느 쪽?", text: "어느 쪽?", speakable: "어느 쪽으로 할까요?", options: [{ value: "finish", label: "A", rec: true, args: { workId } }, { value: "continue", label: "B", args: { workId } }], effect: PLAIN };
 	const { proposalId } = await post(ctx, "proposal.open", ask, "sid-dev");
-	const revision = file(ctx, "revision.json", { text: "짧게", speakable: "짧게 묻습니다.", options: ask.options.map((option) => ({ ...option, args: { next: null } })) });
+	const revision = file(ctx, "revision.json", { text: "짧게", speakable: "짧게 묻습니다." });
 	assert.equal(await good(ctx, ["propose-revise", proposalId, "--form", "short", "--file", revision], head), `ok ${proposalId} 2`);
 	assert.equal(await good(ctx, ["decide", proposalId, "--to-owner"], chief), "ok");
 	const proposal = () => read(ctx, "/api/org/proposals").then((body) => body.items.find((entry) => entry.id === proposalId));
 	assert.equal((await proposal()).asked, "owner");
-	await refused(ctx, ["decide", proposalId, "--choice", "a", "--reason", "권장"], "forbidden", chief);
+	await refused(ctx, ["decide", proposalId, "--choice", "finish", "--reason", "권장"], "forbidden", chief);
 	assert.equal(await good(ctx, ["signal", proposalId, "busy"]), "ok");
 	assert.deepEqual((await proposal()).silence.signals.map((signal) => signal.kind), ["busy"]);
 
@@ -347,6 +347,24 @@ test("a usage error exits 2 with the usage and sends nothing", async () => {
 		assert.deepEqual(await run(argv), [2, true], argv.join(" "));
 	}
 	assert.deepEqual(sent, []);
+});
+
+test("gate 8 finding 2: terminal approval and rejection report the applied receipt rather than the request", async () => {
+	const proposal = {
+		id: "p-261207-aaaaaa", family: "hire", revisions: [{ n: 1 }],
+		options: [{ value: "accept", args: { personaId: "designer" } }, { value: "reject", args: { kind: "hire", id: "designer" } }],
+	};
+	for (const [command, state] of [["approve", "active"], ["reject", "rejected"]]) {
+		const output = [];
+		const call = async (method, route) => ({
+			status: 200,
+			json: route.startsWith("/api/org/proposals") ? { items: [proposal] } : route === "/api/org/confirm"
+				? { token: "tap" } : { ok: true, result: { effect: { personaId: "applied-id", state } } },
+		});
+		const code = await runOrg([command, "hire", "designer"], { call, out: (line) => output.push(line), err: assert.fail, env: {}, cwd: ".", uuid: () => "u", sessionOf: () => ({ id: null }) });
+		assert.equal(code, 0);
+		assert.equal(output.at(-1), `ok applied-id ${state}`);
+	}
 });
 
 test("status shows what every organization and persona used of its cap, and the level", async () => {

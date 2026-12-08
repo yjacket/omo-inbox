@@ -28,7 +28,7 @@ function setup(t, { env = {}, files = [WT, OMO], pidAlive = () => false, pidComm
 		const child = fakeChild(4242);
 		spawned.push({ cmd, args, options, child });
 		// A tab attempt is awaited until wt closes; the listeners are attached right after spawn returns.
-		if (cmd === WT) queueMicrotask(() => child.emit("close", exitCode));
+		if (cmd === WT || cmd === "taskkill") queueMicrotask(() => child.emit("close", exitCode));
 		return child;
 	};
 	const deps = { env: { PATH: "C:\\bin;", ...env }, home: tmp.home, orgHome: path.dirname(tmp.home), exists: (p) => files.includes(p), spawnImpl, pidAlive, pidCommandLine, now: () => 1000 };
@@ -281,7 +281,7 @@ test("the default command line reader asks PowerShell and gives up after five se
 			child.stdout = new EventEmitter();
 			child.kill = () => { child.killed = true; };
 			calls.push({ cmd, args, child });
-			if (cmd !== "taskkill") queueMicrotask(() => answer(child));
+			queueMicrotask(() => cmd === "taskkill" ? child.emit("close", 0) : answer(child));
 			return child;
 		},
 		setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },

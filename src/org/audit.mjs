@@ -238,7 +238,7 @@ export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, c
 			speakable,
 			options: [
 				{ value: "keep", label: "그대로 두기", why: "두 일정을 모두 남깁니다", rec: true },
-				{ value: "drop", label: `${second} 빼기`, why: "겹침이 없어집니다", rec: false, itemId: b.id },
+				{ value: "drop", label: `${second} 빼기`, why: "겹침이 없어집니다", rec: false, args: { id: b.id } },
 			],
 			// Outside the goal makes the class owner: only the owner chooses between organizations.
 			effect: { kind: "plain", reversible: "yes", withinGoal: false, withinBudget: true },

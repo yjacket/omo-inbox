@@ -577,7 +577,7 @@ function proposalCard(proposal, waitedMs) {
 	const key = `proposal:${proposal.id}`;
 	const change = CHANGE_FAMILIES.has(proposal.family);
 	const revision = proposal.revisions.at(-1);
-	const choices = revision.options ?? proposal.options;
+	const choices = proposal.options;
 	const terms = proposalTerms(proposal.question, revision);
 	if (change) terms.push(changeDetail(proposal, choices));
 	const item = proposal.workId ? data.work?.items.find((entry) => entry.id === proposal.workId) : null;
