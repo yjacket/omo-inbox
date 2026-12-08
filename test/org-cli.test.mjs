@@ -311,7 +311,7 @@ test("the owner's verbs reach their commands and routes", async (t) => {
 	await good(ctx, ["calendar", "rm", "c1"]);
 	assert.deepEqual((await read(ctx, "/api/org/calendar")).items, []);
 
-	assert.equal(await good(ctx, ["add-remote", "--id", "company", "--name", "회사", "--base", "https://pc2.example.ts.net"]), "ok company");
+	assert.equal(await good(ctx, ["add-remote", "--id", "company", "--name", "회사", "--base", "https://pc2.invalid"]), "ok company");
 	await refused(ctx, ["calendar", "sync", "--org", "company"], "fetch_failed");
 	assert.ok((await good(ctx, ["metrics"])).split("\n").some((line) => line.startsWith("correction_ratio\t")));
 	assert.equal(await good(ctx, ["improve", "show"]), "none");

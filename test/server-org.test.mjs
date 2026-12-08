@@ -369,7 +369,7 @@ test("closing the server while a tick runs leaves nothing armed in the scheduler
 		},
 	});
 	await initOrg(ctx);
-	await ok(ctx, "registry.addRemote", { id: "remote", name: "다른 PC", base: "https://pc2.example.ts.net" });
+	await ok(ctx, "registry.addRemote", { id: "remote", name: "다른 PC", base: "https://pc2.invalid" });
 	fire(ctx);
 	await fetched;
 	const closing = ctx.server.close();
@@ -451,7 +451,7 @@ test("a persona's item stays push-suppressed and unarmed after a restart", async
 test("a confidential home's whole flow reaches the network only for remote export GETs and offers the text vendor", async (t) => {
 	const ctx = await withOrg(t);
 	await initOrg(ctx, { confidential: true });
-	await ok(ctx, "registry.addRemote", { id: "remote", name: "다른 PC", base: "https://pc2.example.ts.net" });
+	await ok(ctx, "registry.addRemote", { id: "remote", name: "다른 PC", base: "https://pc2.invalid" });
 	await order(ctx);
 	await tick(ctx);
 	ctx.clock.at += MIN;
@@ -463,7 +463,7 @@ test("a confidential home's whole flow reaches the network only for remote expor
 	assert.ok(ctx.fetches.length >= 1);
 	for (const call of ctx.fetches) {
 		assert.equal(call.method, "GET");
-		assert.ok(call.url.startsWith("https://pc2.example.ts.net/api/org/export"), call.url);
+		assert.ok(call.url.startsWith("https://pc2.invalid/api/org/export"), call.url);
 	}
 });
 

@@ -293,16 +293,16 @@ test("remote exports: exact URL, redirects refused and logged, a valid export im
 	const w = await setup({
 		fetchImpl: (w) => async (url, options) => {
 			w.fetches.push({ url, redirect: options?.redirect });
-			if (answer === "redirect") return new Response(null, { status: 302, headers: { location: "http://elsewhere.tailnet.ts.net/" } });
+			if (answer === "redirect") return new Response(null, { status: 302, headers: { location: "http://elsewhere.invalid/" } });
 			if (answer === "throw") throw new Error("offline");
 			return new Response(JSON.stringify({ v: 1, at: "2026-12-07T01:00:00.000Z", org: "corp", busy: [{ start: "2026-12-07T02:00:00.000Z", end: "2026-12-07T03:00:00.000Z" }], counts: { open: 1, overdue: 0, waitingOwner: 0 } }));
 		},
 	});
 	t.after(w.cleanup);
-	await w.ok(OWNER, "registry.addRemote", { id: "corp", name: "회사", base: "http://pc2.tailnet.ts.net:4388" });
+	await w.ok(OWNER, "registry.addRemote", { id: "corp", name: "회사", base: "http://pc2.invalid:4388" });
 	const workId = await order(w);
 	await w.tick();
-	assert.deepEqual(w.fetches, [{ url: "http://pc2.tailnet.ts.net:4388/api/org/export?org=corp", redirect: "manual" }]);
+	assert.deepEqual(w.fetches, [{ url: "http://pc2.invalid:4388/api/org/export?org=corp", redirect: "manual" }]);
 	assert.ok(w.logs.some((line) => line.includes("redirect")));
 	assert.equal(w.item(workId).state, "routed");
 	assert.equal(fs.existsSync(path.join(w.home, "calendar.json")), false);
@@ -741,7 +741,7 @@ test("round 2 D1: an export answer without a body is logged, asked again only af
 		},
 	});
 	t.after(w.cleanup);
-	await w.ok(OWNER, "registry.addRemote", { id: "corp", name: "회사", base: "http://pc2.tailnet.ts.net:4388" });
+	await w.ok(OWNER, "registry.addRemote", { id: "corp", name: "회사", base: "http://pc2.invalid:4388" });
 	for (let index = 0; index < 22; index += 1) await w.ok(OWNER, "work.draft", { to: "개발자", title: `t${index}`, body: "b" });
 	w.clock += MIN;
 	await w.tick();

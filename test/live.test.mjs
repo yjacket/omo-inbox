@@ -14,7 +14,7 @@ const LIVE_TOOLS = ["get_brief", "org_status", "draft_instruction", "revise_inst
 const START = Date.UTC(2026, 11, 8, 1, 0, 0);
 const MINUTE = 60 * 1000;
 const OPENAI_KEY = "sk-test-openai-0123456789abcdefXYZ";
-const GEMINI_KEY = "AIzaTestGeminiKey0123456789abcdefXYZ";
+const GEMINI_KEY = "test-gemini-key";
 const REGISTRY = {
 	v: 1,
 	orgs: [{ id: "dev", name: "개발", headId: "lead", finalGoals: [], budget: { period: "week", usd: 100 }, remote: null }],

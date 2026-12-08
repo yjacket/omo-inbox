@@ -62,7 +62,8 @@ test("a close action that throws opens the thread", async () => {
 	assert.equal(result.opened, true);
 });
 
-const SCOPE = "https://inbox.example.ts.net/";
+// The service worker's scope is the origin of the notification's URL.
+const SCOPE = URL.slice(0, URL.indexOf("/s/") + 1);
 
 function openWindowAt(url, { refuses = false } = {}) {
 	const posted = [];
