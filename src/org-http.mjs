@@ -14,6 +14,7 @@ import { createKernel } from "./org/kernel.mjs";
 import { orgHome, orgPaths } from "./org/paths.mjs";
 import { ORG_PRODUCER } from "./policy.mjs";
 import { loadPolicy } from "./org/policy.mjs";
+import { decisionEffectLine, displayOptions, REGISTRY_APPROVAL } from "./org/proposals.mjs";
 import { OrgError, readJson, readJsonl, writeJsonIfChanged } from "./org/store.mjs";
 
 /**
@@ -38,6 +39,7 @@ const PAGES = { live: { file: "live.html", csp: liveCsp }, org: { file: "org.htm
 // A screen confirms a draft or a proposal at the revision its card showed; a policy change has no revision.
 const REVISED = new Set(["draft", "proposal"]);
 const CONFIRMABLE = new Set([...REVISED, "policy"]);
+const SETTLEMENTS = new Set([...Object.values(REGISTRY_APPROVAL), "registry.reject"]);
 
 function isPlain(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -293,7 +295,11 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 				return { body: { items: kernel.query.digest(Number.isInteger(limit) ? { limit } : {}) } };
 			}
 			case "proposals":
-				return { body: { items: kernel.query.proposals(filter(["state", "org", "workId", "family"])) } };
+				return { body: { items: kernel.query.proposals(filter(["state", "org", "workId", "family"])).map((proposal) => ({
+					...proposal,
+					textEffectLine: decisionEffectLine(proposal),
+					revisions: proposal.revisions.map((revision) => ({ ...revision, options: displayOptions(proposal, revision.n) })),
+				})) } };
 			case "calendar":
 				return { body: kernel.query.calendar({ from: q("from"), to: q("to") }) };
 			case "export":
@@ -353,14 +359,21 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 	async function command(body, access) {
 		const actor = actorFor(body, access);
 		if (!actor) return { status: 403, body: { ok: false, code: "unknown_actor" } };
-		const { tap, cardEpoch, ...args } = isPlain(body.args) ? body.args : {};
-		const grant = actor.kind === "owner" ? redeem(body.confirm, body.verb, args) : null;
-		if (actor.kind === "owner" && body.verb === "proposal.answer" && !grant) return { status: 409, body: { ok: false, code: "needs_tap" } };
-		if (!grant && args.via === "screen" && body.verb !== "proposal.answer") delete args.via;
+		let { tap, cardEpoch, alias, tapGrant, ...args } = isPlain(body.args) ? body.args : {};
+		let verb = body.verb;
+		if (SETTLEMENTS.has(verb)) {
+			if (actor.kind !== "owner") return { status: 403, body: { ok: false, code: "forbidden" } };
+			const { proposalId, revision, via, ...effectArgs } = args;
+			args = { proposalId, revision, choice: verb === "registry.reject" ? "reject" : "accept", alias: { verb, args: effectArgs } };
+			verb = "proposal.answer";
+		}
+		const grant = actor.kind === "owner" ? redeem(body.confirm, verb, args) : null;
+		if (actor.kind === "owner" && verb === "proposal.answer" && !grant) return { status: 409, body: { ok: false, code: "needs_tap" } };
+		if (!grant && args.via === "screen" && verb !== "proposal.answer") delete args.via;
 		// The kernel checks the granted revision again when the command runs, after anything queued before it.
 		if (grant) Object.assign(args, { tap: true, via: "screen" }, REVISED.has(grant.type) ? { revision: grant.revision } : {});
-		if (grant?.type === "proposal") args.cardEpoch = grant.cardEpoch;
-		const result = await kernel.execute({ commandId: body.commandId, actor, verb: body.verb, args });
+		if (grant?.type === "proposal") Object.assign(args, { cardEpoch: grant.cardEpoch, tapGrant: true });
+		const result = await kernel.execute({ commandId: body.commandId, actor, verb, args });
 		// A conversation whose open draft was settled here must not take the next words as an answer to it.
 		const settled = result.ok && (body.verb === "work.confirm" || body.verb === "work.cancel") && typeof args.draftId === "string";
 		if (settled) await live.draftClosed(args.draftId);

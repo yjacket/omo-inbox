@@ -952,12 +952,12 @@ function removeDecision(id) {
 }
 
 // Each button closes over the option and the proposal revision displayed on this card.
-function decisionButtons({ id, revision, cardEpoch, options }) {
+function decisionButtons({ id, revision, cardEpoch, textEffectLine, options }) {
 	const status = h("span", { role: "status" });
 	const input = options.length ? null : h("input", { type: "text", "data-decision-text": true, "aria-label": "답변", placeholder: "답변" });
-	const choices = options.length ? options : [{ value: null, label: "답변 보내기" }];
-	const buttons = choices.map(({ value, label }) => {
-		const button = h("button", { type: "button", "data-decision-confirm": id, "data-choice": value }, label);
+	const choices = options.length ? options : [{ value: null, label: "답변 보내기", effectLine: textEffectLine }];
+	const buttons = choices.map(({ value, label, effectLine }) => {
+		const button = h("button", { type: "button", "data-decision-confirm": id, "data-choice": value }, label, effectLine ? h("span", { class: "effect-line" }, ` · ${effectLine}`) : null);
 		button.addEventListener("click", async () => {
 			const text = input?.value;
 			if (input && !text.trim()) {

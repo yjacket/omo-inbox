@@ -13,7 +13,7 @@ import { isDue as improveDue, rollback, runCycle } from "./improve.mjs";
 import { cancel as cancelDraft, confirm as confirmDraft, createDraft, revise as reviseDraft } from "./intake.mjs";
 import { isId, orgPaths } from "./paths.mjs";
 import { loadPolicy, needsTap, policyChangeEffect, policyFor, tappedChanges, tzOffsetMin, validatePolicy, validatePolicyChange } from "./policy.mjs";
-import { addRevision, addSignal, answer, answeredOption, escalate, isUnanswered, later, markShown, openProposal, optionsAt, reopenDue, validateOptions } from "./proposals.mjs";
+import { addRevision, addSignal, answer, answeredOption, escalate, isUnanswered, later, markShown, openProposal, optionsAt, registryDecision, reopenDue, validateOptions } from "./proposals.mjs";
 import { createRegistry } from "./registry.mjs";
 import { conflicts, importSlots, nextNudgeAt, putItem, removeItem } from "./schedule.mjs";
 import { OrgError, appendJsonl, makeId, readJson, readJsonl, writeJsonIfChanged } from "./store.mjs";
@@ -37,7 +37,6 @@ const PERSONA_KINDS = new Set(["chief", "head", "role"]);
 const CLOSED_WORK = new Set(["done", "cancelled"]);
 const OWNER = { kind: "owner", personaId: null };
 const SYSTEM = { kind: "system", personaId: null };
-const APPROVE_VERB = { hire: "registry.hireApprove", retire: "registry.retireApprove", merge: "registry.mergeApprove" };
 // A refusal caused by a damaged org home gets no receipt, so the same command works once the file is repaired.
 const DAMAGE = new Set(["bad_json", "bad_jsonl", "no_registry"]);
 // Every argument that names a persona; a head's or a role's command may name only its own organization's.
@@ -531,13 +530,26 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			return { ok: false, code: "bad_command", message: "a command needs commandId, actor and verb" };
 		}
 		const known = ledgerEntry(command.commandId, now());
+		if (known && command.verb === "proposal.answer" && command.args?.tapGrant === true) {
+			return { ok: false, code: "bad_state", message: "that card command has already been used" };
+		}
 		if (known?.result !== undefined) return known.result;
 		if (known) return settle(command, known.intent, known.at);
 		const at = now();
 		const tx = createTx(command, at);
 		let outcome;
+		const applied = [];
 		try {
 			outcome = await perform(tx);
+			if (command.verb === "proposal.answer") {
+				// Answers and their cascades are prepared against one staged view before the ledger publishes anything.
+				while (tx.then.length) {
+					const next = tx.then.shift();
+					const child = { ...tx, command: next };
+					await perform(child);
+					applied.push(next);
+				}
+			}
 		} catch (error) {
 			if (!(error instanceof OrgError)) throw error;
 			const result = { ok: false, code: error.code, message: error.message };
@@ -550,9 +562,10 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		const intent = {
 			...tx.stored(),
 			appends: tx.appends,
-			events: tx.events,
+			events: tx.events.map((event) => ({ ...event, commandId: command.commandId })),
 			effects: tx.effects,
 			then: tx.then,
+			applied,
 			telemetry: tx.telemetry,
 			meta: tx.meta,
 			launch: tx.launch,
@@ -606,9 +619,10 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (!persona || persona.kind !== actor.kind || persona.state !== "active") fail("forbidden", `${actor.personaId} is no active ${actor.kind}`);
 		}
 		ctx.persona = persona;
-		ctx.item = args.workId !== undefined ? itemOf(args.workId) : null;
-		ctx.proposal = args.proposalId !== undefined ? proposalOf(args.proposalId) : null;
-		ctx.docket = args.docketId !== undefined ? docketOf(args.docketId) : null;
+		const staged = (file, id) => typeof id === "string" && RECORD_ID.test(id) ? ctx.tx.read(file(id), null) : null;
+		ctx.item = staged(P.workFile, args.workId);
+		ctx.proposal = staged(P.proposalFile, args.proposalId);
+		ctx.docket = staged(P.docketFile, args.docketId);
 		const work = ctx.item ?? itemOf(ctx.proposal?.workId) ?? itemOf(ctx.docket?.workId);
 		ctx.org = verbOrg(ctx, verb) ?? ctx.item?.org ?? ctx.proposal?.org ?? ctx.docket?.org ?? null;
 		ctx.tx.meta = { org: ctx.org, workId: work?.id ?? null, proposalId: ctx.proposal?.id ?? null };
@@ -657,7 +671,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		const args = isPlain(tx.command.args) ? tx.command.args : {};
 		const handler = Object.hasOwn(HANDLERS, verb) ? HANDLERS[verb] : null;
 		if (!handler) fail("bad_verb", `unknown verb ${verb}`);
-		const registry = registryData();
+		const registry = tx.read(P.registry, null);
 		if (!registry) fail("no_registry", "registry.json does not exist");
 		if (PERSONA_KINDS.has(actor.kind) && paused()) fail("paused", "the organization is paused");
 		const ctx = { tx, actor, args, at: tx.at, policy: policyNow(), registry };
@@ -843,16 +857,19 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			case "hire":
 			case "retire":
 			case "merge": {
-				if (!option || (choice !== "accept" && choice !== "reject")) return;
-				if (choice === "accept") tx.cascade("approve", OWNER, APPROVE_VERB[proposal.family], args);
-				else tx.cascade("reject", OWNER, "registry.reject", args);
+				const effect = registryDecision(proposal, option);
+				if (!effect) fail("bad_choice");
+				tx.cascade(choice, OWNER, effect.verb, effect.args);
 				for (const item of allItems()) {
 					if (item.state === "hold" && item.hold?.wake === proposal.id) tx.cascade(`resume-${item.id}`, SYSTEM, "work.resume", { workId: item.id });
 				}
 				return;
 			}
 			case "goal":
-				if (choice === "accept") tx.cascade("goal", OWNER, args.verb, args.args);
+				if (choice === "accept") {
+					if (args?.verb !== "goal.set" && args?.verb !== "goal.remove") fail("bad_choice");
+					tx.cascade("goal", OWNER, args.verb, args.args);
+				}
 				return;
 			case "budget":
 				if (choice === "raise") tx.cascade("budget", OWNER, "budget.set", args);
@@ -906,27 +923,20 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		});
 	}
 
-	/**
-	 * A direct approval or rejection answers the approval proposal still open for the same subject (the id its
-	 * reject option names), as the owner by keyboard, and resumes what waited on it. Run as that proposal's own
-	 * follow-up it finds the proposal answered and does nothing.
-	 */
-	function settleApproval(ctx, family, subjectId, choice) {
-		const proposal = allProposals().find(
-			(entry) => entry.family === family && isUnanswered(entry) && optionsAt(entry).find((option) => option.value === "reject")?.args?.id === subjectId,
-		);
-		if (!proposal) return;
-		const answered = answer(proposal, { choice, via: "keyboard" }, { now: ctx.at, policy: ctx.policy });
-		if (!answered.ok) fail(answered.code, `${proposal.id} cannot be answered`);
-		ctx.tx.put(P.proposalFile(proposal.id), answered.proposal);
-		answeredTelemetry(ctx, proposal, choice);
-		for (const item of allItems()) {
-			if (item.state === "hold" && item.hold?.wake === proposal.id) ctx.tx.cascade(`resume-${item.id}`, SYSTEM, "work.resume", { workId: item.id });
+	function supersedeApproval(ctx, family, subjectId) {
+		for (const proposal of allProposals()) {
+			if (proposal.family !== family || !isUnanswered(proposal)) continue;
+			const firstRevision = proposal.revisions[0]?.n;
+			const subject = proposal.approvalSubject ?? optionsAt(proposal, firstRevision).find((option) => option.value === "reject")?.args?.id;
+			if (subject !== subjectId) continue;
+			ctx.tx.put(P.proposalFile(proposal.id), { ...proposal, state: "superseded", nextAt: null });
 		}
 	}
 
 	function proposeApproval(ctx, family, persona, question, acceptArgs, rejectArgs, workId = null) {
-		return openIn(ctx, { family, org: persona.org, workId, question, text: question, speakable: question, options: acceptReject(acceptArgs, rejectArgs), effect: approvalEffect(family) });
+		const proposal = openIn(ctx, { family, org: persona.org, workId, question, text: question, speakable: question, options: acceptReject(acceptArgs, rejectArgs), effect: approvalEffect(family) });
+		ctx.tx.put(P.proposalFile(proposal.id), { ...proposal, approvalSubject: rejectArgs.id });
+		return proposal;
 	}
 
 	const HANDLERS = {
@@ -953,14 +963,12 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		},
 		"registry.hireApprove"(ctx) {
 			const persona = registryOf(ctx).hireApprove(ctx.args.personaId);
-			settleApproval(ctx, "hire", persona.id, "accept");
 			onboardDocket(ctx, persona);
 			ctx.tx.definitions(`hire ${persona.id}`, ["registry.json"]);
 			return { personaId: persona.id, state: persona.state };
 		},
 		"registry.reject"(ctx) {
 			const record = registryOf(ctx).reject(ctx.args.kind, ctx.args.id);
-			settleApproval(ctx, ctx.args.kind, ctx.args.id, "reject");
 			ctx.tx.definitions(`reject ${ctx.args.kind} ${record.id}`, ["registry.json"]);
 			return { personaId: record.id };
 		},
@@ -977,13 +985,13 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		"registry.retirePropose"(ctx) {
 			const { personaId, successor, reason } = ctx.args;
 			const persona = registryOf(ctx).retirePropose(personaId, { successor, reason });
-			const proposal = proposeApproval(ctx, "retire", persona, `${persona.name} 퇴임을 승인할까요?`, { personaId }, { kind: "retire", id: personaId });
+			supersedeApproval(ctx, "retire", personaId);
+			const proposal = proposeApproval(ctx, "retire", persona, `${persona.name} 퇴임을 승인할까요?`, { personaId, successor: successor ?? null }, { kind: "retire", id: personaId });
 			ctx.tx.definitions(`propose retire ${personaId}`, ["registry.json"]);
 			return { personaId, proposalId: proposal.id };
 		},
 		async "registry.retireApprove"(ctx) {
-			const persona = registryOf(ctx).retireApprove(ctx.args.personaId);
-			settleApproval(ctx, "retire", persona.id, "accept");
+			const persona = registryOf(ctx).retireApprove(ctx.args.personaId, ctx.args.successor ?? null);
 			await retireEffects(ctx, persona.id, persona.successors.at(-1) ?? null);
 			ctx.tx.definitions(`retire ${persona.id}`, ["registry.json"]);
 			return { personaId: persona.id, state: persona.state };
@@ -991,6 +999,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		"registry.mergePropose"(ctx) {
 			const { from, into, reason } = ctx.args;
 			const source = registryOf(ctx).mergePropose({ from, into, reason });
+			supersedeApproval(ctx, "merge", from);
 			const proposal = proposeApproval(ctx, "merge", source, `${source.name}을(를) ${into}에 합칠까요?`, { from, into }, { kind: "merge", id: from });
 			ctx.tx.definitions(`propose merge ${from}`, ["registry.json"]);
 			return { personaId: from, proposalId: proposal.id };
@@ -998,7 +1007,6 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		async "registry.mergeApprove"(ctx) {
 			const { from, into } = ctx.args;
 			const source = registryOf(ctx).mergeApprove({ from, into });
-			settleApproval(ctx, "merge", from, "accept");
 			await retireEffects(ctx, source.id, into);
 			ctx.tx.definitions(`merge ${from} into ${into}`, ["registry.json"]);
 			return { personaId: source.id, state: source.state };
@@ -1215,6 +1223,12 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			const answered = answer(proposal, { choice: args.choice, text: args.text, via, tap: args.tap === true }, { now: ctx.at, policy: ctx.policy });
 			if (!answered.ok) fail(answered.code);
 			const next = answered.proposal;
+			if (args.alias) {
+				const effect = registryDecision(next, answeredOption(next));
+				if (!effect || effect.verb !== args.alias.verb ||
+					Object.keys(effect.args).length !== Object.keys(args.alias.args).length ||
+					Object.entries(effect.args).some(([key, value]) => value !== args.alias.args[key])) fail("bad_choice");
+			}
 			ctx.tx.put(P.proposalFile(proposal.id), next);
 			if (afterReport) {
 				const { id: key, org, from, speakable: spoken, card } = afterReport;

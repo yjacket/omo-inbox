@@ -361,6 +361,6 @@ test("story 9: silent docket sessions are relaunched once, fail, come back, and 
 	assert.equal(w.dockets().filter((docket) => docket.kind === "route" && docket.workId === workId).length, 3);
 	const stuck = w.proposals().filter((proposal) => proposal.family === "stuck");
 	assert.equal(stuck.length, 1);
-	assert.equal(stuck[0].options[0].kind, "route");
+	assert.equal(stuck[0].options[0].args.kind, "route");
 	assert.equal(stuck[0].asked, "owner");
 });

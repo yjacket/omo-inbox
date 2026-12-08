@@ -412,11 +412,12 @@ export function createRegistry({ home, now = Date.now, store, seeds } = {}) {
 		return persona;
 	}
 
-	function retireApprove(id) {
+	function retireApprove(id, successor) {
 		ensure();
 		const persona = personaOf(id);
 		const pending = persona.retirePending;
 		if (!pending) fail("no_pending", `no proposed retire for ${id}`);
+		if (successor !== undefined && successor !== pending.successor) fail("no_pending", `no proposed retire for ${id} with that successor`);
 		if (persona.state !== "active") fail("bad_state", `persona ${id} is not active`);
 		let next = null;
 		if (pending.successor) {

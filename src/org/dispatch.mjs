@@ -1,6 +1,6 @@
 import { canLaunch, periodStart } from "./budget.mjs";
 import { tzOffsetMin } from "./policy.mjs";
-import { optionsAt } from "./proposals.mjs";
+import { answeredOption, isUnanswered, optionsAt } from "./proposals.mjs";
 import { makeId } from "./store.mjs";
 
 /**
@@ -71,11 +71,11 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 		if (matching.some((docket) => OPEN_DOCKET.has(docket.state))) return;
 		// A docket counts only while the work item has not changed state since it was created.
 		const since = subject.type === "work" ? (history.get(subject.id).findLast((event) => !SAME_STATE_EVENTS.has(event.type))?.seq ?? null) : null;
-		const reported = (proposal) => optionsAt(proposal, proposal.revisions?.[0]?.n)[0];
-		const earlier = proposals.filter((proposal) => proposal.family === "stuck" && reported(proposal)?.kind === kind && same(reported(proposal).subject));
-		const choiceOf = (proposal) => proposal.answers.at(-1)?.choice;
-		if (earlier.some((proposal) => choiceOf(proposal) === "stop")) return;
-		const restarted = new Set(earlier.filter((proposal) => choiceOf(proposal) === "again").flatMap((proposal) => reported(proposal).dockets));
+		const applies = (option) => option?.args?.kind === kind && option.args.subject && same(option.args.subject);
+		const barriers = proposals.filter((proposal) => proposal.family === "stuck");
+		const settled = barriers.filter((proposal) => proposal.state === "accepted").map(answeredOption).filter(applies);
+		if (settled.some(({ value }) => value === "stop")) return;
+		const restarted = new Set(settled.filter(({ value }) => value === "again").flatMap(({ args }) => args.dockets ?? []));
 		const fruitless = matching
 			.filter((docket) => ENDED_DOCKET.has(docket.state) && (docket.facts.since ?? null) === since && !restarted.has(docket.id))
 			.map((docket) => docket.id);
@@ -83,17 +83,18 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 			addDocket(kind, { ...fields, facts: { since } });
 			return;
 		}
-		if (earlier.some((proposal) => reported(proposal).dockets.some((id) => fruitless.includes(id)))) return;
+		if (barriers.some((proposal) => isUnanswered(proposal) && optionsAt(proposal).some((option) =>
+			applies(option) && option.args.dockets?.some((id) => fruitless.includes(id))))) return;
 		openStuck(kind, fields, title, fruitless);
 	};
 
 	const openStuck = (kind, { org, subject, workId = null }, title, counted) => {
-		const named = { kind, subject, dockets: counted };
+		const args = { kind, subject, dockets: counted, workId };
 		const options = [
-			{ value: "again", label: "다시 시도", why: "횟수를 처음부터 다시 셉니다", rec: true, ...named },
-			{ value: "stop", label: "그만두기", why: "이 대상에는 같은 일을 더 맡기지 않습니다", rec: false, ...named },
+			{ value: "again", label: "다시 시도", why: "횟수를 처음부터 다시 셉니다", rec: true, args },
+			{ value: "stop", label: "그만두기", why: "이 대상에는 같은 일을 더 맡기지 않습니다", rec: false, args },
 		];
-		if (subject.type === "work") options.push({ value: "cancel", label: "지시 취소", why: "지시 자체를 닫습니다", rec: false, ...named });
+		if (subject.type === "work") options.push({ value: "cancel", label: "지시 취소", why: "지시 자체를 닫습니다", rec: false, args });
 		const speakable = `${title}: 같은 처리를 ${STUCK_LIMIT}번 맡겼지만 진전이 없습니다. 어떻게 할까요?`;
 		command("proposal.open", {
 			family: "stuck",

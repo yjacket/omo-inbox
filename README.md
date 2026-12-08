@@ -139,7 +139,7 @@ Overrides for tests and sandboxes: `INBOX_USER_HOME` (user home, default `os.hom
 | `org status [--json]` | one line per organization and persona: id, state, open work, and budget as used/cap in USD with the level (`ok`, `warn`, `stop`) | 0; 1; 2 |
 | `org hire --org --id --name --role --mission --owns a,b [--not-owns a,b] [--thinking] [--model] [--runtime]` | `ok <personaId> active` (the owner's direct hire, `registry.hirePropose` with `approve:true`) | 0; 1; 2 |
 | `org hire-propose --file <persona.json> [--work <workId>]` | `ok <proposalId>` | 0; 1; 2 |
-| `org approve <hire\|retire\|merge> <id>`, `org reject <hire\|retire\|merge> <id>` | `ok <id> <state>` | 0; 1; 2 |
+| `org approve <hire\|retire\|merge> <id>`, `org reject <hire\|retire\|merge> <id>` | the effect line and revision before obtaining the terminal owner's one-time grant, then `ok <id> <state>` | 0; 1; 2 |
 | `org rename <id> <name>` | `ok <id>` | 0; 1; 2 |
 | `org retire <id> --reason <text> [--successor <id>]`, `org merge --from <id> --into <id> --reason <text>` | `ok <proposalId>` | 0; 1; 2 |
 | `org order show <workId>`, `org order ack <workId>` | the order as JSON (also without `--json`), or `ok` | 0; 1; 2 |
@@ -148,7 +148,7 @@ Overrides for tests and sandboxes: `INBOX_USER_HOME` (user home, default `os.hom
 | `org assign <workId> --to <personaId> [--goal <goalId>]`, `org split <workId> --file <children.json>` (the file holds the children array), `org check <workId> --accept` or `--rework <gap>` | `ok <workId> <state>` | 0; 1; 2 |
 | `org demand <id> --to <headId> --defect --want` | `ok` | 0; 1; 2 |
 | `org decide <proposalId> --choice <value> --reason <text>` or `--to-owner` | `ok` (the chief secretary's proxy answer is `proposal.answer`; `--to-owner` is `proposal.escalate`) | 0; 1; 2 |
-| `org propose-revise <proposalId> --form --file` (the file holds `{text, speakable, options?}`; supply updated option labels and `args` when changing executable terms) | `ok <proposalId> <n>` | 0; 1; 2 |
+| `org propose-revise <proposalId> --form --file` (the file holds `{text, speakable, options?}`; every revision of a decision with executable options must explicitly restate the options and their `args`, or returns `bad_revision`) | `ok <proposalId> <n>` | 0; 1; 2 |
 | `org goal set --org --file`, `org goal rm --org <org> <goalId>` | `ok`, or `ok <proposalId>` when a head asked | 0; 1; 2 |
 | `org budget set <orgOrPersonaId> <usd>` | `ok` | 0; 1; 2 |
 | `org calendar put --file`, `org calendar rm <id>`, `org calendar sync --org <id>` | `ok` (`sync` pulls that remote organization's export now) | 0; 1; 2 |
@@ -737,6 +737,8 @@ pi.events.on("inbox:action", (event) => {
 - With keyless fallback, only a whole-turn `취소`, `그만`, `됐어`, `cancel`, or `never mind` cancels a draft. A turn containing a negation or “instead” is a correction, not a cancellation.
 - In `/live`, `next_item` and `answer` show the decision itself. Both `/live` and `/org` show the current revision's terms and options. Each revision has its own options, with unique non-blank values, labels and effect arguments. A tap applies only the arguments of the chosen option in the displayed revision. A decision without options has a text field and an explicit answer button.
 - Every owner answer on either screen needs a one-time grant for the proposal, displayed revision and exact option value or non-blank answer text. Naming an option or entering text without tapping does not answer. “Later” removes the live card and invalidates its old grants, even after the decision reopens. Resume restores all previously shown decisions still open, with their current terms.
+- Each option shows an effect line computed from the arguments it will use, independently of the proposal prose. An answer and its follow-up commands succeed or fail together. A newer retirement or merge proposal for the same persona and operation supersedes the older one; it does not accept it, and the older card cannot settle.
+- `/api/org/cmd` registry approval and rejection verbs settle only the proposal, revision, option and arguments covered by a grant. Direct owner inputs that do not settle an existing proposal (direct hire, goal edits and budget edits) still run as entered under the existing owner checks.
 - The topic list shows open, parked and closed topics, so "where are we" has an answer. The status strip shows the state and the vendor. Cards show what is said: reports, decisions, `show` cards.
 - The assistant reads the draft back once and asks you to tap its card. The read-back and card preserve signed and decimal quantities, completion conditions, and the deadline's date and local time, including the offset when it differs from the policy time zone. When the read-back is longer than `policy.voice.maxChars` or speech cleanup would change its meaning (for example a URL, `#`, `*`, a path or a long hash), the exact draft stays on the card and speech points you to it. Session-message read-backs include the session title when it can be spoken. A confirmed message is delivered by the server once.
 - A topic move is answered with where the talk is now, by name.

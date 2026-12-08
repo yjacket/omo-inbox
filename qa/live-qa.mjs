@@ -664,7 +664,7 @@ async function s13() {
 	const head = sinkLines().find((line) => line.cwd === personas["shop-head"].home);
 	const revised = await asSession(head.sessionId, "proposal.revise", {
 		proposalId: proposal.id, form: "short", speakable: "상점 주간 예산의 새 상한은 125달러입니다.",
-		options: [{ value: "raise", label: "125달러로 설정", args: { id: "shop", usd: 125 } }, { value: "wait", label: "기다리기" }],
+		options: [{ value: "raise", label: "125달러로 설정", args: { id: "shop", usd: 125 } }, { value: "wait", label: "기다리기", args: null }],
 	});
 	if (!revised.body.ok) throw new Error(fmt(revised.body));
 	const newCard = await callTool("answer", { proposalId: proposal.id });

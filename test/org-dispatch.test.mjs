@@ -424,8 +424,8 @@ test("rule 18: three fruitless dockets give one stuck proposal and no fourth doc
 	const [stuck] = opens(actions, "stuck");
 	assert.equal(stuck.command.args.workId, ID);
 	assert.deepEqual(stuck.command.args.options.map((option) => option.value), ["again", "stop", "cancel"]);
-	assert.equal(stuck.command.args.options[0].kind, "check");
-	assert.deepEqual(stuck.command.args.options[0].subject, { type: "work", id: ID });
+	assert.equal(stuck.command.args.options[0].args.kind, "check");
+	assert.deepEqual(stuck.command.args.options[0].args.subject, { type: "work", id: ID });
 	assert.equal(classify(stuck.command.args.effect, DEFAULT_POLICY), "owner");
 	assert.equal(needsTap(stuck.command.args.effect, DEFAULT_POLICY), false);
 

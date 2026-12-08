@@ -257,7 +257,7 @@ test("card-only proposal: a voice answer stays open until a tap", async (t) => {
 	assert.deepEqual(current().answers, []);
 	assert.equal(drafted.code, "needs_tap");
 	assert.deepEqual(drafted.card.lines, ["-5도 기준"]);
-	assert.deepEqual(drafted.card.decision.options, [{ value: "keep", label: "이어 가기" }]);
+	assert.deepEqual(drafted.card.decision.options, [{ value: "keep", label: "이어 가기", effectLine: "변경 없음" }]);
 	await postJson(ctx, "/api/org/cmd", { commandId: "owner-voice", verb: "proposal.answer", args: { ...args, via: "voice", confirmed: true, utterance: "네" } });
 	assert.equal(current().state, "open");
 	await cardCommand(ctx, { type: "proposal", id: proposal.id }, drafted.card.decision.revision, args.choice, "proposal.answer", args);
@@ -277,7 +277,7 @@ async function proposeHire(ctx) {
 	const proposal = () => JSON.parse(fs.readFileSync(path.join(org, "proposals", `${proposalId}.json`), "utf8"));
 	const persona = () => JSON.parse(fs.readFileSync(path.join(org, "registry.json"), "utf8")).personas.find((entry) => entry.id === personaId);
 	const effects = () => fs.readFileSync(path.join(org, "ledger", "commands-2026-12.jsonl"), "utf8").trim().split("\n").map(JSON.parse)
-		.filter((entry) => entry.result?.ok && ["registry.hireApprove", "registry.reject"].includes(entry.verb)).map((entry) => entry.verb);
+		.flatMap((entry) => entry.intent?.applied ?? []).filter((entry) => ["registry.hireApprove", "registry.reject"].includes(entry.verb)).map((entry) => entry.verb);
 	return { proposalId, proposal, persona, effects };
 }
 

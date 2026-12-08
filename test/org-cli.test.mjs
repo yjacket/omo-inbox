@@ -259,7 +259,7 @@ test("the head's, the chief's and a role's verbs reach their commands", async (t
 
 	const ask = { family: "ask", org: "vlay", workId, question: "어느 쪽?", text: "어느 쪽?", speakable: "어느 쪽으로 할까요?", options: [{ value: "a", label: "A", rec: true }, { value: "b", label: "B" }], effect: PLAIN };
 	const { proposalId } = await post(ctx, "proposal.open", ask, "sid-dev");
-	const revision = file(ctx, "revision.json", { text: "짧게", speakable: "짧게 묻습니다." });
+	const revision = file(ctx, "revision.json", { text: "짧게", speakable: "짧게 묻습니다.", options: ask.options.map((option) => ({ ...option, args: { next: null } })) });
 	assert.equal(await good(ctx, ["propose-revise", proposalId, "--form", "short", "--file", revision], head), `ok ${proposalId} 2`);
 	assert.equal(await good(ctx, ["decide", proposalId, "--to-owner"], chief), "ok");
 	const proposal = () => read(ctx, "/api/org/proposals").then((body) => body.items.find((entry) => entry.id === proposalId));
@@ -289,13 +289,13 @@ test("the owner's verbs reach their commands and routes", async (t) => {
 
 	const candidate = (id) => file(ctx, `${id}.json`, { id, org: "vlay", name: id, role: "writer", mission: "글", owns: ["docs"] });
 	assert.match(await good(ctx, ["hire-propose", "--file", candidate("writer")]), /^ok p-/);
-	assert.equal(await good(ctx, ["approve", "hire", "writer"]), "ok writer active");
+	assert.equal(await good(ctx, ["approve", "hire", "writer"]), "writer 채용 (rev 1)\nok writer active");
 	await good(ctx, ["hire-propose", "--file", candidate("extra")]);
-	assert.equal(await good(ctx, ["reject", "hire", "extra"]), "ok extra rejected");
+	assert.equal(await good(ctx, ["reject", "hire", "extra"]), "extra 채용 거부 (rev 1)\nok extra rejected");
 	assert.match(await good(ctx, ["merge", "--from", "writer", "--into", "dev", "--reason", "겹침"]), /^ok p-/);
-	assert.equal(await good(ctx, ["approve", "merge", "writer"]), "ok writer retired");
+	assert.equal(await good(ctx, ["approve", "merge", "writer"]), "writer을(를) dev에 병합 (rev 1)\nok writer retired");
 	assert.match(await good(ctx, ["retire", "dev", "--reason", "끝"]), /^ok p-/);
-	assert.equal(await good(ctx, ["approve", "retire", "dev"]), "ok dev retired");
+	assert.equal(await good(ctx, ["approve", "retire", "dev"]), "dev 퇴임 · 후임자 없음 (rev 1)\nok dev retired");
 
 	const goal = file(ctx, "goal.json", { id: "g1", period: "week", title: "출시", weight: 3 });
 	const goals = () => JSON.parse(fs.readFileSync(path.join(ctx.orgDir, "vlay", "goals.json"), "utf8")).map((entry) => entry.id);

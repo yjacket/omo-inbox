@@ -4,7 +4,7 @@ import { redact } from "./redact.mjs";
 import { shapeSpeech } from "./org/digest.mjs";
 import { dueText, readback } from "./org/intake.mjs";
 import { hasNegation, tzOffsetMin } from "./org/policy.mjs";
-import { optionsAt } from "./org/proposals.mjs";
+import { decisionEffectLine, displayOptions, optionsAt } from "./org/proposals.mjs";
 import { OrgError, appendJsonl, readJson, readJsonl, writeJsonIfChanged } from "./org/store.mjs";
 import { say as topicSay } from "./org/topics.mjs";
 
@@ -365,7 +365,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			title: proposal.question,
 			lines: terms.flatMap((term) => term.split("\n")),
 			href: `/org#${id}`,
-			decision: { id, revision: revision.n, cardEpoch, options: optionsAt(proposal).map(({ value, label }) => ({ value, label })) },
+			decision: { id, revision: revision.n, cardEpoch, textEffectLine: decisionEffectLine(proposal), options: displayOptions(proposal).map(({ value, label, effectLine }) => ({ value, label, effectLine })) },
 		};
 	}
 

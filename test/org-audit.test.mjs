@@ -5,6 +5,8 @@ import { periodStart } from "../src/org/budget.mjs";
 import { classify, DEFAULT_POLICY, needsTap } from "../src/org/policy.mjs";
 import { addRevision, addSignal, answer, later, markShown, openProposal, reopenDue } from "../src/org/proposals.mjs";
 
+const restate = (proposal, revision, actor) => addRevision(proposal, { ...revision, options: proposal.options }, actor);
+
 const MIN = 60000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
@@ -164,7 +166,7 @@ test("a new proposal and a rewritten one each reach the owner once with the late
 	assert.deepEqual(verbs(first), ["proposal.shown"]);
 	const seen = applyShown(fresh, first);
 	assert.deepEqual(keys(run({ proposals: [seen], last: first.last })), []);
-	const rewritten = addRevision(seen, { form: "short", text: "t", speakable: "second words" }, { kind: "head" });
+	const rewritten = restate(seen, { form: "short", text: "t", speakable: "second words" }, { kind: "head" });
 	const second = run({ proposals: [rewritten], last: first.last });
 	assert.deepEqual(second.notices.map((notice) => notice.body), ["second words"]);
 	assert.equal(second.commands[0].args.form, "short");
@@ -251,7 +253,7 @@ test("a conflict proposal is shown again as timing or medium and never gets a re
 
 test("a default-veto showing is not nudged again and its next nudge waits out the veto window", () => {
 	const base = shownProposal({ auto: true });
-	const veto = addRevision(base, { form: "default-veto", text: "t", speakable: "s" }, { kind: "head" });
+	const veto = restate(base, { form: "default-veto", text: "t", speakable: "s" }, { kind: "head" });
 	const first = run({ proposals: [veto] });
 	assert.equal(first.commands[0].args.nextAt, NOW + DEFAULT_POLICY.nudge.vetoMin * MIN);
 	const seen = { ...applyShown(veto, first), nextAt: NOW };
@@ -262,7 +264,7 @@ test("a default-veto showing is not nudged again and its next nudge waits out th
 });
 
 test("a default-veto proposal whose veto window passed is answered with its default by the system", () => {
-	const veto = addRevision(shownProposal({ auto: true }), { form: "default-veto", text: "t", speakable: "s" }, { kind: "head" });
+	const veto = restate(shownProposal({ auto: true }), { form: "default-veto", text: "t", speakable: "s" }, { kind: "head" });
 	const seen = markShown(veto, { at: NOW, via: "push", nextAt: NOW + GAP });
 	for (const nowMs of [NOW + DEFAULT_POLICY.nudge.vetoMin * MIN, NOW + 3 * HOUR]) {
 		const result = run({ proposals: [seen], nowMs });
@@ -276,7 +278,7 @@ test("a default-veto proposal whose veto window passed is answered with its defa
 });
 
 test("the default answer the sweep emits settles the proposal, so it is not emitted again", () => {
-	const veto = addRevision(shownProposal({ auto: true }), { form: "default-veto", text: "t", speakable: "s" }, { kind: "head" });
+	const veto = restate(shownProposal({ auto: true }), { form: "default-veto", text: "t", speakable: "s" }, { kind: "head" });
 	const seen = markShown(veto, { at: NOW, via: "push", nextAt: NOW + GAP });
 	const nowMs = NOW + DEFAULT_POLICY.nudge.vetoMin * MIN;
 	const first = run({ proposals: [seen], nowMs });
@@ -287,7 +289,7 @@ test("the default answer the sweep emits settles the proposal, so it is not emit
 });
 
 test("a shown legacy veto without a default returns to the nudge path", () => {
-	const valid = addRevision(shownProposal({ auto: true, signal: "asked_evidence" }), { form: "default-veto", text: "t", speakable: "s" }, { kind: "head" });
+	const valid = restate(shownProposal({ auto: true, signal: "asked_evidence" }), { form: "default-veto", text: "t", speakable: "s" }, { kind: "head" });
 	const shown = markShown(valid, { at: NOW, via: "push", nextAt: NOW + GAP });
 	const legacy = { ...shown, options: [], revisions: shown.revisions.map(({ options, ...revision }) => revision) };
 	const result = run({ proposals: [legacy], nowMs: NOW + 2 * HOUR });

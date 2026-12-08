@@ -3,6 +3,7 @@ import { parseArgs } from "node:util";
 import { renderPersona } from "./charter.mjs";
 import { orgHome, orgPaths } from "./paths.mjs";
 import { DEFAULT_POLICY, loadPolicy, validatePolicy } from "./policy.mjs";
+import { decisionEffectLine, optionsAt, registryDecision } from "./proposals.mjs";
 import { createRegistry } from "./registry.mjs";
 
 /**
@@ -37,7 +38,6 @@ export const ORG_USAGE = [
 
 const CLOSED_WORK = new Set(["done", "cancelled"]);
 const KINDS = new Set(["hire", "retire", "merge"]);
-const APPROVE = { hire: "registry.hireApprove", retire: "registry.retireApprove", merge: "registry.mergeApprove" };
 
 class Usage extends Error {}
 
@@ -147,6 +147,26 @@ async function doctor(c) {
 }
 
 // pos: positional count; need: flags with a value that must be given; may: optional ones; bool: switches.
+async function settleApproval(c, choice) {
+	const [kind, id] = [kindOf(c.pos[0]), c.pos[1]];
+	const { items } = await c.get(`/api/org/proposals?family=${kind}&state=open`);
+	for (const proposal of items) {
+		const choices = optionsAt(proposal);
+		if (choices.find((option) => option.value === "reject")?.args?.id !== id) continue;
+		const option = choices.find((entry) => entry.value === choice);
+		const effect = registryDecision(proposal, option);
+		if (!effect) continue;
+		const proposalId = proposal.id;
+		const revision = proposal.revisions.at(-1).n;
+		const cardEpoch = proposal.cardEpoch ?? 0;
+		c.out(`${decisionEffectLine(proposal, option)} (rev ${revision})`);
+		const { token } = await c.confirm({ subject: { type: "proposal", id: proposalId }, choice, revision, cardEpoch });
+		const state = choice === "reject" ? "rejected" : kind === "hire" ? "active" : "retired";
+		return c.command(effect.verb, { proposalId, revision, ...effect.args }, () => `ok ${id} ${state}`, token);
+	}
+	throw new Refused({ status: 404, json: { code: "not_found" } });
+}
+
 const VERBS = {
 	init: {
 		need: ["chief", "org"],
@@ -185,19 +205,11 @@ const VERBS = {
 	},
 	approve: {
 		pos: 2,
-		async run(c) {
-			const [kind, id] = [kindOf(c.pos[0]), c.pos[1]];
-			let args = { personaId: id };
-			if (kind === "merge") {
-				const state = await c.get("/api/org/state");
-				args = { from: id, into: state.personas?.find((persona) => persona.id === id)?.pendingMerge?.into };
-			}
-			return c.command(APPROVE[kind], args, (result) => `ok ${result.personaId} ${result.state}`);
-		},
+		run: (c) => settleApproval(c, "accept"),
 	},
 	reject: {
 		pos: 2,
-		run: (c) => c.command("registry.reject", { kind: kindOf(c.pos[0]), id: c.pos[1] }, (result) => `ok ${result.personaId} rejected`),
+		run: (c) => settleApproval(c, "reject"),
 	},
 	rename: {
 		pos: 2,
@@ -400,8 +412,14 @@ export async function runOrg(argv, { call, out, err, env, cwd, readFile, uuid, s
 				if (res.status !== 200) throw new Refused(res);
 				return res.json;
 			},
-			async command(verb, args, line) {
+			async confirm(args) {
+				const res = await call("POST", "/api/org/confirm", args);
+				if (res.status !== 200 || !res.json?.token) throw new Refused(res);
+				return res.json;
+			},
+			async command(verb, args, line, confirm) {
 				const body = { commandId: uuid(), verb, args };
+				if (confirm) body.confirm = confirm;
 				if (session) body.sessionId = session;
 				if (opts.owner) body.owner = true;
 				const res = await call("POST", "/api/org/cmd", body);

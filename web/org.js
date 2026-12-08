@@ -355,7 +355,7 @@ function answer(proposalId, revision, cardEpoch, choice, text) {
 		const policyTap = data.state.policy.decision.tap.includes(proposal.effect.kind) || proposal.effect.reversible !== "yes";
 		const tap = {
 			title: proposal.question,
-			lines: [...proposalTerms(proposal.question, shown), option?.why, text, effectsOf(proposal.effect).join(" · ")].filter(Boolean),
+			lines: [...proposalTerms(proposal.question, shown), option?.effectLine ?? proposal.textEffectLine, option?.why, text, effectsOf(proposal.effect).join(" · ")].filter(Boolean),
 			action: option?.label ?? "답변 보내기",
 			subject,
 			revision,
@@ -566,8 +566,7 @@ function changeDetail(proposal, options) {
 	const persona = personaOf(args.personaId ?? args.from);
 	if (!persona) return null;
 	if (proposal.family === "hire") return [persona.role, persona.mission].filter(Boolean).join(" · ");
-	const pending = proposal.family === "retire" ? persona.retirePending : persona.pendingMerge;
-	return [pending?.successor ? `후임 ${nameOf(pending.successor)}` : null, pending?.reason].filter(Boolean).join(" · ");
+	return null;
 }
 
 function proposalTerms(question, revision) {
@@ -604,10 +603,12 @@ function proposalCard(proposal, waitedMs) {
 					"button",
 					{ type: "button", class: "opt", "data-choice": option.value, "data-fk": `opt:${proposal.id}:${option.value}`, "aria-disabled": locked },
 					h("span", { class: "opt-label" }, option.label, option.rec ? h("span", { class: "chip rec" }, "추천") : null),
+					option.effectLine ? h("span", { class: "why" }, option.effectLine) : null,
 					option.why ? h("span", { class: "why" }, option.why) : null,
 				),
 			),
 			options.length ? null : h("input", { type: "text", "data-decision-text": true, "data-fk": `text:${proposal.id}`, "aria-label": "답변", placeholder: "답변" }),
+			options.length ? null : h("span", { class: "why" }, proposal.textEffectLine),
 			options.length ? null : h("button", { type: "button", class: "ctl", "data-text-answer": true, "aria-disabled": locked }, "답변 보내기"),
 		),
 		!change && proposal.state === "open"

@@ -30,15 +30,15 @@ function latestRevision(proposal) {
 
 export function optionsAt(proposal, n = latestRevision(proposal)?.n) {
 	const revision = proposal.revisions?.find((entry) => entry.n === n);
-	return revision?.options ?? (revision || n === undefined ? decisionOptions(proposal, proposal.options, false) : []);
+	return revision || n === undefined ? decisionOptions(proposal, revision?.options ?? proposal.options, false) : [];
 }
 
 function legacyArgs({ family, workId }, option) {
 	switch (family) {
 		case "ask": return { next: option.next ?? null };
 		case "budget": return option.value === "raise" ? { id: option.scope?.id, usd: option.usd } : null;
-		case "rework":
-		case "stuck": return { workId, ...(option.value === "reroute" ? { assignee: null } : {}) };
+		case "rework": return { workId, ...(option.value === "reroute" ? { assignee: null } : {}) };
+		case "stuck": return { workId, kind: option.kind, subject: option.subject, dockets: option.dockets };
 		case "conflict": return option.value === "drop" ? { id: option.itemId } : null;
 		default: return null;
 	}
@@ -68,6 +68,43 @@ export function answeredOption(proposal) {
 	const answer = proposal.answers.at(-1);
 	return answer?.choice != null ? optionsAt(proposal, answer.revision).find((option) => option.value === answer.choice) : undefined;
 }
+
+export const REGISTRY_APPROVAL = { hire: "registry.hireApprove", retire: "registry.retireApprove", merge: "registry.mergeApprove" };
+
+export function registryDecision(proposal, option) {
+	const approve = Object.hasOwn(REGISTRY_APPROVAL, proposal.family) && REGISTRY_APPROVAL[proposal.family];
+	if (!approve || !option?.args) return null;
+	if (option.value === "accept") return { verb: approve, args: option.args };
+	if (option.value === "reject" && option.args.kind === proposal.family) return { verb: "registry.reject", args: option.args };
+	return null;
+}
+
+export function decisionEffectLine({ family, workId }, option = { value: null, args: null }) {
+	const { value, args } = option;
+	if (!args) return value === null ? "답변만 기록" : "변경 없음";
+	switch (family) {
+		case "ask": return `${workId ?? ""} ${args.next === "done" ? "작업 완료" : "작업 계속"}`.trim();
+		case "hire": return value === "accept" ? `${args.personaId} 채용` : `${args.id} 채용 거부`;
+		case "retire": return value === "accept" ? `${args.personaId} 퇴임 · ${args.successor ? `후임자 ${args.successor} 지정` : "후임자 없음"}` : `${args.id} 퇴임 거부`;
+		case "merge": return value === "accept" ? `${args.from}을(를) ${args.into}에 병합` : `${args.id} 병합 거부`;
+		case "goal": {
+			const target = args.args;
+			if (args.verb === "goal.remove" && target?.id) return `${target.org} 목표 '${target.id}' 삭제`;
+			if (args.verb === "goal.set" && target?.goal?.id) return `${target.org} 목표 '${target.goal.id}' 설정: ${JSON.stringify(target.goal)}`;
+			return "적용할 수 없는 목표 변경";
+		}
+		case "budget": return value === "raise" ? `${args.id} 주간 한도 $${args.usd}로 변경` : "한도 유지";
+		case "rework": return value === "reroute"
+			? `${args.workId} 재개 후 ${args.assignee ?? "새 담당자"}에게 재배정`
+			: `${args.workId} ${value === "cancel" ? "취소" : "재개"}`;
+		case "stuck": return `${args.kind ?? ""} ${args.subject?.id ?? args.workId ?? ""} ${value === "again" ? "다시 실행" : value === "stop" ? "재시도 중지" : "취소"}`.trim();
+		case "conflict": return value === "drop" ? `일정 '${args.id}' 삭제` : "일정 유지";
+		default: return "선택지만 기록";
+	}
+}
+
+export const displayOptions = (proposal, revision) => optionsAt(proposal, revision)
+	.map((option) => ({ ...option, effectLine: decisionEffectLine(proposal, option) }));
 
 function lastShown(proposal) {
 	const revisions = proposal.revisions ?? [];
@@ -197,6 +234,12 @@ export function demandFor(proposal, form, guess, headId) {
 export function addRevision(proposal, { form, text, speakable, options }, actor) {
 	if (!actor || (actor.kind !== "head" && actor.kind !== "role")) {
 		fail("forbidden", `${actor?.kind ?? "nobody"} may not revise a proposal`);
+	}
+	if (optionsAt(proposal).some((option) => option.args !== null) &&
+		(!Array.isArray(options) || options.length === 0 || options.some((option) => option && !Object.hasOwn(option, "args")))) {
+		// Keep invalid identifiers diagnosable even when the payload is also missing arguments.
+		validateOptions(options);
+		fail("bad_revision", "restate the executable options and their arguments");
 	}
 	const revisedOptions = decisionOptions(proposal, options === undefined ? optionsAt(proposal) : options);
 	const revision = latestRevision(proposal);

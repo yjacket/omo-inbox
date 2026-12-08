@@ -513,6 +513,30 @@ try {
 	const textResult = (await item(textWork.workId)).answers[0];
 	check("S4: the optionless card grants and records the exact text of the explicit answer", textPosts[0]?.url === "/api/org/confirm" && textPosts[0].body.text === text && textPosts[1]?.body.args.revision === textPosts[0].body.revision && textResult?.text === text && textResult.choice === null && textResult.via === "screen", fmt({ textPosts, textResult }));
 
+	const budgetFile = readJson(path.join(orgDir, "registry.json"));
+	const budgetOrg = budgetFile.orgs.find(({ id }) => id === "org-2");
+	const budgetId = "p-000000-qacap1";
+	const capOptions = (usd) => [{ value: "raise", label: "한도 적용", args: { id: budgetOrg.id, usd } }];
+	const initial = { n: 1, form: "full", text: "$50", speakable: "", options: capOptions(50), shown: [] };
+	writeJson(path.join(orgDir, "proposals", `${budgetId}.json`), {
+		v: 1, id: budgetId, family: "budget", org: budgetOrg.id, workId: null, question: "주간 한도를 바꿀까요?",
+		options: initial.options, effect: { kind: "spend", reversible: "yes", withinGoal: true, withinBudget: false },
+		class: "owner", asked: "owner", state: "open", revisions: [initial], silence: { guess: "unknown", signals: [] }, nextAt: null, answers: [],
+	});
+	await ok(main, "proposal.revise", { proposalId: budgetId, form: "full", text: "수정된 한도", options: capOptions(25) }, { sessionId: textWork.headSession });
+	await open(PHONE);
+	await boardDrawn();
+	const budgetButton = `[data-id="${budgetId}"] [data-choice="raise"]`;
+	const displayed = await ev(`document.querySelector(${fmt(budgetButton)})?.textContent`);
+	await shot("s4-revised-budget");
+	await click(budgetButton);
+	await waitFor("document.getElementById('confirmSheet').open", "the revised budget confirm sheet");
+	await click("#confirmOk");
+	await waitFor(`document.getElementById(${fmt(budgetId)}) === null`, "the revised budget card leaves");
+	const stored = readJson(path.join(orgDir, "registry.json")).orgs.find(({ id }) => id === budgetOrg.id).budget.usd;
+	check("S4: tapping the displayed revised budget stores its $25 cap, not the original $50", displayed?.includes("$25") && budgetOrg.budget.usd !== 25 && stored === 25, fmt({ displayed, stored }));
+	await ok(main, "budget.set", { id: budgetOrg.id, usd: budgetOrg.budget.usd });
+
 	// ===== S9: a report with two asks =================================================================
 	console.log("\n== S9 two asks");
 	const twoAsks = await work("보라", "role-7", "head-2", "안내 문구 다듬기", report("문구 초안을 만들었습니다.", [

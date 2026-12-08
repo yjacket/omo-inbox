@@ -550,8 +550,9 @@ async function runQa({ root, paths, env }) {
 		return spec;
 	}
 	async function hire(id, name) {
-		const { personaId } = await cmd("registry.hirePropose", { persona: { id, org: lab, kind: "role", name, model } });
-		await cmd("registry.hireApprove", { personaId });
+		const { proposalId } = await cmd("registry.hirePropose", { persona: { id, org: lab, kind: "role", name, model } });
+		const { token } = await api("/api/org/confirm", { subject: { type: "proposal", id: proposalId }, revision: 1, choice: "accept" });
+		await api("/api/org/cmd", { commandId: randomUUID(), verb: "proposal.answer", args: { proposalId, revision: 1, choice: "accept" }, confirm: token });
 	}
 	fs.mkdirSync(root);
 	try {

@@ -19,6 +19,7 @@ import {
 } from "../src/org/proposals.mjs";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 
+const restate = (proposal, revision, actor) => addRevision(proposal, { ...revision, options: proposal.options }, actor);
 const NOW = Date.UTC(2026, 0, 5, 9, 0, 0);
 const makeId = (prefix) => `${prefix}-test`;
 const MINUTE = 60 * 1000;
@@ -136,10 +137,10 @@ test("after a timing shown a low_priority guess moves to another form", () => {
 
 test("addRevision accepts a head or role and refuses a chief", () => {
 	const p = proposal();
-	const byHead = addRevision(p, { form: "short", text: "short text", speakable: "short speech" }, HEAD);
+	const byHead = restate(p, { form: "short", text: "short text", speakable: "short speech" }, HEAD);
 	assert.equal(byHead.revisions.length, 2);
 	assert.deepEqual(byHead.revisions[1], { n: 2, form: "short", text: "short text", speakable: "short speech", options: p.revisions[0].options, shown: [] });
-	const byRole = addRevision(p, { form: "split", text: "a", speakable: "b" }, { kind: "role", personaId: "kim" });
+	const byRole = restate(p, { form: "split", text: "a", speakable: "b" }, { kind: "role", personaId: "kim" });
 	assert.equal(byRole.revisions[1].form, "split");
 	for (const actor of [CHIEF, { kind: "owner" }, { kind: "system" }]) {
 		assert.throws(
@@ -147,7 +148,7 @@ test("addRevision accepts a head or role and refuses a chief", () => {
 			(error) => error.code === "forbidden",
 		);
 	}
-	assert.throws(() => addRevision(p, { form: "poem", text: "x", speakable: "y" }, HEAD), (error) => error.code === "bad_form");
+	assert.throws(() => restate(p, { form: "poem", text: "x", speakable: "y" }, HEAD), (error) => error.code === "bad_form");
 });
 
 test("demandFor names the head, proposal, form and defect", () => {
@@ -261,7 +262,7 @@ test("escalate hands a proposal to the owner without changing its class", () => 
 });
 
 test("expireDefault accepts only a shown default-veto of an auto proposal after vetoMin", () => {
-	const auto = addRevision(proposal(AUTO_EFFECT), { form: "default-veto", text: "veto text", speakable: "veto speech" }, HEAD);
+	const auto = restate(proposal(AUTO_EFFECT), { form: "default-veto", text: "veto text", speakable: "veto speech" }, HEAD);
 	const shown = markShown(auto, { at: NOW, via: "push" });
 	const vetoMin = 60;
 	assert.equal(expireDefault(shown, { nowMs: NOW + vetoMin * MINUTE - 1, vetoMin }).state, "open");
@@ -272,11 +273,11 @@ test("expireDefault accepts only a shown default-veto of an auto proposal after 
 	assert.equal(expired.answers[0].choice, "raise");
 	assert.equal(expired.answers[0].revision, 2);
 
-	assert.throws(() => addRevision(proposal(OWNER_EFFECT), { form: "default-veto" }, HEAD), { code: "bad_form" });
+	assert.throws(() => restate(proposal(OWNER_EFFECT), { form: "default-veto" }, HEAD), { code: "bad_form" });
 
 	const full = markShown(proposal(AUTO_EFFECT), { at: NOW, via: "push" });
 	assert.equal(expireDefault(full, { nowMs: NOW + 10 * vetoMin * MINUTE, vetoMin }).state, "open");
-	const unshown = addRevision(proposal(AUTO_EFFECT), { form: "default-veto", text: "t", speakable: "s" }, HEAD);
+	const unshown = restate(proposal(AUTO_EFFECT), { form: "default-veto", text: "t", speakable: "s" }, HEAD);
 	assert.equal(expireDefault(unshown, { nowMs: NOW + 10 * vetoMin * MINUTE, vetoMin }).state, "open");
 });
 
@@ -317,7 +318,7 @@ test("a settled proposal takes no answer and no postponement", () => {
 });
 
 function vetoProposal() {
-	return addRevision(proposal(AUTO_EFFECT), { form: "default-veto", text: "veto", speakable: "veto" }, HEAD);
+	return restate(proposal(AUTO_EFFECT), { form: "default-veto", text: "veto", speakable: "veto" }, HEAD);
 }
 
 test("the veto window runs from the last showing of the default-veto revision", () => {
@@ -355,12 +356,12 @@ test("a default-veto revision that was never shown never expires", () => {
 test("G5 veto: legacy missing defaults stay open and new default-veto forms require a declared option", () => {
 	const form = { form: "default-veto", text: "veto text", speakable: "veto speech" };
 	const p = proposal(AUTO_EFFECT);
-	const shown = markShown(addRevision(p, form, HEAD), { at: NOW, via: "push" });
+	const shown = markShown(restate(p, form, HEAD), { at: NOW, via: "push" });
 	const expiry = { nowMs: NOW + 60 * MINUTE, vetoMin: 60 };
 	for (const options of [[], [{ value: "raise" }], [{ value: "raise", rec: true }, { value: "wait", rec: true }]]) {
 		const legacy = { ...shown, options, revisions: shown.revisions.map(({ options: ignored, ...rev }) => rev) };
 		assert.equal(expireDefault(legacy, expiry).state, "open");
-		assert.throws(() => addRevision(p, { ...form, options }, HEAD), { code: "bad_form" });
+		assert.throws(() => addRevision(p, { ...form, options: options.map((option) => ({ ...option, args: p.options.find(({ value }) => value === option.value)?.args ?? null })) }, HEAD), { code: options.length ? "bad_form" : "bad_revision" });
 	}
 	assert.equal(expireDefault({ ...shown, options: [...p.options].reverse() }, expiry).answers[0].choice, "raise");
 });
