@@ -180,6 +180,7 @@ test("utteranceVerdict returns not_affirmed for each reason", () => {
 		empty: ["", "   ", undefined, null],
 		question: ["네?", "좋아 보낼까", "yes?", "어？", "네？"],
 		fiveWords: ["응 그래 맞아 좋아 좋아", "yes—go ahead, send it."],
+		symbol: ["Go ahead, send it ❓", "그래, 그렇게 해 주세요 🛑", "네 :("],
 		noMarker: ["알겠습니다"],
 		digit: ["네, 50으로 해"],
 		numberWord: ["응 다섯 명", "yes Five"],

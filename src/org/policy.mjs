@@ -136,7 +136,8 @@ export function utteranceVerdict(utterance) {
 	// A question mark of any width, a number, or more than four words is never a plain yes. Words are counted by
 	// their letters, so a dash or a comma does not join two words and an ellipsis is no word.
 	if (/[?？]/.test(text) || hasNumber(text) || words(lower).length > 4) return "not_affirmed";
-	return assentOnly(lower.replace(/[\s\p{P}\p{S}]+/gu, "")) ? null : "not_affirmed";
+	// Only neutral punctuation is dropped; any other mark (an emoji such as a stop sign) stays and makes it no yes.
+	return assentOnly(lower.replace(/[\s.,!~…—–\-'"·。、！～]+/gu, "")) ? null : "not_affirmed";
 }
 
 export function classify(effect, policy) {
