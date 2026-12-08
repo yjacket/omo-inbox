@@ -37,7 +37,9 @@ function check(name, ok, detail) {
 	checks.push({ name, ok });
 	console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` - ${detail}` : ""}`);
 }
-const fmt = (value) => JSON.stringify(value);
+// JSON for code run in the page and for messages: the characters that could end a script or a line in it are escaped.
+const UNSAFE = { "<": "\\u003C", ">": "\\u003E", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\0": "\\0", "\u2028": "\\u2028", "\u2029": "\\u2029" };
+const fmt = (value) => String(JSON.stringify(value)).replace(/[<>\b\f\n\r\t\0\u2028\u2029]/g, (char) => UNSAFE[char]);
 
 function portFree(port) {
 	return new Promise((resolve) => {

@@ -26,7 +26,9 @@ const SIZES = [PHONE, DESK];
 const POST = { "content-type": "application/json", "x-inbox": "1" };
 const SECTION_TITLES = ["조직", "담당자", "내 결정", "일", "일정", "채용·통폐합 제안", "개선", "설정"];
 const HOUR = 3600000;
-const fmt = (value) => JSON.stringify(value);
+// JSON for code run in the page and for messages: the characters that could end a script or a line in it are escaped.
+const UNSAFE = { "<": "\\u003C", ">": "\\u003E", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\0": "\\0", "\u2028": "\\u2028", "\u2029": "\\u2029" };
+const fmt = (value) => String(JSON.stringify(value)).replace(/[<>\b\f\n\r\t\0\u2028\u2029]/g, (char) => UNSAFE[char]);
 const at = (hours) => new Date(Date.now() + hours * HOUR).toISOString();
 
 // The rejected example name lives only in the registry's list.
