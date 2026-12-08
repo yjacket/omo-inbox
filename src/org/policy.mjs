@@ -48,20 +48,10 @@ export const DEFAULT_POLICY = {
 
 export const INVARIANT_KEYS = ["decision", "export", "confidential", "voice.allowed"];
 
-// The closed list of assent phrases; an utterance is a yes only when it is made of these alone.
-const ASSENT = [
-	"네", "예", "응", "어", "그래", "그래요", "좋아", "좋아요", "좋습니다", "맞아", "맞아요", "맞습니다", "보내", "보내 줘", "보내 주세요",
-	"확정", "확정해 줘", "그렇게 해", "그렇게 해 주세요", "yes", "yeah", "yep", "ok", "okay", "sure", "go ahead", "send it",
-].map((phrase) => phrase.replace(/\s+/g, ""));
-// Leaves whose change is a public effect, and the two lists that set what needs a tap and who decides, so that floor
+// Leaves whose change is a public effect, and the lists that set what needs a tap or an owner, so that floor
 // cannot be lowered by voice: only a write of the leaf itself, with a tap, changes them.
 const TAPPED_KEYS = ["voice.allowed", "export.titles", "decision.tap", "decision.owner"];
 const NEGATIVE = ["안", "말고", "아니", "취소", "하지 마", "no", "don't"];
-const NUMBER_WORDS = [
-	"하나", "둘", "셋", "넷", "다섯", "여섯", "일곱", "여덟", "아홉", "열",
-	"스물", "서른", "마흔", "쉰", "예순", "일흔", "여든", "아흔",
-	"두", "세", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-];
 
 function isPlain(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -101,24 +91,10 @@ export function validatePolicy(policy) {
 	return errors;
 }
 
-function words(text) {
-	return text.split(/[^A-Za-z0-9가-힣]+/).filter((token) => token !== "");
-}
-
-/** True when the text, without spaces and punctuation, is one or more assent phrases in a row. */
-function assentOnly(text) {
-	const reached = new Array(text.length + 1).fill(false);
-	reached[0] = true;
-	for (let at = 0; at < text.length; at += 1) {
-		if (!reached[at]) continue;
-		for (const phrase of ASSENT) if (text.startsWith(phrase, at)) reached[at + phrase.length] = true;
-	}
-	return text !== "" && reached[text.length];
-}
-
-/** True for a digit or a number word. */
-export function hasNumber(text) {
-	return /\d/.test(text) || words(text.toLowerCase()).some((token) => NUMBER_WORDS.includes(token));
+// Keyless cancellation interprets negation; it is not an approval classifier.
+export function hasNegation(text) {
+	const lower = text.toLowerCase();
+	return NEGATIVE.some((marker) => marker === "no" ? /\bno\b/.test(lower) : lower.includes(marker));
 }
 
 /** Minutes east of UTC of a policy time zone such as "+09:00". */
@@ -126,18 +102,6 @@ export function tzOffsetMin(tz) {
 	const match = typeof tz === "string" ? /^([+-])(\d{2}):([0-5]\d)$/.exec(tz) : null;
 	if (!match) throw new OrgError("bad_tz", `not a time zone offset: ${tz}`);
 	return (match[1] === "-" ? -1 : 1) * (Number(match[2]) * 60 + Number(match[3]));
-}
-
-/** null for a plain yes, else why the utterance is not one. */
-export function utteranceVerdict(utterance) {
-	const text = String(utterance ?? "").trim();
-	const lower = text.toLowerCase();
-	if (NEGATIVE.some((marker) => lower.includes(marker))) return "negated";
-	// A question mark of any width, a number, or more than four words is never a plain yes. Words are counted by
-	// their letters, so a dash or a comma does not join two words and an ellipsis is no word.
-	if (/[?？]/.test(text) || hasNumber(text) || words(lower).length > 4) return "not_affirmed";
-	// Only neutral punctuation is dropped; any other mark (an emoji such as a stop sign) stays and makes it no yes.
-	return assentOnly(lower.replace(/[\s.,!~…—–\-'"·。、！～]+/gu, "")) ? null : "not_affirmed";
 }
 
 export function classify(effect, policy) {

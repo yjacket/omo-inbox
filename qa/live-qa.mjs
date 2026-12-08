@@ -438,26 +438,28 @@ async function s5() {
 	await reply(result.speech);
 	const empty = async () => (await workItems()).length === 0;
 	const noWords = await callTool("confirm_instruction", { draftId });
-	check("S5 a confirm right after the read-back, with no owner speech, creates nothing", noWords.ok === false && noWords.code === "not_affirmed" && (await empty()), fmt(noWords));
+	check("S5 a confirm right after the read-back, with no owner speech, creates nothing", noWords.ok === false && noWords.code === "needs_tap" && (await empty()), fmt(noWords));
 	await say("숫자가 몇이었지?");
 	const question = await callTool("confirm_instruction", { draftId });
-	check("S5 a question about the number is not a yes and creates nothing", question.ok === false && question.code === "not_affirmed" && (await empty()), fmt(question));
+	check("S5 a question about the number is not a yes and creates nothing", question.ok === false && question.code === "needs_tap" && (await empty()), fmt(question));
 	await say("네 아니 보내지 마");
 	const negated = await callTool("confirm_instruction", { draftId });
-	check("S5 an utterance with a negation marker is refused as negated and creates nothing", negated.ok === false && negated.code === "negated" && (await empty()), fmt(negated));
+	check("S5 an utterance with a negation marker requires a tap and creates nothing", negated.ok === false && negated.code === "needs_tap" && (await empty()), fmt(negated));
 	await say("네 50으로 해 줘");
 	const other = await callTool("confirm_instruction", { draftId });
-	check("S5 a yes that names another number creates nothing", other.ok === false && other.code === "not_affirmed" && (await empty()), fmt(other));
+	check("S5 a yes that names another number creates nothing", other.ok === false && other.code === "needs_tap" && (await empty()), fmt(other));
 	const revised = await callTool("revise_instruction", { draftId, patch: { title: "견적 50건 정리", body: "업체 견적 50건을 비교해 표로 정리해 주세요." } });
 	await waitFor(`Number(document.getElementById("draft").dataset.revision) === ${result.draft.revision + 1}`, "new revision on the card");
 	const card = await draftCard();
 	check("S5 the new revision's card and read-back hold 50 and no longer 15", card.id === draftId && card.say.includes("50") && !card.say.includes("15") && card.body.includes("50") && !card.body.includes("15") && revised.speech.includes("50") && !revised.speech.includes("15"), fmt({ card, speech: revised.speech }));
 	await reply(revised.speech);
 	await say("네");
-	const done = await callTool("confirm_instruction", { draftId });
+	const refused = await callTool("confirm_instruction", { draftId });
+	check("S5 a plain spoken yes leaves the card open and creates nothing", refused.code === "needs_tap" && await empty() && !(await draftCard()).hidden, fmt(refused));
+	await tap("#draftSend");
+	await waitFor(`document.getElementById("draft").hidden`, "card gone after tap");
 	const items = await workItems();
-	check("S5 a plain yes after that read-back creates exactly one work item whose body holds 50 and not 15", done.ok === true && items.length === 1 && items[0].body.includes("50") && !items[0].body.includes("15"), fmt({ done, items: items.map((item) => [item.id, item.body]) }));
-	await waitFor(`document.getElementById("draft").hidden`, "card gone");
+	check("S5 the tap creates exactly one work item with the displayed revision", items.length === 1 && items[0].body.includes("50") && !items[0].body.includes("15"), fmt(items));
 	await shots("S5");
 }
 
@@ -592,9 +594,12 @@ async function s11() {
 	await shots("S11-card");
 	await reply(result.speech);
 	await say("네");
-	const sent = await callTool("confirm_instruction", { draftId: result.draft.id });
+	const refused = await callTool("confirm_instruction", { draftId: result.draft.id });
+	check("S11 a spoken yes delivers nothing", refused.code === "needs_tap" && await messagesTo(OWNER_SID, text) === 0, fmt(refused));
+	await tap("#draftSend");
+	await waitFor(`document.getElementById("draft").hidden`, "message card gone after tap");
 	const later = await messagesTo(OWNER_SID, text);
-	check("S11 after the yes the text is in the session's thread, once", sent.ok === true && later === 1, fmt({ sent, later }));
+	check("S11 after the card tap the text is in the session's thread once", later === 1, fmt(later));
 	await shots("S11");
 	return id;
 }
@@ -623,23 +628,16 @@ async function s12() {
 	const proposal = await until(async () => (await api("GET", `/api/org/proposals?workId=${item.id}`)).body.items.find((entry) => entry.family === "ask"), "ask opened");
 	if (!steps.every(Boolean) || proposal.effect.kind !== "spend") throw new Error(`ask not opened: ${fmt({ steps, effect: proposal.effect })}`);
 	await say("현수막 주문해");
-	let answer = await callTool("answer", { proposalId: proposal.id, choice: "buy" });
-	if (answer.code === "needs_readback") {
-		await reply(answer.speech);
-		await say("네");
-		answer = await callTool("answer", { proposalId: proposal.id, choice: "buy", confirmed: true });
-	}
-	await waitFor(`document.getElementById("sheet").open`, "confirm sheet");
-	const sheet = await ev(`({ title: document.getElementById("sheetTitle").textContent, ok: document.getElementById("sheetOk").textContent })`);
+	const answer = await callTool("answer", { proposalId: proposal.id, choice: "buy" });
+	const selector = `[data-decision-confirm="${proposal.id}"]`;
+	await waitFor(`document.querySelector(${fmt(selector)})`, "decision card");
+	const card = await ev(`document.querySelector(${fmt(selector)}).closest("[data-card]").textContent`);
 	const open = (await proposalOf(proposal.id)).state;
-	check("S12 a spoken answer to a spend decision leaves it open and the page shows a confirm control naming the change", answer.code === "needs_tap" && open === "open" && sheet.ok === label && sheet.title === proposal.question, fmt({ code: answer.code, open, sheet }));
+	check("S12 a spoken answer leaves the decision open and shows the exact choice with a confirm button", answer.code === "needs_tap" && open === "open" && card.includes(label) && card.includes(proposal.question), fmt({ code: answer.code, open, card }));
 	await shots("S12");
-	await tap("#sheetOk");
-	await waitFor(`!document.getElementById("sheet").open || document.getElementById("sheetStatus").classList.contains("error")`, "sheet settled");
-	const settled = await ev(`({ open: document.getElementById("sheet").open, status: document.getElementById("sheetStatus").textContent, reply: window.__sent.filter((e) => e.url === "/api/org/cmd" && e.body.verb === "proposal.answer").map((e) => e.reply) })`);
-	const accepted = (await proposalOf(proposal.id)).state;
-	check("S12 only the tap on that control accepts it", accepted === "accepted" && !settled.open, fmt({ accepted, settled }));
-	if (settled.open) await ev(`(document.getElementById("sheet").close(), true)`);
+	await tap(selector);
+	const settled = await until(async () => { const p = await proposalOf(proposal.id); return p.state === "accepted" && p; }, "decision accepted after tap");
+	check("S12 only the tap on that card accepts it", settled.answers.length === 1 && settled.answers[0].via === "screen", fmt(settled.answers));
 }
 
 async function s13() {
@@ -650,16 +648,18 @@ async function s13() {
 	}, "p-261208-qabudg");
 	await say("예산 올려");
 	const first = await callTool("answer", { proposalId: proposal.id, choice: "raise" });
-	check("S13 a spoken answer to a budget change is first read back, not taken", first.ok === false && first.code === "needs_readback" && typeof first.speech === "string" && first.speech !== "" && (await proposalOf(proposal.id)).state === "open", fmt(first));
+	check("S13 a spoken answer to a budget change produces a card without settling", first.code === "needs_tap" && !!first.card && (await proposalOf(proposal.id)).state === "open", fmt(first));
 	await reply(first.speech);
 	await say("네 200달러로 해 줘");
-	const other = await callTool("answer", { proposalId: proposal.id, choice: "raise", confirmed: true });
-	check("S13 a yes that names another amount is not taken as one", other.ok === false && other.code === "not_affirmed" && (await proposalOf(proposal.id)).state === "open", fmt(other));
+	check("S13 a spoken correction leaves the decision open", (await proposalOf(proposal.id)).state === "open");
 	await say("네");
-	const yes = await callTool("answer", { proposalId: proposal.id, choice: "raise", confirmed: true });
-	const after = await proposalOf(proposal.id);
+	check("S13 a spoken yes still leaves the decision open", (await proposalOf(proposal.id)).state === "open");
+	const selector = `[data-decision-confirm="${proposal.id}"]`;
+	await waitFor(`document.querySelector(${fmt(selector)})`, "budget answer card");
+	await tap(selector);
+	const after = await until(async () => { const p = await proposalOf(proposal.id); return p.state === "accepted" && p; }, "budget accepted after tap");
 	const shop = (await orgState()).orgs.find((entry) => entry.id === "shop");
-	check("S13 an explicit yes after the read-back accepts it", yes.ok === true && after.state === "accepted" && shop.budget.usd === 150, fmt({ yes, state: after.state, budget: shop.budget }));
+	check("S13 the card tap accepts the revision and applies the displayed budget exactly once", after.answers.length === 1 && after.answers[0].via === "screen" && shop.budget.usd === 150, fmt({ state: after.state, budget: shop.budget }));
 	await shots("S13");
 }
 

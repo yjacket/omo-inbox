@@ -211,7 +211,14 @@ export function world({ fetchImpl, model } = {}) {
 		}
 		w.kernel = w.make();
 	};
-	w.exec = (actor, verb, args, commandId = `c${++counter}`) => w.kernel.execute({ commandId, actor, verb, args });
+	w.exec = (actor, verb, args, commandId = `c${++counter}`) => {
+		// Direct kernel fixtures stand in for the HTTP facade's redeemed card grant.
+		if (verb === "proposal.answer" && args.via === "screen" && args.revision === undefined) {
+			const [proposal] = w.kernel.query.proposals({ id: args.proposalId });
+			args = { ...args, tap: true, revision: proposal?.revisions.at(-1)?.n };
+		}
+		return w.kernel.execute({ commandId, actor, verb, args });
+	};
 	w.ok = async (actor, verb, args, commandId) => {
 		const result = await w.exec(actor, verb, args, commandId);
 		assert.equal(result.ok, true, `${verb}: ${result.code} ${result.message}`);
@@ -279,8 +286,7 @@ export async function setup(options = {}) {
 
 export async function order(w, { to = "개발자", title = "README 고치기", doneWhen = ["오타 없음"] } = {}) {
 	const { draft } = await w.ok(OWNER, "work.draft", { to, title, body: "오타를 고쳐 주세요", doneWhen, via: "voice" });
-	await w.ok(OWNER, "work.readBack", { draftId: draft.id, revision: draft.revision, via: "voice" });
-	const { workId } = await w.ok(OWNER, "work.confirm", { draftId: draft.id, utterance: "응", via: "voice" });
+	const { workId } = await w.ok(OWNER, "work.confirm", { draftId: draft.id, revision: draft.revision, tap: true, via: "screen" });
 	return workId;
 }
 

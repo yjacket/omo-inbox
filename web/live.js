@@ -363,7 +363,6 @@ async function callTool({ id, name, args }) {
 	const result = await toolResult(id, name, asked);
 	if (asked !== args && result.draft) addressee = null;
 	dispatch({ type: "tool_result", id, result });
-	if (result.code === "needs_tap") void openConfirm(name, asked);
 }
 
 /** A tool the page calls itself (a button, not the assistant): its result moves the state and is not passed to the vendor. */
@@ -838,10 +837,10 @@ async function withDraft(action) {
 
 /** A command that needs the owner's tap: a one-time token for exactly this subject, revision and choice, then the command. */
 async function tapCommand(subject, revision, choice, verb, args) {
-	const grant = await postJson("/api/org/confirm", { subject, revision, choice });
+	const grant = await postJson("/api/org/confirm", { subject, revision, choice, ...(subject.type === "proposal" ? { text: args.text } : {}) });
 	if (!grant.ok) return { ok: false };
 	const { token } = await grant.json();
-	const key = JSON.stringify([subject, revision, choice]);
+	const key = JSON.stringify([subject, revision, choice, args.text]);
 	if (!commandIds.has(key)) commandIds.set(key, `page-${convId}-${randomId()}`);
 	const res = await postJson("/api/org/cmd", { commandId: commandIds.get(key), verb, args, confirm: token });
 	const body = await res.json();
@@ -851,8 +850,7 @@ async function tapCommand(subject, revision, choice, verb, args) {
 }
 
 /** 보내기: the card is the read-back of the revision it shows. Answers "" when the draft was sent, else what to show. */
-async function sendDraft() {
-	const draft = state.draft;
+async function sendDraft(draft) {
 	const done = await tapCommand({ type: "draft", id: draft.id }, draft.revision, "confirm", "work.confirm", { draftId: draft.id });
 	if (!done.ok) return FAILED_TEXT;
 	// The server delivers a message to a session itself, once. One that did not arrive stays readable, beside the way to that session.
@@ -939,48 +937,27 @@ async function runSheet() {
 	els.sheetOk.disabled = false;
 }
 
-/** The server asked for a tap: the sheet names what the tap does, and its button is the tap. */
-async function openConfirm(name, args) {
-	if (name === "confirm_instruction") {
-		const draft = state.draft;
-		if (!draft || draft.id !== args.draftId) return;
-		openSheet({
-			title: draft.readback,
-			lines: [flagsOf(draft).map((flag) => flag.text).join(" · ")].filter(Boolean),
-			ok: "보내기",
-			async run() {
-				let error = "";
-				await withDraft(async () => {
-					error = await sendDraft();
-					return error;
-				});
-				return error || draftError;
-			},
-		});
-		return;
-	}
-	if (name !== "answer" || typeof args.choice !== "string") return;
-	let proposal;
-	try {
-		proposal = (await getJson("/api/org/proposals?state=open")).items.find((item) => item.id === args.proposalId);
-	} catch (error) {
-		console.error("live: decision not loaded", error);
-		return;
-	}
-	const option = proposal ? proposal.options.find((item) => item.value === args.choice) : null;
-	if (!option) return;
-	openSheet({
-		title: proposal.question,
-		ok: option.label || option.value,
-		async run() {
-			const done = await tapCommand({ type: "proposal", id: proposal.id }, proposal.revisions.at(-1).n, option.value, "proposal.answer", { proposalId: proposal.id, choice: option.value });
-			if (!done.ok) return FAILED_TEXT;
-			note("답을 전했습니다");
-			return "";
-		},
+// The button closes over the answer displayed on this card, not the latest draft or proposal.
+function decisionButton({ id, revision, choice, text }) {
+	const status = h("span", { role: "status" });
+	const button = h("button", { type: "button", "data-decision-confirm": id }, "확정");
+	button.addEventListener("click", async () => {
+		button.disabled = true;
+		status.textContent = SENDING_TEXT;
+		try {
+			const result = await tapCommand({ type: "proposal", id }, revision, choice, "proposal.answer", { proposalId: id, choice, text });
+			if (result.ok) {
+				status.textContent = "답을 전했습니다";
+				return;
+			}
+		} catch (error) {
+			console.error("live: decision not confirmed", error);
+		}
+		status.textContent = FAILED_TEXT;
+		button.disabled = false;
 	});
+	return h("div", { class: "card-foot" }, button, status);
 }
-
 // ---------- the roster ----------
 
 async function loadOrg() {
@@ -1137,7 +1114,7 @@ function cardNode(card) {
 	return h(
 		"article",
 		{ class: "msg agent card", "data-card": true },
-		h("div", { class: "bubble" }, h("p", { class: card.failed ? "card-title error" : "card-title", "data-user-content": true }, card.title), lines.length ? h("ul", { class: "card-lines", "data-user-content": true }, lines.map((line) => h("li", null, line))) : null, open),
+		h("div", { class: "bubble" }, h("p", { class: card.failed ? "card-title error" : "card-title", "data-user-content": true }, card.title), lines.length ? h("ul", { class: "card-lines", "data-user-content": true }, lines.map((line) => h("li", null, line))) : null, card.decision ? decisionButton(card.decision) : open),
 	);
 }
 
@@ -1303,7 +1280,8 @@ els.text.addEventListener("keydown", (event) => {
 });
 
 els.draftSend.addEventListener("click", () => {
-	if (!draftBusy) void withDraft(sendDraft);
+	const draft = state.draft;
+	if (draft && !draftBusy) void withDraft(() => sendDraft(draft));
 });
 els.draftCancel.addEventListener("click", () => {
 	if (!draftBusy) void withDraft(cancelDraft);

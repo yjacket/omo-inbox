@@ -3,7 +3,8 @@ import path from "node:path";
 import { redact } from "./redact.mjs";
 import { shapeSpeech } from "./org/digest.mjs";
 import { readback } from "./org/intake.mjs";
-import { hasNumber, tzOffsetMin, utteranceVerdict } from "./org/policy.mjs";
+import { hasNegation, tzOffsetMin } from "./org/policy.mjs";
+import { presentAnswer } from "./org/proposals.mjs";
 import { OrgError, appendJsonl, readJson, readJsonl, writeJsonIfChanged } from "./org/store.mjs";
 import { say as topicSay } from "./org/topics.mjs";
 
@@ -36,15 +37,8 @@ const OWNER = { kind: "owner", personaId: null };
 const SPEECH = {
 	org_off: "조직이 아직 없습니다.",
 	needs_tap: "화면의 카드를 눌러 확인해 주세요.",
-	not_affirmed: "읽어 드린 내용이 맞으면 네라고만 말씀해 주세요.",
-	revise_number: "숫자가 바뀌었다면 revise_instruction으로 고친 뒤 다시 읽어 주세요.",
-	restate: "지시를 처음부터 다시 말씀해 주세요.",
-	negated: "보내지 않았습니다. 무엇을 바꿀까요?",
 	persona_session: "그 세션에는 이렇게 보낼 수 없습니다.",
-	sent: "보냈습니다.",
-	unsent: "확인했지만 세션에 전하지 못했습니다.",
 	cancelled: "초안을 취소했습니다.",
-	answered: "답을 전했습니다.",
 	done: "처리했습니다.",
 	nothing: "새로 전할 것이 없습니다.",
 	failed: "처리하지 못했습니다.",
@@ -65,10 +59,10 @@ const TOOLS = [
 		reversible: { type: "string", enum: ["yes", "no", "unknown"] }, effectKind: str,
 	}, ["title", "body"]],
 	["revise_instruction", "Change fields of the open draft; the new revision is read back.", { draftId: str, patch: { type: "object" } }, ["draftId", "patch"]],
-	["confirm_instruction", "Send the draft after the owner said yes to its read-back.", { draftId: str }, ["draftId"]],
+	["confirm_instruction", "Tell the owner to tap the draft card; never sends anything.", { draftId: str }, ["draftId"]],
 	["cancel_instruction", "Drop the open draft.", { draftId: str }, ["draftId"]],
 	["next_item", "The next report, decision or reminder to tell the owner.", {}],
-	["answer", "Answer a decision.", { proposalId: str, choice: str, text: str, confirmed: { type: "boolean" } }, ["proposalId"]],
+	["answer", "Draft a decision answer for the owner to confirm on its card.", { proposalId: str, choice: str, text: str }, ["proposalId"]],
 	["later", "Defer a decision to a time.", { id: str, when: str }, ["id"]],
 	["topic", "Move in the topic tree.", {
 		move: { type: "string", enum: ["open", "branch", "merge", "park", "resume", "close", "promote"] },
@@ -76,7 +70,7 @@ const TOOLS = [
 		effect: { type: "string", enum: ["adopted", "rejected", "conditional", "info", "deferred"] }, resume: { type: "object" },
 	}, ["move"]],
 	["where_are_we", "The current topic, its open branches and what is parked.", {}],
-	["say_to_session", "Draft a message to an inbox session; it is sent after the read-back and a yes.", { thread: str, text: str }, ["thread", "text"]],
+	["say_to_session", "Draft a message to an inbox session; only the card sends it.", { thread: str, text: str }, ["thread", "text"]],
 	["show", "Show a card on the screen.", { title: str, lines: { type: "array", items: str }, href: str }, ["title", "lines"]],
 	["proposal_signal", "Record how the owner reacted to a decision.", { proposalId: str, signal: str }, ["proposalId", "signal"]],
 ];
@@ -137,17 +131,10 @@ function parseReply(text) {
 	}
 }
 
-function tokenHas(text, verdict) {
-	return String(text).split(/\s+/).filter(Boolean).some((token) => utteranceVerdict(token) === verdict);
-}
-
-const numbersIn = (text) => String(text).match(/\d+/g) ?? [];
+const numberPattern = /[+−-]?\d+(?:\.\d+)?/g;
+const numbersIn = (text) => String(text).match(numberPattern) ?? [];
 const unspaced = (text) => String(text).replace(/\s+/g, "");
-
 const isSessionMessage = (draft) => typeof draft?.to?.session === "string";
-const bare = (text) => text.replace(/[\s\p{P}\p{S}]+/gu, "");
-// A read-back is the server's own speech said inside the turn, spacing and punctuation aside.
-const readsBack = (text, speech) => bare(speech) !== "" && bare(text).includes(bare(speech));
 
 export function createLive({ home, now, fetchImpl, keys, config, env, policy, org, inbox, model, speakable, voiceText, log, setTimer, clearTimer }) {
 	const liveDir = path.join(home, "data", "live");
@@ -165,7 +152,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	const readTurns = (convId) => readJsonl(turnsFile(convId)).records;
 
 	function loadState(convId) {
-		return { vendor: null, draft: null, pending: null, readBack: null, restate: null, tools: {}, turns: {}, ...readJson(stateFile(convId), {}) };
+		return { vendor: null, draft: null, tools: {}, turns: {}, ...readJson(stateFile(convId), {}) };
 	}
 
 	function serial(convId, task) {
@@ -185,12 +172,9 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return heard.length <= policy().voice.maxChars && unspaced(heard) === unspaced(sentence) ? heard : null;
 	}
 
-	// A session message takes the screen also when voice has no name to say for its session.
-	const needsScreen = (draft) => wholeSpeech(draft.readback) === null || (isSessionMessage(draft) && !draft.to.name);
-
-	// What is said for a draft. It never has a card: the page's draft panel is the card of a draft.
-	const readbackSpeech = (draft) => (needsScreen(draft) ? speak(SPEECH.needs_tap) : wholeSpeech(draft.readback));
-
+	function cardSpeech(readback) {
+		return wholeSpeech(`${readback} ${SPEECH.needs_tap}`) ?? speak(SPEECH.needs_tap);
+	}
 	function readSessions() {
 		return readJson(sessionsFile, { sessions: [] }).sessions;
 	}
@@ -345,78 +329,25 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return command(convId, suffix, verb, args);
 	}
 
-	function ownerWords(convId, state, subject) {
-		if (!state.readBack || state.readBack.subject !== subject) return null;
-		const after = readTurns(convId).filter((turn) => turn.role === "owner" && turn.final && turn.seq > state.readBack.seq);
-		return after.length ? after.at(-1).text : null;
-	}
-
 	async function drafted(state, result) {
 		if (!result.ok) return refused(result.code);
 		const draft = result.result.draft;
 		const text = readback(draft, await registryOf());
 		state.draft = { ...draft, readback: text };
-		const speech = readbackSpeech(state.draft);
-		// A draft that voice cannot carry has no speech that would count.
-		const screen = needsScreen(state.draft);
-		state.pending = { subject: `draft:${draft.id}`, draftId: draft.id, revision: draft.revision, speech: screen ? "" : speech };
-		state.readBack = null;
+		const heard = isSessionMessage(draft) && !draft.to.name ? null : wholeSpeech(`${text} ${SPEECH.needs_tap}`);
 		state.restate = null;
-		return { ...(screen ? { ok: false, code: "needs_tap" } : { ok: true }), speech, draft: state.draft };
+		return heard === null ? { ...refused("needs_tap"), draft: state.draft } : { ok: true, speech: heard, draft: state.draft };
 	}
 
-	async function confirmDraft(convId, state, id, draftId) {
-		const subject = `draft:${draftId}`;
-		if (state.draft?.id === draftId && needsScreen(state.draft)) return { ok: false, code: "needs_tap", speech: readbackSpeech(state.draft), draft: state.draft };
-		// The refusal speaks the read-back itself, so that saying it counts.
-		if (state.readBack?.subject !== subject) return state.draft ? { ok: false, code: "not_read_back", speech: readbackSpeech(state.draft) } : refused("not_read_back");
-		const words = ownerWords(convId, state, subject);
-		if (words === null) return refused("not_affirmed");
-		const result = await addressed(state.draft.to, convId, id, "work.confirm", { draftId, utterance: words });
-		if (!result.ok) {
-			const numbered = result.code === "not_affirmed" && hasNumber(words);
-			return refused(result.code, numbered ? SPEECH.revise_number : SPEECH[result.code]);
-		}
-		state.draft = null;
-		state.pending = null;
-		state.readBack = null;
-		// The org facade delivers a session message itself and says whether it arrived.
-		return { ok: true, speech: speak(result.result.delivered === false ? SPEECH.unsent : SPEECH.sent), draft: null };
-	}
-
-	// The decision's own sentence is what has to be heard: whole, and only for the answer it was made for.
-	function askReadBack(state, subject, sentence, proposalId) {
-		// A yes heard before this question answers nothing, even to the same choice: the proposal may have changed.
-		if (state.readBack?.subject === subject) state.readBack = null;
-		if (!sentence) {
-			if (state.pending?.subject === subject) state.pending = null;
-			return refused("not_read_back", SPEECH.failed);
-		}
-		const heard = wholeSpeech(sentence);
-		if (heard === null) {
-			// No speech counts for it; the card is kept so that a yes gets the same answer.
-			// The card leads to the decision on the organization page, where it can be answered.
-			const card = { title: "결정 확인", lines: sentence.split(/\r?\n/), href: `/org#${proposalId}` };
-			state.pending = { subject, speech: "", card };
-			return { ...refused("needs_tap"), card };
-		}
-		state.pending = { subject, speech: heard };
-		return { ok: false, code: "needs_readback", speech: heard };
-	}
-
-	async function answerProposal(convId, state, id, args) {
-		const subject = `proposal:${JSON.stringify([args.proposalId, args.choice ?? null, args.text ?? null])}`;
-		const payload = { proposalId: args.proposalId, choice: args.choice, text: args.text };
-		if (args.confirmed === true) {
-			if (state.pending?.subject === subject && state.pending.card) return { ...refused("needs_tap"), card: state.pending.card };
-			if (state.readBack?.subject !== subject) return state.pending?.subject === subject ? { ok: false, code: "not_read_back", speech: state.pending.speech } : refused("not_read_back");
-			const words = ownerWords(convId, state, subject);
-			if (words === null) return refused("not_affirmed");
-			Object.assign(payload, { confirmed: true, utterance: words });
-		}
-		const result = await command(convId, id, "proposal.answer", payload);
-		if (result.ok) return { ok: true, speech: speak(SPEECH.answered) };
-		return result.code === "needs_readback" ? askReadBack(state, subject, result.readback, args.proposalId) : refused(result.code);
+	async function answerProposal(args) {
+		const [proposal] = await org.query.proposals({ id: args.proposalId });
+		if (!proposal) return refused("not_found");
+		const result = presentAnswer(proposal, args);
+		if (!result.ok) return refused(result.code);
+		const decision = result.decision;
+		const lines = [decision.label, decision.text].filter((value) => value != null);
+		const readBack = `${decision.question} 답안, ${lines.join(", ")}.`;
+		return { ok: false, code: "needs_tap", speech: cardSpeech(readBack), card: { title: decision.question, lines, decision } };
 	}
 
 	async function plain(convId, id, verb, args, text = SPEECH.done) {
@@ -456,12 +387,12 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 				return drafted(state, await addressed(to, convId, id, "work.revise", { draftId: args.draftId, patch }));
 			}
 			case "confirm_instruction":
-				return confirmDraft(convId, state, id, args.draftId);
+				return { ...refused("needs_tap"), ...(state.draft?.id === args.draftId ? { draft: state.draft } : {}) };
 			case "cancel_instruction": {
 				const result = await command(convId, id, "work.cancel", { draftId: args.draftId });
 				if (!result.ok) return refused(result.code);
-				Object.assign(state, { draft: null, pending: null, readBack: null, restate: null });
-				return { ok: true, speech: speak(SPEECH.cancelled), draft: null };
+				if (state.draft?.id === args.draftId) state.draft = null;
+				return { ok: true, speech: speak(SPEECH.cancelled), draft: state.draft };
 			}
 			case "next_item": {
 				const [item] = await org.query.digest({ limit: 1 });
@@ -469,7 +400,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 				return { ok: true, speech: speak(item.speakable), card: item.card, item: { kind: item.kind, id: item.id } };
 			}
 			case "answer":
-				return answerProposal(convId, state, id, args);
+				return answerProposal(args);
 			case "later":
 				return plain(convId, id, "proposal.later", { proposalId: args.id, when: args.when });
 			case "topic": {
@@ -492,20 +423,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		}
 	}
 
-	async function markReadBack(convId, state, seq) {
-		const { pending } = state;
-		if (pending.draftId) {
-			const result = await command(convId, `readback-${seq}`, "work.readBack", { draftId: pending.draftId, revision: pending.revision });
-			if (!result.ok) {
-				log(`live read-back of ${pending.draftId} refused: ${result.code}`);
-				return;
-			}
-		}
-		state.readBack = { subject: pending.subject, revision: pending.revision ?? null, seq };
-		state.pending = null;
-	}
-
-	async function record(convId, state, turn) {
+	function record(convId, turn) {
 		if (typeof turn.turnId !== "string" || turn.turnId === "" || typeof turn.text !== "string") throw new OrgError("bad_turn", "a turn needs turnId and text");
 		const file = turnsFile(convId);
 		const prior = readJsonl(file).records.find((line) => line.turnId === turn.turnId);
@@ -519,8 +437,6 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			final: turn.final === true,
 			interrupted: turn.interrupted === true,
 		});
-		const { pending } = state;
-		if (line.role === "assistant" && line.final && !line.interrupted && pending && readsBack(line.text, pending.speech)) await markReadBack(convId, state, line.seq);
 		return line.seq;
 	}
 
@@ -533,24 +449,22 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		const held = new Set(numbersIn([draft.title, draft.body, ...draft.doneWhen].join("\n")));
 		const said = numbersIn(text);
 		if (held.size === 1 && said.length === 1) {
-			const swap = (value) => String(value ?? "").replace(/\d+/g, said[0]);
+			const swap = (value) => String(value ?? "").replace(numberPattern, () => said[0]);
 			const patch = { title: swap(draft.title), body: swap(draft.body), doneWhen: draft.doneWhen.map(swap) };
 			return runTool(convId, state, { id: `${turnId}-renumber`, name: "revise_instruction", args: { draftId: draft.id, patch } });
 		}
 		state.restate = draft.id;
-		return refused("restate");
+		return { ok: false, code: "restate", speech: speak("지시를 처음부터 다시 말씀해 주세요.") };
 	}
 
 	async function fallback(convId, state, turnId, text) {
 		const call = (name, args) => runTool(convId, state, { id: `${turnId}-fallback`, name, args });
 		if (!state.draft) return call("draft_instruction", { title: text.split("\n")[0].slice(0, TITLE_CHARS), body: text });
 		const draftId = state.draft.id;
-		if (tokenHas(text, "negated")) return call("cancel_instruction", { draftId });
-		if (state.restate === draftId && !tokenHas(text, null)) return call("revise_instruction", { draftId, patch: { body: text } });
-		if (!tokenHas(text, null)) return { ok: false, code: "not_affirmed", speech: readbackSpeech(state.draft) };
-		const result = await call("confirm_instruction", { draftId });
-		if (result.ok || result.code !== "not_affirmed" || state.readBack?.subject !== `draft:${draftId}`) return result;
-		return renumber(convId, state, turnId, text);
+		if (hasNegation(text)) return call("cancel_instruction", { draftId });
+		if (state.restate === draftId && numbersIn(text).length > 1) return call("revise_instruction", { draftId, patch: { body: text } });
+		if (numbersIn(text).length) return renumber(convId, state, turnId, text);
+		return refused("needs_tap");
 	}
 
 	async function brain(convId, state, turnId, text, block) {
@@ -568,13 +482,13 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			}
 			const wanted = isPlain(parsed.tool) && typeof parsed.tool.name === "string" ? parsed.tool : null;
 			if (!wanted || hop === MAX_HOPS) {
-				// Only the server's own speech counts as a read-back, so the model's words never take its place.
-				const verbatim = last?.draft || ["not_read_back", "needs_readback", "needs_tap"].includes(last?.code);
+				const verbatim = last?.draft || last?.code === "needs_tap";
 				const own = !verbatim && typeof parsed.say === "string" && parsed.say;
 				return { say: own ? speak(parsed.say) : last?.speech ?? "", cards };
 			}
 			last = await runTool(convId, state, { id: `${turnId}-${hop}`, name: wanted.name, args: wanted.args });
 			if (last.card) cards.push(last.card);
+			if (last.draft || last.code === "needs_tap") return { say: last.speech, cards };
 			prompt += `\n\ntool ${wanted.name}: ${JSON.stringify(last)}`;
 		}
 	}
@@ -657,8 +571,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	function appendTurn(turn) {
 		return serial(turn.convId, async () => {
 			const state = loadState(turn.convId);
-			const seq = await record(turn.convId, state, turn);
-			writeJsonIfChanged(stateFile(turn.convId), state);
+			const seq = record(turn.convId, turn);
 			return { seq, vendorAllowed: vendorAllowed(state.vendor) };
 		});
 	}
@@ -668,7 +581,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			const state = loadState(convId);
 			if (state.turns[turnId]) return state.turns[turnId];
 			const block = await resumeBlock(convId, state);
-			await record(convId, state, { turnId, role: "owner", via: "text", text, final: true });
+			record(convId, { turnId, role: "owner", via: "text", text, final: true });
 			const { say, cards } = await brain(convId, state, turnId, text, block);
 			const answer = { say, cards, draft: state.draft };
 			state.turns[turnId] = answer;
@@ -721,7 +634,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 				serial(convId, () => {
 					const state = loadState(convId);
 					if (state.draft?.id !== draftId) return;
-					Object.assign(state, { draft: null, pending: null, readBack: null, restate: null });
+					state.draft = null;
 					writeJsonIfChanged(stateFile(convId), state);
 				}),
 			),

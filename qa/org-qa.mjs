@@ -192,8 +192,11 @@ function spend(sessionId, usd) {
 
 async function order(to, title, body, doneWhen) {
 	const { draft } = await ok(main, "work.draft", { to, title, body, doneWhen, via: "voice" });
-	await ok(main, "work.readBack", { draftId: draft.id, revision: draft.revision, via: "voice" });
-	return (await ok(main, "work.confirm", { draftId: draft.id, utterance: "응", via: "voice" })).workId;
+	const refused = await cmd(main, "work.confirm", { draftId: draft.id, utterance: "응", via: "voice" });
+	if (refused.body.code !== "needs_tap") throw new Error(`voice confirmed an order: ${JSON.stringify(refused.body)}`);
+	const res = await fetch(`${A}/api/org/confirm`, { method: "POST", headers: POST, body: JSON.stringify({ subject: { type: "draft", id: draft.id }, revision: draft.revision, choice: "confirm" }) });
+	const { token } = await res.json();
+	return (await ok(main, "work.confirm", { draftId: draft.id }, { confirm: token })).workId;
 }
 
 /** The head assigns the routed order from its own session; resolves with that session. */

@@ -4,6 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 import { createServer } from "../src/server.mjs";
+import { openProposal } from "../src/org/proposals.mjs";
+import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import { createPusher } from "../src/push.mjs";
 import { createVendor } from "../web/live-vendors.js";
 
@@ -161,41 +163,104 @@ test("a session message that cannot be delivered is still confirmed and answers 
 	assert.equal(again.body.result.delivered, false);
 });
 
-test("a voice confirm of a session message is delivered exactly once", async (t) => {
+async function cardCommand(ctx, subject, revision, choice, verb, args) {
+	const { token } = (await postJson(ctx, "/api/org/confirm", { subject, revision, choice, ...(subject.type === "proposal" ? { text: args.text } : {}) })).body;
+	assert.ok(token);
+	const send = (commandId) => postJson(ctx, "/api/org/cmd", { commandId, verb, args, confirm: token });
+	const first = await send("card-tap");
+	assert.equal(first.body.ok, true, first.body.code);
+	const duplicate = await send("card-tap");
+	assert.deepEqual(duplicate.body, first.body);
+	assert.equal((await send("reused-grant")).body.ok, false);
+	return first.body.result;
+}
+
+const liveTool = (ctx, id, name, args) => postJson(ctx, "/api/live/tool", { convId: "live-card", id, name, args });
+const spoken = (ctx, turnId, role, text, via = "voice") => postJson(ctx, "/api/live/turns", { convId: "live-card", turnId, role, via, text, final: true });
+const typed = (ctx, turnId, text) => postJson(ctx, "/api/live/turn", { convId: "live-card", turnId, text });
+const liveCard = async (ctx) => (await (await fetch(`${ctx.base}/api/live/conversation/live-card`)).json()).draft;
+const tapDraft = (ctx, draft) => cardCommand(ctx, { type: "draft", id: draft.id }, draft.revision, "confirm", "work.confirm", { draftId: draft.id });
+function items(ctx) {
+	const work = path.join(ctx.tmp.home, "org", "ledger", "work");
+	return fs.existsSync(work) ? fs.readdirSync(work) : [];
+}
+
+for (const mode of ["voice yes", "typed yes", "keyless fallback yes", "owner command arguments"]) {
+	test(`card-only work: ${mode} creates nothing until a tap`, async (t) => {
+		const ctx = await withServer(t);
+		await initOrg(ctx);
+		const drafted = (await liveTool(ctx, "draft", "draft_instruction", { to: "조직장", title: "문서 정리", body: "문서를 정리해 주세요" })).body;
+		assert.ok(drafted.draft);
+		const { id: draftId } = drafted.draft;
+		await spoken(ctx, "read-back", "assistant", drafted.speech, mode.includes("typed") ? "text" : "voice");
+		if (mode === "owner command arguments") {
+			await postJson(ctx, "/api/org/cmd", { commandId: "owner-yes", verb: "work.confirm", args: { draftId, via: "voice", utterance: "네", confirmed: true } });
+		} else if (mode === "voice yes") {
+			for (const [index, text] of ["네 보내지 마세요", "네 백만 원으로", "네"].entries()) {
+				await spoken(ctx, `owner-${index}`, "owner", text);
+				await liveTool(ctx, `confirm-${index}`, "confirm_instruction", { draftId });
+				assert.deepEqual(items(ctx), [], text);
+			}
+		} else if (mode === "typed yes") {
+			const replies = [{ say: "", tool: { name: "confirm_instruction", args: { draftId } } }, { say: "", tool: null }];
+			fs.writeFileSync(path.join(ctx.tmp.home, "answers.json"), JSON.stringify(replies.map((reply) => JSON.stringify(reply))));
+			assert.equal((await typed(ctx, "typed", "네")).status, 200);
+		} else {
+			const reply = await typed(ctx, "multiword", "go ahead");
+			assert.equal(reply.body.draft.id, draftId);
+			assert.deepEqual(items(ctx), []);
+			assert.equal((await typed(ctx, "singleword", "yes")).status, 200);
+		}
+		assert.deepEqual(items(ctx), []);
+		assert.equal((await liveCard(ctx)).id, draftId);
+		const tapped = await tapDraft(ctx, drafted.draft);
+		assert.deepEqual(items(ctx), [`${tapped.workId}.json`]);
+		assert.equal(await liveCard(ctx), null);
+	});
+}
+
+test("card-only session message: a voice yes delivers nothing until a tap", async (t) => {
 	const ctx = await withServer(t);
 	await initOrg(ctx);
 	await thread(ctx, "sid-free");
-	const tool = (id, name, args) => postJson(ctx, "/api/live/tool", { convId: "v1", id, name, args });
-	const drafted = (await tool("s1", "say_to_session", { thread: "sid-free", text: "빌드 다시 돌려" })).body;
-	assert.equal(drafted.ok, true);
-	await postJson(ctx, "/api/live/turns", { convId: "v1", turnId: "a1", role: "assistant", via: "voice", text: drafted.speech, final: true });
-	await postJson(ctx, "/api/live/turns", { convId: "v1", turnId: "o1", role: "owner", via: "voice", text: "응", final: true });
-	const done = (await tool("s2", "confirm_instruction", { draftId: drafted.draft.id })).body;
-	assert.equal(done.ok, true);
-	assert.deepEqual(await answersOf(ctx, "sid-free"), ["빌드 다시 돌려"]);
+	const text = "빌드 다시 돌려";
+	const drafted = (await liveTool(ctx, "draft", "say_to_session", { thread: "sid-free", text })).body;
+	await spoken(ctx, "read-back", "assistant", drafted.speech);
+	await spoken(ctx, "owner", "owner", "응");
+	await liveTool(ctx, "confirm", "confirm_instruction", { draftId: drafted.draft.id });
+	assert.deepEqual(await answersOf(ctx, "sid-free"), []);
+	assert.equal((await liveCard(ctx)).body, text);
+	assert.equal((await tapDraft(ctx, drafted.draft)).delivered, true);
+	assert.deepEqual(await answersOf(ctx, "sid-free"), [text]);
 });
 
-test("after a read-back, a yes that refuses or corrects creates no work item and a plain yes creates one", async (t) => {
+test("card-only proposal: a voice answer stays open until a tap", async (t) => {
 	const ctx = await withServer(t);
 	await initOrg(ctx);
-	const tool = (id, name, args) => postJson(ctx, "/api/live/tool", { convId: "y1", id, name, args });
-	const say = (turnId, role, text) => postJson(ctx, "/api/live/turns", { convId: "y1", turnId, role, via: "voice", text, final: true });
-	const work = path.join(ctx.tmp.home, "org", "ledger", "work");
-	const items = () => (fs.existsSync(work) ? fs.readdirSync(work) : []);
-	const drafted = (await tool("d1", "draft_instruction", { to: "조직장", title: "문서 정리", body: "문서를 정리해 주세요" })).body;
-	assert.equal(drafted.ok, true);
-	await say("a1", "assistant", drafted.speech);
-	for (const [turnId, text] of [["o1", "네 보내지 마세요"], ["o2", "네 백만 원으로"]]) {
-		await say(turnId, "owner", text);
-		const refused = (await tool(`c-${turnId}`, "confirm_instruction", { draftId: drafted.draft.id })).body;
-		assert.equal(refused.ok, false, text);
-		assert.equal(refused.code, "not_affirmed", text);
-		assert.deepEqual(items(), [], text);
-	}
-	await say("o3", "owner", "네");
-	const done = (await tool("c-o3", "confirm_instruction", { draftId: drafted.draft.id })).body;
-	assert.equal(done.ok, true);
-	assert.equal(items().length, 1);
+	const proposal = openProposal({
+		family: "general", org: "vlay", question: "계획을 이어 갈까요?",
+		options: [{ value: "keep", label: "이어 가기" }],
+		effect: { kind: "plain", reversible: "yes", withinGoal: false, withinBudget: true },
+	}, { now: START, makeId: () => "p-261207-aaaaaa", policy: DEFAULT_POLICY });
+	const dir = path.join(ctx.tmp.home, "org", "proposals");
+	fs.mkdirSync(dir, { recursive: true });
+	const file = path.join(dir, `${proposal.id}.json`);
+	fs.writeFileSync(file, JSON.stringify(proposal));
+	const current = () => JSON.parse(fs.readFileSync(file, "utf8"));
+	const args = { proposalId: proposal.id, choice: "keep", text: "-5도 기준" };
+	const drafted = (await liveTool(ctx, "answer", "answer", args)).body;
+	await spoken(ctx, "read-back", "assistant", drafted.speech);
+	await spoken(ctx, "owner", "owner", "네");
+	await liveTool(ctx, "confirmed", "answer", { ...args, confirmed: true });
+	assert.equal(current().state, "open");
+	assert.deepEqual(current().answers, []);
+	assert.equal(drafted.code, "needs_tap");
+	assert.deepEqual(drafted.card.lines, ["이어 가기", args.text]);
+	await postJson(ctx, "/api/org/cmd", { commandId: "owner-voice", verb: "proposal.answer", args: { ...args, via: "voice", confirmed: true, utterance: "네" } });
+	assert.equal(current().state, "open");
+	await cardCommand(ctx, { type: "proposal", id: proposal.id }, drafted.card.decision.revision, args.choice, "proposal.answer", args);
+	assert.equal(current().state, "accepted");
+	assert.deepEqual(current().answers.map(({ choice, text, via }) => ({ choice, text, via })), [{ choice: args.choice, text: args.text, via: "screen" }]);
 });
 
 test("a draft confirmed with the button is no longer the open draft of its conversation", async (t) => {

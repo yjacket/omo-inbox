@@ -1,12 +1,6 @@
-import { needsTap, utteranceVerdict } from "./policy.mjs";
 import { OrgError } from "./store.mjs";
 
-/**
- * Instruction intake (plan todo 13): resolve an addressee, keep a draft,
- * read it back, revise it, and confirm it only after a read-back and an
- * explicit yes. Pure: the caller supplies the registry, the clock and the id
- * maker.
- */
+/** Resolve an addressee, prepare and revise a draft, and confirm it only from its card. */
 
 const DRAFT_FIELDS = ["to", "title", "body", "why", "doneWhen", "due", "reversible", "effectKind"];
 
@@ -123,7 +117,6 @@ export function createDraft(args = {}, { now, makeId, registry }) {
 		effectKind: args.effectKind ?? "plain",
 		missing: [],
 		revision: 1,
-		readBackRevision: 0,
 		state: "draft",
 		requested: null,
 	};
@@ -154,9 +147,8 @@ export function readback(draft, registry) {
 	if (typeof draft.to?.session === "string") return `${draft.to.name ?? draft.to.session}에게 보낼 말, "${draft.body}".`;
 	const name = addresseeName(draft, registry);
 	const due = draft.due ? `, 기한 ${dueText(draft.due)}` : "";
-	const runs = String(draft.body ?? "").match(/\d+/g) ?? [];
-	const digits = runs.length > 0 ? `, 숫자 ${runs.join(", ")}` : "";
-	return `${name}에게 보낼 지시, "${draft.title}"${due}${digits}.`;
+	const body = draft.body === draft.title ? "" : `, "${draft.body}"`;
+	return `${name}에게 보낼 지시, "${draft.title}"${body}${due}.`;
 }
 
 export function revise(draft, patch, { registry }) {
@@ -173,19 +165,11 @@ export function revise(draft, patch, { registry }) {
 	return next;
 }
 
-export function markReadBack(draft, revision) {
-	return { ...draft, readBackRevision: revision };
-}
-
-export function confirm(draft, { utterance, tap, via }, policy) {
+export function confirm(draft, { tap, via }) {
 	const fail = (code) => ({ ok: false, code });
+	if (via !== "screen" || tap !== true) return fail("needs_tap");
 	if (draft.state !== "draft") return fail("bad_state");
 	if (draft.missing.length > 0) return fail("incomplete");
-	if (draft.readBackRevision !== draft.revision) return fail("not_read_back");
-	const verdict = utteranceVerdict(utterance);
-	if (verdict === "negated") return fail("negated");
-	if (verdict && via !== "screen") return fail("not_affirmed");
-	if (needsTap({ kind: draft.effectKind, reversible: draft.reversible }, policy) && tap !== true) return fail("needs_tap");
 	if (draft.to && typeof draft.to.session === "string") {
 		return { ok: true, message: { session: draft.to.session, text: draft.body } };
 	}

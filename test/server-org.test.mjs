@@ -156,8 +156,8 @@ async function initOrg(ctx, extra = {}) {
 
 async function order(ctx) {
 	const { draft } = await ok(ctx, "work.draft", { to: "개발자", title: "README 고치기", body: "오타를 고쳐 주세요", doneWhen: ["오타 없음"], via: "voice" });
-	await ok(ctx, "work.readBack", { draftId: draft.id, revision: draft.revision, via: "voice" });
-	const { workId } = await ok(ctx, "work.confirm", { draftId: draft.id, utterance: "응", via: "voice" });
+	const { token } = (await postJson(ctx, "/api/org/confirm", { subject: { type: "draft", id: draft.id }, revision: draft.revision, choice: "confirm" })).body;
+	const { workId } = await ok(ctx, "work.confirm", { draftId: draft.id }, { confirm: token });
 	return workId;
 }
 
@@ -308,7 +308,6 @@ test("a tap counts only through an unused confirm token for the same subject, re
 	await initOrg(ctx);
 	const draftArgs = { to: "개발자", title: "결제", body: "도메인을 사 주세요", effectKind: "spend", via: "voice" };
 	const { draft } = await ok(ctx, "work.draft", draftArgs);
-	await ok(ctx, "work.readBack", { draftId: draft.id, revision: draft.revision, via: "voice" });
 	const bare = await cmd(ctx, "work.confirm", { draftId: draft.id, utterance: "응", tap: true, via: "screen" });
 	assert.equal(bare.body.code, "needs_tap");
 
@@ -320,7 +319,7 @@ test("a tap counts only through an unused confirm token for the same subject, re
 	const { draft: revised } = await ok(ctx, "work.revise", { draftId: draft.id, patch: { body: "도메인 두 개를 사 주세요" }, via: "voice" });
 	assert.ok(revised.revision > draft.revision);
 	const stale = await cmd(ctx, "work.confirm", { draftId: draft.id }, { confirm: early });
-	assert.equal(stale.body.code, "not_read_back");
+	assert.equal(stale.body.code, "stale_revision");
 
 	const good = (await issue({ subject: { type: "draft", id: draft.id }, revision: revised.revision, choice: "confirm" })).body;
 	assert.equal(good.expiresAt, ctx.clock.at + 2 * MIN);
@@ -353,13 +352,12 @@ test("a draft or proposal token needs its revision, so a token cannot confirm a 
 	const ctx = await withOrg(t);
 	await initOrg(ctx);
 	const { draft } = await ok(ctx, "work.draft", { to: "개발자", title: "결제", body: "도메인을 사 주세요", effectKind: "spend", via: "voice" });
-	await ok(ctx, "work.readBack", { draftId: draft.id, revision: draft.revision, via: "voice" });
 	const asked = await postJson(ctx, "/api/org/confirm", { subject: { type: "draft", id: draft.id }, choice: "confirm" });
 	assert.equal(asked.status, 400);
 	assert.equal(asked.body.code, "bad_confirm");
 	await ok(ctx, "work.revise", { draftId: draft.id, patch: { body: "도메인 두 개를 사 주세요" }, via: "voice" });
 	const confirmed = await cmd(ctx, "work.confirm", { draftId: draft.id }, { confirm: asked.body.token });
-	assert.equal(confirmed.body.code, "not_read_back");
+	assert.equal(confirmed.body.code, "needs_tap");
 	const work = path.join(ctx.orgDir, "ledger", "work");
 	assert.deepEqual(fs.existsSync(work) ? fs.readdirSync(work) : [], []);
 	const proposal = await postJson(ctx, "/api/org/confirm", { subject: { type: "proposal", id: "p-261207-abcdef" }, revision: "1", choice: "accept" });
@@ -530,7 +528,7 @@ test("deferring one of two asks and answering the other keeps the item in decide
 	await tick(ctx);
 
 	ctx.clock.at += 20 * MIN;
-	await ok(ctx, "proposal.answer", { proposalId: first.id, choice: "a1-0", via: "keyboard" });
+	await ok(ctx, "proposal.answer", { proposalId: first.id, choice: first.options[0].value, via: "keyboard" });
 	const when = ctx.clock.at + 90 * MIN;
 	await ok(ctx, "proposal.later", { proposalId: second.id, when });
 	await tick(ctx);

@@ -4,7 +4,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { speakable as scrub } from "../src/brief.mjs";
 import { createLive, loadKeys, toolSchemas, vendorFor } from "../src/live.mjs";
-import { cancel, confirm, createDraft, markReadBack, readback, revise } from "../src/org/intake.mjs";
+import { cancel, confirm, createDraft, readback, revise } from "../src/org/intake.mjs";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import { answer } from "../src/org/proposals.mjs";
 import { OrgError } from "../src/org/store.mjs";
@@ -28,9 +28,9 @@ function fakeOrg({ on = true, deliver = () => true } = {}) {
 	const created = [];
 	const commands = [];
 	const proposals = new Map([
-		["p-261208-spend1", { id: "p-261208-spend1", state: "open", effect: { kind: "spend", reversible: "yes" }, options: [{ value: "raise", label: "올리기" }] }],
+		["p-261208-spend1", { id: "p-261208-spend1", state: "open", question: "이대로 할까요?", revisions: [{ n: 1 }], effect: { kind: "spend", reversible: "yes" }, options: [{ value: "raise", label: "올리기" }] }],
 		["p-261208-merge1", {
-			id: "p-261208-merge1", state: "open", effect: { kind: "merge", reversible: "yes" },
+			id: "p-261208-merge1", state: "open", question: "이대로 할까요?", revisions: [{ n: 1 }], effect: { kind: "merge", reversible: "yes" },
 			options: [{ value: "merge", label: "두 팀 합치기" }, { value: "keep", label: "그대로 두기" }],
 		}],
 	]);
@@ -48,10 +48,6 @@ function fakeOrg({ on = true, deliver = () => true } = {}) {
 			const draft = revise(drafts.get(args.draftId), args.patch, { registry: REGISTRY });
 			drafts.set(draft.id, draft);
 			return ok({ draft });
-		},
-		"work.readBack": (args) => {
-			drafts.set(args.draftId, markReadBack(drafts.get(args.draftId), args.revision));
-			return ok({ draft: drafts.get(args.draftId) });
 		},
 		"work.confirm": (args) => {
 			const draft = drafts.get(args.draftId);
@@ -79,6 +75,7 @@ function fakeOrg({ on = true, deliver = () => true } = {}) {
 			return handlers[command.verb](command.args);
 		},
 		query: {
+			proposals: ({ id }) => [proposals.get(id)].filter(Boolean),
 			state: () => ({ orgs: REGISTRY.orgs, personas: REGISTRY.personas, counts: { active: 2, done: 1 }, openProposals: 1 }),
 			digest: () => digest.slice(0, 1),
 			actorForSession: (sessionId) => (personaSessions.has(sessionId) ? { kind: "head", personaId: "lead" } : null),
@@ -277,27 +274,21 @@ test("draft_instruction calls the org facade and reads the draft back", async ()
 	assert.equal(command.args.via, "voice");
 	assert.equal("tap" in command.args, false);
 	const draft = ctx.org.drafts.get(result.draft.id);
-	assert.equal(result.speech, readback(draft, REGISTRY));
+	assert.ok(result.speech.startsWith(readback(draft, REGISTRY)));
 	ctx.cleanup();
 });
 
-test("confirm_instruction needs an owner turn after the read-back, then creates the work item", async () => {
+test("confirm_instruction requires the card without and after a spoken yes", async (t) => {
 	const ctx = setup();
+	t.after(ctx.cleanup);
+	const drafted = await ctx.live.tool({ convId: "c1", id: "d1", name: "draft_instruction", args: { title: "배포", body: "점검해" } });
+	const confirm = (id) => ctx.live.tool({ convId: "c1", id, name: "confirm_instruction", args: { draftId: drafted.draft.id } });
+	await say(ctx.live, "c1", "assistant", drafted.speech);
+	assert.equal((await confirm("early")).code, "needs_tap");
 	await say(ctx.live, "c1", "owner", "네");
-	const drafted = await draftAndRead(ctx, "c1", { title: "배포 점검", body: "배포를 점검해" });
-	const early = await ctx.live.tool({ convId: "c1", id: "call-b", name: "confirm_instruction", args: { draftId: drafted.draft.id } });
-	assert.equal(early.code, "not_affirmed");
+	assert.equal((await confirm("after")).code, "needs_tap");
 	assert.equal(ctx.org.created.length, 0);
-	assert.equal(ctx.org.commands.some((command) => command.verb === "work.confirm"), false);
-	await say(ctx.live, "c1", "owner", "네");
-	const done = await ctx.live.tool({ convId: "c1", id: "call-c", name: "confirm_instruction", args: { draftId: drafted.draft.id } });
-	assert.equal(done.ok, true);
-	assert.equal(done.draft, null);
-	assert.equal(ctx.org.created.length, 1);
-	const sent = ctx.org.commands.find((command) => command.verb === "work.confirm");
-	assert.equal(sent.args.utterance, "네");
-	assert.equal(sent.args.via, "voice");
-	ctx.cleanup();
+	assert.equal((await ctx.live.conversation("c1")).draft.id, drafted.draft.id);
 });
 
 test("a confirm with a new number creates nothing and leaves the draft unchanged", async () => {
@@ -306,48 +297,9 @@ test("a confirm with a new number creates nothing and leaves the draft unchanged
 	const before = structuredClone(ctx.org.drafts.get(drafted.draft.id));
 	await say(ctx.live, "c1", "owner", "응 5시로");
 	const result = await ctx.live.tool({ convId: "c1", id: "call-n", name: "confirm_instruction", args: { draftId: drafted.draft.id } });
-	assert.equal(result.code, "not_affirmed");
+	assert.equal(result.code, "needs_tap");
 	assert.equal(ctx.org.created.length, 0);
 	assert.deepEqual(ctx.org.drafts.get(drafted.draft.id), before);
-	ctx.cleanup();
-});
-
-test("a number word gets the same hint as a digit, unlike a refusal without a number", async () => {
-	const ctx = setup();
-	const drafted = await draftAndRead(ctx, "c1", { title: "회의", body: "3시에 회의 잡아" });
-	const refusalFor = async (words, id) => {
-		await say(ctx.live, "c1", "owner", words);
-		return ctx.live.tool({ convId: "c1", id, name: "confirm_instruction", args: { draftId: drafted.draft.id } });
-	};
-	const digit = await refusalFor("응 5시로", "h1");
-	const word = await refusalFor("응 다섯 시로", "h2");
-	const other = await refusalFor("글쎄", "h3");
-	for (const result of [digit, word, other]) assert.equal(result.code, "not_affirmed");
-	assert.equal(word.speech, digit.speech);
-	assert.notEqual(other.speech, digit.speech);
-	ctx.cleanup();
-});
-
-test("a filler or partial assistant turn is no read-back; a turn holding the returned speech is", async () => {
-	const ctx = setup();
-	const drafted = await ctx.live.tool({ convId: "c1", id: "r0", name: "draft_instruction", args: { title: "회의 잡기", body: "3시에 2명 불러" } });
-	const confirmAfterYes = async (id) => {
-		await say(ctx.live, "c1", "owner", "네");
-		return ctx.live.tool({ convId: "c1", id, name: "confirm_instruction", args: { draftId: drafted.draft.id } });
-	};
-	const readBacks = () => ctx.org.commands.filter((command) => command.verb === "work.readBack").length;
-	for (const [id, text] of [["r1", "잠시만요."], ["r2", "회의 잡기, 3시입니다."], ["r3", "3시에 2명입니다."]]) {
-		await say(ctx.live, "c1", "assistant", text);
-		assert.equal((await confirmAfterYes(id)).code, "not_read_back", text);
-	}
-	await ctx.live.appendTurn({ convId: "c1", turnId: "cut", role: "assistant", via: "vendor", text: drafted.speech, final: true, interrupted: true });
-	assert.equal((await confirmAfterYes("r4")).code, "not_read_back");
-	assert.equal(readBacks(), 0);
-	assert.equal(ctx.org.created.length, 0);
-	await say(ctx.live, "c1", "assistant", `그럼, ${drafted.speech.replace(/ /g, "  ").replace(/[."]/g, "…")} 맞나요?`);
-	assert.equal(readBacks(), 1);
-	assert.equal((await confirmAfterYes("r5")).ok, true);
-	assert.equal(ctx.org.created.length, 1);
 	ctx.cleanup();
 });
 
@@ -524,7 +476,7 @@ test("answer on a spend proposal returns needs_tap and the proposal stays open",
 	assert.equal(result.code, "needs_tap");
 	assert.equal(typeof result.speech, "string");
 	assert.equal(ctx.org.proposals.get("p-261208-spend1").state, "open");
-	assert.equal("tap" in ctx.org.commands[0].args, false);
+	assert.equal(ctx.org.commands.length, 0);
 	ctx.cleanup();
 });
 
@@ -560,8 +512,8 @@ test("say_to_session delivers nothing before the draft is confirmed and refuses 
 	assert.equal(ctx.sends.length, 0);
 	await say(ctx.live, "c1", "owner", "응");
 	const done = await ctx.live.tool({ convId: "c1", id: "s2", name: "confirm_instruction", args: { draftId: drafted.draft.id } });
-	assert.equal(done.ok, true);
-	assert.deepEqual(ctx.sends, [{ session: "sid-free", text: "빌드 다시 돌려" }]);
+	assert.equal(done.code, "needs_tap");
+	assert.deepEqual(ctx.sends, []);
 	ctx.cleanup();
 });
 
@@ -581,41 +533,23 @@ test("a persona's session cannot be addressed by a draft, a revision or a confir
 	ctx.org.personaSessions.add("sid-free");
 	await say(ctx.live, "c1", "owner", "응");
 	const confirmed = await call("p2", "confirm_instruction", { draftId: drafted.draft.id });
-	assert.equal(confirmed.code, "persona_session");
+	assert.equal(confirmed.code, "needs_tap");
 	assert.equal(ctx.org.commands.some((command) => command.verb === "work.confirm"), false);
 	assert.equal(ctx.sends.length, 0);
-	ctx.cleanup();
-});
-
-test("a session message is read back only by a turn that holds its whole body", async () => {
-	const ctx = setup();
-	const drafted = await ctx.live.tool({ convId: "c1", id: "m0", name: "say_to_session", args: { thread: "sid-free", text: "빌드 다시 돌려" } });
-	const confirmAfterYes = async (id) => {
-		await say(ctx.live, "c1", "owner", "응");
-		return ctx.live.tool({ convId: "c1", id, name: "confirm_instruction", args: { draftId: drafted.draft.id } });
-	};
-	for (const [id, text] of [["m1", "잠시만요."], ["m2", "빌드 돌려, 맞나요?"]]) {
-		await say(ctx.live, "c1", "assistant", text);
-		assert.equal((await confirmAfterYes(id)).code, "not_read_back", text);
-	}
-	assert.equal(ctx.sends.length, 0);
-	await say(ctx.live, "c1", "assistant", `${drafted.speech} 이렇게 보낼까요?`);
-	assert.equal((await confirmAfterYes("m3")).ok, true);
-	assert.deepEqual(ctx.sends, [{ session: "sid-free", text: "빌드 다시 돌려" }]);
 	ctx.cleanup();
 });
 
 const unspaced = (text) => text.replace(/\s+/g, "");
 const THREE_SENTENCES = "빌드 돌려. 로그 확인해. 결과 알려줘.";
 
-test("a three-sentence session message is spoken whole and a yes sends it once", async () => {
+test("a three-sentence session message is spoken whole and a yes sends nothing", async () => {
 	const ctx = setup();
 	const drafted = await ctx.live.tool({ convId: "c1", id: "w0", name: "say_to_session", args: { thread: "sid-free", text: THREE_SENTENCES } });
 	assert.ok(unspaced(drafted.speech).includes(unspaced(THREE_SENTENCES)));
 	await say(ctx.live, "c1", "assistant", drafted.speech);
 	await say(ctx.live, "c1", "owner", "응");
 	for (const id of ["w1", "w2"]) await ctx.live.tool({ convId: "c1", id, name: "confirm_instruction", args: { draftId: drafted.draft.id } });
-	assert.deepEqual(ctx.sends, [{ session: "sid-free", text: THREE_SENTENCES }]);
+	assert.deepEqual(ctx.sends, []);
 	ctx.cleanup();
 });
 
@@ -653,26 +587,6 @@ test("a session message voice cannot carry whole needs a tap and is not sent", a
 	}
 });
 
-test("a titled session draft is not read back by its title alone", async () => {
-	const ctx = setup();
-	const call = (id, name, args) => ctx.live.tool({ convId: "c1", id, name, args });
-	const confirmAfter = async (id, heard, draftId) => {
-		await say(ctx.live, "c1", "assistant", heard);
-		await say(ctx.live, "c1", "owner", "응");
-		return call(id, "confirm_instruction", { draftId });
-	};
-	const titled = await call("t0", "draft_instruction", { to: { session: "sid-free" }, title: "재빌드", body: "캐시 지우고 다시 돌려" });
-	assert.equal((await confirmAfter("t1", "빌드 서버에 재빌드를 보냅니다.", titled.draft.id)).code, "not_read_back");
-	const untitled = await call("t2", "say_to_session", { thread: "sid-free", text: "캐시 지우고 다시 돌려" });
-	const revised = await call("t3", "revise_instruction", { draftId: untitled.draft.id, patch: { title: "재빌드" } });
-	assert.equal((await confirmAfter("t4", "재빌드를 보냅니다.", revised.draft.id)).code, "not_read_back");
-	assert.equal(ctx.sends.length, 0);
-	assert.ok(unspaced(revised.speech).includes(unspaced("캐시 지우고 다시 돌려")));
-	assert.equal((await confirmAfter("t5", revised.speech, revised.draft.id)).ok, true);
-	assert.deepEqual(ctx.sends, [{ session: "sid-free", text: "캐시 지우고 다시 돌려" }]);
-	ctx.cleanup();
-});
-
 test("the server names a session by its title, on the draft and on a new addressee", async () => {
 	const ctx = setup({ titles: { "sid-free": "빌드 서버", "sid-docs": "문서 정리" } });
 	const call = (id, name, args) => ctx.live.tool({ convId: "c1", id, name, args });
@@ -702,37 +616,11 @@ test("a session voice cannot name needs a tap and its draft names it by id", asy
 	}
 });
 
-test("a one-syllable session message is read back by the returned speech, not by a turn that merely holds the name and the syllable", async () => {
-	const ctx = setup();
-	const drafted = await ctx.live.tool({ convId: "c1", id: "b0", name: "say_to_session", args: { thread: "sid-free", text: "응" } });
-	const confirmAfter = async (id, heard) => {
-		await say(ctx.live, "c1", "assistant", heard);
-		await say(ctx.live, "c1", "owner", "응");
-		return ctx.live.tool({ convId: "c1", id, name: "confirm_instruction", args: { draftId: drafted.draft.id } });
-	};
-	assert.equal((await confirmAfter("b1", "빌드 서버 반응을 볼게요.")).code, "not_read_back");
-	assert.equal(ctx.sends.length, 0);
-	assert.equal((await confirmAfter("b2", drafted.speech)).ok, true);
-	assert.deepEqual(ctx.sends, [{ session: "sid-free", text: "응" }]);
-	ctx.cleanup();
-});
-
-test("a persona draft is read back by its returned speech, not by a turn that holds its title", async () => {
-	const ctx = setup();
-	const drafted = await ctx.live.tool({ convId: "c1", id: "g0", name: "draft_instruction", args: { title: "배포 점검", body: "배포를 점검해" } });
-	const readBacks = () => ctx.org.commands.filter((command) => command.verb === "work.readBack").length;
-	await say(ctx.live, "c1", "assistant", "배포 점검 건, 잠시만요.");
-	assert.equal(readBacks(), 0);
-	await say(ctx.live, "c1", "assistant", drafted.speech);
-	assert.equal(readBacks(), 1);
-	ctx.cleanup();
-});
-
 test("a typed turn answers a persona draft with the server's read-back", async () => {
 	const replies = [{ say: "", tool: { name: "draft_instruction", args: { title: "배포 점검", body: "배포를 점검해" } } }, { say: "이렇게 보낼까요?", tool: null }];
 	const ctx = setup({ model: { complete: async () => ({ ok: true, text: JSON.stringify(replies.shift()) }) } });
 	const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "점검 시켜" });
-	assert.equal(answer.say, readback(ctx.org.drafts.get(answer.draft.id), REGISTRY));
+	assert.ok(answer.say.startsWith(readback(ctx.org.drafts.get(answer.draft.id), REGISTRY)));
 	ctx.cleanup();
 });
 
@@ -747,52 +635,18 @@ function decisions(ctx) {
 	return { ask, hear, confirm: (choice) => ask(choice, { confirmed: true }), proposal: () => ctx.org.proposals.get(id) };
 }
 
-test("a decision is confirmed only after its own read-back, which names the option", async () => {
+test("a decision answer is a presentation of the option, not a command", async (t) => {
 	const ctx = setup();
+	t.after(ctx.cleanup);
 	const { ask, hear, confirm, proposal } = decisions(ctx);
-	const asked = await ask("merge");
-	assert.equal(asked.code, "needs_readback");
-	assert.ok(asked.speech.includes("두 팀 합치기"));
-	await hear("먼저 내용을 읽어 드리고, 맞으면 네라고 말씀해 주세요.");
-	assert.equal((await confirm("merge")).code, "not_read_back");
+	const shown = await ask("merge");
+	assert.equal(shown.code, "needs_tap");
+	assert.equal(shown.card.decision.choice, "merge");
+	assert.ok(shown.card.lines.includes("두 팀 합치기"));
+	await hear(shown.speech);
+	assert.equal((await confirm("merge")).code, "needs_tap");
 	assert.equal(proposal().state, "open");
-	await hear(asked.speech);
-	assert.equal((await confirm("merge")).ok, true);
-	assert.equal(proposal().state, "accepted");
-	assert.equal(proposal().answers.length, 1);
-	ctx.cleanup();
-});
-
-test("a yes heard for one read-back confirms neither another choice nor a newly asked one", async () => {
-	const ctx = setup();
-	const { ask, hear, confirm, proposal } = decisions(ctx);
-	await hear((await ask("merge")).speech);
-	await ask("keep");
-	assert.equal((await confirm("keep")).code, "not_read_back");
-	await hear((await ask("merge")).speech);
-	await ask("merge");
-	assert.equal((await confirm("merge")).code, "not_read_back");
-	assert.equal(proposal().state, "open");
-	ctx.cleanup();
-});
-
-test("a decision without a read-back that can be said cannot be confirmed by voice", async () => {
-	for (const [name, change, code] of [["no sentence", () => undefined, "not_read_back"], ["the scrub removes the option", (sentence) => `https://example.com/x ${sentence}`, "needs_tap"]]) {
-		const ctx = setup({ speakable: scrub });
-		const execute = ctx.org.execute;
-		ctx.org.execute = async (command) => {
-			const result = await execute(command);
-			return result.readback ? { ...result, readback: change(result.readback) } : result;
-		};
-		const { ask, hear, confirm, proposal } = decisions(ctx);
-		const asked = await ask("merge");
-		assert.equal(asked.code, code, name);
-		await hear(asked.speech);
-		await hear("두 팀 합치기. 이대로 할까요?");
-		assert.equal((await confirm("merge")).code, code, name);
-		assert.equal(proposal().state, "open", name);
-		ctx.cleanup();
-	}
+	assert.equal(ctx.org.commands.length, 0);
 });
 
 test("a session message without a body is never read back", async () => {
@@ -801,7 +655,7 @@ test("a session message without a body is never read back", async () => {
 	await say(ctx.live, "c1", "assistant", "무엇을 보낼까요?");
 	await say(ctx.live, "c1", "owner", "응");
 	const result = await ctx.live.tool({ convId: "c1", id: "e1", name: "confirm_instruction", args: { draftId: drafted.draft.id } });
-	assert.equal(result.code, "not_read_back");
+	assert.equal(result.code, "needs_tap");
 	assert.equal(ctx.sends.length, 0);
 	ctx.cleanup();
 });
@@ -852,18 +706,6 @@ test("a typed instruction voice cannot say in full is answered with the screen p
 	ctx.cleanup();
 });
 
-test("a persona draft the scrub leaves unchanged is read back and confirmed by voice", async () => {
-	const ctx = setup({ speakable: scrub });
-	const drafted = await draftAndRead(ctx, "c1", { title: "행사장 대관 계약하기", body: "300000원 안에서", due: "2026-12-15" });
-	assert.equal(drafted.ok, true);
-	assert.equal(drafted.card, undefined);
-	await say(ctx.live, "c1", "owner", "응");
-	const done = await ctx.live.tool({ convId: "c1", id: "k2", name: "confirm_instruction", args: { draftId: drafted.draft.id } });
-	assert.equal(done.ok, true);
-	assert.equal(ctx.org.created.length, 1);
-	ctx.cleanup();
-});
-
 const THREE_PART_TITLE = "포스터 만들어. 두 개로. 금요일까지.";
 
 function instruction(ctx, title) {
@@ -877,23 +719,13 @@ function instruction(ctx, title) {
 	return { draft: () => call("draft_instruction", { title, body: "부탁해" }), yesAfter };
 }
 
-test("a title of three sentences is read back whole and a yes confirms it once", async () => {
+test("a title of three sentences is read back whole and a yes leaves the draft", async () => {
 	const ctx = setup();
 	const { draft, yesAfter } = instruction(ctx, THREE_PART_TITLE);
 	const drafted = await draft();
 	assert.ok(drafted.speech.includes(THREE_PART_TITLE));
-	assert.equal((await yesAfter(drafted.speech, drafted.draft.id)).ok, true);
+	assert.equal((await yesAfter(drafted.speech, drafted.draft.id)).code, "needs_tap");
 	await yesAfter(drafted.speech, drafted.draft.id);
-	assert.equal(ctx.org.created.length, 1);
-	ctx.cleanup();
-});
-
-test("a turn holding only the first sentences of a read-back is no read-back", async () => {
-	const ctx = setup();
-	const { draft, yesAfter } = instruction(ctx, THREE_PART_TITLE);
-	const drafted = await draft();
-	const partial = drafted.draft.readback.split("금요일")[0];
-	assert.equal((await yesAfter(partial, drafted.draft.id)).code, "not_read_back");
 	assert.equal(ctx.org.created.length, 0);
 	ctx.cleanup();
 });
@@ -927,7 +759,7 @@ test("a decision whose read-back voice cannot carry needs a tap, also on the yes
 	const asked = await ask("merge");
 	assert.equal(asked.code, "needs_tap");
 	assert.ok(asked.card.lines.join("\n").includes("두 팀 합치기"));
-	assert.equal(asked.card.href, `/org#${proposal().id}`);
+	assert.equal(asked.card.decision.id, proposal().id);
 	await hear(asked.card.lines.join("\n"));
 	const result = await confirm("merge");
 	assert.equal(result.code, "needs_tap");
@@ -950,14 +782,14 @@ test("appended turns come back from conversation, and a repeated turnId is store
 	ctx.cleanup();
 });
 
-test("turn with an unavailable model confirms the open draft on a confirm word", async () => {
+test("turn with an unavailable model leaves the open draft on a yes", async () => {
 	const ctx = setup();
 	const opened = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "배포를 점검해" });
 	assert.ok(opened.draft.id.startsWith("d-"));
 	await ctx.live.appendTurn({ convId: "c1", turnId: "a1", role: "assistant", via: "vendor", text: opened.say, final: true });
 	const done = await ctx.live.turn({ convId: "c1", turnId: "u2", text: "네" });
-	assert.equal(done.draft, null);
-	assert.equal(ctx.org.created.length, 1);
+	assert.deepEqual(done.draft, opened.draft);
+	assert.equal(ctx.org.created.length, 0);
 	ctx.cleanup();
 });
 
@@ -987,7 +819,7 @@ test("turn runs at most two tool hops", async () => {
 	ctx.cleanup();
 });
 
-test("fallback: a yes with a new number makes a new revision and creates nothing until it is read back and affirmed", async () => {
+test("fallback: a yes with a new number makes a new revision but does not confirm it", async () => {
 	const ctx = setup();
 	const opened = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "3시에 회의 잡아" });
 	await ctx.live.appendTurn({ convId: "c1", turnId: "a1", role: "assistant", via: "vendor", text: opened.say, final: true });
@@ -1003,8 +835,7 @@ test("fallback: a yes with a new number makes a new revision and creates nothing
 	assert.notEqual(early.draft, null);
 	await ctx.live.appendTurn({ convId: "c1", turnId: "a2", role: "assistant", via: "vendor", text: renumbered.say, final: true });
 	await ctx.live.turn({ convId: "c1", turnId: "u4", text: "응" });
-	assert.equal(ctx.org.created.length, 1);
-	assert.equal(ctx.org.created[0].body, "5시에 회의 잡아");
+	assert.equal(ctx.org.created.length, 0);
 	ctx.cleanup();
 });
 
@@ -1021,6 +852,18 @@ test("fallback: a draft holding two numbers is left unchanged and the restated i
 	assert.equal(restated.draft.body, "5시에 2명 불러");
 	assert.equal(ctx.org.created.length, 0);
 	ctx.cleanup();
+});
+
+test("keyless typed go ahead leaves the displayed draft and creates nothing", async (t) => {
+	const ctx = setup();
+	t.after(ctx.cleanup);
+	const opened = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "배포 점검" });
+	await ctx.live.appendTurn({ convId: "c1", turnId: "a1", role: "assistant", via: "text", text: opened.say, final: true });
+	const turn = { convId: "c1", turnId: "u2", text: "go ahead" };
+	const held = await ctx.live.turn(turn);
+	assert.deepEqual(await ctx.live.turn(turn), held);
+	assert.deepEqual(held.draft, opened.draft);
+	assert.equal(ctx.org.created.length, 0);
 });
 
 test("a resumed conversation gives session instructions and the turn prompt the same block", async () => {
@@ -1050,24 +893,6 @@ test("watch answers false at once when the vendor leaves the allow list and true
 	ctx.live.policyChanged();
 	ctx.timers[1].fn();
 	assert.deepEqual(await kept, { vendorAllowed: true });
-	ctx.cleanup();
-});
-
-test("a session message the facade could not deliver still settles the confirm", async () => {
-	const ctx = setup();
-	const org = fakeOrg({ deliver: () => false });
-	const live = createLive({
-		home: ctx.home, now: () => ctx.clock.ms, fetchImpl: async () => { throw new Error("offline"); }, keys: { openai: null, gemini: null }, config: {}, env: {},
-		policy: () => ctx.box.policy, org, inbox: { brief: async () => ({ text: "" }), title: async () => "빌드 서버" },
-		model: { complete: async () => ({ ok: false, code: "unavailable" }) }, speakable: (text, max) => text.slice(0, max), voiceText: () => "",
-		log: () => {}, setTimer: () => 0, clearTimer: () => {},
-	});
-	const drafted = await live.tool({ convId: "u1", id: "s1", name: "say_to_session", args: { thread: "sid-free", text: "빌드 다시 돌려" } });
-	await say(live, "u1", "assistant", drafted.speech);
-	await say(live, "u1", "owner", "응");
-	const done = await live.tool({ convId: "u1", id: "s2", name: "confirm_instruction", args: { draftId: drafted.draft.id } });
-	assert.equal(done.ok, true);
-	assert.equal((await live.conversation("u1")).draft, null);
 	ctx.cleanup();
 });
 

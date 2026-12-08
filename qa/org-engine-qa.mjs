@@ -502,8 +502,8 @@ async function runQa({ root, paths, env }) {
 	async function openOrder(title, personaId) {
 		const { draft } = await cmd("work.draft", { to: { org: lab, personaId }, title, body: "Complete the QA fixture.",
 			why: "Verify real engine organization routing.", doneWhen: criteria, reversible: "yes" });
-		await cmd("work.readBack", { draftId: draft.id, revision: draft.revision });
-		const { workId } = await cmd("work.confirm", { draftId: draft.id, via: "voice", utterance: "응" });
+		const { token } = await api("/api/org/confirm", { subject: { type: "draft", id: draft.id }, revision: draft.revision, choice: "confirm" });
+		const { result: { workId } } = await api("/api/org/cmd", { commandId: randomUUID(), verb: "work.confirm", args: { draftId: draft.id }, confirm: token });
 		return workId;
 	}
 	function startTab(spec) {

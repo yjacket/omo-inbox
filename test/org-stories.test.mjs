@@ -17,10 +17,8 @@ test("story 1: a spoken instruction walks from draft to a heard report", async (
 	t.after(w.cleanup);
 	const { draft } = await w.ok(OWNER, "work.draft", { to: "개발자", title: "README 고치기", body: "오타를 고쳐 주세요", doneWhen: ["오타 없음"], via: "voice" });
 	assert.equal(draft.state, "draft");
-	assert.equal((await w.exec(OWNER, "work.confirm", { draftId: draft.id, utterance: "응", via: "voice" })).code, "not_read_back");
-	const read = await w.ok(OWNER, "work.readBack", { draftId: draft.id, revision: draft.revision, via: "voice" });
-	assert.equal(read.draft.readBackRevision, draft.revision);
-	const { workId } = await w.ok(OWNER, "work.confirm", { draftId: draft.id, utterance: "응", via: "voice" });
+	assert.equal((await w.exec(OWNER, "work.confirm", { draftId: draft.id, utterance: "응", via: "voice" })).code, "needs_tap");
+	const { workId } = await w.ok(OWNER, "work.confirm", { draftId: draft.id, revision: draft.revision, tap: true, via: "screen" });
 	assert.equal(w.item(workId).state, "ready");
 
 	// One tick routes the item and launches the head's route docket.
@@ -119,7 +117,7 @@ test("story 4: two asks wait in decide, the deferred one returns once, and the l
 	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"], [ask("a1", ["continue", "done"]), ask("a2", ["continue", "done"])]) });
 	await w.ok(HEAD, "work.check", { workId, accept: true });
 	assert.equal(w.item(workId).state, "decide");
-	const [first, second] = w.proposals().filter((proposal) => proposal.family === "ask");
+	const [first, second] = w.proposals().filter((proposal) => proposal.family === "ask").sort((a, b) => a.options[0].value.localeCompare(b.options[0].value));
 	assert.ok(first && second);
 	const telemetry = path.join(w.home, "telemetry");
 	const opened = fs.readdirSync(telemetry).flatMap((name) => jsonLines(path.join(telemetry, name))).filter((line) => line.event === "proposal.open");

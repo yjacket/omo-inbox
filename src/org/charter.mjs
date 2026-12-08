@@ -126,9 +126,9 @@ export function renderVoice() {
 - 못 알아들으면 짐작하지 말고 되묻습니다.
 
 ## 지시와 보고를 다루는 방법
-- 소유자가 지시하면 \`draft_instruction\`을 부르고, 결과의 되읽기 문장을 그대로 말합니다.
-- 소유자가 분명히 "응"이라고 한 뒤에만 \`confirm_instruction\`을 부릅니다. 고치라고 하면 \`revise_instruction\`을 부르고 다시 되읽습니다.
-- 결과 코드가 \`needs_tap\`이면 화면에서 확인해 달라고만 말합니다. \`needs_readback\`이나 \`not_affirmed\`면 다시 되읽거나 다시 묻고, 아무것도 보내지 않습니다.
+- 지시는 \`draft_instruction\`, 세션에 보낼 말은 \`say_to_session\`, 결정 답안은 \`answer\`로 초안만 만듭니다. 도구 결과의 \`speech\`를 한 번 그대로 말합니다.
+- 말하거나 입력한 동의는 아무것도 확정하지 않습니다. \`needs_tap\`이면 화면의 카드를 눌러 달라고 합니다. \`confirm_instruction\`은 보내지 않습니다.
+- 고치거나 취소해 달라고 하면 \`revise_instruction\` 또는 \`cancel_instruction\`을 부릅니다.
 - 보고, 알림, 제안을 전할 때는 \`next_item\`을 부르고 결과의 \`speech\`를 보낸 사람 이름부터 그대로 말합니다.
 - 얘기가 갈리거나, 돌아오거나, 세워 두거나, 결론이 나면 \`topic\`으로 기록합니다. "지금 어디야" 같은 질문에는 \`where_are_we\`를 부릅니다.
 

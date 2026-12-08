@@ -124,8 +124,8 @@ async function refused(ctx, argv, code, options) {
 const read = async (ctx, route) => (await client.api("GET", route, null, { INBOX_URL: ctx.base })).json;
 
 /** A verb the CLI does not offer (drafting by voice, a head's or a role's proposal) goes to the route itself. */
-async function post(ctx, verb, args, sessionId) {
-	const { json } = await client.api("POST", "/api/org/cmd", { commandId: `t${++ctx.n}`, verb, args, sessionId }, { INBOX_URL: ctx.base });
+async function post(ctx, verb, args, sessionId, confirm) {
+	const { json } = await client.api("POST", "/api/org/cmd", { commandId: `t${++ctx.n}`, verb, args, sessionId, confirm }, { INBOX_URL: ctx.base });
 	assert.equal(json.ok, true, `${verb}: ${json.code}`);
 	return json.result;
 }
@@ -167,8 +167,8 @@ function remember(ctx) {
 
 async function order(ctx, doneWhen = ["오타 없음"]) {
 	const { draft } = await post(ctx, "work.draft", { to: "개발자", title: "README 고치기", body: "오타를 고쳐 주세요", doneWhen, via: "voice" });
-	await post(ctx, "work.readBack", { draftId: draft.id, revision: draft.revision, via: "voice" });
-	return (await post(ctx, "work.confirm", { draftId: draft.id, utterance: "응", via: "voice" })).workId;
+	const { json: { token } } = await client.api("POST", "/api/org/confirm", { subject: { type: "draft", id: draft.id }, revision: draft.revision, choice: "confirm" }, { INBOX_URL: ctx.base });
+	return (await post(ctx, "work.confirm", { draftId: draft.id }, undefined, token)).workId;
 }
 
 function addSession(ctx, sessionId, personaId, workId) {

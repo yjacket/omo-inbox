@@ -1,4 +1,4 @@
-import { classify, needsTap, utteranceVerdict } from "./policy.mjs";
+import { classify, needsTap } from "./policy.mjs";
 import { OrgError } from "./store.mjs";
 
 /**
@@ -76,7 +76,6 @@ export function openProposal(input, { now, makeId, policy }) {
 		effect,
 		class: proposalClass,
 		asked: proposalClass === "auto" ? "chief" : "owner",
-		pendingAnswer: null,
 		state: "open",
 		revisions: [
 			{
@@ -190,57 +189,44 @@ export function addSignal(proposal, { kind, value }) {
 	return { ...withSignal, silence: { ...next, guess: guessSilence(observations(withSignal)) } };
 }
 
-function optionLabel(proposal, choice) {
-	const option = (proposal.options ?? []).find((entry) => entry.value === choice);
-	if (option) return String(option.label ?? option.value);
-	return String(choice ?? "");
+function validAnswer(proposal, choice, text) {
+	if (text != null && typeof text !== "string") return false;
+	if (choice == null) return typeof text === "string" && text.trim() !== "";
+	return (proposal.options ?? []).some((option) => option.value === choice);
 }
 
-function readBack(proposal, choice, text) {
-	const said = [choice == null ? null : optionLabel(proposal, choice), text].filter(Boolean);
-	return `${said.join(", ")}. 이대로 할까요?`;
-}
-
-export function answer(proposal, { choice, text, via, tap, confirmed, utterance }, { now, policy }) {
+// A presentation is not an answer or a write to the proposal.
+export function presentAnswer(proposal, { choice, text }) {
 	if (!isUnanswered(proposal)) return { ok: false, code: "bad_state" };
-	// An answer is one of the listed options or, without a choice, non-blank text; nothing else decides anything.
-	if (via !== "default") {
-		const listed = (proposal.options ?? []).some((option) => option.value === choice);
-		const said = typeof text === "string" && text.trim() !== "";
-		if (choice == null ? !said : !listed) return { ok: false, code: "bad_choice" };
-	}
-	if (needsTap(proposal.effect, policy) && tap !== true) return { ok: false, code: "needs_tap" };
+	if (!validAnswer(proposal, choice, text)) return { ok: false, code: "bad_choice" };
+	const option = (proposal.options ?? []).find((entry) => entry.value === choice);
+	return { ok: true, decision: {
+		id: proposal.id,
+		revision: latestRevision(proposal)?.n,
+		question: latestRevision(proposal)?.question ?? proposal.question,
+		choice: choice ?? null,
+		label: option ? String(option.label ?? option.value) : null,
+		text: text ?? null,
+	} };
+}
+
+export function answer(proposal, { choice, text, via, tap }, { now, policy }) {
+	if (!isUnanswered(proposal)) return { ok: false, code: "bad_state" };
+	const proxy = via === "proxy";
+	if (!proxy && via !== "default" && via !== "keyboard" && via !== "screen") return { ok: false, code: "needs_tap" };
+	if ((via === "screen" || needsTap(proposal.effect, policy)) && tap !== true) return { ok: false, code: "needs_tap" };
 	if (via === "default") {
 		const expired = expireDefault(proposal, { nowMs: now, vetoMin: policy.nudge.vetoMin });
 		return expired === proposal ? { ok: false, code: "forbidden" } : { ok: true, proposal: expired };
 	}
-	const proxy = via === "proxy";
+	if (!validAnswer(proposal, choice, text)) return { ok: false, code: "bad_choice" };
 	if (proxy && (proposal.class !== "auto" || proposal.asked !== "chief")) return { ok: false, code: "forbidden" };
-	if (!proxy && via !== "screen" && via !== "keyboard" && confirmed !== true) {
-		const pendingAnswer = { choice: choice ?? null, text: text ?? null, via, at: now, revision: latestRevision(proposal)?.n ?? 0 };
-		return {
-			ok: false,
-			code: "needs_readback",
-			readback: readBack(proposal, choice, text),
-			proposal: { ...proposal, pendingAnswer },
-		};
-	}
-	if (!proxy && confirmed === true) {
-		const pending = proposal.pendingAnswer;
-		const revision = latestRevision(proposal);
-		if (!pending || pending.choice !== (choice ?? null) || pending.text !== (text ?? null) || pending.revision !== (revision?.n ?? 0)) {
-			return { ok: false, code: "needs_readback" };
-		}
-		const verdict = utteranceVerdict(utterance);
-		if (verdict) return { ok: false, code: verdict };
-	}
 	const revision = latestRevision(proposal);
 	const entry = { choice: choice ?? null, text: text ?? null, via, at: now, revision: revision?.n ?? 0 };
 	return {
 		ok: true,
 		proposal: {
 			...proposal,
-			pendingAnswer: null,
 			state: "accepted",
 			nextAt: null,
 			answers: [...(proposal.answers ?? []), entry],
@@ -278,7 +264,6 @@ export function expireDefault(proposal, { nowMs, vetoMin }) {
 	const entry = { choice: chosen?.value ?? null, text: null, via: "default", at: nowMs, revision: revision.n };
 	return {
 		...proposal,
-		pendingAnswer: null,
 		state: "accepted",
 		nextAt: null,
 		answers: [...(proposal.answers ?? []), entry],

@@ -39,7 +39,6 @@ export const VERBS_BY_ACTOR = {
 	"registry.update": OWNER,
 	"work.draft": OWNER,
 	"work.revise": OWNER,
-	"work.readBack": OWNER,
 	"work.confirm": OWNER,
 	"work.cancel": OWNER,
 	"work.route": SYSTEM,

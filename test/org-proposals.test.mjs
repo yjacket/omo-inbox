@@ -4,6 +4,7 @@ import {
 	addRevision,
 	addSignal,
 	answer,
+	presentAnswer,
 	demandFor,
 	escalate,
 	expireDefault,
@@ -56,7 +57,6 @@ test("openProposal takes its class from the effect and revision 1 is full", () =
 	assert.equal(owner.class, "owner");
 	assert.equal(owner.asked, "owner");
 	assert.equal(owner.state, "open");
-	assert.equal(owner.pendingAnswer, null);
 	assert.equal(owner.nextAt, null);
 	assert.deepEqual(owner.answers, []);
 	assert.equal(owner.revisions.length, 1);
@@ -196,67 +196,32 @@ test("a spend answer is refused without a tap on every channel and accepted with
 	assert.equal(accepted.proposal.answers[0].choice, "raise");
 });
 
-test("a voice answer on a reversible budget_change is read back and needs an explicit yes", () => {
+test("a reversible budget answer is presented without settlement, and only the screen tap accepts it", () => {
 	const p = proposal();
-	const first = answer(p, { choice: "raise", via: "voice" }, { now: NOW, policy: DEFAULT_POLICY });
-	assert.equal(first.ok, false);
-	assert.equal(first.code, "needs_readback");
-	assert.match(first.readback, /raise the cap/);
-	assert.equal(first.proposal.state, "open");
-	assert.equal(first.proposal.pendingAnswer.choice, "raise");
-	assert.equal(first.proposal.pendingAnswer.revision, 1);
-	const pending = first.proposal;
-
-	for (const bad of ["", "응, 얼마였지?", "아니, 하지 마", "응 그래 근데 다음 주에", "네 올리지 마세요", "네, 50으로 해"]) {
-		const refused = answer(pending, { choice: "raise", via: "voice", confirmed: true, utterance: bad }, { now: NOW, policy: DEFAULT_POLICY });
-		assert.equal(refused.ok, false, bad);
-		assert.ok(["not_affirmed", "negated"].includes(refused.code), `${bad} -> ${refused.code}`);
-	}
-	assert.equal(answer(pending, { choice: "raise", via: "voice", confirmed: true, utterance: "아니" }, { now: NOW, policy: DEFAULT_POLICY }).code, "negated");
-	assert.equal(answer(pending, { choice: "raise", via: "voice", confirmed: true, utterance: "" }, { now: NOW, policy: DEFAULT_POLICY }).code, "not_affirmed");
-	assert.equal(answer(pending, { choice: "raise", via: "voice", confirmed: true, utterance: "얼마였지?" }, { now: NOW, policy: DEFAULT_POLICY }).code, "not_affirmed");
-
-	const other = answer(pending, { choice: "wait", via: "voice", confirmed: true, utterance: "네" }, { now: NOW, policy: DEFAULT_POLICY });
-	assert.equal(other.code, "needs_readback");
-
-	const accepted = answer(pending, { choice: "raise", via: "voice", confirmed: true, utterance: "네, 좋아요" }, { now: NOW, policy: DEFAULT_POLICY });
-	assert.equal(accepted.ok, true);
-	assert.equal(accepted.proposal.state, "accepted");
-	assert.equal(accepted.proposal.pendingAnswer, null);
-	assert.equal(accepted.proposal.answers.length, 1);
-	assert.deepEqual(
-		{ choice: accepted.proposal.answers[0].choice, via: accepted.proposal.answers[0].via, at: accepted.proposal.answers[0].at },
-		{ choice: "raise", via: "voice", at: NOW },
-	);
-});
-
-test("a confirmation after a new revision must be read back again", () => {
-	const p = proposal();
-	const pending = answer(p, { choice: "raise", via: "voice" }, { now: NOW, policy: DEFAULT_POLICY }).proposal;
-	const revised = addRevision(pending, { form: "short", text: "short", speakable: "short" }, HEAD);
-	const refused = answer(revised, { choice: "raise", via: "voice", confirmed: true, utterance: "네" }, { now: NOW, policy: DEFAULT_POLICY });
-	assert.equal(refused.code, "needs_readback");
-	assert.equal(answer(pending, { choice: "raise", via: "voice", confirmed: true, utterance: "네" }, { now: NOW, policy: DEFAULT_POLICY }).ok, true);
-	assert.equal(
-		answer(p, { choice: "raise", via: "voice", confirmed: true, utterance: "네" }, { now: NOW, policy: DEFAULT_POLICY }).code,
-		"needs_readback",
-	);
+	const { decision } = presentAnswer(p, { choice: "raise", text: "to ninety" });
+	assert.equal(decision.revision, 1);
+	assert.equal(decision.label, "raise the cap");
+	assert.equal(decision.text, "to ninety");
+	assert.equal(answer(p, { choice: "raise", via: "voice", confirmed: true, utterance: "네" }, DEPS).code, "needs_tap");
+	assert.equal(p.state, "open");
+	const accepted = answer(p, { choice: decision.choice, text: decision.text, via: "screen", tap: true }, DEPS);
+	assert.deepEqual(accepted.proposal.answers, [{ choice: "raise", text: "to ninety", via: "screen", at: NOW, revision: 1 }]);
 });
 
 test("an answer with no listed choice and no text decides nothing on any channel", () => {
 	const p = proposal();
-	for (const via of ["screen", "keyboard", "voice"]) {
+	for (const via of ["screen", "keyboard"]) {
 		for (const input of [{}, { text: "   " }, { choice: "nope" }, { choice: "" }]) {
 			const out = answer(p, { ...input, via, tap: true }, { now: NOW, policy: DEFAULT_POLICY });
 			assert.deepEqual([out.ok, out.code], [false, "bad_choice"], `${via} ${JSON.stringify(input)}`);
 		}
 	}
-	assert.equal(answer(p, { text: "내일 다시", via: "screen" }, { now: NOW, policy: DEFAULT_POLICY }).ok, true);
+	assert.equal(answer(p, { text: "내일 다시", via: "screen", tap: true }, { now: NOW, policy: DEFAULT_POLICY }).ok, true);
 });
 
 test("a screen answer is accepted at once", () => {
 	const p = proposal();
-	const accepted = answer(p, { choice: "wait", via: "screen" }, { now: NOW, policy: DEFAULT_POLICY });
+	const accepted = answer(p, { choice: "wait", via: "screen", tap: true }, { now: NOW, policy: DEFAULT_POLICY });
 	assert.equal(accepted.ok, true);
 	assert.equal(accepted.proposal.state, "accepted");
 	assert.equal(accepted.proposal.answers[0].via, "screen");
@@ -323,12 +288,10 @@ test("expireDefault accepts only a shown default-veto of an auto proposal after 
 
 const DEPS = { now: NOW, policy: DEFAULT_POLICY };
 
-test("an answer from any channel but screen or keyboard is read back first", () => {
+test("an owner cannot answer from an implicit channel", () => {
 	for (const via of [undefined, "push", "phone"]) {
 		const result = answer(proposal(), { choice: "raise", via }, DEPS);
-		assert.equal(result.code, "needs_readback", `${via}`);
-		assert.equal(result.proposal.state, "open");
-		assert.equal(result.proposal.pendingAnswer.choice, "raise");
+		assert.deepEqual(result, { ok: false, code: "needs_tap" });
 	}
 	assert.equal(answer(proposal(), { choice: "raise", via: "keyboard" }, DEPS).ok, true);
 });
@@ -346,25 +309,16 @@ test("a proxy answer is accepted at once only on an auto proposal that the chief
 	assert.deepEqual(answer(spend, proxied, DEPS), { ok: false, code: "needs_tap" });
 });
 
-test("a confirmation must carry the text that was read back", () => {
-	const pending = answer(proposal(), { text: "raise to ten", via: "voice" }, DEPS).proposal;
-	const confirmed = { via: "voice", confirmed: true, utterance: "네" };
-	assert.equal(answer(pending, { ...confirmed, text: "raise to ninety" }, DEPS).code, "needs_readback");
-	assert.equal(answer(pending, confirmed, DEPS).code, "bad_choice");
-	const accepted = answer(pending, { ...confirmed, text: "raise to ten" }, DEPS);
-	assert.equal(accepted.proposal.answers[0].text, "raise to ten");
-});
-
 test("a settled proposal takes no answer and no postponement", () => {
 	for (const state of ["accepted", "rejected", "superseded"]) {
 		const p = { ...proposal(), state };
 		const before = structuredClone(p);
-		assert.deepEqual(answer(p, { choice: "wait", via: "screen" }, DEPS), { ok: false, code: "bad_state" }, state);
+		assert.deepEqual(answer(p, { choice: "wait", via: "screen", tap: true }, DEPS), { ok: false, code: "bad_state" }, state);
 		assert.throws(() => later(p, {}, { nowMs: NOW, policy: DEFAULT_POLICY }), (error) => error.code === "bad_state", state);
 		assert.deepEqual(p, before);
 	}
 	const parked = { ...proposal(), state: "parked" };
-	assert.equal(answer(parked, { choice: "wait", via: "screen" }, DEPS).ok, true);
+	assert.equal(answer(parked, { choice: "wait", via: "screen", tap: true }, DEPS).ok, true);
 	assert.equal(later(parked, {}, { nowMs: NOW, policy: DEFAULT_POLICY }).state, "parked");
 });
 
@@ -409,12 +363,12 @@ test("a spoken answer with a choice and free text reads both back", () => {
 		v: 1, id: "p-261208-readbk", family: "ask", org: "acme", workId: null, question: "q",
 		options: [{ value: "raise", label: "raise the cap" }],
 		effect: { kind: "plain", reversible: "yes", withinGoal: true, withinBudget: true },
-		class: "auto", asked: "owner", pendingAnswer: null, state: "open",
+		class: "auto", asked: "owner", state: "open",
 		revisions: [{ n: 1, form: "full", text: "t", speakable: "s", shown: [] }],
 		silence: { guess: "unknown", signals: [] }, nextAt: null, answers: [],
 	};
-	const first = answer(proposal, { choice: "raise", text: "to ninety a week", via: "voice" }, DEPS);
-	assert.equal(first.code, "needs_readback");
-	assert.ok(first.readback.includes("raise the cap"));
-	assert.ok(first.readback.includes("to ninety a week"));
+	const first = presentAnswer(proposal, { choice: "raise", text: "to ninety a week" });
+	assert.equal(first.ok, true);
+	assert.equal(first.decision.label, "raise the cap");
+	assert.equal(first.decision.text, "to ninety a week");
 });

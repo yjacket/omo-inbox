@@ -329,7 +329,7 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 		if (verb === "work.confirm") return { type: "draft", id: args.draftId, choice: "confirm" };
 		if (verb === "proposal.answer") {
 			const proposal = kernel.query.proposals({ id: args.proposalId })[0];
-			return { type: "proposal", id: args.proposalId, revision: proposal?.revisions.at(-1)?.n ?? null, choice: args.choice };
+			return { type: "proposal", id: args.proposalId, revision: proposal?.revisions.at(-1)?.n ?? null, choice: args.choice ?? null, text: args.text ?? null };
 		}
 		if (verb === "policy.set") return { type: "policy", id: args.key, revision: null, choice: JSON.stringify(args.value) };
 		return null;
@@ -340,7 +340,7 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 		prune();
 		const grant = typeof token === "string" ? tokens.get(token) : undefined;
 		const claim = grant ? claimOf(verb, args) : null;
-		if (!claim || grant.type !== claim.type || grant.id !== claim.id || grant.choice !== claim.choice) return null;
+		if (!claim || grant.type !== claim.type || grant.id !== claim.id || grant.choice !== claim.choice || grant.text !== (claim.text ?? null)) return null;
 		if (claim.revision !== undefined && grant.revision !== claim.revision) return null;
 		tokens.delete(token);
 		return grant;
@@ -369,15 +369,17 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 	}
 
 	function confirmToken(body) {
-		const { subject, revision = null, choice } = body;
-		const shape = isPlain(subject) && CONFIRMABLE.has(subject.type) && typeof subject.id === "string" && typeof choice === "string";
+		const { subject, revision = null, choice, text = null } = body;
+		const proposal = subject?.type === "proposal";
+		const answer = typeof choice === "string" || (proposal && choice === null && typeof text === "string" && text.trim() !== "");
+		const shape = isPlain(subject) && CONFIRMABLE.has(subject.type) && typeof subject.id === "string" && answer && (text === null || (proposal && typeof text === "string"));
 		if (!shape || (REVISED.has(subject.type) ? !Number.isInteger(revision) : revision !== null)) {
 			return { status: 400, body: { ok: false, code: "bad_confirm" } };
 		}
 		prune();
 		const token = crypto.randomBytes(18).toString("base64url");
 		const expiresAt = now() + TOKEN_MS;
-		tokens.set(token, { type: subject.type, id: subject.id, revision, choice, expiresAt });
+		tokens.set(token, { type: subject.type, id: subject.id, revision, choice, text, expiresAt });
 		return { body: { token, expiresAt } };
 	}
 

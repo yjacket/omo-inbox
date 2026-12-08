@@ -104,7 +104,7 @@ const proxy = (extra = {}, { item = ITEM, usage = USAGE, choice = "yes" } = {}) 
 
 test("VERBS_BY_ACTOR lists the actor kinds of the Contracts for every verb", () => {
 	const table = {
-		owner: "registry.init registry.addRemote registry.hireApprove registry.rename registry.retireApprove registry.mergeApprove registry.reject registry.update work.draft work.revise work.readBack work.confirm work.cancel work.heard work.open reminder.heard proposal.later proposal.signal topic.move calendar.sync policy.set kernel.resume",
+		owner: "registry.init registry.addRemote registry.hireApprove registry.rename registry.retireApprove registry.mergeApprove registry.reject registry.update work.draft work.revise work.confirm work.cancel work.heard work.open reminder.heard proposal.later proposal.signal topic.move calendar.sync policy.set kernel.resume",
 		"owner head": "registry.hirePropose registry.retirePropose registry.mergePropose goal.set goal.remove calendar.put calendar.remove budget.set",
 		system: "work.route work.deliver work.remind work.overdue work.reassign work.join proposal.reopen calendar.import docket.create docket.launched docket.fail",
 		head: "work.assign work.split work.check",

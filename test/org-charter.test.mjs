@@ -38,7 +38,7 @@ test("global layer carries the cli string verbatim", () => {
 
 test("voice layer names the live tools and result codes it relies on", () => {
 	const text = renderVoice();
-	for (const id of ["draft_instruction", "confirm_instruction", "revise_instruction", "next_item", "topic", "where_are_we", "needs_tap", "needs_readback", "not_affirmed", "speech"]) {
+	for (const id of ["draft_instruction", "confirm_instruction", "revise_instruction", "next_item", "topic", "where_are_we", "needs_tap", "speech"]) {
 		assert.ok(text.includes("`" + id + "`"), id);
 	}
 });

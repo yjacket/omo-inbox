@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import {
 	classify,
 	DEFAULT_POLICY,
-	hasNumber,
 	INVARIANT_KEYS,
 	loadPolicy,
 	needsTap,
@@ -11,7 +10,7 @@ import {
 	policyFor,
 	tappedChanges,
 	tzOffsetMin,
-	utteranceVerdict,
+	hasNegation,
 	validatePolicy,
 	validatePolicyChange,
 } from "../src/org/policy.mjs";
@@ -157,49 +156,9 @@ const ASSENT = [
 	"확정", "확정해 줘", "그렇게 해", "그렇게 해 주세요", "yes", "yeah", "yep", "ok", "okay", "sure", "go ahead", "send it",
 ];
 
-test("utteranceVerdict returns null for a whole utterance of assent phrases", () => {
-	const spoken = [...ASSENT, "네 네", "보내줘", "그렇게해주세요", "확정해줘", "  OK  ", "Go ahead!", "네.", "응, 보내", "그래, 보내 줘", "응 그래 맞아 좋아", "응 그래 … 맞아 좋아"];
-	for (const utterance of spoken) assert.equal(utteranceVerdict(utterance), null, utterance);
-});
-
-test("utteranceVerdict refuses a yes with any other word in it", () => {
-	for (const utterance of ["네 보내지 마세요", "네 백만 원으로", "네 근데 내일로", "ok but tomorrow", "yes please later"]) {
-		assert.equal(utteranceVerdict(utterance), "not_affirmed", utterance);
-	}
-	assert.equal(utteranceVerdict("응 아니 잠깐"), "negated");
-});
-
-test("utteranceVerdict returns negated for a negation marker", () => {
-	for (const utterance of ["아니", "no", "하지 마", "말고, 다시", "Don't"]) {
-		assert.equal(utteranceVerdict(utterance), "negated", utterance);
-	}
-});
-
-test("utteranceVerdict returns not_affirmed for each reason", () => {
-	const cases = {
-		empty: ["", "   ", undefined, null],
-		question: ["네?", "좋아 보낼까", "yes?", "어？", "네？"],
-		fiveWords: ["응 그래 맞아 좋아 좋아", "yes—go ahead, send it."],
-		symbol: ["Go ahead, send it ❓", "그래, 그렇게 해 주세요 🛑", "네 :("],
-		noMarker: ["알겠습니다"],
-		digit: ["네, 50으로 해"],
-		numberWord: ["응 다섯 명", "yes Five"],
-		otherWord: ["응 그래 맞아 좋아 좋아 내일"],
-	};
-	for (const [reason, utterances] of Object.entries(cases)) {
-		for (const utterance of utterances) assert.equal(utteranceVerdict(utterance), "not_affirmed", `${reason}: ${utterance}`);
-	}
-});
-
-test("utteranceVerdict prefers negated when both apply", () => {
-	for (const utterance of ["아니야?", "no, 50", "아니 그건 그렇게 하면 곤란해"]) {
-		assert.equal(utteranceVerdict(utterance), "negated", utterance);
-	}
-});
-
-test("hasNumber is true for a digit or a number word", () => {
-	for (const text of ["5", "응 5시로", "응 다섯 명", "두 개", "yes Five", "ten"]) assert.equal(hasNumber(text), true, text);
-	for (const text of ["", "네", "ok", "someone", "다섯시"]) assert.equal(hasNumber(text), false, text);
+test("keyless cancel recognizes negation without treating a yes as a cancellation", () => {
+	for (const text of ["아니", "하지 마", "no", "취소해 줘"]) assert.equal(hasNegation(text), true);
+	for (const text of ["go ahead", "yes", "notebook", "응"]) assert.equal(hasNegation(text), false);
 });
 
 test("tzOffsetMin reads a signed offset and refuses anything else", () => {

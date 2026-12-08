@@ -10,7 +10,7 @@ import { planDispatch } from "./dispatch.mjs";
 import { buildExport, toSlots, validateImport } from "./export.mjs";
 import { rank, removeGoal, setGoal } from "./goals.mjs";
 import { isDue as improveDue, rollback, runCycle } from "./improve.mjs";
-import { cancel as cancelDraft, confirm as confirmDraft, createDraft, markReadBack, revise as reviseDraft } from "./intake.mjs";
+import { cancel as cancelDraft, confirm as confirmDraft, createDraft, revise as reviseDraft } from "./intake.mjs";
 import { isId, orgPaths } from "./paths.mjs";
 import { loadPolicy, needsTap, policyChangeEffect, policyFor, tappedChanges, tzOffsetMin, validatePolicy, validatePolicyChange } from "./policy.mjs";
 import { addRevision, addSignal, answer, escalate, isUnanswered, later, markShown, openProposal, reopenDue } from "./proposals.mjs";
@@ -60,13 +60,6 @@ function markerOf(file) {
 }
 
 const bytesOf = (entry) => (Object.hasOwn(entry, "json") ? `${JSON.stringify(entry.json, null, 2)}\n` : entry.text);
-
-class Refusal {
-	constructor(code, extra) {
-		this.code = code;
-		this.extra = extra;
-	}
-}
 
 function fail(code, message) {
 	throw new OrgError(code, message ?? code);
@@ -553,7 +546,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			recordTelemetry(command, at, tx.meta, result, []);
 			return result;
 		}
-		const result = outcome instanceof Refusal ? { ok: false, code: outcome.code, message: outcome.code, ...outcome.extra } : { ok: true, result: outcome };
+		const result = { ok: true, result: outcome };
 		const intent = {
 			...tx.stored(),
 			appends: tx.appends,
@@ -1021,17 +1014,12 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			ctx.tx.telemetry.push({ event: "intake.revised" });
 			return { draft };
 		},
-		"work.readBack"(ctx) {
-			const draft = markReadBack(draftNeeded(ctx), ctx.args.revision);
-			ctx.tx.put(P.draftFile(draft.id), draft);
-			return { draft };
-		},
 		"work.confirm"(ctx) {
 			const { args } = ctx;
-			let draft = draftNeeded(ctx);
-			// A screen confirm carries a token for the revision its card showed: that card was the read-back.
-			if (args.via === "screen" && args.tap === true) draft = markReadBack(draft, args.revision ?? draft.revision);
-			const confirmed = confirmDraft(draft, { utterance: args.utterance, tap: args.tap === true, via: args.via }, ctx.policy);
+			if (args.via !== "screen" || args.tap !== true) fail("needs_tap");
+			const draft = draftNeeded(ctx);
+			if (args.revision !== draft.revision) fail("stale_revision", `${draft.id} was revised`);
+			const confirmed = confirmDraft(draft, args);
 			if (!confirmed.ok) fail(confirmed.code, `the draft is not confirmed: ${confirmed.code}`);
 			ctx.tx.telemetry.push({ event: "intake.confirmed" });
 			if (confirmed.message) {
@@ -1216,11 +1204,9 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			}
 			// A screen answer settles the revision its card showed, never one written while it waited in the queue.
 			if (args.revision !== undefined && args.revision !== proposal.revisions.at(-1)?.n) fail("stale_revision", `${proposal.id} was revised`);
-			const answered = answer(proposal, { choice: args.choice, text: args.text, via, tap: args.tap === true, confirmed: args.confirmed === true, utterance: args.utterance }, { now: ctx.at, policy: ctx.policy });
-			if (!answered.ok) {
-				if (answered.proposal) ctx.tx.put(P.proposalFile(proposal.id), answered.proposal);
-				return new Refusal(answered.code, answered.readback ? { readback: answered.readback } : {});
-			}
+			if ((via === "screen" || args.revision !== undefined) && args.revision !== proposal.revisions.at(-1)?.n) fail("stale_revision", `${proposal.id} was revised`);
+			const answered = answer(proposal, { choice: args.choice, text: args.text, via, tap: args.tap === true }, { now: ctx.at, policy: ctx.policy });
+			if (!answered.ok) fail(answered.code);
 			const next = answered.proposal;
 			ctx.tx.put(P.proposalFile(proposal.id), next);
 			if (afterReport) {

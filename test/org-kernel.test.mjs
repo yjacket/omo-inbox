@@ -61,10 +61,9 @@ test("the same commandId replays its first result and appends no second event", 
 	const w = await setup();
 	t.after(w.cleanup);
 	const { draft } = await w.ok(OWNER, "work.draft", { to: "개발자", title: "t", body: "b" });
-	await w.ok(OWNER, "work.readBack", { draftId: draft.id, revision: 1 });
-	const first = await w.exec(OWNER, "work.confirm", { draftId: draft.id, utterance: "응", via: "voice" }, "same-1");
+	const first = await w.exec(OWNER, "work.confirm", { draftId: draft.id, revision: draft.revision, tap: true, via: "screen" }, "same-1");
 	const events = w.events().length;
-	const second = await w.exec(OWNER, "work.confirm", { draftId: draft.id, utterance: "응", via: "voice" }, "same-1");
+	const second = await w.exec(OWNER, "work.confirm", { draftId: draft.id, revision: draft.revision, tap: true, via: "screen" }, "same-1");
 	assert.deepEqual(second, first);
 	assert.equal(w.events().length, events);
 	assert.equal(w.items().length, 1);
@@ -74,14 +73,13 @@ test("a command repeated after a crash between its change and its receipt create
 	const w = await setup();
 	t.after(w.cleanup);
 	const { draft } = await w.ok(OWNER, "work.draft", { to: "개발자", title: "t", body: "b" });
-	await w.ok(OWNER, "work.readBack", { draftId: draft.id, revision: 1 });
-	const first = await w.exec(OWNER, "work.confirm", { draftId: draft.id, utterance: "응", via: "voice" }, "crash-1");
+	const first = await w.exec(OWNER, "work.confirm", { draftId: draft.id, revision: draft.revision, tap: true, via: "screen" }, "crash-1");
 	const file = path.join(w.home, "ledger", `commands-${new Date(START).toISOString().slice(0, 7)}.jsonl`);
 	// The crash: the change and the intent are on disk, the receipt is not.
 	const kept = jsonLines(file).filter((line) => !(line.commandId === "crash-1" && line.result !== undefined));
 	fs.writeFileSync(file, kept.map((line) => `${JSON.stringify(line)}\n`).join(""));
 	const events = w.events().length;
-	const again = await w.make().execute({ commandId: "crash-1", actor: OWNER, verb: "work.confirm", args: { draftId: draft.id, utterance: "응", via: "voice" } });
+	const again = await w.make().execute({ commandId: "crash-1", actor: OWNER, verb: "work.confirm", args: { draftId: draft.id, revision: draft.revision, tap: true, via: "screen" } });
 	assert.deepEqual(again, first);
 	assert.equal(w.items().length, 1);
 	assert.equal(w.events().length, events);
@@ -133,7 +131,7 @@ test("two asks: the item waits in decide until both are answered, then resumes t
 	const sessionId = await activate(w, workId);
 	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"], [ask("a1"), ask("a2")]) });
 	await w.ok(HEAD, "work.check", { workId, accept: true });
-	const asks = w.proposals().filter((proposal) => proposal.family === "ask" && proposal.workId === workId);
+	const asks = w.proposals().filter((proposal) => proposal.family === "ask" && proposal.workId === workId).sort((a, b) => a.options[0].value.localeCompare(b.options[0].value));
 	assert.equal(asks.length, 2);
 	assert.ok(asks.every((proposal) => proposal.asked === "owner"));
 	await w.tick();
@@ -173,7 +171,7 @@ test("two asks whose chosen options both end in done finish the item", async (t)
 	await activate(w, workId);
 	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"], [ask("a1"), ask("a2")]) });
 	await w.ok(HEAD, "work.check", { workId, accept: true });
-	const asks = w.proposals().filter((proposal) => proposal.family === "ask");
+	const asks = w.proposals().filter((proposal) => proposal.family === "ask").sort((a, b) => a.options[0].value.localeCompare(b.options[0].value));
 	await w.ok(OWNER, "proposal.answer", { proposalId: asks[0].id, choice: "a1-1", via: "screen" });
 	await w.ok(OWNER, "proposal.answer", { proposalId: asks[1].id, choice: "a2-1", via: "screen" });
 	assert.equal(w.item(workId).state, "done");
@@ -186,7 +184,7 @@ test("a deferred ask keeps the item in decide and comes back once at its time", 
 	const sessionId = await activate(w, workId);
 	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"], [ask("a1"), ask("a2")]) });
 	await w.ok(HEAD, "work.check", { workId, accept: true });
-	const [first, second] = w.proposals().filter((proposal) => proposal.family === "ask");
+	const [first, second] = w.proposals().filter((proposal) => proposal.family === "ask").sort((a, b) => a.options[0].value.localeCompare(b.options[0].value));
 	w.running.delete(sessionId);
 	const when = w.clock + 120 * MIN;
 	await w.ok(OWNER, "proposal.later", { proposalId: second.id, when });
@@ -687,7 +685,7 @@ async function mixedRound(w) {
 	await activate(w, workId, { goalId: GOAL.id });
 	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"], [ask("a1", ["done", "continue"]), ask("a2", ["done", "continue"], "budget_change")]) });
 	await w.ok(HEAD, "work.check", { workId, accept: true });
-	const asks = w.proposals().filter((proposal) => proposal.family === "ask");
+	const asks = w.proposals().filter((proposal) => proposal.family === "ask").sort((a, b) => a.options[0].value.localeCompare(b.options[0].value));
 	const auto = asks.find((proposal) => proposal.class === "auto");
 	const owned = asks.find((proposal) => proposal.class === "owner");
 	assert.ok(auto && owned);
