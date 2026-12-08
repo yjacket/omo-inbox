@@ -92,10 +92,78 @@ test("park needs a resume field and resume reopens the node", () => {
 	events.push(applyMove(events, { move: "resume", id: "t-2" }));
 	assert.equal(whereAreWe(events, "t-1").parked.length, 0);
 	assert.deepEqual(whereAreWe(events, "t-1").open.map((node) => node.id), ["t-2"]);
-	assert.throws(
-		() => applyMove(events, { move: "resume", id: "t-1" }),
-		(error) => error instanceof Error && error.code === "not_parked",
+});
+
+function run(...moves) {
+	const events = [];
+	for (const move of moves) events.push(applyMove(events, move));
+	return events;
+}
+
+function branch(id, parent) {
+	return { move: "branch", id, parent, title: id };
+}
+
+function merge(id) {
+	return { move: "merge", id, conclusion: "keep it", effect: "adopted" };
+}
+
+function park(id) {
+	return { move: "park", id, resume: { when: "2027-01-02" } };
+}
+
+test("resume returns to an open branch and is refused for a merged or closed one", () => {
+	const events = run(open("t-1", "device"), branch("t-2", "t-1"), branch("t-3", "t-1"));
+	events.push(applyMove(events, { move: "resume", id: "t-2" }));
+	const here = whereAreWe(events);
+	assert.equal(here.current.id, "t-2");
+	assert.equal(here.current.state, "open");
+	events.push(applyMove(events, merge("t-2")));
+	events.push(applyMove(events, { move: "close", id: "t-3" }));
+	for (const id of ["t-2", "t-3"]) {
+		assert.throws(
+			() => applyMove(events, { move: "resume", id }),
+			(error) => error instanceof Error && error.code === "not_parked",
+		);
+	}
+});
+
+test("whereAreWe returns to the parent after a merge, a park or a close", () => {
+	for (const leave of [merge("t-2"), park("t-2"), { move: "close", id: "t-2" }]) {
+		const events = run(open("t-1", "device"), branch("t-2", "t-1"), leave);
+		assert.equal(whereAreWe(events).current.id, "t-1", leave.move);
+	}
+});
+
+test("whereAreWe skips ancestors that are not open", () => {
+	const events = run(
+		open("t-1", "device"),
+		branch("t-2", "t-1"),
+		branch("t-3", "t-2"),
+		park("t-2"),
+		merge("t-3"),
 	);
+	assert.equal(whereAreWe(events).current.id, "t-1");
+});
+
+test("whereAreWe stays in the tree of the last move when nothing above it is open", () => {
+	const events = run(open("t-1", "device"), branch("t-2", "t-1"), open("t-3", "other"), park("t-1"), merge("t-2"));
+	assert.equal(whereAreWe(events).current.id, "t-1");
+});
+
+test("a promoted topic leaves its old parent's tree", () => {
+	const events = run(open("t-1", "device"), branch("t-2", "t-1"), { move: "promote", id: "t-2" });
+	assert.deepEqual(whereAreWe(events, "t-1").open, []);
+	const promoted = whereAreWe(events, "t-2");
+	assert.equal(promoted.root.id, "t-2");
+	assert.equal(promoted.root.promotedFrom, "t-1");
+	events.push(applyMove(events, { move: "close", id: "t-1" }));
+	assert.equal(tree(events)[0].state, "closed");
+});
+
+test("whereAreWe follows a promoted topic", () => {
+	const events = run(open("t-1", "device"), branch("t-2", "t-1"), branch("t-3", "t-1"), { move: "promote", id: "t-2" });
+	assert.equal(whereAreWe(events).current.id, "t-2");
 });
 
 test("close is refused while a child is open and succeeds after the merge", () => {

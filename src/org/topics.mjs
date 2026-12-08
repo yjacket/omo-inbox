@@ -82,7 +82,8 @@ function apply(event, nodes, order) {
 		return;
 	}
 	if (event.move === "resume") {
-		if (node.state !== "parked") fail("not_parked", `topic ${event.id} is ${node.state}`);
+		// On an open topic this only records the return to it.
+		if (node.state !== "parked" && node.state !== "open") fail("not_parked", `topic ${event.id} is ${node.state}`);
 		node.state = "open";
 		return;
 	}
@@ -95,6 +96,8 @@ function apply(event, nodes, order) {
 	}
 	if (event.move === "promote") {
 		if (node.parent === null) fail("already_root", `topic ${event.id} is already a root`);
+		const siblings = nodes.get(node.parent).children;
+		siblings.splice(siblings.indexOf(node), 1);
 		node.promotedFrom = node.parent;
 		node.parent = null;
 	}
@@ -161,12 +164,23 @@ function subtree(node, out = []) {
 	return out;
 }
 
+// Merge, park and close leave a topic: the talk goes back to the nearest open ancestor, else to the root.
+function topicAfter(event, nodes) {
+	let node = nodes.get(event.id);
+	if (event.move !== "merge" && event.move !== "park" && event.move !== "close") return node;
+	while (node.parent !== null) {
+		node = nodes.get(node.parent);
+		if (node.state === "open") break;
+	}
+	return node;
+}
+
 export function whereAreWe(events, currentId) {
-	const { nodes, order } = reduce(events);
+	const { nodes } = reduce(events);
 	let current;
 	if (currentId === null || currentId === undefined) {
-		if (!order.length) fail("unknown_topic", "no topic exists");
-		current = nodes.get(order[order.length - 1]);
+		if (!events.length) fail("unknown_topic", "no topic exists");
+		current = topicAfter(events[events.length - 1], nodes);
 	} else {
 		current = requireNode(nodes, currentId);
 	}
