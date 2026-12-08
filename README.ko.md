@@ -149,7 +149,7 @@ checkout 에서:
 | `org demand <id> --to <headId> --defect --want` | `ok` | 0; 1; 2 |
 | `org decide <proposalId> --choice <value> --reason <text>` or `--to-owner` | `ok` (총괄비서의 대리 답은 `proposal.answer`, `--to-owner`는 `proposal.escalate`) | 0; 1; 2 |
 | `org propose-revise <proposalId> --form --file` | `ok <proposalId> <n>` | 0; 1; 2 |
-| `org goal set --org --file`, `org goal rm --org <id>` | `ok`, 조직장이 요청하면 `ok <proposalId>` | 0; 1; 2 |
+| `org goal set --org --file`, `org goal rm --org <org> <goalId>` | `ok`, 조직장이 요청하면 `ok <proposalId>` | 0; 1; 2 |
 | `org budget set <orgOrPersonaId> <usd>` | `ok` | 0; 1; 2 |
 | `org calendar put --file`, `org calendar rm <id>`, `org calendar sync --org <id>` | `ok` (`sync`는 그 원격 조직의 내보내기를 바로 가져옴) | 0; 1; 2 |
 | `org export --org <id>` | 내보내기 JSON | 0; 1; 2 |
@@ -162,7 +162,7 @@ checkout 에서:
 | `org pause`, `org resume` | `ok paused` 또는 `ok running` | 0; 1 |
 | `org doctor` | `ok` 또는 `fail` 줄: 레지스트리 검증, 모든 페르소나 홈의 AGENTS.md가 표식으로 시작, 조직 홈이 git 저장소, 정책 검증, 페르소나마다 지속 기억 존재(없으면 `first run pending`) | 0; 1 하나라도 실패 |
 
-`inbox org`는 명령 하나를 `POST /api/org/cmd`로 보내거나 GET 경로를 읽습니다. CLI는 자기 세션 id(위의 `sessionOf` 규칙)를 보내고, 서버가 작업 항목이나 도켓을 거쳐 행동하는 페르소나로 바꿉니다. `--owner`는 주인 명령 표시입니다. 아무에게도 대응하지 않는 세션 id를 `--owner` 없이 보내면 `unknown_actor` 코드로 거부됩니다. 세션 id가 아예 없는 호출은 주인입니다.
+`inbox org`는 명령 하나를 `POST /api/org/cmd`로 보내거나 GET 경로를 읽으며, 서버에 닿지 못하면 3으로 끝납니다. CLI는 자기 세션 id(위의 `sessionOf` 규칙)를 보내고, 서버가 작업 항목이나 도켓을 거쳐 행동하는 페르소나로 바꿉니다. `--owner`는 주인 명령 표시입니다. 아무에게도 대응하지 않는 세션 id를 `--owner` 없이 보내면 `unknown_actor` 코드로 거부됩니다. 세션 id가 아예 없는 호출은 주인입니다.
 
 종료 코드 8은 stderr에 `open proposal exists: <id> <url> - use: inbox revise <id> <boardDir>, or inbox submit --new` 를 출력합니다.
 

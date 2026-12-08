@@ -149,7 +149,7 @@ Overrides for tests and sandboxes: `INBOX_USER_HOME` (user home, default `os.hom
 | `org demand <id> --to <headId> --defect --want` | `ok` | 0; 1; 2 |
 | `org decide <proposalId> --choice <value> --reason <text>` or `--to-owner` | `ok` (the chief secretary's proxy answer is `proposal.answer`; `--to-owner` is `proposal.escalate`) | 0; 1; 2 |
 | `org propose-revise <proposalId> --form --file` | `ok <proposalId> <n>` | 0; 1; 2 |
-| `org goal set --org --file`, `org goal rm --org <id>` | `ok`, or `ok <proposalId>` when a head asked | 0; 1; 2 |
+| `org goal set --org --file`, `org goal rm --org <org> <goalId>` | `ok`, or `ok <proposalId>` when a head asked | 0; 1; 2 |
 | `org budget set <orgOrPersonaId> <usd>` | `ok` | 0; 1; 2 |
 | `org calendar put --file`, `org calendar rm <id>`, `org calendar sync --org <id>` | `ok` (`sync` pulls that remote organization's export now) | 0; 1; 2 |
 | `org export --org <id>` | the export JSON | 0; 1; 2 |
@@ -162,7 +162,7 @@ Overrides for tests and sandboxes: `INBOX_USER_HOME` (user home, default `os.hom
 | `org pause`, `org resume` | `ok paused` or `ok running` | 0; 1 |
 | `org doctor` | `ok` or `fail` lines: registry validates, every persona home has AGENTS.md starting with the marker, the org home is a git repository, policy validates, each persona's durable memory exists (`first run pending` when not) | 0; 1 any failed |
 
-`inbox org` sends one command to `POST /api/org/cmd` or reads a GET route. The CLI sends its session id (the `sessionOf` rule above) and the server maps it through the work item or docket to the acting persona. `--owner` marks an owner command; a session id that maps to nobody without `--owner` is refused with code `unknown_actor`; a call with no session id at all is the owner.
+`inbox org` sends one command to `POST /api/org/cmd` or reads a GET route, and exits 3 when the server can't be reached. The CLI sends its session id (the `sessionOf` rule above) and the server maps it through the work item or docket to the acting persona. `--owner` marks an owner command; a session id that maps to nobody without `--owner` is refused with code `unknown_actor`; a call with no session id at all is the owner.
 
 Exit 8 prints `open proposal exists: <id> <url> - use: inbox revise <id> <boardDir>, or inbox submit --new` on stderr.
 
