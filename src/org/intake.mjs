@@ -149,7 +149,7 @@ function dueText(due) {
 }
 
 export function readback(draft, registry) {
-	// One sentence each (speech keeps two at most), with no particle whose form depends on the last sound of a name, a title or a number.
+	// One sentence each, with no particle whose form depends on the last sound of a name, a title or a number.
 	// A session gets the body alone, so that is what is read back, whatever the draft's title.
 	if (typeof draft.to?.session === "string") return `${draft.to.name ?? draft.to.session}에게 보낼 말, "${draft.body}".`;
 	const name = addresseeName(draft, registry);
