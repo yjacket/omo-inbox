@@ -21,6 +21,7 @@ import { isExpired, noticeItemInput, validateNotice } from "./notices.mjs";
 import { createReopener, uuidv7 } from "./reopen.mjs";
 import { createReportsStore } from "./reports-store.mjs";
 import { createReportsHttp, REPORT_PAGE } from "./reports-http.mjs";
+import { createOrgRuntime } from "./org-http.mjs";
 import { createGitHubApi } from "./github-api.mjs";
 import * as reportAssets from "./reports-assets.mjs";
 import * as reportIssues from "./reports-issues.mjs";
@@ -350,6 +351,8 @@ export function createServer({
 	onIdle = () => {},
 	reopener = null,
 	onNextComputed = () => {},
+	env = process.env,
+	fetchImpl = fetch,
 } = {}) {
 	if (!home) throw fail("bad_input", "home is required");
 	const cfg = { v: 1, port, publicBase: null, pcTailnetIps: [], owner: null, ...config };
@@ -650,6 +653,28 @@ export function createServer({
 		log: (line) => appendLog(dir.logs, line),
 		now,
 	});
+	const org = createOrgRuntime({
+		home,
+		env,
+		fetchImpl,
+		now: nowMs,
+		setTimer,
+		clearTimer,
+		scheduler,
+		threads,
+		store,
+		addItem,
+		sendToSession: (sid, text) => answerFreeMessage(sid, text),
+		isLive,
+		cli,
+		config: cfg,
+		webDir,
+		sendJson,
+		sendPage: (res, file, csp = (text) => text) => servePage(res, file, { ...PAGE_HEADERS, "content-security-policy": csp(CSP) }),
+		readBody: readJsonBody,
+		allow: (access, level) => hasAccess(access, level) && (cfg.owner != null || access === "local"),
+		log: (line) => appendLog(dir.logs, `org: ${line}`),
+	});
 
 	function proposalMessage(title, body, id) {
 		return { title, body, url: `/p/${id}`, tag: `inbox-${id}` };
@@ -727,6 +752,10 @@ export function createServer({
 		}
 		// One durable push per item: a restart or a repeated timer must not send it again.
 		if (item.pushedAt) return;
+		if (org.personaSession(item.session)) {
+			threads.markPushed(itemId, undefined, { suppressed: true });
+			return;
+		}
 		if (view.thread.hidden) {
 			threads.markPushed(itemId, undefined, { suppressed: true });
 			return;
@@ -761,6 +790,10 @@ export function createServer({
 		if (item.kind === "board" || item.pushedAt) return;
 		const plan = pushPlan(item, view.thread, mode, { now: nowMs(), activityAt: lastActivityAt(view.events) });
 		if (!plan.push) return;
+		if (org.personaSession(item.session)) {
+			threads.markPushed(item.itemId, undefined, { suppressed: true });
+			return;
+		}
 		if (view.thread.hidden) {
 			threads.markPushed(item.itemId, undefined, { suppressed: true });
 			return;
@@ -798,6 +831,7 @@ export function createServer({
 			return;
 		}
 		if (item.status !== "open" || view.thread.hidden || item.pushSuppressed) return;
+		if (org.personaSession(item.session)) return;
 		const minutesLeft = Math.max(0, Math.round((Number(warmUntil) - nowMs()) / 60_000));
 		const payload = buildPushPayload(item, view.thread, item.summary?.summary ?? null, { kind: "cache", minutesLeft, mode });
 		notifyLater(payload, { topic: topicFor(item.session) });
@@ -811,6 +845,7 @@ export function createServer({
 		const open = view.items.filter((item) => item.status === "open" && item.policy === "needs-you");
 		const item = open[open.length - 1];
 		if (!item || view.thread.hidden || item.pushSuppressed) return;
+		if (org.personaSession(sid)) return;
 		const key = `cache:${item.itemId}:${warmUntil}`;
 		if (firedCache.has(key) || scheduler.pending().some((entry) => entry.key === key)) return;
 		const at = cacheReminderAt(item, view.thread, cacheLeadMinutes, { now: nowMs() });
@@ -1425,6 +1460,7 @@ export function createServer({
 
 	async function handleGet(res, rawPath, query, access) {
 		const parts = rawPath.split("/");
+		if ((await org.http.handleGet(res, parts, query, access)) !== false) return;
 
 		if (rawPath === "/issues" || rawPath === "/issues/new") {
 			if (!reportAllowed(access, null, "read")) return sendJson(res, 403, { error: "forbidden" });
@@ -1697,6 +1733,7 @@ export function createServer({
 		if (parts[1] === "api" && parts[2] === "reports") {
 			return reportsHttp.handlePost(res, req, parts, access);
 		}
+		if ((await org.http.handlePost(res, req, parts, access)) !== false) return;
 		const body = await readJsonBody(req);
 
 		if (parts[1] === "api" && parts[2] === "threads" && parts.length === 5) {
@@ -2009,6 +2046,7 @@ export function createServer({
 
 	function close() {
 		closing = true;
+		trackNext(org.close());
 		scheduler.cancelPrefix("");
 		try {
 			publisher.stop();
