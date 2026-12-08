@@ -400,6 +400,14 @@ test("a calendar conflict across organizations opens one owner proposal per pair
 	assert.deepEqual(verbs(run({ calendar, last: first.last })), []);
 });
 
+test("a conflict with a slot that has no title names its organization, not the slot's id", () => {
+	const slot = (id, orgId, title) => ({ id, org: orgId, start: iso(NOW), end: iso(NOW + HOUR), title });
+	const result = run({ calendar: { v: 1, items: [slot("slot-x9", "far", ""), slot("b1", "beta", "launch")] } });
+	const [{ args }] = result.commands.filter((command) => command.verb === "proposal.open");
+	assert.ok(!args.question.includes("slot-x9"), args.question);
+	assert.ok(args.question.includes("far"), args.question);
+});
+
 test("an idle organization yields exactly one demand per staleHours", () => {
 	const goalsByOrg = { acme: [{ id: "g1", state: "open" }], beta: [{ id: "g2", state: "met" }], far: [{ id: "g3", state: "open" }] };
 	const first = run({ goalsByOrg });

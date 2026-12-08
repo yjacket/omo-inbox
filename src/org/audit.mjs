@@ -224,8 +224,10 @@ export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, c
 		const key = conflictKey(clash);
 		if (issued[key]) continue;
 		issued[key] = nowMs;
-		const first = a.title || a.id;
-		const second = b.title || b.id;
+		// A slot without a title (a busy slot taken from another PC) is named by its organization, never by its id.
+		const nameOf = (slot) => slot.title || `${registry.orgs.find((entry) => entry.id === slot.org).name} 쪽`;
+		const first = nameOf(a);
+		const second = nameOf(b);
 		const speakable = `일정이 겹칩니다: ${first} 그리고 ${second}. 둘 다 둘까요, ${second} 일정을 뺄까요?`;
 		command("proposal.open", {
 			family: "conflict",
