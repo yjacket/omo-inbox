@@ -1,0 +1,885 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { ACTORS, BIZ_HEAD, CHIEF, CLI, DEV, GOAL, HEAD, MIN, OWNER, START, SYSTEM, activate, ask, finishDockets, jsonDir, jsonLines, mtimes, order, report, setup, world } from "./helpers/org-world.mjs";
+
+/** A queued onboard docket for the persona, as the planner would make one. */
+async function queueDocket(w, personaId) {
+	const id = "k-261207-queued";
+	const docket = { id, kind: "onboard", org: "vlay", personaId, subject: { type: "persona", id: personaId }, workId: null, proposalId: null, facts: {}, attempt: 0, launchedAt: null, state: "queued", sessionId: null, createdAt: w.clock, result: null };
+	await w.ok(SYSTEM, "docket.create", { docket });
+	return id;
+}
+
+test("init writes the definition files and commits them once", async (t) => {
+	const w = world();
+	t.after(w.cleanup);
+	assert.equal(w.kernel.exists(), false);
+	const made = await w.kernel.init({ chief: { id: "chief", name: "총괄" }, orgs: [{ id: "vlay", name: "브이레이", head: { id: "vlay-head", name: "조직장" } }] });
+	assert.equal(made.ok, true);
+	assert.equal(w.kernel.exists(), true);
+	for (const file of ["registry.json", "policy.json", "voice.md", "AGENTS.md", "office/chief/AGENTS.md", "vlay/AGENTS.md", "vlay/vlay-head/AGENTS.md"]) {
+		assert.equal(fs.existsSync(path.join(w.home, file)), true, file);
+	}
+	assert.ok(fs.readFileSync(path.join(w.home, "AGENTS.md"), "utf8").includes(`${CLI} org order show`));
+	assert.equal(w.commits.length, 1);
+	assert.deepEqual(new Set(w.commits[0].paths), new Set(["registry.json", "policy.json", "voice.md", "AGENTS.md", "office/chief/AGENTS.md", "vlay/AGENTS.md", "vlay/vlay-head/AGENTS.md"]));
+	assert.equal((await w.kernel.init({ chief: { id: "chief", name: "총괄" }, orgs: [] })).code, "exists");
+});
+
+test("a confirmed instruction is routed, its route docket launches for the head, and an assignment launches the order", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	assert.equal(w.item(workId).state, "ready");
+	await w.tick();
+	assert.equal(w.item(workId).state, "routed");
+	await w.tick();
+	const docketLaunch = w.launches.at(-1);
+	assert.match(docketLaunch.message, /^org-docket k-/);
+	assert.equal(docketLaunch.cwd, w.homeOf("vlay-head"));
+	const docketId = docketLaunch.message.slice("org-docket ".length);
+	const docket = await w.kernel.query.docket(docketId);
+	assert.equal(docket.kind, "route");
+	assert.equal(docket.facts.work.id, workId);
+	assert.equal(docket.facts.work.requested, "dev");
+	assert.deepEqual(docket.facts.personas.map((persona) => persona.id).sort(), ["dev", "qa", "vlay-head"]);
+	assert.deepEqual(w.kernel.query.actorForSession(docketLaunch.sessionId), HEAD);
+
+	await w.ok(HEAD, "work.assign", { workId, assignee: "dev" });
+	await w.tick();
+	const orderLaunch = w.launches.at(-1);
+	assert.equal(orderLaunch.message, `org-order ${workId}`);
+	assert.equal(orderLaunch.cwd, w.homeOf("dev"));
+	assert.equal(w.item(workId).sessionId, orderLaunch.sessionId);
+});
+
+test("the same commandId replays its first result and appends no second event", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { draft } = await w.ok(OWNER, "work.draft", { to: "개발자", title: "t", body: "b" });
+	await w.ok(OWNER, "work.readBack", { draftId: draft.id, revision: 1 });
+	const first = await w.exec(OWNER, "work.confirm", { draftId: draft.id, utterance: "응", via: "voice" }, "same-1");
+	const events = w.events().length;
+	const second = await w.exec(OWNER, "work.confirm", { draftId: draft.id, utterance: "응", via: "voice" }, "same-1");
+	assert.deepEqual(second, first);
+	assert.equal(w.events().length, events);
+	assert.equal(w.items().length, 1);
+});
+
+test("a command repeated after a crash between its change and its receipt creates nothing twice", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { draft } = await w.ok(OWNER, "work.draft", { to: "개발자", title: "t", body: "b" });
+	await w.ok(OWNER, "work.readBack", { draftId: draft.id, revision: 1 });
+	const first = await w.exec(OWNER, "work.confirm", { draftId: draft.id, utterance: "응", via: "voice" }, "crash-1");
+	const file = path.join(w.home, "ledger", `commands-${new Date(START).toISOString().slice(0, 7)}.jsonl`);
+	// The crash: the change and the intent are on disk, the receipt is not.
+	const kept = jsonLines(file).filter((line) => !(line.commandId === "crash-1" && line.result !== undefined));
+	fs.writeFileSync(file, kept.map((line) => `${JSON.stringify(line)}\n`).join(""));
+	const events = w.events().length;
+	const again = await w.make().execute({ commandId: "crash-1", actor: OWNER, verb: "work.confirm", args: { draftId: draft.id, utterance: "응", via: "voice" } });
+	assert.deepEqual(again, first);
+	assert.equal(w.items().length, 1);
+	assert.equal(w.events().length, events);
+});
+
+test("a role's work.assign is forbidden and recorded with that reason", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await w.tick();
+	const result = await w.exec(DEV, "work.assign", { workId, assignee: "dev" });
+	assert.equal(result.code, "forbidden");
+	assert.ok(w.telemetry().some((line) => line.event === "work.assign" && line.reason === "forbidden" && line.actor === "role"));
+	assert.equal(w.item(workId).state, "routed");
+});
+
+test("a second tick with no change writes no file", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await activate(w, workId);
+	await w.tick();
+	const before = mtimes(w.home);
+	await w.tick();
+	assert.deepEqual(mtimes(w.home), before);
+});
+
+test("two ticks over one due proposal send exactly one notice", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { proposalId } = await w.ok(SYSTEM, "proposal.open", {
+		family: "ask",
+		org: "vlay",
+		question: "q?",
+		text: "q?",
+		speakable: "q?",
+		options: [{ value: "a" }, { value: "b" }],
+		effect: { kind: "plain", reversible: "yes", withinGoal: false, withinBudget: true },
+	});
+	await w.tick();
+	await w.tick();
+	assert.equal(w.notices.filter((notice) => notice.key === `proposal:${proposalId}`).length, 1);
+});
+
+test("two asks: the item waits in decide until both are answered, then resumes the assignee with both answers", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	const sessionId = await activate(w, workId);
+	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"], [ask("a1"), ask("a2")]) });
+	await w.ok(HEAD, "work.check", { workId, accept: true });
+	const asks = w.proposals().filter((proposal) => proposal.family === "ask" && proposal.workId === workId);
+	assert.equal(asks.length, 2);
+	assert.ok(asks.every((proposal) => proposal.asked === "owner"));
+	await w.tick();
+	await w.tick();
+	for (const proposal of asks) assert.equal(w.notices.filter((notice) => notice.key === `proposal:${proposal.id}`).length, 1);
+	w.clock += 30 * MIN;
+	const state = await w.kernel.query.state();
+	assert.equal(state.openProposals, 2);
+	assert.ok(state.oldestWaitMs >= 30 * MIN);
+
+	w.running.delete(sessionId);
+	const launches = w.launches.length;
+	await w.ok(OWNER, "proposal.answer", { proposalId: asks[0].id, choice: "a1-0", via: "screen" });
+	await w.tick();
+	assert.equal(w.item(workId).state, "decide");
+	assert.equal(w.launches.length, launches);
+	await w.ok(OWNER, "proposal.answer", { proposalId: asks[1].id, choice: "a2-1", via: "screen" });
+	const item = w.item(workId);
+	assert.equal(item.state, "assigned");
+	assert.deepEqual(item.answers.map((entry) => entry.choice), ["a1-0", "a2-1"]);
+	await w.tick();
+	const resumed = w.launches.slice(launches);
+	assert.equal(resumed.length, 1);
+	assert.equal(resumed[0].message, `org-order ${workId}`);
+	assert.equal(resumed[0].resume, true);
+	assert.equal(resumed[0].cwd, w.homeOf("dev"));
+
+	const measured = w.kernel.query.metrics();
+	assert.ok(measured.proposal_acceptance_rate > 0);
+	assert.ok(measured.blocked_on_owner_ms > 0);
+});
+
+test("two asks whose chosen options both end in done finish the item", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await activate(w, workId);
+	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"], [ask("a1"), ask("a2")]) });
+	await w.ok(HEAD, "work.check", { workId, accept: true });
+	const asks = w.proposals().filter((proposal) => proposal.family === "ask");
+	await w.ok(OWNER, "proposal.answer", { proposalId: asks[0].id, choice: "a1-1", via: "screen" });
+	await w.ok(OWNER, "proposal.answer", { proposalId: asks[1].id, choice: "a2-1", via: "screen" });
+	assert.equal(w.item(workId).state, "done");
+});
+
+test("a deferred ask keeps the item in decide and comes back once at its time", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	const sessionId = await activate(w, workId);
+	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"], [ask("a1"), ask("a2")]) });
+	await w.ok(HEAD, "work.check", { workId, accept: true });
+	const [first, second] = w.proposals().filter((proposal) => proposal.family === "ask");
+	w.running.delete(sessionId);
+	const when = w.clock + 120 * MIN;
+	await w.ok(OWNER, "proposal.later", { proposalId: second.id, when });
+	await w.ok(OWNER, "proposal.answer", { proposalId: first.id, choice: "a1-0", via: "screen" });
+	const launches = w.launches.length;
+	await w.tick();
+	assert.equal(w.item(workId).state, "decide");
+	assert.equal(w.launches.length, launches);
+	assert.equal(w.notices.filter((notice) => notice.key === `proposal:${second.id}`).length, 0);
+	w.clock = when + MIN;
+	await w.tick();
+	await w.tick();
+	assert.equal(w.notices.filter((notice) => notice.key === `proposal:${second.id}`).length, 1);
+	assert.equal(w.proposals().find((proposal) => proposal.id === second.id).state, "open");
+	assert.equal(w.item(workId).state, "decide");
+});
+
+test("a head's hire proposal goes to the owner and his acceptance makes the persona active", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { proposalId, personaId } = await w.ok(HEAD, "registry.hirePropose", { persona: { id: "designer", org: "vlay", name: "디자이너", role: "designer" } });
+	const proposals = w.proposals();
+	assert.equal(proposals.length, 1);
+	assert.equal(proposals[0].family, "hire");
+	assert.equal(proposals[0].asked, "owner");
+	await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	const registry = JSON.parse(fs.readFileSync(path.join(w.home, "registry.json"), "utf8"));
+	assert.equal(registry.personas.find((persona) => persona.id === personaId).state, "active");
+	assert.equal(fs.existsSync(path.join(w.homeOf(personaId), "AGENTS.md")), true);
+});
+
+test("a role's coord request gives the head one coord docket", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await activate(w, workId);
+	await w.ok(DEV, "work.coord", { workId, need: "검수", reason: "범위 밖" });
+	await w.tick();
+	await w.tick();
+	const coord = w.dockets().filter((docket) => docket.kind === "coord");
+	assert.equal(coord.length, 1);
+	assert.equal(coord[0].personaId, "vlay-head");
+});
+
+test("work.cancel on a running item stops its session once", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	const sessionId = await activate(w, workId);
+	await w.ok(OWNER, "work.cancel", { workId });
+	assert.deepEqual(w.stops, [sessionId]);
+	assert.equal(w.item(workId).state, "cancelled");
+});
+
+test("work.cancel issued while a tick launches that item's session runs after the tick and stops it", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await w.tick();
+	await w.tick();
+	await w.ok(HEAD, "work.assign", { workId, assignee: "dev" });
+	await finishDockets(w, "route", workId);
+	const gate = w.gate();
+	const ticking = w.tick();
+	await gate.launched;
+	const cancelling = w.exec(OWNER, "work.cancel", { workId });
+	gate.release();
+	await ticking;
+	const result = await cancelling;
+	assert.equal(result.ok, true);
+	const sessionId = w.launches.at(-1).sessionId;
+	assert.deepEqual(w.stops, [sessionId]);
+	assert.equal(w.item(workId).state, "cancelled");
+});
+
+test("policy.set of voice.allowed without a tap is needs_tap, confidential is fixed", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const file = path.join(w.home, "policy.json");
+	const before = fs.readFileSync(file, "utf8");
+	assert.equal((await w.exec(OWNER, "policy.set", { key: "voice.allowed", value: [] })).code, "needs_tap");
+	assert.equal((await w.exec(OWNER, "policy.set", { key: "confidential", value: true, tap: true })).code, "fixed");
+	assert.equal(fs.readFileSync(file, "utf8"), before);
+	await w.ok(OWNER, "policy.set", { key: "voice.allowed", value: ["webspeech"], tap: true });
+	assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).voice.allowed, ["webspeech"]);
+	assert.deepEqual(w.commits.at(-1).paths, ["policy.json"]);
+});
+
+test("a retired persona's open item goes to its successor, and its session keeps the old persona", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	const sessionId = await activate(w, workId);
+	const { proposalId } = await w.ok(OWNER, "registry.retirePropose", { personaId: "dev", successor: "qa", reason: "역할 정리" });
+	await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	assert.deepEqual(w.stops, [sessionId]);
+	const item = w.item(workId);
+	assert.equal(item.assignee, "qa");
+	assert.equal(item.state, "assigned");
+	assert.deepEqual(w.kernel.query.actorForSession(sessionId), DEV);
+	assert.equal((await w.exec(DEV, "work.progress", { workId })).code, "forbidden");
+});
+
+test("remote exports: exact URL, redirects refused and logged, a valid export imported, the tick goes on", async (t) => {
+	let answer = "redirect";
+	const w = await setup({
+		fetchImpl: (w) => async (url, options) => {
+			w.fetches.push({ url, redirect: options?.redirect });
+			if (answer === "redirect") return new Response(null, { status: 302, headers: { location: "http://elsewhere.tailnet.ts.net/" } });
+			if (answer === "throw") throw new Error("offline");
+			return new Response(JSON.stringify({ v: 1, at: "2026-12-07T01:00:00.000Z", org: "corp", busy: [{ start: "2026-12-07T02:00:00.000Z", end: "2026-12-07T03:00:00.000Z" }], counts: { open: 1, overdue: 0, waitingOwner: 0 } }));
+		},
+	});
+	t.after(w.cleanup);
+	await w.ok(OWNER, "registry.addRemote", { id: "corp", name: "회사", base: "http://pc2.tailnet.ts.net:4388" });
+	const workId = await order(w);
+	await w.tick();
+	assert.deepEqual(w.fetches, [{ url: "http://pc2.tailnet.ts.net:4388/api/org/export?org=corp", redirect: "manual" }]);
+	assert.ok(w.logs.some((line) => line.includes("redirect")));
+	assert.equal(w.item(workId).state, "routed");
+	assert.equal(fs.existsSync(path.join(w.home, "calendar.json")), false);
+	answer = "throw";
+	await w.tick();
+	assert.equal(w.fetches.length, 1);
+	w.clock += 31 * MIN;
+	await w.tick();
+	assert.equal(w.fetches.length, 2);
+	assert.ok(w.logs.some((line) => line.includes("offline")));
+	assert.ok(w.launches.length > 0);
+	answer = "ok";
+	await w.ok(OWNER, "calendar.sync", { org: "corp" });
+	assert.equal(w.kernel.query.calendar().filter((entry) => entry.org === "corp").length, 1);
+	const pulls = w.fetches.length;
+	await w.tick();
+	assert.equal(w.fetches.length, pulls);
+	w.clock += 31 * MIN;
+	await w.tick();
+	assert.equal(w.fetches.length, pulls + 1);
+});
+
+test("while paused a tick does nothing, a persona is refused and the owner is accepted", async (t) => {
+	const w = await setup({ paused: true });
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await w.ok(SYSTEM, "proposal.open", { family: "ask", org: "vlay", question: "q?", options: [{ value: "a" }], effect: { kind: "plain", reversible: "yes", withinGoal: false, withinBudget: true } });
+	await w.tick();
+	await w.tick();
+	assert.equal(w.launches.length, 0);
+	assert.equal(w.notices.length, 0);
+	assert.equal(w.item(workId).state, "ready");
+	assert.equal((await w.exec(HEAD, "work.note", { workId, to: "dev" })).code, "paused");
+	assert.equal((await w.kernel.query.state()).paused, true);
+	await w.ok(OWNER, "kernel.resume", {});
+	await w.tick();
+	assert.equal(w.item(workId).state, "routed");
+});
+
+test("a persona at budget stop gets no launch of any kind and one budget proposal reaches the owner; a raise resumes the held work", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const first = await order(w);
+	const sessionId = await activate(w, first);
+	const docketId = await queueDocket(w, "dev");
+	w.usage.set(sessionId, 30);
+	w.running.delete(sessionId);
+	const second = await order(w, { title: "두 번째" });
+	await w.tick();
+	await w.tick();
+	await w.ok(HEAD, "work.assign", { workId: second, assignee: "dev" });
+	await finishDockets(w, "route", second);
+	w.clock += 11 * MIN;
+	const launches = w.launches.length;
+	await w.tick();
+	await w.tick();
+	assert.equal(w.launches.slice(launches).filter((launch) => launch.cwd === w.homeOf("dev")).length, 0);
+	const budget = w.proposals().filter((proposal) => proposal.family === "budget");
+	assert.equal(budget.length, 1);
+	assert.equal(budget[0].asked, "owner");
+	assert.equal(w.notices.filter((notice) => notice.key === `proposal:${budget[0].id}`).length, 1);
+	assert.equal(w.item(second).state, "hold");
+	assert.equal(w.dockets().find((docket) => docket.id === docketId).state, "queued");
+
+	await w.ok(OWNER, "proposal.answer", { proposalId: budget[0].id, choice: "raise", via: "screen" });
+	const registry = JSON.parse(fs.readFileSync(path.join(w.home, "registry.json"), "utf8"));
+	assert.equal(registry.personas.find((persona) => persona.id === "dev").budget.usd, 55);
+	await w.tick();
+	assert.equal(w.item(second).state, "assigned");
+	// The queued docket goes first; the order follows once it is done.
+	assert.ok(w.launches.slice(launches).some((launch) => launch.message === `org-docket ${docketId}`));
+	await w.ok(DEV, "docket.done", { docketId });
+	await w.tick();
+	assert.ok(w.launches.slice(launches).some((launch) => launch.message === `org-order ${second}`));
+});
+
+test("an active item whose session ends silently is resumed twice, then its head gets one demand docket", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	let sessionId = await activate(w, workId);
+	for (let round = 0; round < 2; round += 1) {
+		w.running.delete(sessionId);
+		w.clock += 11 * MIN;
+		await w.tick();
+		sessionId = w.launches.at(-1).sessionId;
+	}
+	const resumes = w.events().filter((event) => event.workId === workId && event.type === "delivered" && event.data.resume === true);
+	assert.equal(resumes.length, 2);
+	assert.equal(w.item(workId).state, "active");
+	w.running.delete(sessionId);
+	w.clock += 11 * MIN;
+	const launches = w.launches.length;
+	await w.tick();
+	assert.equal(w.launches.length, launches);
+	await w.tick();
+	await w.tick();
+	const demand = w.dockets().filter((docket) => docket.kind === "demand");
+	assert.equal(demand.length, 1);
+	assert.equal(demand[0].personaId, "vlay-head");
+});
+
+test("when the last child of a split item is done the parent reaches check", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w, { doneWhen: ["a", "b"] });
+	await w.tick();
+	const { children } = await w.ok(HEAD, "work.split", { workId, children: [{ title: "a", covers: ["a"], doneWhen: ["a"] }, { title: "b", covers: ["b"], doneWhen: ["b"] }] });
+	for (const [index, child] of children.entries()) {
+		await w.ok(HEAD, "work.assign", { workId: child, assignee: "dev" });
+		await w.ok(DEV, "work.ack", { workId: child });
+		await w.ok(DEV, "work.report", { workId: child, report: report([index === 0 ? "a" : "b"]) });
+		await w.ok(HEAD, "work.check", { workId: child, accept: true });
+		assert.equal(w.item(workId).state, index === 0 ? "hold" : "check");
+	}
+});
+
+test("the chief's proxy answer stores one reminder that next_item hands over until it is heard", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	await w.ok(OWNER, "goal.set", { org: "vlay", goal: GOAL });
+	const workId = await order(w);
+	await activate(w, workId, { goalId: GOAL.id });
+	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"], [ask("a1", ["done", "continue"])]) });
+	await w.ok(HEAD, "work.check", { workId, accept: true });
+	const [proposal] = w.proposals();
+	assert.equal(proposal.class, "auto");
+	await w.ok(CHIEF, "proposal.answer", { proposalId: proposal.id, choice: "a1-0", reason: "문서 목표 안" });
+	assert.equal(w.item(workId).state, "done");
+	assert.equal(w.reminders().length, 1);
+	const key = w.reminders()[0].key;
+	for (let round = 0; round < 2; round += 1) assert.equal(w.kernel.query.digest().filter((entry) => entry.kind === "reminder").length, 1);
+	await w.ok(OWNER, "reminder.heard", { key });
+	assert.equal(w.kernel.query.digest().filter((entry) => entry.kind === "reminder").length, 0);
+	assert.equal((await w.exec(CHIEF, "proposal.answer", { proposalId: proposal.id, choice: "a1-0" })).code, "bad_state");
+});
+
+test("a command whose telemetry record throws still returns its result", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const dir = path.join(w.home, "telemetry");
+	fs.rmSync(dir, { recursive: true, force: true });
+	const at = new Date(START);
+	fs.mkdirSync(path.join(dir, `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}.jsonl`), { recursive: true });
+	const result = await w.exec(OWNER, "work.draft", { to: "개발자", title: "t", body: "b" });
+	assert.equal(result.ok, true);
+	assert.ok(w.logs.some((line) => line.includes("telemetry")));
+});
+
+test("a receipt from December answers in January and the first January event follows the last December seq", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	w.clock = Date.UTC(2026, 11, 31, 10, 0);
+	const december = await w.exec(OWNER, "work.draft", { to: "개발자", title: "t", body: "b" }, "dec-1");
+	await order(w);
+	const lastDecember = w.events().at(-1).seq;
+	w.clock = Date.UTC(2027, 0, 2, 1, 0);
+	w.kernel = w.make();
+	assert.deepEqual(await w.exec(OWNER, "work.draft", { to: "개발자", title: "t", body: "b" }, "dec-1"), december);
+	assert.equal(jsonDir(path.join(w.home, "drafts")).length, 2);
+	await order(w);
+	const january = jsonLines(path.join(w.home, "ledger", "events-2027-01.jsonl"));
+	assert.equal(january[0].seq, lastDecember + 1);
+});
+
+test("a restarted kernel does not repeat a once-rule of the sweep", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await activate(w, workId);
+	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"]) });
+	await w.ok(HEAD, "work.check", { workId, accept: true });
+	await w.tick();
+	assert.equal(w.notices.filter((notice) => notice.key === `report:${workId}`).length, 1);
+	w.kernel = w.make();
+	await w.tick();
+	assert.equal(w.notices.filter((notice) => notice.key === `report:${workId}`).length, 1);
+});
+
+test("improve.run creates no work item and passes only records dated before the run", async (t) => {
+	const prompts = [];
+	const w = await setup({ model: { complete: async (request) => (prompts.push(request), { ok: false, code: "no_model" }) } });
+	t.after(w.cleanup);
+	for (let index = 0; index < 22; index += 1) await w.ok(OWNER, "work.draft", { to: "개발자", title: `t${index}`, body: "b" });
+	w.clock += MIN;
+	const runAt = w.clock;
+	w.feedback = [{ at: runAt - 1000, text: "느림" }, { at: runAt + 1000, text: "나중" }];
+	const items = w.items().length;
+	const out = await w.ok(OWNER, "improve.run", {});
+	assert.equal(out.result, "no_change");
+	assert.equal(w.items().length, items);
+	const records = JSON.parse(prompts[0].prompt).records;
+	assert.ok(records.length >= 22);
+	assert.ok(records.every((record) => record.at < runAt));
+});
+
+test("init with paused launches nothing and sends no notice", async (t) => {
+	const w = await setup({ paused: true });
+	t.after(w.cleanup);
+	await order(w);
+	await w.tick();
+	assert.equal(w.launches.length, 0);
+	assert.equal(w.notices.length, 0);
+});
+
+test("work.open is refused while paused or at budget stop and otherwise reopens the session in a tab", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	const sessionId = await activate(w, workId);
+	assert.equal((await w.exec(OWNER, "work.open", { workId })).code, "running");
+	w.running.delete(sessionId);
+	const launches = w.launches.length;
+	await w.ok(OWNER, "kernel.pause", {});
+	assert.equal((await w.exec(OWNER, "work.open", { workId })).code, "paused");
+	await w.ok(OWNER, "kernel.resume", {});
+	w.usage.set(sessionId, 30);
+	assert.equal((await w.exec(OWNER, "work.open", { workId })).code, "budget_persona");
+	assert.equal(w.launches.length, launches);
+	w.usage.delete(sessionId);
+	assert.deepEqual(await w.ok(OWNER, "work.open", { workId }), { workId, via: "wt" });
+	assert.equal(w.launches.length, launches + 1);
+	const launch = w.launches.at(-1);
+	assert.equal(launch.runtime, "tab");
+	assert.equal(launch.resume, true);
+	assert.equal(launch.sessionId, sessionId);
+});
+
+test("a done onboard docket's session is closed on each tick while it runs", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { proposalId, personaId } = await w.ok(OWNER, "registry.hirePropose", { persona: { id: "writer", org: "vlay", name: "작가", role: "writer" } });
+	await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	await w.tick();
+	const launch = w.launches.find((entry) => entry.cwd === w.homeOf(personaId));
+	assert.equal(launch.runtime, "tab");
+	const docket = w.dockets().find((entry) => entry.kind === "onboard");
+	await w.ok({ kind: "role", personaId }, "docket.done", { docketId: docket.id });
+	await w.tick();
+	await w.tick();
+	assert.deepEqual(w.closes, [launch.sessionId, launch.sessionId]);
+	w.running.delete(launch.sessionId);
+	await w.tick();
+	assert.equal(w.closes.length, 2);
+});
+
+test("a head's goal change waits for the owner: accepted it applies, refused nothing changes", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	await w.ok(OWNER, "goal.set", { org: "vlay", goal: { id: "g0", period: "year", weight: 5, title: "기본" } });
+	const file = path.join(w.home, "vlay", "goals.json");
+	const before = fs.readFileSync(file);
+	const { proposalId } = await w.ok(HEAD, "goal.set", { org: "vlay", goal: { id: "g1", period: "week", weight: 3, title: "새 목표" } });
+	assert.deepEqual(fs.readFileSync(file), before);
+	assert.equal(w.proposals().filter((proposal) => proposal.family === "goal").length, 1);
+	await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).map((goal) => goal.id), ["g0", "g1"]);
+	const accepted = fs.readFileSync(file);
+	const refused = await w.ok(HEAD, "goal.remove", { org: "vlay", id: "g0" });
+	await w.ok(OWNER, "proposal.answer", { proposalId: refused.proposalId, choice: "reject", via: "screen" });
+	assert.deepEqual(fs.readFileSync(file), accepted);
+	assert.equal((await w.exec({ kind: "head", personaId: "vlay-head" }, "goal.set", { org: "other", goal: { id: "x", period: "week", weight: 1 } })).code, "forbidden");
+});
+
+async function assignOnly(w, workId, args = {}) {
+	await w.tick();
+	await w.tick();
+	await w.ok(HEAD, "work.assign", { workId, assignee: "dev", ...args });
+	await finishDockets(w, "route", workId);
+}
+
+test("round 2 A1: a command whose receipt is missing is finished before the next command, so its late repeat changes nothing", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await assignOnly(w, workId);
+	await w.tick();
+	await w.ok(DEV, "work.ack", { workId }, "ack-1");
+	w.dropReceipt("ack-1");
+	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"]) });
+	const checked = w.item(workId);
+	const again = await w.exec(DEV, "work.ack", { workId }, "ack-1");
+	assert.equal(again.ok, true);
+	const item = w.item(workId);
+	assert.equal(item.state, "check");
+	assert.equal(item.rev, checked.rev);
+	assert.equal(item.report.speakable, "오타를 고쳤습니다.");
+	assert.equal(w.commandLines().filter((line) => line.commandId === "ack-1" && line.result !== undefined).length, 1);
+});
+
+test("round 2 A2: a crash after the intent and before the launch launches exactly once after a restart", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await assignOnly(w, workId);
+	w.crash = "before-launch";
+	await w.tick();
+	w.restart();
+	assert.equal(w.events().filter((event) => event.workId === workId && event.type === "delivered").length, 0);
+	await w.tick();
+	await w.tick();
+	const launched = w.launches.filter((launch) => launch.message === `org-order ${workId}`);
+	assert.equal(launched.length, 1);
+	assert.equal(w.item(workId).sessionId, launched[0].sessionId);
+	assert.equal(w.events().filter((event) => event.workId === workId && event.type === "delivered").length, 1);
+});
+
+test("round 2 A2: a crash after the launch and before the receipt launches nothing more and records the delivery", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await assignOnly(w, workId);
+	w.crash = "after-launch";
+	await assert.rejects(w.tick(), /crash at renameSync/);
+	const launched = w.launches.filter((launch) => launch.message === `org-order ${workId}`);
+	assert.equal(launched.length, 1);
+	w.restart();
+	await w.tick();
+	await w.tick();
+	assert.equal(w.launches.filter((launch) => launch.message === `org-order ${workId}`).length, 1);
+	assert.equal(w.item(workId).sessionId, launched[0].sessionId);
+	assert.equal(w.events().filter((event) => event.workId === workId && event.type === "delivered").length, 1);
+	assert.deepEqual(w.kernel.query.actorForSession(launched[0].sessionId), DEV);
+});
+
+test("round 2 A2: a docket launch that crashed after the launch is not launched again", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	await order(w);
+	await w.tick();
+	w.crash = "after-launch";
+	await assert.rejects(w.tick(), /crash at renameSync/);
+	w.restart();
+	await w.tick();
+	const [docket] = w.dockets();
+	assert.equal(w.launches.filter((launch) => launch.message === `org-docket ${docket.id}`).length, 1);
+	assert.equal(docket.state, "launched");
+	assert.equal(docket.attempt, 1);
+});
+
+test("round 2 B1: another organization's head naming this organization's item is forbidden and changes nothing", async (t) => {
+	const w = await setup({ biz: true });
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await w.tick();
+	const result = await w.exec(BIZ_HEAD, "registry.hirePropose", { persona: { id: "seller", org: "biz", name: "영업", role: "sales" }, workId });
+	assert.equal(result.code, "forbidden");
+	assert.equal(w.item(workId).state, "routed");
+	assert.equal(w.registry().personas.some((persona) => persona.id === "seller"), false);
+	assert.equal(w.proposals().length, 0);
+	assert.equal((await w.exec(BIZ_HEAD, "budget.set", { id: "dev", usd: 1 })).code, "forbidden");
+	assert.equal((await w.exec(BIZ_HEAD, "goal.set", { org: "vlay", goal: GOAL })).code, "forbidden");
+});
+
+async function mixedRound(w) {
+	await w.ok(OWNER, "goal.set", { org: "vlay", goal: GOAL });
+	const workId = await order(w);
+	await activate(w, workId, { goalId: GOAL.id });
+	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"], [ask("a1", ["done", "continue"]), ask("a2", ["done", "continue"], "budget_change")]) });
+	await w.ok(HEAD, "work.check", { workId, accept: true });
+	const asks = w.proposals().filter((proposal) => proposal.family === "ask");
+	const auto = asks.find((proposal) => proposal.class === "auto");
+	const owned = asks.find((proposal) => proposal.class === "owner");
+	assert.ok(auto && owned);
+	assert.equal(auto.asked, "chief");
+	return { workId, auto, owned };
+}
+
+function closedBy(w, workId) {
+	return w.events().filter((event) => event.workId === workId && event.type === "decided").map((event) => event.by);
+}
+
+test("round 2 B2: a round with an owner ask closes in the owner's name when the chief answers last", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { workId, auto, owned } = await mixedRound(w);
+	await w.ok(OWNER, "proposal.answer", { proposalId: owned.id, choice: "a2-0", via: "screen" });
+	await w.ok(CHIEF, "proposal.answer", { proposalId: auto.id, choice: "a1-0", reason: "목표 안" });
+	assert.equal(w.item(workId).state, "done");
+	assert.deepEqual(closedBy(w, workId), ["owner"]);
+});
+
+test("round 2 B2: the same round closes in the owner's name when the owner answers last", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { workId, auto, owned } = await mixedRound(w);
+	await w.ok(CHIEF, "proposal.answer", { proposalId: auto.id, choice: "a1-0", reason: "목표 안" });
+	assert.equal(w.item(workId).state, "decide");
+	await w.ok(OWNER, "proposal.answer", { proposalId: owned.id, choice: "a2-0", via: "screen" });
+	assert.equal(w.item(workId).state, "done");
+	assert.deepEqual(closedBy(w, workId), ["owner"]);
+});
+
+test("round 2 B2: a default-veto expiry answering last closes the round", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { workId, auto, owned } = await mixedRound(w);
+	await w.ok(OWNER, "proposal.answer", { proposalId: owned.id, choice: "a2-0", via: "screen" });
+	await w.ok(HEAD, "proposal.revise", { proposalId: auto.id, form: "default-veto", text: "정하지 않으면 a1-0으로 합니다", speakable: "정하지 않으면 첫째로 합니다." });
+	await w.ok(SYSTEM, "proposal.shown", { proposalId: auto.id, at: w.clock, via: "push", form: "default-veto" });
+	w.clock += 61 * MIN;
+	await w.tick();
+	assert.equal(w.proposals().find((proposal) => proposal.id === auto.id).answers.at(-1).via, "default");
+	assert.equal(w.item(workId).state, "done");
+	assert.deepEqual(closedBy(w, workId), ["owner"]);
+});
+
+test("round 2 C3: an assignment names a goal of the item's organization, and only that makes an ask inside a goal", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	await w.ok(OWNER, "goal.set", { org: "vlay", goal: GOAL });
+	const workId = await order(w);
+	await w.tick();
+	await w.tick();
+	assert.deepEqual((await w.kernel.query.docket(w.dockets()[0].id)).facts.goals.map((goal) => goal.id), [GOAL.id]);
+	assert.equal((await w.exec(HEAD, "work.assign", { workId, assignee: "dev", goalId: "nope" })).code, "unknown_goal");
+	await w.ok(HEAD, "work.assign", { workId, assignee: "dev" });
+	await finishDockets(w, "route", workId);
+	await w.tick();
+	await w.ok(DEV, "work.ack", { workId });
+	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"], [ask("a1", ["done", "continue"])]) });
+	await w.ok(HEAD, "work.check", { workId, accept: true });
+	const [proposal] = w.proposals();
+	assert.equal(w.item(workId).goalId, null);
+	assert.equal(proposal.class, "owner");
+	assert.equal(proposal.asked, "owner");
+});
+
+test("round 2 D1: an export answer without a body is logged, asked again only after pullMin, and the tick goes on", async (t) => {
+	const w = await setup({
+		fetchImpl: (w) => async (url) => {
+			w.fetches.push(url);
+			return new Response(null, { status: 200 });
+		},
+	});
+	t.after(w.cleanup);
+	await w.ok(OWNER, "registry.addRemote", { id: "corp", name: "회사", base: "http://pc2.tailnet.ts.net:4388" });
+	for (let index = 0; index < 22; index += 1) await w.ok(OWNER, "work.draft", { to: "개발자", title: `t${index}`, body: "b" });
+	w.clock += MIN;
+	await w.tick();
+	assert.equal(w.fetches.length, 1);
+	assert.ok(w.logs.some((line) => line.includes("corp") && line.includes("bad_json")));
+	assert.ok(w.modelCalls.length > 0);
+	await w.tick();
+	assert.equal(w.fetches.length, 1);
+	w.clock += 31 * MIN;
+	await w.tick();
+	assert.equal(w.fetches.length, 2);
+});
+
+test("round 2 D2: a refusal from a damaged home stores no receipt, so the same command works once it is repaired", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const file = path.join(w.home, "registry.json");
+	const good = fs.readFileSync(file, "utf8");
+	fs.writeFileSync(file, "{");
+	assert.equal((await w.exec(OWNER, "work.draft", { to: "개발자", title: "t", body: "b" }, "damaged-1")).code, "bad_json");
+	fs.writeFileSync(file, good);
+	assert.equal((await w.exec(OWNER, "work.draft", { to: "개발자", title: "t", body: "b" }, "damaged-1")).ok, true);
+});
+
+test("round 3 N3: recovery of an answer never writes its stored item over the decision that followed it", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await activate(w, workId);
+	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"], [ask("a1", ["continue", "done"])]) });
+	await w.ok(HEAD, "work.check", { workId, accept: true });
+	const [proposal] = w.proposals();
+	w.crashBeforeReceipt("answer-1");
+	await assert.rejects(w.exec(OWNER, "proposal.answer", { proposalId: proposal.id, choice: "a1-0", via: "screen" }, "answer-1"), /crash at appendFileSync/);
+	const decided = w.item(workId);
+	assert.equal(decided.state, "assigned");
+	w.restart();
+	await w.ok(OWNER, "work.draft", { to: "개발자", title: "t", body: "b" });
+	const item = w.item(workId);
+	assert.equal(item.state, "assigned");
+	assert.equal(item.rev, decided.rev);
+	assert.equal(w.events().filter((event) => event.workId === workId && event.type === "decided").length, 1);
+	assert.ok(w.logs.some((line) => line.includes("answer-1") && line.includes(`ledger/work/${workId}.json`)));
+	assert.equal(w.commandLines().filter((line) => line.commandId === "answer-1" && line.result?.ok === true).length, 1);
+});
+
+test("round 3 N1: a launcher that throws on a tick gives a refused receipt and the next command works", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	await order(w);
+	await w.tick();
+	w.launchThrows = 1;
+	await w.tick();
+	const refused = w.commandLines().filter((line) => line.result?.code === "launch_failed");
+	assert.equal(refused.length, 1);
+	assert.equal(refused[0].verb, "docket.launched");
+	assert.ok(w.logs.some((line) => line.includes("spawn EPERM")));
+	await w.ok(OWNER, "work.draft", { to: "개발자", title: "t", body: "b" });
+	w.clock += MIN;
+	await w.tick();
+	assert.equal(w.launches.filter((launch) => launch.message.startsWith("org-docket ")).length, 1);
+});
+
+test("round 3 N1: a launcher that always throws never makes a later command or tick fail", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	w.launchThrows = Infinity;
+	for (let round = 0; round < 4; round += 1) {
+		await w.tick();
+		await w.ok(OWNER, "work.draft", { to: "개발자", title: `t${round}`, body: "b" });
+		w.clock += 11 * MIN;
+	}
+	assert.equal(w.launches.length, 0);
+	assert.equal(w.item(workId).state, "routed");
+	assert.ok(w.commandLines().filter((line) => line.result?.code === "launch_failed").length >= 2);
+});
+
+test("round 3 N1: a launch that recovery cannot finish gets a refused receipt and blocks nothing", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await assignOnly(w, workId);
+	w.crash = "before-launch";
+	await w.tick();
+	w.restart();
+	w.launchThrows = Infinity;
+	await w.ok(OWNER, "work.draft", { to: "개발자", title: "t", body: "b" });
+	await w.tick();
+	assert.ok(w.commandLines().some((line) => line.verb === "work.deliver" && line.result?.code === "launch_failed"));
+	assert.equal(w.item(workId).state, "assigned");
+	assert.equal(w.item(workId).sessionId, null);
+});
+
+test("round 3 N2: a session launched before a crash and ended during it is not launched again", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await assignOnly(w, workId);
+	w.crash = "after-launch";
+	await assert.rejects(w.tick(), /crash at renameSync/);
+	const [launched] = w.launches.filter((launch) => launch.message === `org-order ${workId}`);
+	w.running.delete(launched.sessionId);
+	w.restart();
+	await w.tick();
+	await w.tick();
+	assert.equal(w.launches.filter((launch) => launch.message === `org-order ${workId}`).length, 1);
+	assert.equal(w.item(workId).sessionId, launched.sessionId);
+	assert.equal(w.events().filter((event) => event.workId === workId && event.type === "delivered").length, 1);
+	assert.equal(jsonLines(path.join(w.home, "sessions.jsonl")).filter((line) => line.sessionId === launched.sessionId).length, 1);
+});
+
+test("round 4: an accepted retirement finishes when stopping the old session keeps failing", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	const sessionId = await activate(w, workId);
+	assert.equal(w.item(workId).state, "active");
+	const { proposalId } = await w.ok(OWNER, "registry.retirePropose", { personaId: "dev", successor: "qa", reason: "역할 정리" });
+	w.stopThrows = Infinity;
+	const answered = await w.exec(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" }, "retire-answer");
+	assert.equal(answered.ok, true);
+	assert.equal(w.registry().personas.find((persona) => persona.id === "dev").state, "retired");
+	const item = w.item(workId);
+	assert.equal(item.assignee, "qa");
+	assert.equal(item.state, "assigned");
+	const receipts = w.commandLines().filter((line) => ["retire-answer", "retire-answer:approve"].includes(line.commandId) && line.result !== undefined);
+	assert.deepEqual(receipts.map((line) => [line.commandId, line.result.ok]), [["retire-answer:approve", true], ["retire-answer", true]]);
+	assert.ok(w.logs.some((line) => line.includes("stop EPERM") && line.includes(sessionId)));
+	assert.deepEqual(await w.exec(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" }, "retire-answer"), answered);
+});
+
+test("round 4: a work.cancel whose stop throws once still succeeds and cancels the item", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await activate(w, workId);
+	w.stopThrows = 1;
+	const result = await w.exec(OWNER, "work.cancel", { workId });
+	assert.equal(result.ok, true);
+	assert.equal(w.item(workId).state, "cancelled");
+	assert.ok(w.logs.some((line) => line.includes("stop EPERM")));
+});

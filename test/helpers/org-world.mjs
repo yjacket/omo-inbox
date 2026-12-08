@@ -1,0 +1,303 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { createKernel } from "../../src/org/kernel.mjs";
+import { makeTmpHome } from "./tmp-home.mjs";
+
+/** A kernel over a temp org home with a fake launcher, model, notify, git, fetch and clock. */
+
+export const MIN = 60000;
+// Monday 10:00 at +09:00, outside the quiet hours.
+export const START = Date.UTC(2026, 11, 7, 1, 0);
+export const OWNER = { kind: "owner", personaId: null };
+export const SYSTEM = { kind: "system", personaId: null };
+export const CHIEF = { kind: "chief", personaId: "chief" };
+export const HEAD = { kind: "head", personaId: "vlay-head" };
+export const BIZ_HEAD = { kind: "head", personaId: "biz-head" };
+export const DEV = { kind: "role", personaId: "dev" };
+export const QA = { kind: "role", personaId: "qa" };
+export const ACTORS = { dev: DEV, qa: QA, "vlay-head": HEAD };
+export const CLI = 'node "C:/fake home/app/bin/inbox.mjs"';
+
+export function jsonLines(file) {
+	if (!fs.existsSync(file)) return [];
+	return fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+}
+
+export function jsonDir(dir) {
+	if (!fs.existsSync(dir)) return [];
+	return fs.readdirSync(dir).filter((name) => name.endsWith(".json")).sort().map((name) => JSON.parse(fs.readFileSync(path.join(dir, name), "utf8")));
+}
+
+export function mtimes(dir) {
+	const out = {};
+	const walk = (current) => {
+		for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+			const full = path.join(current, entry.name);
+			if (entry.isDirectory()) walk(full);
+			else out[full] = fs.statSync(full).mtimeMs;
+		}
+	};
+	walk(dir);
+	return out;
+}
+
+/**
+ * Crashes are what a dead process leaves on disk, then `w.restart()` makes a new kernel over the same home:
+ * `w.crash = "before-launch"` keeps the home as it was when the next launch was asked for (the launch never
+ * happens); `w.crash = "after-launch"` lets the next launch happen and makes the next file write throw;
+ * `w.crashBeforeReceipt(commandId)` makes the receipt of that command throw. `w.launchThrows = n` makes the
+ * next n launches throw, as a launcher that cannot spawn does (a throw, not a crash); `w.stopThrows = n`
+ * does the same for the next n session stops.
+ */
+export function world({ fetchImpl, model } = {}) {
+	const tmp = makeTmpHome("org-world-");
+	const home = path.join(tmp.home, "org");
+	let counter = 0;
+	const w = {
+		home,
+		clock: START,
+		launches: [],
+		running: new Set(),
+		stops: [],
+		closes: [],
+		notices: [],
+		commits: [],
+		logs: [],
+		fetches: [],
+		modelCalls: [],
+		usage: new Map(),
+		noMemory: new Set(),
+		feedback: [],
+		hold: null,
+		crash: null,
+		snapshot: null,
+		launchThrows: 0,
+		stopThrows: 0,
+		patches: [],
+	};
+	const patch = (name, fails) => {
+		const original = fs[name];
+		const restore = () => {
+			fs[name] = original;
+			w.patches = w.patches.filter((entry) => entry !== restore);
+		};
+		fs[name] = (...args) => {
+			if (fails(...args)) {
+				restore();
+				throw new Error(`crash at ${name}`);
+			}
+			return original(...args);
+		};
+		w.patches.push(restore);
+	};
+	w.cleanup = () => {
+		for (const restore of [...w.patches]) restore();
+		tmp.cleanup();
+	};
+	w.crashBeforeReceipt = (commandId) => {
+		const receiptLine = (data) => typeof data === "string" && data.startsWith(`{"commandId":"${commandId}"`) && !data.includes('"intent":') && data.includes('"result":');
+		patch("appendFileSync", (file, data) => receiptLine(data));
+	};
+	w.launcher = {
+		async launch(spec) {
+			if (w.launchThrows > 0) {
+				w.launchThrows -= 1;
+				throw new Error("spawn EPERM");
+			}
+			if (w.crash === "before-launch") {
+				w.crash = null;
+				w.snapshot = path.join(tmp.home, "snapshot");
+				fs.cpSync(home, w.snapshot, { recursive: true });
+				return { via: "headless", pid: 1 };
+			}
+			const layers = [path.join(spec.cwd, "AGENTS.md"), path.join(path.dirname(spec.cwd), "AGENTS.md"), path.join(home, "AGENTS.md")];
+			w.launches.push({ ...spec, layers: layers.every((file) => fs.existsSync(file)) });
+			if (w.hold) {
+				w.hold.hit();
+				await w.hold.released;
+			}
+			w.running.add(spec.sessionId);
+			if (w.crash === "after-launch") {
+				w.crash = null;
+				patch("renameSync", () => true);
+			}
+			return spec.runtime === "tab" ? { via: "wt", pid: null } : { via: "headless", pid: 1 };
+		},
+		async isRunning(sessionId) {
+			return w.running.has(sessionId);
+		},
+		async stop(sessionId) {
+			w.running.delete(sessionId);
+		},
+	};
+	w.make = () =>
+		createKernel({
+			home,
+			now: () => w.clock,
+			launcher: w.launcher,
+			model: model ?? {
+				complete: async (request) => {
+					w.modelCalls.push(request);
+					return { ok: false, code: "no_model" };
+				},
+			},
+			notify: async (notice) => {
+				w.notices.push(notice);
+			},
+			speakable: (text) => text,
+			readUsage: (sessionId) => (w.usage.has(sessionId) ? { usd: w.usage.get(sessionId), tokens: 0 } : null),
+			memoryExists: (memoryId) => !w.noMemory.has(memoryId),
+			isRunning: async (sessionId) => w.running.has(sessionId),
+			closeSession: async (sessionId) => {
+				w.closes.push(sessionId);
+			},
+			stopSession: async (sessionId) => {
+				if (w.stopThrows > 0) {
+					w.stopThrows -= 1;
+					throw new Error("stop EPERM");
+				}
+				w.stops.push(sessionId);
+				w.running.delete(sessionId);
+			},
+			readFeedback: async () => w.feedback,
+			fetch:
+				fetchImpl?.(w) ??
+				(async (url) => {
+					w.fetches.push(url);
+					throw new Error("offline");
+				}),
+			git: {
+				init: async () => ({ ok: true, sha: null }),
+				commit: async (message, paths) => {
+					w.commits.push({ message, paths });
+					return { ok: true, sha: "abc" };
+				},
+			},
+			log: (line) => {
+				w.logs.push(line);
+			},
+			cli: CLI,
+		});
+	w.kernel = w.make();
+	/** A new kernel over the home as the crash left it. */
+	w.restart = () => {
+		if (w.snapshot) {
+			fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+			fs.cpSync(w.snapshot, home, { recursive: true });
+			fs.rmSync(w.snapshot, { recursive: true, force: true });
+			w.snapshot = null;
+		}
+		w.kernel = w.make();
+	};
+	w.exec = (actor, verb, args, commandId = `c${++counter}`) => w.kernel.execute({ commandId, actor, verb, args });
+	w.ok = async (actor, verb, args, commandId) => {
+		const result = await w.exec(actor, verb, args, commandId);
+		assert.equal(result.ok, true, `${verb}: ${result.code} ${result.message}`);
+		return result.result;
+	};
+	w.tick = () => w.kernel.tick();
+	w.events = () => {
+		const dir = path.join(home, "ledger");
+		if (!fs.existsSync(dir)) return [];
+		return fs.readdirSync(dir).filter((name) => /^events-/.test(name)).sort().flatMap((name) => jsonLines(path.join(dir, name)));
+	};
+	w.commandLines = () => {
+		const dir = path.join(home, "ledger");
+		return fs.readdirSync(dir).filter((name) => /^commands-/.test(name)).sort().flatMap((name) => jsonLines(path.join(dir, name)));
+	};
+	/** Drops the receipt of one command, as a crash between its change and its receipt would. */
+	w.dropReceipt = (commandId) => {
+		const dir = path.join(home, "ledger");
+		for (const name of fs.readdirSync(dir).filter((entry) => /^commands-/.test(entry))) {
+			const file = path.join(dir, name);
+			const kept = jsonLines(file).filter((line) => !(line.commandId === commandId && line.result !== undefined));
+			fs.writeFileSync(file, kept.map((line) => `${JSON.stringify(line)}\n`).join(""));
+		}
+	};
+	w.items = () => jsonDir(path.join(home, "ledger", "work"));
+	w.item = (id) => JSON.parse(fs.readFileSync(path.join(home, "ledger", "work", `${id}.json`), "utf8"));
+	w.dockets = () => jsonDir(path.join(home, "dockets"));
+	w.proposals = () => jsonDir(path.join(home, "proposals"));
+	w.reminders = () => jsonDir(path.join(home, "reminders"));
+	w.registry = () => JSON.parse(fs.readFileSync(path.join(home, "registry.json"), "utf8"));
+	w.telemetry = () => {
+		const dir = path.join(home, "telemetry");
+		if (!fs.existsSync(dir)) return [];
+		return fs.readdirSync(dir).sort().flatMap((name) => jsonLines(path.join(dir, name)));
+	};
+	w.homeOf = (personaId, org = "vlay") => path.join(home, org, personaId);
+	w.newLaunches = (from) => w.launches.slice(from);
+	w.noticesFor = (key) => w.notices.filter((notice) => notice.key === key);
+	w.gate = () => {
+		let hit;
+		let release;
+		const launched = new Promise((resolve) => {
+			hit = resolve;
+		});
+		const released = new Promise((resolve) => {
+			release = resolve;
+		});
+		w.hold = { hit, released };
+		return { launched, release };
+	};
+	return w;
+}
+
+/** An organization vlay with its head and the roles dev and qa; `biz` adds a second organization with its own head. */
+export async function setup(options = {}) {
+	const w = world(options);
+	const orgs = [{ id: "vlay", name: "브이레이", head: { id: "vlay-head", name: "조직장" } }];
+	if (options.biz) orgs.push({ id: "biz", name: "사업", head: { id: "biz-head", name: "사업장" } });
+	const made = await w.kernel.init({ chief: { id: "chief", name: "총괄" }, orgs, paused: options.paused });
+	assert.equal(made.ok, true, made.code);
+	await w.ok(OWNER, "registry.hirePropose", { approve: true, persona: { id: "dev", org: "vlay", name: "개발자", role: "developer", mission: "코드를 고칩니다", owns: ["code"] } });
+	await w.ok(OWNER, "registry.hirePropose", { approve: true, persona: { id: "qa", org: "vlay", name: "검수자", role: "qa", mission: "검수합니다", owns: ["test"] } });
+	return w;
+}
+
+export async function order(w, { to = "개발자", title = "README 고치기", doneWhen = ["오타 없음"] } = {}) {
+	const { draft } = await w.ok(OWNER, "work.draft", { to, title, body: "오타를 고쳐 주세요", doneWhen, via: "voice" });
+	await w.ok(OWNER, "work.readBack", { draftId: draft.id, revision: draft.revision, via: "voice" });
+	const { workId } = await w.ok(OWNER, "work.confirm", { draftId: draft.id, utterance: "응", via: "voice" });
+	return workId;
+}
+
+export async function finishDockets(w, kind, workId) {
+	for (const docket of w.dockets().filter((entry) => entry.kind === kind && entry.workId === workId && entry.state !== "done")) {
+		await w.ok({ kind: docket.personaId === "chief" ? "chief" : "head", personaId: docket.personaId }, "docket.done", { docketId: docket.id });
+	}
+}
+
+/** ready -> routed -> route docket -> assigned (with the goal, when one is given) -> order launch -> active */
+export async function activate(w, workId, { assignee = "dev", goalId } = {}) {
+	await w.tick();
+	await w.tick();
+	await w.ok(HEAD, "work.assign", goalId ? { workId, assignee, goalId } : { workId, assignee });
+	await finishDockets(w, "route", workId);
+	await w.tick();
+	await w.ok(ACTORS[assignee], "work.ack", { workId });
+	return w.item(workId).sessionId;
+}
+
+export function report(doneWhen, asks = []) {
+	return {
+		summary: "고쳤습니다",
+		speakable: "오타를 고쳤습니다.",
+		evidence: [{ kind: "commit", ref: "abc" }],
+		doneWhen: doneWhen.map((criterion) => ({ criterion, met: true, evidence: "commit abc" })),
+		asks,
+	};
+}
+
+export function ask(id, nexts = ["continue", "done"], effectKind = "plain") {
+	return {
+		id,
+		question: `${id} 어떻게 할까요?`,
+		options: nexts.map((next, index) => ({ value: `${id}-${index}`, label: `선택 ${index}`, why: "이유", rec: index === 0, next })),
+		effectKind,
+		reversible: "yes",
+	};
+}
+
+export const GOAL = { id: "g1", period: "week", weight: 3, title: "문서" };

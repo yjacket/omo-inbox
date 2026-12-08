@@ -1,0 +1,1644 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { sweep } from "./audit.mjs";
+import { canLaunch, level, periodStart, usageOf } from "./budget.mjs";
+import { scaffold } from "./charter.mjs";
+import { checkActor, docketFacts, proxyDecision } from "./chief.mjs";
+import { buildDigest } from "./digest.mjs";
+import { planDispatch } from "./dispatch.mjs";
+import { buildExport, toSlots, validateImport } from "./export.mjs";
+import { rank, removeGoal, setGoal } from "./goals.mjs";
+import { isDue as improveDue, rollback, runCycle } from "./improve.mjs";
+import { cancel as cancelDraft, confirm as confirmDraft, createDraft, markReadBack, revise as reviseDraft } from "./intake.mjs";
+import { isId, orgPaths } from "./paths.mjs";
+import { loadPolicy, needsTap, policyChangeEffect, policyFor, tzOffsetMin, validatePolicy, validatePolicyChange } from "./policy.mjs";
+import { addRevision, addSignal, answer, escalate, isUnanswered, later, markShown, openProposal, reopenDue } from "./proposals.mjs";
+import { createRegistry } from "./registry.mjs";
+import { importSlots, putItem, removeItem } from "./schedule.mjs";
+import { OrgError, appendJsonl, makeId, readJson, readJsonl, writeJsonIfChanged } from "./store.mjs";
+import { createTelemetry, metrics } from "./telemetry.mjs";
+import { applyMove, tree, whereAreWe } from "./topics.mjs";
+import { applyWork, createItem } from "./work.mjs";
+
+/**
+ * The organization kernel (plan todo 23): one queue for commands and ticks, an idempotent
+ * command ledger, the module reducers wired to the org home, and the queries the server reads.
+ */
+
+const MINUTE_MS = 60000;
+const EXPORT_MAX_BYTES = 64 * 1024;
+const RECORD_ID = /^[a-z]-\d{6}-[a-z0-9]{6}$/;
+const REMINDER_KEY = /^[a-z][a-z0-9-]{0,99}$/;
+const ACTOR_KINDS = new Set(["owner", "chief", "head", "role", "system"]);
+const PERSONA_KINDS = new Set(["chief", "head", "role"]);
+const CLOSED_WORK = new Set(["done", "cancelled"]);
+const OWNER = { kind: "owner", personaId: null };
+const SYSTEM = { kind: "system", personaId: null };
+const APPROVE_VERB = { hire: "registry.hireApprove", retire: "registry.retireApprove", merge: "registry.mergeApprove" };
+// A refusal caused by a damaged org home gets no receipt, so the same command works once the file is repaired.
+const DAMAGE = new Set(["bad_json", "bad_jsonl", "no_registry"]);
+// Every argument that names a persona; a head's or a role's command may name only its own organization's.
+const PERSONA_ARGS = ["personaId", "assignee", "successor", "from", "into", "to", "id"];
+
+function digest(value) {
+	return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 32);
+}
+
+const hashOf = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+
+/** The marker of a file's content: the hash of its bytes, or null when it does not exist. */
+function markerOf(file) {
+	try {
+		return hashOf(fs.readFileSync(file));
+	} catch (error) {
+		if (error.code === "ENOENT") return null;
+		throw error;
+	}
+}
+
+const bytesOf = (entry) => (Object.hasOwn(entry, "json") ? `${JSON.stringify(entry.json, null, 2)}\n` : entry.text);
+
+class Refusal {
+	constructor(code, extra) {
+		this.code = code;
+		this.extra = extra;
+	}
+}
+
+function fail(code, message) {
+	throw new OrgError(code, message ?? code);
+}
+
+function isPlain(value) {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function monthOf(ms) {
+	return new Date(ms).toISOString().slice(0, 7);
+}
+
+function monthBefore(ms) {
+	const at = new Date(ms);
+	return monthOf(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() - 1, 1));
+}
+
+function snake(name) {
+	return name.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
+}
+
+function listJson(dir) {
+	let names;
+	try {
+		names = fs.readdirSync(dir);
+	} catch (error) {
+		if (error.code === "ENOENT") return [];
+		throw error;
+	}
+	return names.filter((name) => name.endsWith(".json")).sort().map((name) => readJson(path.join(dir, name), null)).filter(Boolean);
+}
+
+function readText(file, fallback) {
+	try {
+		return fs.readFileSync(file, "utf8");
+	} catch (error) {
+		if (error.code === "ENOENT") return fallback;
+		throw error;
+	}
+}
+
+function writeTextIfChanged(file, text) {
+	if (readText(file, null) === text) return false;
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	fs.writeFileSync(file, text);
+	return true;
+}
+
+function getAt(value, dotted) {
+	let current = value;
+	for (const part of dotted.split(".")) {
+		if (!isPlain(current) || !Object.hasOwn(current, part)) return undefined;
+		current = current[part];
+	}
+	return current;
+}
+
+function setAt(value, dotted, next) {
+	const parts = dotted.split(".");
+	const last = parts.pop();
+	let current = value;
+	for (const part of parts) {
+		if (!isPlain(current[part])) current[part] = {};
+		current = current[part];
+	}
+	current[last] = next;
+	return value;
+}
+
+function firstShown(proposal) {
+	return proposal.revisions.flatMap((revision) => revision.shown)[0]?.at ?? null;
+}
+
+/** Rounds of sending back since the item last came out of a rework hold. */
+function reworkRounds(events) {
+	let start = 0;
+	events.forEach((event, index) => {
+		if (event.type === "resumed" && events.slice(0, index).findLast((earlier) => earlier.type === "held")?.data.reason === "rework") start = index;
+	});
+	return events.slice(start).filter((event) => (event.type === "checked" && event.data.accept === false) || (event.type === "decided" && event.data.rework)).length;
+}
+
+async function readCapped(response, max) {
+	if (!response.body) return "";
+	const reader = response.body.getReader();
+	const chunks = [];
+	let size = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		size += value.byteLength;
+		if (size > max) {
+			await reader.cancel();
+			return null;
+		}
+		chunks.push(value);
+	}
+	return Buffer.concat(chunks).toString("utf8");
+}
+
+export function createKernel({ home, now, launcher, model, notify, speakable, readUsage, memoryExists, isRunning, closeSession, stopSession, readFeedback, fetch, git, log, cli }) {
+	const P = orgPaths(home);
+	const telemetry = createTelemetry({ home, now });
+	const rel = (file) => path.relative(home, file).replaceAll("\\", "/");
+	const abs = (key) => path.join(home, key);
+	let lastSeq = null;
+	let chain = Promise.resolve();
+
+	/** Commands and ticks run one at a time; the caller still gets every rejection. */
+	function serial(task) {
+		const next = chain.then(task);
+		chain = next.then(
+			() => undefined,
+			() => undefined,
+		);
+		return next;
+	}
+
+	// --- reading the org home ----------------------------------------------
+
+	const exists = () => fs.existsSync(P.registry);
+	const paused = () => fs.existsSync(P.paused);
+	const registryData = () => readJson(P.registry, null);
+	const policyNow = () => loadPolicy(readJson(P.policy, {}));
+	const recordOf = (fileOf, id) => (typeof id === "string" && RECORD_ID.test(id) ? readJson(fileOf(id), null) : null);
+	const itemOf = (id) => recordOf(P.workFile, id);
+	const draftOf = (id) => recordOf(P.draftFile, id);
+	const docketOf = (id) => recordOf(P.docketFile, id);
+	const proposalOf = (id) => recordOf(P.proposalFile, id);
+	const allItems = () => listJson(path.join(P.ledger, "work"));
+	const allDockets = () => listJson(P.dockets);
+	const allProposals = () => listJson(P.proposals);
+	const allReminders = () => listJson(P.reminders);
+	const sessionList = () => readJsonl(P.sessions).records;
+	const topicEvents = () => readJsonl(P.topicsEvents).records;
+	const calendarNow = () => readJson(P.calendar, { v: 1, items: [] });
+	const goalsOf = (org) => (isId(org) ? readJson(P.orgGoals(org), []) : []);
+	const goalsByOrg = (registry) => Object.fromEntries(registry.orgs.map((org) => [org.id, goalsOf(org.id)]));
+
+	function ledgerFiles(prefix) {
+		let names;
+		try {
+			names = fs.readdirSync(P.ledger);
+		} catch (error) {
+			if (error.code === "ENOENT") return [];
+			throw error;
+		}
+		const pattern = new RegExp(`^${prefix}-\\d{4}-\\d{2}\\.jsonl$`);
+		return names.filter((name) => pattern.test(name)).sort().map((name) => path.join(P.ledger, name));
+	}
+
+	const allEvents = () => ledgerFiles("events").flatMap((file) => readJsonl(file).records);
+	const eventsOf = (workId) => allEvents().filter((event) => event.workId === workId);
+
+	/** A recovered intent may append to the month before the newest, so both newest files count. */
+	function nextSeq() {
+		if (lastSeq === null) {
+			lastSeq = 0;
+			for (const file of ledgerFiles("events").slice(-2)) {
+				for (const record of readJsonl(file).records) lastSeq = Math.max(lastSeq, record.seq);
+			}
+		}
+		lastSeq += 1;
+		return lastSeq;
+	}
+
+	function usageFor(registry, policy, at, sessions = sessionList()) {
+		const fromMs = periodStart(at, tzOffsetMin(policy.tz));
+		const byPersona = new Map();
+		for (const session of sessions) byPersona.set(session.personaId, new Set([...(byPersona.get(session.personaId) ?? []), session.sessionId]));
+		const usage = { personas: {}, orgs: {} };
+		for (const persona of registry.personas) {
+			const { usd } = usageOf(byPersona.get(persona.id) ?? [], readUsage, policy.budget.usdPerMTok, { fromMs, toMs: at });
+			usage.personas[persona.id] = usd;
+			usage.orgs[persona.org] = (usage.orgs[persona.org] ?? 0) + usd;
+		}
+		return usage;
+	}
+
+	/** planDispatch reads `running` synchronously, so every held session is asked first. */
+	async function runningSet(items, dockets) {
+		const held = new Set([
+			...items.filter((item) => item.sessionId && !CLOSED_WORK.has(item.state)).map((item) => item.sessionId),
+			...dockets.filter((docket) => docket.state === "launched" && docket.sessionId).map((docket) => docket.sessionId),
+		]);
+		const running = new Set();
+		for (const sessionId of held) if (await launcher.isRunning(sessionId)) running.add(sessionId);
+		return running;
+	}
+
+	async function runningByPersona(items, dockets) {
+		const running = await runningSet(items, dockets);
+		const counts = {};
+		const count = (personaId, sessionId) => {
+			if (personaId && running.has(sessionId)) counts[personaId] = (counts[personaId] ?? 0) + 1;
+		};
+		for (const item of items) if (!CLOSED_WORK.has(item.state)) count(item.assignee, item.sessionId);
+		for (const docket of dockets) if (docket.state === "launched") count(docket.personaId, docket.sessionId);
+		return counts;
+	}
+
+	/** An item waiting only on the chief's proxy decisions is not yet reported to the owner. */
+	function ownerView(items, proposals) {
+		return items.map((item) => {
+			if (item.state !== "decide" || item.heardAt) return item;
+			const open = proposals.filter((proposal) => proposal.workId === item.id && isUnanswered(proposal));
+			return open.length > 0 && open.every((proposal) => proposal.asked === "chief") ? { ...item, heardAt: item.updatedAt } : item;
+		});
+	}
+
+	/** The ask proposals of an item that no `decided` event has consumed yet. */
+	function askRound(itemId, proposals, events) {
+		const decided = new Set(events.filter((event) => event.workId === itemId && event.type === "decided").flatMap((event) => event.data.proposalIds ?? []));
+		return proposals.filter((proposal) => proposal.family === "ask" && proposal.workId === itemId && !decided.has(proposal.id));
+	}
+
+	const roundClass = (round) => (round.length > 0 && round.every((proposal) => proposal.class === "auto") ? "auto" : "owner");
+
+	// --- the command ledger and transactions --------------------------------
+
+	function ledgerEntry(commandId, at) {
+		let found = null;
+		for (const month of [monthBefore(at), monthOf(at)]) {
+			for (const line of readJsonl(P.commandsFile(month)).records) {
+				if (line.commandId !== commandId) continue;
+				if (line.result !== undefined) return line;
+				found = line;
+			}
+		}
+		return found;
+	}
+
+	function createTx(command, at) {
+		let drawn = 0;
+		const tx = {
+			command,
+			at,
+			meta: {},
+			launch: null,
+			session: null,
+			writes: new Map(),
+			removes: new Set(),
+			// What each touched file held before the command, so a stored write never undoes a later command.
+			before: new Map(),
+			appends: [],
+			events: [],
+			effects: [],
+			then: [],
+			telemetry: [],
+			// A record created by a command takes its id from the command, so a replay makes the same one.
+			makeId: (prefix, ms = at) => makeId(prefix, ms, () => crypto.createHash("sha256").update(`${command.commandId}\0${drawn++}`).digest()),
+		};
+		tx.read = (file, fallback) => {
+			const key = rel(file);
+			if (tx.removes.has(key)) return fallback;
+			const hit = tx.writes.get(key);
+			if (hit) return structuredClone(hit.json);
+			return readJson(file, fallback);
+		};
+		const touch = (file) => {
+			const key = rel(file);
+			if (!tx.before.has(key)) tx.before.set(key, markerOf(file));
+			return key;
+		};
+		tx.put = (file, value) => {
+			const key = touch(file);
+			tx.removes.delete(key);
+			tx.writes.set(key, { json: structuredClone(value) });
+		};
+		tx.putText = (file, text) => {
+			const key = touch(file);
+			tx.removes.delete(key);
+			tx.writes.set(key, { text });
+		};
+		tx.remove = (file) => {
+			const key = touch(file);
+			tx.writes.delete(key);
+			tx.removes.add(key);
+		};
+		tx.stored = () => ({
+			writes: [...tx.writes].map(([key, entry]) => [key, { ...entry, before: tx.before.get(key) }]),
+			removes: [...tx.removes].map((key) => [key, tx.before.get(key)]),
+		});
+		tx.event = (workId, type, data, actor = command.actor) => {
+			tx.events.push({ at, workId, type, by: actor.personaId ?? actor.kind, commandId: command.commandId, data });
+		};
+		tx.cascade = (suffix, actor, verb, args) => {
+			tx.then.push({ commandId: `${command.commandId}:${suffix}`, actor, verb, args });
+		};
+		tx.definitions = (message, paths, withScaffold = true) => {
+			tx.effects.push({ kind: "definitions", message, paths, scaffold: withScaffold });
+		};
+		return tx;
+	}
+
+	/**
+	 * A stored write lands only on the content it was computed from: a file that already holds it is left as
+	 * it is, and a file a later command changed is left alone with one log line.
+	 */
+	function applyIntent(commandId, intent) {
+		for (const [key, entry] of intent.writes) {
+			const current = markerOf(abs(key));
+			if (current === hashOf(bytesOf(entry))) continue;
+			if (current !== entry.before) {
+				log(`org kernel: ${key} changed after ${commandId}; its stored write is skipped`);
+				continue;
+			}
+			if (Object.hasOwn(entry, "json")) writeJsonIfChanged(abs(key), entry.json);
+			else writeTextIfChanged(abs(key), entry.text);
+		}
+		for (const [key, before] of intent.removes) {
+			const current = markerOf(abs(key));
+			if (current === null) continue;
+			if (current !== before) {
+				log(`org kernel: ${key} changed after ${commandId}; its stored removal is skipped`);
+				continue;
+			}
+			fs.rmSync(abs(key), { force: true });
+		}
+		for (const { file, record, key } of intent.appends) {
+			const target = abs(file);
+			if (readJsonl(target).records.some((line) => line[key] === record[key])) continue;
+			appendJsonl(target, record, record.seq === undefined ? {} : { seq: record.seq });
+		}
+		if (intent.events.length > 0) {
+			// Events are appended in intent order, so the ones already written are a prefix of the intent's list.
+			const months = new Set(intent.events.map((event) => monthOf(event.at)));
+			const written = [...months].flatMap((month) => readJsonl(P.eventsFile(month)).records).filter((event) => event.commandId === commandId).length;
+			for (const event of intent.events.slice(written)) appendJsonl(P.eventsFile(monthOf(event.at)), event, { seq: nextSeq() });
+		}
+	}
+
+	async function runEffect(effect) {
+		if (effect.kind === "stop") {
+			await stopSession(effect.sessionId);
+		} else if (effect.kind === "close") {
+			await closeSession(effect.sessionId);
+		} else if (effect.kind === "definitions") {
+			const paths = new Set(effect.paths);
+			if (effect.scaffold) {
+				const results = scaffold({
+					home,
+					registry: registryData(),
+					exists: fs.existsSync,
+					read: (file) => fs.readFileSync(file, "utf8"),
+					write: (file, text) => {
+						fs.mkdirSync(path.dirname(file), { recursive: true });
+						fs.writeFileSync(file, text);
+					},
+					cli,
+				});
+				for (const [file, result] of Object.entries(results)) if (result !== "kept") paths.add(rel(file));
+			}
+			if (paths.size === 0) return;
+			const done = await git.commit(effect.message, [...paths]);
+			if (!done.ok) log(`org kernel: commit "${effect.message}" failed: ${done.code}`);
+		}
+	}
+
+	function receipt(command, at, result) {
+		appendJsonl(P.commandsFile(monthOf(at)), { commandId: command.commandId, at, verb: command.verb, result });
+	}
+
+	/** One event per command plus the metric events; a telemetry failure never fails the command. */
+	function recordTelemetry(command, at, meta, result, extra) {
+		const [entity, ...rest] = command.verb.split(".");
+		const base = { at, org: meta.org ?? undefined, actor: command.actor.kind, workId: meta.workId ?? undefined, proposalId: meta.proposalId ?? undefined };
+		const lines = [{ ...base, event: `${entity}.${snake(rest.join("."))}`, reason: result.ok ? "accepted" : result.code }, ...extra.map((line) => ({ ...base, ...line }))];
+		for (const line of lines) {
+			try {
+				telemetry.record(line);
+			} catch (error) {
+				log(`org kernel: telemetry ${line.event} not recorded: ${error.message}`);
+			}
+		}
+	}
+
+	/**
+	 * Finishes a command whose intent line is written. A launch comes first and only when its session is not
+	 * running yet, so a command finished again after a crash never starts a second session.
+	 */
+	async function settle(command, intent, at) {
+		let result = intent.result;
+		if (intent.launch) {
+			const launched = await launchOnce(command, intent);
+			if (launched.error) {
+				const refused = { ok: false, code: launched.error, message: `launch refused: ${launched.error}` };
+				receipt(command, at, refused);
+				recordTelemetry(command, at, intent.meta, refused, []);
+				return refused;
+			}
+			if (launched.via) result = { ...result, result: { ...result.result, via: launched.via } };
+		}
+		applyIntent(command.commandId, intent);
+		// From here the command has taken effect: a failing effect or follow-up is logged, the rest still run
+		// and the receipt keeps the stored result.
+		for (const effect of intent.effects) {
+			try {
+				await runEffect(effect);
+			} catch (error) {
+				log(`org kernel: effect ${effect.kind}${effect.sessionId ? ` ${effect.sessionId}` : ""} of ${command.commandId} failed: ${error.message}`);
+			}
+		}
+		for (const next of intent.then) {
+			try {
+				await runLogged(next);
+			} catch (error) {
+				log(`org kernel: ${next.verb} (${next.commandId}) after ${command.commandId} failed: ${error.message}`);
+			}
+		}
+		receipt(command, at, result);
+		recordTelemetry(command, at, intent.meta, result, intent.telemetry);
+		return result;
+	}
+
+	/**
+	 * Starts the session of a launching command unless this launch already happened: its sessions.jsonl line
+	 * is written right after a successful launch, before the intent is applied. A throw is a failed launch.
+	 */
+	async function launchOnce(command, intent) {
+		const { sessionId } = intent.launch;
+		const line = intent.session;
+		try {
+			if (sessionList().some((entry) => entry.commandId === line.commandId)) return {};
+			if (await launcher.isRunning(sessionId)) {
+				appendJsonl(P.sessions, line);
+				return {};
+			}
+			const launched = await launcher.launch(intent.launch);
+			if (launched.error) return launched;
+			appendJsonl(P.sessions, line);
+			return launched;
+		} catch (error) {
+			log(`org kernel: launch for ${command.commandId} failed: ${error.message}`);
+			return { error: "launch_failed" };
+		}
+	}
+
+	/**
+	 * Every command whose intent has no receipt is finished, in ledger order, before anything else runs. One
+	 * that cannot be finished gets a refused receipt, so it never blocks another command.
+	 */
+	async function recover() {
+		const at = now();
+		const lines = [monthBefore(at), monthOf(at)].flatMap((month) => readJsonl(P.commandsFile(month)).records);
+		const settled = new Set(lines.filter((line) => line.result !== undefined).map((line) => line.commandId));
+		for (const line of lines) {
+			if (line.intent === undefined || settled.has(line.commandId)) continue;
+			// Finishing one command finishes the commands it issued, whose lines come later.
+			if (ledgerEntry(line.commandId, at)?.result !== undefined) continue;
+			const command = { commandId: line.commandId, actor: line.actor, verb: line.verb };
+			try {
+				await settle(command, line.intent, line.at);
+			} catch (error) {
+				// settle() throws only from its launch or from applying the intent, so this command never took effect.
+				const code = error instanceof OrgError ? error.code : "recover_failed";
+				log(`org kernel: ${line.verb} (${line.commandId}) could not be finished: ${error.message}`);
+				receipt(command, line.at, { ok: false, code, message: error.message });
+			}
+		}
+	}
+
+	async function run(command) {
+		if (!isPlain(command) || typeof command.commandId !== "string" || command.commandId === "" || !isPlain(command.actor) || typeof command.verb !== "string") {
+			return { ok: false, code: "bad_command", message: "a command needs commandId, actor and verb" };
+		}
+		const known = ledgerEntry(command.commandId, now());
+		if (known?.result !== undefined) return known.result;
+		if (known) return settle(command, known.intent, known.at);
+		const at = now();
+		const tx = createTx(command, at);
+		let outcome;
+		try {
+			outcome = await perform(tx);
+		} catch (error) {
+			if (!(error instanceof OrgError)) throw error;
+			const result = { ok: false, code: error.code, message: error.message };
+			if (DAMAGE.has(error.code)) return result;
+			receipt(command, at, result);
+			recordTelemetry(command, at, tx.meta, result, []);
+			return result;
+		}
+		const result = outcome instanceof Refusal ? { ok: false, code: outcome.code, message: outcome.code, ...outcome.extra } : { ok: true, result: outcome };
+		const intent = {
+			...tx.stored(),
+			appends: tx.appends,
+			events: tx.events,
+			effects: tx.effects,
+			then: tx.then,
+			telemetry: tx.telemetry,
+			meta: tx.meta,
+			launch: tx.launch,
+			session: tx.session,
+			result,
+		};
+		// The intent line comes first: a crash after it is finished by recover(), never run again.
+		appendJsonl(P.commandsFile(monthOf(at)), { commandId: command.commandId, at, verb: command.verb, actor: command.actor, intent });
+		return settle(command, intent, at);
+	}
+
+	async function runLogged(command) {
+		const result = await run(command);
+		if (!result.ok) log(`org kernel: ${command.verb} (${command.commandId}) refused: ${result.code}`);
+		return result;
+	}
+
+	// --- who may run what ----------------------------------------------------
+
+	function verbOrg({ args, registry }, verb) {
+		const personaOrg = (id) => registry.personas.find((persona) => persona.id === id)?.org;
+		switch (verb) {
+			case "registry.hirePropose":
+				return args.persona?.org;
+			case "registry.retirePropose":
+				return personaOrg(args.personaId);
+			case "registry.mergePropose":
+				return personaOrg(args.from);
+			case "goal.set":
+			case "goal.remove":
+			case "proposal.open":
+				return args.org;
+			case "calendar.put":
+				return args.item?.org;
+			case "calendar.remove":
+				return calendarNow().items.find((entry) => entry.id === args.id)?.org;
+			case "budget.set":
+				return personaOrg(args.id) ?? registry.orgs.find((org) => org.id === args.id)?.id;
+			default:
+				return undefined;
+		}
+	}
+
+	function admit(ctx, verb) {
+		const { actor, args, registry } = ctx;
+		if (!ACTOR_KINDS.has(actor.kind)) fail("forbidden", `unknown actor kind ${actor.kind}`);
+		let persona = null;
+		if (PERSONA_KINDS.has(actor.kind)) {
+			persona = registry.personas.find((entry) => entry.id === actor.personaId) ?? null;
+			if (!persona || persona.kind !== actor.kind || persona.state !== "active") fail("forbidden", `${actor.personaId} is no active ${actor.kind}`);
+		}
+		ctx.persona = persona;
+		ctx.item = args.workId !== undefined ? itemOf(args.workId) : null;
+		ctx.proposal = args.proposalId !== undefined ? proposalOf(args.proposalId) : null;
+		ctx.docket = args.docketId !== undefined ? docketOf(args.docketId) : null;
+		const work = ctx.item ?? itemOf(ctx.proposal?.workId) ?? itemOf(ctx.docket?.workId);
+		ctx.org = verbOrg(ctx, verb) ?? ctx.item?.org ?? ctx.proposal?.org ?? ctx.docket?.org ?? null;
+		ctx.tx.meta = { org: ctx.org, workId: work?.id ?? null, proposalId: ctx.proposal?.id ?? null };
+		// A head or a role acts only on records of its own organization; the chief and the owner act on all.
+		if (persona && persona.kind !== "chief") {
+			const personaOrg = (id) => registry.personas.find((entry) => entry.id === id)?.org;
+			const named = [
+				ctx.org,
+				ctx.item?.org,
+				ctx.proposal?.org,
+				ctx.docket?.org,
+				work?.org,
+				args.org,
+				args.persona?.org,
+				args.item?.org,
+				...PERSONA_ARGS.map((key) => (typeof args[key] === "string" ? personaOrg(args[key]) ?? registry.orgs.find((org) => org.id === args[key])?.id : undefined)),
+			];
+			const foreign = named.find((org) => org !== undefined && org !== null && org !== persona.org);
+			if (foreign !== undefined) fail("forbidden", `${persona.id} does not belong to ${foreign}`);
+		}
+		const orgRecord = registry.orgs.find((org) => org.id === ctx.org) ?? null;
+		const target = verb === "budget.set" ? registry.personas.find((entry) => entry.id === args.id) : null;
+		const withinOrgBudget =
+			Boolean(target && orgRecord) &&
+			registry.personas
+				.filter((entry) => entry.org === target.org && entry.state !== "retired")
+				.reduce((sum, entry) => sum + (entry.id === target.id ? Number(args.usd) : entry.budget.usd), 0) <= orgRecord.budget.usd;
+		const round = verb === "work.decide" && ctx.item ? askRound(ctx.item.id, allProposals(), eventsOf(ctx.item.id)) : [];
+		const context = {
+			isAssignee: Boolean(persona) && work?.assignee === persona.id,
+			isHead: actor.kind === "head" && Boolean(orgRecord) && orgRecord.headId === actor.personaId,
+			isDocketPersona: Boolean(persona && ctx.docket) && ctx.docket.personaId === persona.id,
+			proposalClass: ctx.proposal?.class ?? (verb === "work.decide" ? roundClass(round) : undefined),
+			asked: ctx.proposal?.asked,
+			family: verb === "proposal.open" ? args.family : ctx.proposal?.family,
+			approve: args.approve === true,
+			defaultExpiry: args.via === "default",
+			personaBudget: Boolean(target) && target.org === ctx.org,
+			withinOrgBudget,
+		};
+		if (checkActor(verb, actor, context) !== true) fail("forbidden", `${actor.kind} may not run ${verb}`);
+	}
+
+	async function perform(tx) {
+		const { actor, verb } = tx.command;
+		const args = isPlain(tx.command.args) ? tx.command.args : {};
+		const handler = Object.hasOwn(HANDLERS, verb) ? HANDLERS[verb] : null;
+		if (!handler) fail("bad_verb", `unknown verb ${verb}`);
+		const registry = registryData();
+		if (!registry) fail("no_registry", "registry.json does not exist");
+		if (PERSONA_KINDS.has(actor.kind) && paused()) fail("paused", "the organization is paused");
+		const ctx = { tx, actor, args, at: tx.at, policy: policyNow(), registry };
+		admit(ctx, verb);
+		return handler(ctx);
+	}
+
+	// --- helpers the verbs share ---------------------------------------------
+
+	const regNow = (ctx) => ctx.tx.read(P.registry, null);
+	const need = (record, what) => record ?? fail("not_found", `${what} not found`);
+	const workResult = (item) => ({ workId: item.id, state: item.state, rev: item.rev });
+
+	function registryOf(ctx) {
+		const store = {
+			readJson: ctx.tx.read,
+			writeJsonIfChanged: (file, value) => {
+				ctx.tx.put(file, value);
+				return true;
+			},
+		};
+		return createRegistry({ home, now: () => ctx.at, store, seeds: ctx.policy.budget.seeds });
+	}
+
+	function applyItem(ctx, item, verb, args, actor = ctx.actor, extra = {}) {
+		const registry = regNow(ctx);
+		const { expectRev, ...rest } = args;
+		const out = applyWork(item, { commandId: ctx.tx.command.commandId, verb, args: rest, expectRev }, actor, {
+			now: ctx.at,
+			makeId: ctx.tx.makeId,
+			headOf: (org) => registry.orgs.find((entry) => entry.id === org)?.headId ?? null,
+			personas: (id) => registry.personas.find((entry) => entry.id === id) ?? null,
+			...extra,
+		});
+		ctx.tx.put(P.workFile(out.item.id), out.item);
+		ctx.tx.events.push(...out.events);
+		for (const child of out.created) {
+			ctx.tx.put(P.workFile(child.id), child);
+			ctx.tx.event(child.id, "created", { parent: item.id }, actor);
+		}
+		return out.item;
+	}
+
+	function openIn(ctx, input) {
+		const proposal = openProposal(input, { now: ctx.at, makeId: ctx.tx.makeId, policy: ctx.policy });
+		ctx.tx.put(P.proposalFile(proposal.id), proposal);
+		return proposal;
+	}
+
+	function acceptReject(acceptArgs, rejectArgs) {
+		return [
+			{ value: "accept", label: "승인", why: "제안대로 진행합니다", rec: true, args: acceptArgs },
+			{ value: "reject", label: "거절", why: "지금 상태를 유지합니다", rec: false, args: rejectArgs },
+		];
+	}
+
+	/** An approval stays undoable, so it needs the owner but no tap. */
+	const approvalEffect = (kind) => ({ kind, reversible: "yes", withinGoal: true, withinBudget: true });
+
+	function inGoal(item) {
+		return Boolean(item.goalId) && goalsOf(item.org).some((goal) => goal.id === item.goalId && goal.state === "open");
+	}
+
+	/** The launch is carried out by settle() after the intent line names its session. */
+	function launchIn(ctx, spec, personaId, target) {
+		if (!isPlain(spec) || typeof spec.sessionId !== "string" || spec.sessionId === "") fail("bad_launch", "a launch names the session it starts");
+		ctx.tx.launch = spec;
+		// The launching command marks its own line, so a resume of an older session is told apart from it.
+		ctx.tx.session = { sessionId: spec.sessionId, personaId, ...target, at: ctx.at, commandId: ctx.tx.command.commandId };
+	}
+
+	/** When the last child of a split item is closed the parent joins. */
+	function joinIfLast(ctx, child) {
+		if (!child.parent || !CLOSED_WORK.has(child.state)) return;
+		const parent = ctx.tx.read(P.workFile(child.parent), null);
+		if (!parent || parent.state !== "hold") return;
+		const open = parent.children.filter((entry) => {
+			const sibling = entry.id === child.id ? child : ctx.tx.read(P.workFile(entry.id), null);
+			return !sibling || !CLOSED_WORK.has(sibling.state);
+		});
+		if (open.length === 0) ctx.tx.cascade("join", SYSTEM, "work.join", { workId: parent.id });
+	}
+
+	async function stopIfRunning(ctx, sessionId, runtime) {
+		if (sessionId && (await launcher.isRunning(sessionId))) ctx.tx.effects.push({ kind: runtime === "tab" ? "close" : "stop", sessionId });
+	}
+
+	function onboardDocket(ctx, persona) {
+		const docket = {
+			id: ctx.tx.makeId("k"),
+			kind: "onboard",
+			org: persona.org,
+			personaId: persona.id,
+			subject: { type: "persona", id: persona.id },
+			workId: null,
+			proposalId: null,
+			facts: {},
+			attempt: 0,
+			launchedAt: null,
+			state: "queued",
+			sessionId: null,
+			createdAt: ctx.at,
+			result: null,
+		};
+		ctx.tx.put(P.docketFile(docket.id), docket);
+	}
+
+	async function retireEffects(ctx, retiredId, successor) {
+		const persona = regNow(ctx).personas.find((entry) => entry.id === retiredId);
+		const seen = new Set();
+		for (const session of sessionList()) {
+			if (session.personaId !== retiredId || seen.has(session.sessionId)) continue;
+			seen.add(session.sessionId);
+			await stopIfRunning(ctx, session.sessionId, persona.runtime);
+		}
+		for (const item of allItems()) {
+			if (item.assignee !== retiredId || CLOSED_WORK.has(item.state)) continue;
+			ctx.tx.cascade(`reassign-${item.id}`, SYSTEM, "work.reassign", { workId: item.id, assignee: successor });
+		}
+	}
+
+	async function pullExport(org, policy) {
+		const url = `${org.remote.base}/api/org/export?org=${encodeURIComponent(org.id)}`;
+		let response;
+		try {
+			response = await fetch(url, { redirect: "manual" });
+		} catch (error) {
+			return { ok: false, code: "fetch_failed", message: error.message };
+		}
+		if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) return { ok: false, code: "redirect" };
+		if (!response.ok) return { ok: false, code: "fetch_failed", message: `status ${response.status}` };
+		const text = await readCapped(response, EXPORT_MAX_BYTES);
+		if (text === null) return { ok: false, code: "too_large" };
+		let value;
+		try {
+			value = JSON.parse(text);
+		} catch (error) {
+			return { ok: false, code: "bad_json", message: error.message };
+		}
+		const errors = validateImport(value, { allowTitles: policy.export.titles === true });
+		if (errors.length > 0) return { ok: false, code: errors[0].code };
+		return { ok: true, value };
+	}
+
+	function applyImport(ctx, orgId, value) {
+		const org = regNow(ctx).orgs.find((entry) => entry.id === orgId);
+		if (!org?.remote) fail("not_remote", `${orgId} is no remote organization`);
+		const errors = validateImport(value, { allowTitles: ctx.policy.export.titles === true });
+		if (errors.length > 0) fail(errors[0].code, `the export of ${orgId} is refused`);
+		ctx.tx.put(P.calendar, importSlots(ctx.tx.read(P.calendar, { v: 1, items: [] }), orgId, toSlots(value, orgId)));
+		ctx.tx.put(P.importFile(orgId), { at: ctx.at, attemptAt: ctx.at, export: value });
+		return { org: orgId, slots: value.busy.length };
+	}
+
+	function improveSeams() {
+		return {
+			read: (key, fallback) => (key.endsWith(".json") ? readJson(abs(key), fallback) : readText(abs(key), fallback)),
+			write: (key, value) => (key.endsWith(".json") ? writeJsonIfChanged(abs(key), value) : writeTextIfChanged(abs(key), value)),
+			git,
+		};
+	}
+
+	/** What an answered proposal does, by family (Contracts FAMILIES). */
+	function carryOut(ctx, proposal, actor) {
+		const { choice } = proposal.answers.at(-1);
+		const option = proposal.options.find((entry) => entry.value === choice) ?? null;
+		const { tx } = ctx;
+		switch (proposal.family) {
+			case "ask": {
+				const item = need(tx.read(P.workFile(proposal.workId), null), `work item ${proposal.workId}`);
+				const last = proposal.answers.at(-1);
+				const answers = [...item.answers, { proposalId: proposal.id, choice: last.choice, text: last.text, next: option?.next ?? null, via: last.via, at: ctx.at }];
+				tx.put(P.workFile(item.id), { ...item, answers, rev: item.rev + 1, updatedAt: ctx.at });
+				const round = askRound(item.id, allProposals(), eventsOf(item.id)).map((entry) => (entry.id === proposal.id ? proposal : entry));
+				if (item.state !== "decide" || round.some((entry) => isUnanswered(entry))) return;
+				const chosen = round.map((entry) => entry.options.find((choiceOption) => choiceOption.value === entry.answers.at(-1)?.choice));
+				const done = chosen.every((entry) => entry?.next === "done");
+				// A round the chief could decide alone closes as system; any owner ask makes it the owner's decision.
+				const closer = roundClass(round) === "auto" ? SYSTEM : OWNER;
+				tx.cascade("decide", closer, "work.decide", done ? { workId: item.id, done: true } : { workId: item.id, rework: true, answers });
+				return;
+			}
+			case "hire":
+			case "retire":
+			case "merge": {
+				if (choice === "accept") tx.cascade("approve", OWNER, APPROVE_VERB[proposal.family], option.args);
+				else tx.cascade("reject", OWNER, "registry.reject", proposal.options.find((entry) => entry.value === "reject").args);
+				for (const item of allItems()) {
+					if (item.state === "hold" && item.hold?.wake === proposal.id) tx.cascade(`resume-${item.id}`, SYSTEM, "work.resume", { workId: item.id });
+				}
+				return;
+			}
+			case "goal":
+				if (choice === "accept") tx.cascade("goal", OWNER, option.args.verb, option.args.args);
+				return;
+			case "budget":
+				if (choice === "raise") tx.cascade("budget", OWNER, "budget.set", { id: option.scope.id, usd: option.usd });
+				return;
+			case "rework":
+				if (choice === "again" || choice === "reroute") tx.cascade("resume", SYSTEM, "work.resume", { workId: proposal.workId });
+				if (choice === "reroute") tx.cascade("reroute", SYSTEM, "work.reassign", { workId: proposal.workId, assignee: null });
+				if (choice === "cancel") tx.cascade("cancel", OWNER, "work.cancel", { workId: proposal.workId });
+				return;
+			case "stuck":
+				if (choice === "cancel") tx.cascade("cancel", OWNER, "work.cancel", { workId: proposal.workId });
+				return;
+			case "conflict":
+				if (choice === "drop") tx.cascade("drop", OWNER, "calendar.remove", { id: option.itemId });
+				return;
+			default:
+				return;
+		}
+	}
+
+	// --- verbs ---------------------------------------------------------------
+
+	const workVerb = (verb) => (ctx) => workResult(applyItem(ctx, need(ctx.item, "work item"), verb, ctx.args));
+
+	const draftNeeded = (ctx) => {
+		const draft = need(draftOf(ctx.args.draftId), "draft");
+		if (draft.state !== "draft") fail("bad_state", `${draft.id} is ${draft.state}`);
+		return draft;
+	};
+
+	const proposalVerb = (change) => (ctx) => {
+		const proposal = need(ctx.proposal, "proposal");
+		const next = change(proposal, ctx);
+		ctx.tx.put(P.proposalFile(proposal.id), next);
+		return { proposalId: proposal.id, state: next.state };
+	};
+
+	const docketVerb = (change) => (ctx) => {
+		const docket = need(ctx.docket, "docket");
+		const next = { ...docket, ...change(docket, ctx) };
+		ctx.tx.put(P.docketFile(docket.id), next);
+		return { docketId: docket.id, state: next.state };
+	};
+
+	function proposeApproval(ctx, family, persona, question, acceptArgs, rejectArgs, workId = null) {
+		return openIn(ctx, { family, org: persona.org, workId, question, text: question, speakable: question, options: acceptReject(acceptArgs, rejectArgs), effect: approvalEffect(family) });
+	}
+
+	const HANDLERS = {
+		"registry.addRemote"(ctx) {
+			const org = registryOf(ctx).addRemote(ctx.args);
+			ctx.tx.definitions(`add remote ${org.id}`, ["registry.json"]);
+			return { orgId: org.id };
+		},
+		"registry.hirePropose"(ctx) {
+			const { args, actor } = ctx;
+			const registry = registryOf(ctx);
+			if (actor.kind === "owner" && args.approve === true) {
+				const persona = registry.hirePropose(args.persona, "owner");
+				registry.hireApprove(persona.id);
+				ctx.tx.definitions(`hire ${persona.id}`, ["registry.json"]);
+				return { personaId: persona.id, state: "active" };
+			}
+			const persona = registry.hirePropose(args.persona, actor.personaId ?? actor.kind, args.workId !== undefined ? { workId: args.workId } : {});
+			const question = `${persona.name}(${persona.role}) 채용을 승인할까요?`;
+			const proposal = proposeApproval(ctx, "hire", persona, question, { personaId: persona.id }, { kind: "hire", id: persona.id }, args.workId ?? null);
+			if (ctx.item?.state === "routed") applyItem(ctx, ctx.item, "hold", { reason: "hire", wake: proposal.id }, SYSTEM);
+			ctx.tx.definitions(`propose hire ${persona.id}`, ["registry.json"]);
+			return { personaId: persona.id, proposalId: proposal.id };
+		},
+		"registry.hireApprove"(ctx) {
+			const persona = registryOf(ctx).hireApprove(ctx.args.personaId);
+			onboardDocket(ctx, persona);
+			ctx.tx.definitions(`hire ${persona.id}`, ["registry.json"]);
+			return { personaId: persona.id, state: persona.state };
+		},
+		"registry.reject"(ctx) {
+			const record = registryOf(ctx).reject(ctx.args.kind, ctx.args.id);
+			ctx.tx.definitions(`reject ${ctx.args.kind} ${record.id}`, ["registry.json"]);
+			return { personaId: record.id };
+		},
+		"registry.rename"(ctx) {
+			const persona = registryOf(ctx).rename(ctx.args.personaId, ctx.args.name);
+			ctx.tx.definitions(`rename ${persona.id}`, ["registry.json"]);
+			return { personaId: persona.id };
+		},
+		"registry.update"(ctx) {
+			const persona = registryOf(ctx).update(ctx.args.personaId, ctx.args.patch);
+			ctx.tx.definitions(`update ${persona.id}`, ["registry.json"]);
+			return { personaId: persona.id, rev: persona.rev };
+		},
+		"registry.retirePropose"(ctx) {
+			const { personaId, successor, reason } = ctx.args;
+			const persona = registryOf(ctx).retirePropose(personaId, { successor, reason });
+			const proposal = proposeApproval(ctx, "retire", persona, `${persona.name} 퇴임을 승인할까요?`, { personaId }, { kind: "retire", id: personaId });
+			ctx.tx.definitions(`propose retire ${personaId}`, ["registry.json"]);
+			return { personaId, proposalId: proposal.id };
+		},
+		async "registry.retireApprove"(ctx) {
+			const persona = registryOf(ctx).retireApprove(ctx.args.personaId);
+			await retireEffects(ctx, persona.id, persona.successors.at(-1) ?? null);
+			ctx.tx.definitions(`retire ${persona.id}`, ["registry.json"]);
+			return { personaId: persona.id, state: persona.state };
+		},
+		"registry.mergePropose"(ctx) {
+			const { from, into, reason } = ctx.args;
+			const source = registryOf(ctx).mergePropose({ from, into, reason });
+			const proposal = proposeApproval(ctx, "merge", source, `${source.name}을(를) ${into}에 합칠까요?`, { from, into }, { kind: "merge", id: from });
+			ctx.tx.definitions(`propose merge ${from}`, ["registry.json"]);
+			return { personaId: from, proposalId: proposal.id };
+		},
+		async "registry.mergeApprove"(ctx) {
+			const { from, into } = ctx.args;
+			const source = registryOf(ctx).mergeApprove({ from, into });
+			await retireEffects(ctx, source.id, into);
+			ctx.tx.definitions(`merge ${from} into ${into}`, ["registry.json"]);
+			return { personaId: source.id, state: source.state };
+		},
+
+		"work.draft"(ctx) {
+			const draft = createDraft(ctx.args, { now: ctx.at, makeId: ctx.tx.makeId, registry: ctx.registry });
+			ctx.tx.put(P.draftFile(draft.id), draft);
+			return { draft };
+		},
+		"work.revise"(ctx) {
+			const draft = reviseDraft(draftNeeded(ctx), ctx.args.patch, { registry: ctx.registry });
+			ctx.tx.put(P.draftFile(draft.id), draft);
+			ctx.tx.telemetry.push({ event: "intake.revised" });
+			return { draft };
+		},
+		"work.readBack"(ctx) {
+			const draft = markReadBack(draftNeeded(ctx), ctx.args.revision);
+			ctx.tx.put(P.draftFile(draft.id), draft);
+			return { draft };
+		},
+		"work.confirm"(ctx) {
+			const { args } = ctx;
+			let draft = draftNeeded(ctx);
+			// A screen confirm carries a token for the revision its card showed: that card was the read-back.
+			if (args.via === "screen" && args.tap === true) draft = markReadBack(draft, args.revision ?? draft.revision);
+			const confirmed = confirmDraft(draft, { utterance: args.utterance, tap: args.tap === true, via: args.via }, ctx.policy);
+			if (!confirmed.ok) fail(confirmed.code, `the draft is not confirmed: ${confirmed.code}`);
+			ctx.tx.telemetry.push({ event: "intake.confirmed" });
+			if (confirmed.message) {
+				ctx.tx.put(P.draftFile(draft.id), { ...draft, state: "confirmed" });
+				return { message: confirmed.message };
+			}
+			const { to, ...work } = confirmed.work;
+			const created = createItem({ ...work, org: to.org, from: "owner" }, { now: ctx.at, makeId: ctx.tx.makeId });
+			ctx.tx.event(created.id, "created", { draftId: draft.id });
+			const item = applyItem(ctx, created, "confirm", {});
+			ctx.tx.put(P.draftFile(draft.id), { ...draft, state: "confirmed", workId: item.id });
+			ctx.tx.meta = { ...ctx.tx.meta, org: item.org, workId: item.id };
+			return { workId: item.id };
+		},
+		async "work.cancel"(ctx) {
+			if (ctx.args.draftId !== undefined) {
+				const draft = cancelDraft(draftNeeded(ctx));
+				ctx.tx.put(P.draftFile(draft.id), draft);
+				return { draftId: draft.id, state: draft.state };
+			}
+			const before = need(ctx.item, "work item");
+			const item = applyItem(ctx, before, "cancel", ctx.args);
+			const persona = ctx.registry.personas.find((entry) => entry.id === before.assignee);
+			await stopIfRunning(ctx, before.sessionId, persona?.runtime === "tab" ? "tab" : "headless");
+			joinIfLast(ctx, item);
+			return workResult(item);
+		},
+		"work.route": workVerb("route"),
+		"work.deliver"(ctx) {
+			const { resume, launch } = ctx.args;
+			const sessionId = launch?.sessionId ?? ctx.args.sessionId;
+			const item = applyItem(ctx, need(ctx.item, "work item"), "deliver", { sessionId, resume });
+			if (launch !== undefined) launchIn(ctx, launch, item.assignee, { workId: item.id });
+			return workResult(item);
+		},
+		"work.remind": workVerb("remind"),
+		"work.overdue": workVerb("overdue"),
+		"work.reassign": workVerb("reassign"),
+		"work.assign"(ctx) {
+			const item = need(ctx.item, "work item");
+			const { goalId } = ctx.args;
+			if (goalId !== undefined && !goalsOf(item.org).some((goal) => goal.id === goalId)) fail("unknown_goal", `${goalId} is no goal of ${item.org}`);
+			return workResult(applyItem(ctx, item, "assign", ctx.args));
+		},
+		"work.ack": workVerb("ack"),
+		"work.progress": workVerb("progress"),
+		"work.coord": workVerb("coord"),
+		"work.report": workVerb("report"),
+		"work.note": workVerb("note"),
+		"work.demand": workVerb("demand"),
+		"work.heard": workVerb("heard"),
+		"work.hold": workVerb("hold"),
+		"work.resume": workVerb("resume"),
+		"work.split"(ctx) {
+			const item = applyItem(ctx, need(ctx.item, "work item"), "split", ctx.args);
+			return { ...workResult(item), children: item.children.map((child) => child.id) };
+		},
+		"work.join"(ctx) {
+			const children = (parent) => parent.children.map((entry) => ctx.tx.read(P.workFile(entry.id), null)).filter(Boolean);
+			return workResult(applyItem(ctx, need(ctx.item, "work item"), "join", ctx.args, ctx.actor, { children }));
+		},
+		"work.check"(ctx) {
+			const before = need(ctx.item, "work item");
+			let item = applyItem(ctx, before, "check", ctx.args);
+			if (ctx.args.accept === true) {
+				(item.report.asks ?? []).forEach((ask, index) => {
+					ctx.tx.cascade(`ask-${index}`, SYSTEM, "proposal.open", {
+						family: "ask",
+						org: item.org,
+						workId: item.id,
+						question: ask.question,
+						text: ask.question,
+						speakable: ask.question,
+						options: ask.options,
+						effect: { kind: ask.effectKind ?? "plain", reversible: ask.reversible ?? "yes", withinGoal: inGoal(item), withinBudget: true },
+					});
+				});
+				joinIfLast(ctx, item);
+				return workResult(item);
+			}
+			const rounds = reworkRounds([...eventsOf(item.id), ...ctx.tx.events.filter((event) => event.workId === item.id)]);
+			if (rounds > ctx.policy.audit.reworkRounds) {
+				item = applyItem(ctx, item, "hold", { reason: "rework" }, SYSTEM);
+				const question = `${item.title}: ${rounds}번 돌려보냈습니다. 다시 맡길까요, 다른 담당자를 찾을까요, 취소할까요?`;
+				openIn(ctx, {
+					family: "rework",
+					org: item.org,
+					workId: item.id,
+					question,
+					text: question,
+					speakable: question,
+					options: [
+						{ value: "again", label: "다시 맡기기", why: "횟수를 처음부터 다시 셉니다", rec: true },
+						{ value: "reroute", label: "다른 담당자", why: "조직장이 다시 배정합니다", rec: false },
+						{ value: "cancel", label: "취소", why: "지시를 닫습니다", rec: false },
+					],
+					effect: { kind: "plain", reversible: "yes", withinGoal: false, withinBudget: true },
+				});
+			}
+			return workResult(item);
+		},
+		"work.decide"(ctx) {
+			const before = need(ctx.item, "work item");
+			const round = askRound(before.id, allProposals(), eventsOf(before.id));
+			const item = applyItem(ctx, before, "decide", { rework: ctx.args.rework === true }, ctx.actor, { mayProxy: roundClass(round) === "auto" });
+			ctx.tx.events.find((event) => event.type === "decided").data.proposalIds = round.map((proposal) => proposal.id);
+			joinIfLast(ctx, item);
+			return workResult(item);
+		},
+		async "work.open"(ctx) {
+			const item = need(ctx.item, "work item");
+			if (paused()) fail("paused", "the organization is paused");
+			if (!item.sessionId || !item.assignee) fail("bad_state", `${item.id} has no session to open`);
+			const registry = ctx.registry;
+			const persona = registry.personas.find((entry) => entry.id === item.assignee);
+			const org = registry.orgs.find((entry) => entry.id === persona.org) ?? persona;
+			const usage = usageFor(registry, ctx.policy, ctx.at);
+			const verdict = canLaunch({ persona, org, personaUsage: usage.personas[persona.id] ?? 0, orgUsage: usage.orgs[persona.org] ?? 0 });
+			if (!verdict.ok) fail(verdict.code, `${persona.id} is at its budget cap`);
+			if (await launcher.isRunning(item.sessionId)) fail("running", `${item.sessionId} is running`);
+			const spec = {
+				runtime: "tab",
+				cwd: persona.home,
+				sessionId: item.sessionId,
+				resume: true,
+				model: persona.model,
+				thinking: persona.thinking,
+				name: `${persona.name} ${item.title.slice(0, 24)}`,
+				message: `org-order ${item.id}`,
+			};
+			launchIn(ctx, spec, persona.id, { workId: item.id });
+			return { workId: item.id };
+		},
+		"reminder.heard"(ctx) {
+			const key = ctx.args.key;
+			if (typeof key !== "string" || !REMINDER_KEY.test(key) || !fs.existsSync(P.reminderFile(key))) fail("not_found", `reminder ${key} not found`);
+			ctx.tx.remove(P.reminderFile(key));
+			return { key };
+		},
+
+		"proposal.open"(ctx) {
+			const { family, org, workId, question, text, speakable: spoken, options, effect } = ctx.args;
+			if (ctx.item && ctx.item.org !== org) fail("forbidden", `${workId} belongs to ${ctx.item.org}`);
+			const proposal = openIn(ctx, { family, org, workId, question, text, speakable: spoken, options, effect });
+			ctx.tx.meta = { ...ctx.tx.meta, proposalId: proposal.id };
+			return { proposalId: proposal.id, class: proposal.class, asked: proposal.asked };
+		},
+		"proposal.revise": proposalVerb((proposal, ctx) => addRevision(proposal, ctx.args, ctx.actor)),
+		"proposal.shown": proposalVerb((proposal, ctx) => markShown(proposal, { at: ctx.args.at ?? ctx.at, via: ctx.args.via, nextAt: ctx.args.nextAt, form: ctx.args.form })),
+		"proposal.reopen": proposalVerb((proposal, ctx) => reopenDue(proposal, ctx.at)),
+		"proposal.escalate": proposalVerb((proposal) => escalate(proposal)),
+		"proposal.signal": proposalVerb((proposal, ctx) => addSignal(proposal, isPlain(ctx.args.signal) ? ctx.args.signal : { kind: ctx.args.signal, value: true })),
+		"proposal.later": proposalVerb((proposal, ctx) => {
+			const when = typeof ctx.args.when === "string" ? Date.parse(ctx.args.when) : ctx.args.when;
+			if (when !== undefined && when !== null && !Number.isFinite(when)) fail("bad_time", "when is not a time");
+			return later(proposal, { when: when ?? undefined }, { nowMs: ctx.at, policy: ctx.policy });
+		}),
+		"proposal.answer"(ctx) {
+			const proposal = need(ctx.proposal, "proposal");
+			const { args, actor } = ctx;
+			let via = args.via;
+			let afterReport = null;
+			if (actor.kind === "chief") {
+				const item = itemOf(proposal.workId);
+				const usage = usageFor(ctx.registry, ctx.policy, ctx.at);
+				const decision = proxyDecision({ item, proposal, choice: args.choice, reason: args.reason, registry: ctx.registry, usage }, ctx.policy);
+				if (!decision.ok) fail(decision.code, "the chief may not answer this proposal");
+				via = "proxy";
+				afterReport = decision.afterReport;
+			} else if (actor.kind === "system") {
+				via = "default";
+			} else if (via === "proxy" || via === "default") {
+				fail("forbidden", `the owner does not answer by ${via}`);
+			}
+			const answered = answer(proposal, { choice: args.choice, text: args.text, via, tap: args.tap === true, confirmed: args.confirmed === true, utterance: args.utterance }, { now: ctx.at, policy: ctx.policy });
+			if (!answered.ok) {
+				if (answered.proposal) ctx.tx.put(P.proposalFile(proposal.id), answered.proposal);
+				return new Refusal(answered.code, answered.readback ? { readback: answered.readback } : {});
+			}
+			const next = answered.proposal;
+			ctx.tx.put(P.proposalFile(proposal.id), next);
+			if (afterReport) {
+				const { id: key, org, from, speakable: spoken, card } = afterReport;
+				ctx.tx.put(P.reminderFile(key), { key, at: ctx.at, org, from, speakable: spoken, card });
+			}
+			const chosen = next.answers.at(-1).choice;
+			const shownAt = firstShown(proposal);
+			ctx.tx.telemetry.push({
+				event: "proposal.answered",
+				reason: proposal.options.some((option) => option.value === chosen) ? "accept" : "rework",
+				measures: { waitedMs: shownAt === null ? 0 : ctx.at - shownAt },
+			});
+			carryOut(ctx, next, actor);
+			return { proposalId: proposal.id, state: next.state, choice: chosen };
+		},
+
+		"topic.move"(ctx) {
+			const { via, ...move } = ctx.args;
+			const opens = move.move === "open" || move.move === "branch";
+			const event = applyMove(topicEvents(), { ...move, id: move.id ?? (opens ? ctx.tx.makeId("t") : undefined), at: ctx.at, by: "owner", src: { channel: via ?? null, ref: null } });
+			ctx.tx.appends.push({ file: rel(P.topicsEvents), record: event, key: "seq" });
+			ctx.tx.telemetry.push({ event: `topic.${event.move}`, topicId: event.id });
+			return { topicId: event.id };
+		},
+
+		"goal.set"(ctx) {
+			return goalChange(ctx, "goal.set", (goals) => setGoal(goals, ctx.args.goal), ctx.args.goal?.id);
+		},
+		"goal.remove"(ctx) {
+			return goalChange(ctx, "goal.remove", (goals) => removeGoal(goals, ctx.args.id), ctx.args.id);
+		},
+
+		"calendar.put"(ctx) {
+			const item = { ...ctx.args.item, source: ctx.actor.kind === "owner" ? "owner" : "head" };
+			ctx.tx.put(P.calendar, putItem(ctx.tx.read(P.calendar, { v: 1, items: [] }), item));
+			return { id: item.id };
+		},
+		"calendar.remove"(ctx) {
+			ctx.tx.put(P.calendar, removeItem(ctx.tx.read(P.calendar, { v: 1, items: [] }), ctx.args.id));
+			return { id: ctx.args.id };
+		},
+		"calendar.import"(ctx) {
+			return applyImport(ctx, ctx.args.org, ctx.args.export);
+		},
+		async "calendar.sync"(ctx) {
+			const org = ctx.registry.orgs.find((entry) => entry.id === ctx.args.org);
+			if (!org?.remote) fail("not_remote", `${ctx.args.org} is no remote organization`);
+			const pulled = await pullExport(org, ctx.policy);
+			if (!pulled.ok) fail(pulled.code, `the export of ${org.id} could not be pulled`);
+			return applyImport(ctx, org.id, pulled.value);
+		},
+
+		"budget.set"(ctx) {
+			const { id, usd } = ctx.args;
+			if (typeof usd !== "number" || !Number.isFinite(usd) || usd < 0) fail("bad_budget", "usd must be a number of at least 0");
+			const budget = { period: "week", usd };
+			if (ctx.registry.personas.some((persona) => persona.id === id)) registryOf(ctx).update(id, { budget });
+			else registryOf(ctx).setOrgBudget(id, budget);
+			ctx.tx.definitions(`budget ${id} ${usd}`, ["registry.json"], false);
+			return { id, usd };
+		},
+		"policy.set"(ctx) {
+			const { key, value } = ctx.args;
+			const errors = validatePolicyChange(ctx.policy, key);
+			if (errors.length > 0) fail(errors[0].code, `${key} cannot be changed`);
+			if (typeof key !== "string" || getAt(ctx.policy, key) === undefined) fail("bad_key", `${key} is no policy key`);
+			if (needsTap(policyChangeEffect(ctx.policy, key), ctx.policy) && ctx.args.tap !== true) fail("needs_tap", `${key} needs a tap`);
+			const stored = setAt(ctx.tx.read(P.policy, {}), key, value);
+			const invalid = validatePolicy(loadPolicy(stored));
+			if (invalid.length > 0) fail(invalid[0].code, `${invalid[0].path} is invalid`);
+			ctx.tx.put(P.policy, stored);
+			ctx.tx.definitions(`policy ${key}`, ["policy.json"], false);
+			return { key };
+		},
+
+		async "improve.run"(ctx) {
+			const seams = improveSeams();
+			const state = seams.read("improve/state.json", null);
+			const before = ctx.at - 1;
+			const lines = telemetry.read(-Infinity, before);
+			const since = state?.lastRunAt ?? 0;
+			const feedback = (await readFeedback(since)).filter((entry) => entry.at <= before);
+			const records = [...lines, ...allEvents().filter((event) => event.at <= before), ...feedback];
+			const out = await runCycle({ state, metrics: metrics(lines), records, model, policy: ctx.policy, ...seams, now: ctx.at });
+			const touched = [];
+			if (out.result !== "hold") touched.push("improve/state.json");
+			if (out.cycle) touched.push(`improve/cycles/${out.cycleId}.json`);
+			if (out.evaluation) {
+				const file = `improve/cycles/${out.evaluation.cycleId}.json`;
+				seams.write(file, { ...seams.read(file, {}), result: out.evaluation.result });
+				touched.push(file);
+			}
+			ctx.tx.definitions(`improve cycle ${out.cycleId ?? "hold"}`, touched, false);
+			return { result: out.result, cycleId: out.cycleId, evaluation: out.evaluation };
+		},
+		async "improve.rollback"(ctx) {
+			const seams = improveSeams();
+			const cycleId = ctx.args.cycleId;
+			if (!Number.isInteger(cycleId) || cycleId < 1) fail("bad_cycle", "cycleId must be a cycle number");
+			const file = `improve/cycles/${cycleId}.json`;
+			const cycle = need(seams.read(file, null), `cycle ${cycleId}`);
+			const out = await rollback(cycle, seams);
+			seams.write(file, { ...cycle, result: out.result });
+			const touched = [file];
+			const state = seams.read("improve/state.json", null);
+			if (state?.active === cycleId) {
+				seams.write("improve/state.json", { ...state, active: null });
+				touched.push("improve/state.json");
+			}
+			ctx.tx.definitions(`improve rollback ${cycleId}`, touched, false);
+			return { cycleId, ...out };
+		},
+
+		"kernel.pause"(ctx) {
+			ctx.tx.putText(P.paused, "");
+			return { paused: true };
+		},
+		"kernel.resume"(ctx) {
+			ctx.tx.remove(P.paused);
+			return { paused: false };
+		},
+
+		"docket.create"(ctx) {
+			const docket = ctx.args.docket;
+			if (!isPlain(docket) || typeof docket.id !== "string" || !RECORD_ID.test(docket.id)) fail("bad_docket", "a docket with an id is required");
+			if (!docketOf(docket.id)) ctx.tx.put(P.docketFile(docket.id), docket);
+			ctx.tx.meta = { ...ctx.tx.meta, org: docket.org, workId: docket.workId ?? null, proposalId: docket.proposalId ?? null };
+			return { docketId: docket.id };
+		},
+		"docket.launched"(ctx) {
+			const docket = need(ctx.docket, "docket");
+			const next = { ...docket, state: "launched", sessionId: ctx.args.launch?.sessionId ?? ctx.args.sessionId, attempt: docket.attempt + 1, launchedAt: ctx.at };
+			ctx.tx.put(P.docketFile(docket.id), next);
+			if (ctx.args.launch !== undefined) launchIn(ctx, ctx.args.launch, docket.personaId, { docketId: docket.id });
+			return { docketId: docket.id, state: next.state };
+		},
+		"docket.fail": docketVerb(() => ({ state: "failed" })),
+		"docket.done": docketVerb((docket, ctx) => ({ state: "done", result: ctx.args.note ?? null })),
+
+		"telemetry.record"(ctx) {
+			const { via, ...line } = ctx.args;
+			telemetry.record({ ...line, at: ctx.at });
+			return { event: line.event };
+		},
+	};
+
+	function goalChange(ctx, verb, change, goalId) {
+		const { args } = ctx;
+		const org = ctx.registry.orgs.find((entry) => entry.id === args.org);
+		if (!org || org.remote) fail("unknown_org", `${args.org} is no local organization`);
+		const next = change(goalsOf(org.id));
+		if (ctx.actor.kind === "head") {
+			const question = `${org.name} 목표 ${goalId ?? ""} 변경을 적용할까요?`;
+			const proposal = openIn(ctx, {
+				family: "goal",
+				org: org.id,
+				workId: null,
+				question,
+				text: question,
+				speakable: question,
+				options: acceptReject({ verb, args: verb === "goal.set" ? { org: org.id, goal: args.goal } : { org: org.id, id: args.id } }, null),
+				effect: approvalEffect("goal_change"),
+			});
+			return { proposalId: proposal.id };
+		}
+		ctx.tx.put(P.orgGoals(org.id), next);
+		ctx.tx.definitions(`goals of ${org.id}`, [`${org.id}/goals.json`], false);
+		return { org: org.id, goals: next.length };
+	}
+
+	// --- init ------------------------------------------------------------------
+
+	async function init(args = {}) {
+		if (exists()) return { ok: false, code: "exists", message: "registry.json already exists" };
+		const at = now();
+		const tx = createTx({ commandId: "registry-init", actor: OWNER, verb: "registry.init", args }, at);
+		const policy = policyFor({ confidential: args.confidential === true });
+		try {
+			const store = {
+				readJson: tx.read,
+				writeJsonIfChanged: (file, value) => {
+					tx.put(file, value);
+					return true;
+				},
+			};
+			createRegistry({ home, now: () => at, store, seeds: policy.budget.seeds }).init(args);
+		} catch (error) {
+			if (!(error instanceof OrgError)) throw error;
+			return { ok: false, code: error.code, message: error.message };
+		}
+		const made = await git.init();
+		if (!made.ok) return { ok: false, code: made.code, message: "git init failed" };
+		tx.put(P.policy, policy);
+		if (args.paused === true) tx.putText(P.paused, "");
+		applyIntent(tx.command.commandId, { ...tx.stored(), appends: [], events: [] });
+		await runEffect({ kind: "definitions", message: "org home created", paths: ["registry.json", "policy.json"], scaffold: true });
+		return { ok: true, result: { home } };
+	}
+
+	// --- the tick --------------------------------------------------------------
+
+	async function closeFinished(registry) {
+		const seen = new Set();
+		for (const session of sessionList()) {
+			if (seen.has(session.sessionId)) continue;
+			seen.add(session.sessionId);
+			const docket = session.docketId ? docketOf(session.docketId) : null;
+			const persona = registry.personas.find((entry) => entry.id === session.personaId);
+			const finished = (docket?.kind === "onboard" && docket.state === "done") || (persona?.state === "retired" && persona.runtime === "tab");
+			if (finished && (await isRunning(session.sessionId))) await closeSession(session.sessionId);
+		}
+	}
+
+	/** A planned launch is a command named by what it launches, so the same plan never applies twice. */
+	async function launch(action, at) {
+		const { spec } = action;
+		if (action.workId) {
+			const item = itemOf(action.workId);
+			const commandId = `launch-${digest([at, item.id, item.rev])}`;
+			await runLogged({ commandId, actor: SYSTEM, verb: "work.deliver", args: { workId: item.id, resume: spec.resume, launch: spec } });
+		} else {
+			const docket = docketOf(action.docketId);
+			const commandId = `launch-${digest([at, docket.id, docket.attempt])}`;
+			await runLogged({ commandId, actor: SYSTEM, verb: "docket.launched", args: { docketId: docket.id, launch: spec } });
+		}
+	}
+
+	async function pull(org, policy, at) {
+		const prior = readJson(P.importFile(org.id), null);
+		const asked = prior?.attemptAt ?? prior?.at;
+		if (asked !== undefined && at - asked < policy.export.pullMin * MINUTE_MS) return;
+		let pulled;
+		try {
+			pulled = await pullExport(org, policy);
+		} catch (error) {
+			pulled = { ok: false, code: "pull_failed", message: error.message };
+		}
+		if (!pulled.ok) {
+			log(`org kernel: export of ${org.id} not imported: ${pulled.code}${pulled.message ? ` (${pulled.message})` : ""}`);
+			// A remote that is down is asked again only after pullMin.
+			writeJsonIfChanged(P.importFile(org.id), { ...prior, attemptAt: at });
+			return;
+		}
+		await runLogged({ commandId: `import-${org.id}-${at}`, actor: SYSTEM, verb: "calendar.import", args: { org: org.id, export: pulled.value } });
+	}
+
+	async function tickOnce() {
+		if (!exists() || paused()) return;
+		const at = now();
+		const policy = policyNow();
+		let registry = registryData();
+		await closeFinished(registry);
+
+		let snap = { items: allItems(), events: allEvents(), dockets: allDockets(), proposals: allProposals(), sessions: sessionList() };
+		const running = await runningSet(snap.items, snap.dockets);
+		const actions = planDispatch({
+			...snap,
+			registry,
+			usage: usageFor(registry, policy, at, snap.sessions),
+			policy,
+			nowMs: at,
+			uuid: crypto.randomUUID,
+			memoryExists,
+			running,
+		});
+		for (const action of actions) {
+			if (action.type === "command") {
+				const { verb, args } = action.command;
+				const rev = args.workId ? itemOf(args.workId)?.rev ?? null : null;
+				await runLogged({ ...action.command, commandId: `plan-${digest([at, verb, args, rev])}` });
+			}
+			else if (action.type === "docket") await runLogged({ commandId: `docket-${action.docket.id}`, actor: SYSTEM, verb: "docket.create", args: { docket: action.docket } });
+			else await launch(action, at);
+		}
+
+		registry = registryData();
+		snap = { items: allItems(), events: allEvents(), dockets: allDockets(), proposals: allProposals(), sessions: sessionList() };
+		const usage = usageFor(registry, policy, at, snap.sessions);
+		const last = readJson(P.auditLast, null);
+		const swept = sweep({
+			items: ownerView(snap.items, snap.proposals),
+			events: snap.events,
+			proposals: snap.proposals,
+			dockets: snap.dockets,
+			topics: topicEvents(),
+			goalsByOrg: goalsByOrg(registry),
+			calendar: calendarNow(),
+			usage,
+			registry,
+			policy,
+			nowMs: at,
+			last,
+		});
+		for (const command of swept.commands) await runLogged(command);
+		for (const docket of swept.dockets) await runLogged({ commandId: `docket-${docket.id}`, actor: SYSTEM, verb: "docket.create", args: { docket } });
+		for (const reminder of swept.reminders) writeJsonIfChanged(P.reminderFile(reminder.key), reminder);
+		for (const notice of swept.notices) await notify(notice);
+		const levels = { ...last?.levels };
+		const lines = [...swept.telemetry];
+		for (const org of registry.orgs) {
+			const { level: reached, ratio } = level(usage.orgs[org.id] ?? 0, org.budget.usd);
+			if ((levels[org.id] ?? "ok") === reached) continue;
+			levels[org.id] = reached;
+			lines.push({ at, event: "budget.level", org: org.id, to: reached, measures: { ratio: Number.isFinite(ratio) ? ratio : 1 } });
+		}
+		for (const line of lines) {
+			try {
+				telemetry.record(line);
+			} catch (error) {
+				log(`org kernel: telemetry ${line.event} not recorded: ${error.message}`);
+			}
+		}
+		writeJsonIfChanged(P.auditLast, { ...swept.last, levels });
+
+		for (const org of registry.orgs) if (org.remote) await pull(org, policy, at);
+
+		const state = readJson(P.improveState, null);
+		const chief = registry.personas.find((persona) => persona.kind === "chief");
+		const chiefLevel = level(usage.personas[chief.id] ?? 0, chief.budget.usd).level;
+		if (improveDue(state, at) && chiefLevel !== "stop") {
+			// A held cycle writes nothing, so the tick asks only once enough new events exist.
+			const fresh = telemetry.read(-Infinity, at - 1).filter((line) => state?.lastRunAt == null || line.at > state.lastRunAt);
+			if (fresh.length >= policy.improve.minEvents) await runLogged({ commandId: `improve-${at}`, actor: SYSTEM, verb: "improve.run", args: {} });
+		}
+	}
+
+	// --- queries ---------------------------------------------------------------
+
+	const query = {
+		async state() {
+			const registry = registryData();
+			if (!registry) return { paused: false, orgs: [], personas: [], counts: {}, openProposals: 0, oldestWaitMs: 0, waiting: [] };
+			const at = now();
+			const policy = policyNow();
+			const items = allItems();
+			const dockets = allDockets();
+			const usage = usageFor(registry, policy, at);
+			const running = await runningByPersona(items, dockets);
+			const counts = {};
+			for (const item of items) counts[item.state] = (counts[item.state] ?? 0) + 1;
+			const waiting = allProposals()
+				.filter((proposal) => proposal.asked === "owner" && isUnanswered(proposal))
+				.map((proposal) => {
+					const shownAt = firstShown(proposal);
+					return { id: proposal.id, question: proposal.question, state: proposal.state, waitedMs: shownAt === null ? 0 : at - shownAt };
+				});
+			return {
+				paused: paused(),
+				orgs: registry.orgs,
+				personas: registry.personas.map((persona) => ({
+					...persona,
+					budgetLevel: level(usage.personas[persona.id] ?? 0, persona.budget.usd).level,
+					running: running[persona.id] ?? 0,
+					memoryReady: memoryExists(persona.memoryId),
+				})),
+				counts,
+				openProposals: waiting.length,
+				oldestWaitMs: Math.max(0, ...waiting.map((entry) => entry.waitedMs)),
+				waiting,
+			};
+		},
+		work(filter = {}) {
+			return allItems().filter((item) => Object.entries(filter).every(([key, value]) => item[key] === value));
+		},
+		workItem(id) {
+			const item = itemOf(id);
+			return item ? { ...item, events: eventsOf(id) } : null;
+		},
+		async docket(id) {
+			const docket = docketOf(id);
+			if (!docket) return null;
+			const registry = registryData();
+			const policy = policyNow();
+			const events = allEvents();
+			const item = itemOf(docket.workId);
+			const proposals = allProposals();
+			const facts = docketFacts(docket.kind, {
+				docket,
+				registry,
+				usage: usageFor(registry, policy, now()),
+				running: await runningByPersona(allItems(), allDockets()),
+				item,
+				events,
+				reworkRounds: item ? reworkRounds(events.filter((event) => event.workId === item.id)) : 0,
+				goals: goalsOf(docket.org),
+				proposal: proposals.find((proposal) => proposal.id === docket.proposalId) ?? null,
+				proposals,
+				policy,
+			});
+			return { ...docket, facts };
+		},
+		topics() {
+			return tree(topicEvents());
+		},
+		whereAreWe() {
+			return whereAreWe(topicEvents(), null);
+		},
+		digest({ limit } = {}) {
+			const registry = registryData();
+			const proposals = allProposals();
+			const at = now();
+			const byOrg = goalsByOrg(registry);
+			const entries = buildDigest({
+				items: ownerView(allItems(), proposals),
+				proposals,
+				reminders: allReminders(),
+				registry,
+				policy: policyNow(),
+				rank: (items) => rank(items, { goalsByOrg: byOrg, nowMs: at }),
+				speakable,
+			});
+			return Number.isInteger(limit) ? entries.slice(0, limit) : entries;
+		},
+		proposals(filter = {}) {
+			return allProposals().filter((proposal) => Object.entries(filter).every(([key, value]) => proposal[key] === value));
+		},
+		calendar({ from, to } = {}) {
+			const fromMs = from ? Date.parse(from) : -Infinity;
+			const toMs = to ? Date.parse(to) : Infinity;
+			return calendarNow().items.filter((entry) => Date.parse(entry.start) < toMs && Date.parse(entry.end) > fromMs);
+		},
+		export(org) {
+			return buildExport({ calendar: calendarNow(), items: allItems(), proposals: allProposals(), org, policy: policyNow(), nowMs: now() });
+		},
+		metrics({ from, to } = {}) {
+			return metrics(telemetry.read(from, to));
+		},
+		cycles() {
+			const dir = path.join(P.improve, "cycles");
+			let names = [];
+			try {
+				names = fs.readdirSync(dir);
+			} catch (error) {
+				if (error.code !== "ENOENT") throw error;
+			}
+			return names
+				.map((name) => /^(\d+)\.json$/.exec(name))
+				.filter(Boolean)
+				.map((match) => ({ n: Number(match[1]), ...readJson(path.join(dir, match[0]), {}) }))
+				.sort((left, right) => left.n - right.n);
+		},
+		actorForSession(sessionId) {
+			const session = sessionList().find((entry) => entry.sessionId === sessionId);
+			if (!session) return null;
+			const persona = registryData()?.personas.find((entry) => entry.id === session.personaId);
+			return persona ? { kind: persona.kind, personaId: persona.id } : null;
+		},
+	};
+
+	serial(recover).catch((error) => log(`org kernel: recovery failed: ${error.message}`));
+
+	return {
+		exists,
+		init: (args) => serial(() => init(args)),
+		execute: (command) =>
+			serial(async () => {
+				if (command?.verb === "registry.init" && command.actor?.kind === "owner") return init(command.args);
+				await recover();
+				return run(command);
+			}),
+		query,
+		tick: () =>
+			serial(async () => {
+				await recover();
+				return tickOnce();
+			}),
+	};
+}
