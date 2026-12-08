@@ -87,10 +87,11 @@
 		}
 		.page { max-width: var(--measure); margin: 0 auto; padding: var(--s6) var(--s4) var(--s10); }
 
-		/* header: Inbox, 🙋 N, 알림 받기, Review */
-		.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s1) var(--s3); margin-bottom: var(--s5); }
+		/* header: Inbox, 🙋 N and the pages (대화, 조직, Review); under them 알림 받기, 제보함, 제보 */
+		.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s2) var(--s3); margin-bottom: var(--s5); }
 		.heads { display: flex; align-items: center; gap: var(--s3); min-width: 0; }
 		.tools { display: flex; align-items: center; gap: var(--s2); flex: none; margin-left: auto; }
+		.tools.extras { flex-basis: 100%; justify-content: flex-end; }
 		.top[hidden], .ctl[hidden], .count[hidden] { display: none; }
 		h1 { margin: 0; font-size: var(--fs-title); font-weight: 700; letter-spacing: -0.01em; line-height: 1.2; }
 		.ctl {
@@ -320,6 +321,7 @@
 			body { display: flex; height: 100dvh; overflow: hidden; }
 			.page { flex: none; width: 340px; height: 100%; margin: 0; padding-top: 0; overflow-y: auto; scrollbar-width: thin; border-right: 1px solid var(--line); }
 			.top { position: sticky; top: 0; z-index: 1; padding: var(--s2) 0; background: var(--bg); }
+			.top .ctl { padding: 0 var(--s2); }
 			.thread { display: block; flex: 1; min-width: 0; height: 100%; border: 0; }
 		}
 		@media (max-width: 360px) {
@@ -337,11 +339,15 @@
 				<h1>Inbox</h1>
 				<span class="chip chip-needs count" id="needsYou" hidden></span>
 			</div>
-			<nav class="tools" aria-label="도구">
+			<nav class="tools" aria-label="화면">
+				<a class="ctl" id="liveLink" href="/live">대화</a>
+				<a class="ctl" id="orgLink" href="/org">조직</a>
+				<a class="ctl review" id="reviewLink" href="/boards">Review<span class="badge" id="reviewBadge" hidden></span></a>
+			</nav>
+			<nav class="tools extras" aria-label="도구">
 				<button type="button" class="ctl bell" id="bell" hidden>알림 받기</button>
 				<a class="ctl review" id="issuesLink" href="/issues">제보함<span class="badge" id="issueBadge" hidden></span></a>
 				<a class="ctl" id="reportLink" data-issue-report href="/issues/new">제보</a>
-				<a class="ctl review" id="reviewLink" href="/boards">Review<span class="badge" id="reviewBadge" hidden></span></a>
 			</nav>
 		</header>
 		<main>

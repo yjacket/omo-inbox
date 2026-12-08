@@ -29,7 +29,10 @@ function samePage(candidate, target) {
 	}
 }
 
-/** Focus the window already showing the target, else open it. Returns whether a window was focused. */
+/**
+ * Focus the window already showing the target, else open it. Returns whether a window was focused. A focused window
+ * keeps the page it had, so it is told the target: the fragment may name another record.
+ */
 async function focusOrOpen(target, clients) {
 	let windows = [];
 	try {
@@ -41,10 +44,12 @@ async function focusOrOpen(target, clients) {
 		if (!client || !samePage(client.url, target)) continue;
 		try {
 			await client.focus();
-			return true;
 		} catch {
 			/* a window that refuses focus is not the one we meant */
+			continue;
 		}
+		client.postMessage?.({ type: "goto", url: target });
+		return true;
 	}
 	await clients.openWindow(target);
 	return false;

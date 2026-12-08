@@ -61,3 +61,46 @@ test("a close action that throws opens the thread", async () => {
 	assert.deepEqual(clients.opened, [URL]);
 	assert.equal(result.opened, true);
 });
+
+const SCOPE = "https://inbox.example.ts.net/";
+
+function openWindowAt(url, { refuses = false } = {}) {
+	const posted = [];
+	return {
+		url,
+		posted,
+		focus: async () => {
+			if (refuses) throw new Error("not focusable");
+		},
+		postMessage: (message) => posted.push(message),
+	};
+}
+
+test("a click whose target page is already open focuses it and posts goto with the fragment", async () => {
+	const other = openWindowAt(`${SCOPE}live`);
+	const org = openWindowAt(`${SCOPE}org#w-0`);
+	const clients = clientsStub();
+	const result = await handleClick({ url: "/org#w-1" }, "", undefined, { ...clients.client, scope: SCOPE, matchAll: async () => [other, org] });
+
+	assert.deepEqual(org.posted, [{ type: "goto", url: `${SCOPE}org#w-1` }]);
+	assert.deepEqual(other.posted, []);
+	assert.deepEqual(clients.opened, []);
+	assert.equal(result.focused, true);
+});
+
+test("a click with no open window opens the url", async () => {
+	const clients = clientsStub();
+	const result = await handleClick({ url: "/org#w-1" }, "", undefined, { ...clients.client, scope: SCOPE });
+
+	assert.deepEqual(clients.opened, [`${SCOPE}org#w-1`]);
+	assert.equal(result.focused, false);
+});
+
+test("a window that refuses focus gets no goto and the url is opened", async () => {
+	const org = openWindowAt(`${SCOPE}org`, { refuses: true });
+	const clients = clientsStub();
+	await handleClick({ url: "/org#w-1" }, "", undefined, { ...clients.client, scope: SCOPE, matchAll: async () => [org] });
+
+	assert.deepEqual(org.posted, []);
+	assert.deepEqual(clients.opened, [`${SCOPE}org#w-1`]);
+});
