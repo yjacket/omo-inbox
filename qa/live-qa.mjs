@@ -56,12 +56,13 @@ const launchSink = path.join(tmp, "launch.jsonl");
 for (const dir of [home, path.join(tmp, "agent"), memoryRoot, modelSink]) fs.mkdirSync(dir, { recursive: true });
 if (OUT) fs.mkdirSync(OUT, { recursive: true });
 fs.writeFileSync(path.join(home, "config.json"), fmt({ v: 1, port: PORT, publicBase: null, pcTailnetIps: [], owner: null }));
-const env = {};
+// What every child gets: the caller's environment without its omo, session, inbox and voice-key variables.
+const clean = {};
 for (const [key, value] of Object.entries(process.env)) {
-	if (/^(OMO_|SENPI_|PI_|HERDR_)/.test(key) || key === "OPENAI_API_KEY" || key === "GEMINI_API_KEY") continue;
-	env[key] = value;
+	if (/^(OMO_|SENPI_|PI_|HERDR_|INBOX_)/i.test(key) || /^(OPENAI_API_KEY|GEMINI_API_KEY)$/i.test(key)) continue;
+	clean[key] = value;
 }
-Object.assign(env, {
+const env = Object.assign({ ...clean }, {
 	OMO_INBOX_HOME: home,
 	OMO_ORG_HOME: orgHome,
 	OMO_CODING_AGENT_DIR: path.join(tmp, "agent"),
@@ -130,13 +131,22 @@ const logged = { 390: [], 1440: [] };
 let width = NARROW.width;
 let allowed = null;
 async function harvest() {
-	const lines = await ev(`[...(window.__errs || []), ...(window.__rejections || []).map((r) => "rejection: " + r), ...performance.getEntriesByType("resource").filter((e) => e.responseStatus >= 400).map((e) => "HTTP " + e.responseStatus + " " + new URL(e.name).pathname)]`).catch(() => []);
-	await ev(`(window.__errs && window.__errs.splice(0), window.__rejections && window.__rejections.splice(0), performance.clearResourceTimings(), true)`).catch(() => {});
+	// Before the first navigation the view holds no page, so there is no console to read.
+	if (here === null) return;
+	let lines;
+	try {
+		lines = await ev(`[...(window.__errs || []), ...(window.__rejections || []).map((r) => "rejection: " + r), ...performance.getEntriesByType("resource").filter((e) => e.responseStatus >= 400).map((e) => "HTTP " + e.responseStatus + " " + new URL(e.name).pathname)]`);
+		await ev(`(window.__errs && window.__errs.splice(0), window.__rejections && window.__rejections.splice(0), performance.clearResourceTimings(), true)`);
+	} catch (error) {
+		lines = [`console not read at ${here}: ${error && error.message ? error.message : error}`];
+	}
 	// /favicon.ico is asked for by the health page the QA uses to clear storage, never by /live.
-	logged[width].push(...lines.filter((line) => !line.endsWith("/favicon.ico") && !(allowed && allowed.test(line))));
+	logged[width].push(...lines.filter((line) => !line.endsWith("/favicon.ico") && !(allowed && allowed.includes(line))));
 }
+let here = null;
 async function go(url) {
 	await harvest();
+	here = url;
 	await view.navigate(url);
 }
 async function resize(size) {
@@ -210,7 +220,7 @@ const HOOKS = `(() => {
 		try {
 			const res = await real(url, init);
 			entry.status = res.status;
-			if (entry.url === "/api/org/cmd" || entry.url === "/api/live/turn") entry.reply = await res.clone().json();
+			if (entry.url === "/api/org/cmd" || entry.url === "/api/live/turn" || entry.url === "/api/live/vendor") entry.reply = await res.clone().json();
 			return res;
 		} finally { entry.open = false; }
 	};
@@ -642,7 +652,7 @@ async function s13() {
 	await reply(first.speech);
 	await say("네 200달러로 해 줘");
 	const other = await callTool("answer", { proposalId: proposal.id, choice: "raise", confirmed: true });
-	check("S13 a yes that names another amount is not taken as one", other.ok === false && (await proposalOf(proposal.id)).state === "open", fmt(other));
+	check("S13 a yes that names another amount is not taken as one", other.ok === false && other.code === "not_affirmed" && (await proposalOf(proposal.id)).state === "open", fmt(other));
 	await say("네");
 	const yes = await callTool("answer", { proposalId: proposal.id, choice: "raise", confirmed: true });
 	const after = await proposalOf(proposal.id);
@@ -672,9 +682,10 @@ async function s14(id) {
 	check("S14 an emptied allow list stops the fake vendor without a reload or a new turn, and the talk goes on typed (글자만)", seen.mark === "same page" && seen.turns === turns && seen.stops === 1 && seen.vendor === "글자만", fmt(seen));
 	await shots("S14-stopped");
 	await visit(`?c=${id}`);
-	await waitFor(`document.getElementById("vendor").textContent === "글자만"`, "typed after the reload");
+	await waitFor(`document.getElementById("vendor").textContent === "글자만" && window.__sent.some((e) => e.url === "/api/live/vendor" && e.reply)`, "typed after the reload");
 	const media = await ev(`({ ...window.__media })`);
-	check("S14 after a reload the talk starts typed and nothing reaches a microphone or a speech service", Object.values(media).every((count) => count === 0) && (await ev(`document.getElementById("vendor").textContent`)) === "글자만", fmt(media));
+	const chosen = await ev(`({ vendors: window.__sent.filter((e) => e.url === "/api/live/vendor").map((e) => e.reply && e.reply.vendor), voice: window.__sent.filter((e) => e.url === "/api/live/watch" || e.url === "/api/live/session").length, fake: typeof window.__liveFake, label: document.getElementById("vendor").textContent })`);
+	check("S14 after a reload the server names the text vendor, no voice vendor starts, and nothing reaches a microphone or a speech service", chosen.vendors.length > 0 && chosen.vendors.every((vendor) => vendor === "text") && chosen.voice === 0 && chosen.fake === "undefined" && chosen.label === "글자만" && Object.values(media).every((count) => count === 0), fmt({ chosen, media }));
 	const drafts = draftFiles();
 	await type("행사 현수막 문구를 정리해 줘");
 	await waitFor(`!document.getElementById("draft").hidden && document.getElementById("draftSay").textContent !== ""`, "typed read-back");
@@ -708,6 +719,7 @@ async function s8Talk() {
 	await mouse("mousePressed", sendAt);
 	await waitFor(`!document.getElementById("pocket").open`, "lifted by holding", 5000);
 	await mouse("mouseReleased", sendAt);
+	await frames();
 	check("S8 pocket: holding lifts it and presses nothing under it", (await ev(`document.querySelectorAll("#log .msg.user").length`)) === userTurns);
 	await ev(`(document.getElementById("text").value = "", true)`);
 
@@ -732,7 +744,8 @@ async function s8Outbox() {
 	const drafts = draftFiles();
 	await cdp("Network.enable");
 	await cdp("Network.setBlockedURLs", { urls: ["*/api/live/turn", "*/api/live/turns"] });
-	allowed = /turn not stored|vendor error|Failed to fetch/;
+	// The two lines the blocked turn routes cause: the outbox post and the typed vendor's own post fail.
+	allowed = ["live: turn not stored Failed to fetch", "live: vendor error TypeError"];
 	await type(lost);
 	await waitFor(`document.querySelector("#log .msg.user .state.warn")`, "not delivered");
 	const id = await convId();
@@ -810,7 +823,7 @@ await view.close();
 server.kill();
 await server.exited;
 // A process that still names this run's temp path is a leftover: it is reported and fails the run, never stopped here.
-const lister = Bun.spawn(["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($env:QA_TMP) -and $_.ProcessId -ne $PID } | ForEach-Object { $_.ProcessId }"], { env: { ...process.env, QA_TMP: tmp }, stdout: "pipe", stderr: "ignore" });
+const lister = Bun.spawn(["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($env:QA_TMP) -and $_.ProcessId -ne $PID } | ForEach-Object { $_.ProcessId }"], { env: { ...clean, QA_TMP: tmp }, stdout: "pipe", stderr: "ignore" });
 const strays = (await new Response(lister.stdout).text()).split(/\s+/).filter(Boolean).map(Number);
 fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 check("cleanup: server and browser stopped, no leftover process, temp folder removed, port free", strays.length === 0 && !fs.existsSync(tmp) && (await portFree(PORT)), fmt({ server: server.pid, strays }));

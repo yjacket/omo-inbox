@@ -49,11 +49,13 @@ function portFree(port) {
 
 for (const port of [PORT, REMOTE_PORT]) {
 	if (!(await portFree(port))) {
-		console.log(`FAIL port ${port} is in use; stop what holds it and run again`);
-		console.log("0/1 checks passed");
+		console.log(`port ${port} is already taken; nothing was started`);
 		process.exit(1);
 	}
 }
+
+// The caller's keys and OMO_, SENPI_, PI_, HERDR_ and INBOX_ variables reach no process this script starts.
+const filteredEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(OMO_|SENPI_|PI_|HERDR_|INBOX_)/i.test(key) && !/^(OPENAI_API_KEY|GEMINI_API_KEY)$/i.test(key)));
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "org-qa-"));
 const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
@@ -89,8 +91,7 @@ function startServer(name, port) {
 	dirs.tabSink = path.join(root, "tab.jsonl");
 	dirs.pushSink = path.join(root, "push.jsonl");
 	fs.writeFileSync(path.join(dirs.home, "config.json"), JSON.stringify({ v: 1, port, publicBase: null, pcTailnetIps: [], owner: null }));
-	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(OMO_|SENPI_|PI_|HERDR_|INBOX_)/i.test(key) && !/^(OPENAI_API_KEY|GEMINI_API_KEY)$/i.test(key)));
-	Object.assign(env, {
+	const env = Object.assign(filteredEnv(), {
 		OMO_INBOX_HOME: dirs.home,
 		OMO_ORG_HOME: dirs.org,
 		OMO_CODING_AGENT_DIR: dirs.agent,
@@ -126,6 +127,19 @@ async function stop(server) {
 	if (server.proc.exitCode !== null || server.proc.signalCode !== null) return;
 	server.proc.kill();
 	await server.proc.exited;
+}
+
+/**
+ * Live processes whose command line holds the run's temp path, or that are a server this script spawned or a child of
+ * one, as "<pid> <command line>" lines. The query gets the path through its environment, so its own command line does
+ * not match; it only reads, and no pid it lists is stopped here.
+ */
+async function leftovers(pids) {
+	const script = "$t = $env:QA_TEMP; $p = $env:QA_PIDS -split ','; Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and (($_.CommandLine -and $_.CommandLine.Contains($t)) -or ($p -contains [string]$_.ProcessId) -or ($p -contains [string]$_.ParentProcessId)) } | ForEach-Object { [string]$_.ProcessId + ' ' + $_.CommandLine }";
+	const query = Bun.spawn(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], { env: { ...filteredEnv(), QA_TEMP: tmp, QA_PIDS: pids.join(",") }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+	const [out, err, code] = await Promise.all([new Response(query.stdout).text(), new Response(query.stderr).text(), query.exited]);
+	if (code !== 0) throw new Error(`the process query failed (${code}): ${err.trim()}`);
+	return out.split(/\r?\n/).filter((line) => line.trim() !== "");
 }
 
 const main = startServer("main", PORT);
@@ -199,6 +213,18 @@ async function work(to, assignee, head, title, report) {
 		await ok(main, "work.check", { workId, accept: true }, { sessionId: headSession });
 	}
 	return { workId, session, headSession };
+}
+
+/**
+ * A tick that started after every command so far has run: an order confirmed now is routed and its route docket
+ * launched only by such a tick, and a launch the earlier commands should not cause would be written in it or before.
+ */
+const MARKS = ["가", "나", "다", "라", "마"];
+let marks = 0;
+async function tickRan() {
+	const workId = await order("보라", `표시용 확인 ${MARKS[marks++]}`, "틱 표시용 지시입니다", ["끝남"]);
+	const docket = await until(() => dockets().find((entry) => entry.kind === "route" && entry.workId === workId && entry.state === "launched"), `the marker route docket of ${workId} launches`);
+	await until(() => launches().some((line) => line.message === `org-docket ${docket.id}`), `the marker launch line of ${workId}`);
 }
 
 const ask = (id, question, options, effectKind) => ({ id, question, options: options.map(([value, label, why, rec, next]) => ({ value, label, why, rec, next })), effectKind, reversible: "yes" });
@@ -493,14 +519,16 @@ try {
 		await until(async () => (await get("/api/org/proposals")).items.find((entry) => entry.id === proposal.id).state === "accepted", `${proposal.id} accepted`);
 	};
 	await answerOn(first);
+	await tickRan();
 	const afterFirst = await item(twoAsks.workId);
-	check("S9: after the first answer the item is still in decide and the launch sink holds no new line for it", afterFirst.state === "decide" && afterFirst.answers.length === 1 && ordersOf(twoAsks.workId).length === baseline, fmt({ state: afterFirst.state, answers: afterFirst.answers.length, lines: ordersOf(twoAsks.workId).length - baseline }));
+	check("S9: after the first answer and a tick that started after it, the item is still in decide and the launch sink holds no new line for it", afterFirst.state === "decide" && afterFirst.answers.length === 1 && ordersOf(twoAsks.workId).length === baseline, fmt({ state: afterFirst.state, answers: afterFirst.answers.length, lines: ordersOf(twoAsks.workId).length - baseline }));
 	await answerOn(second);
 	await until(() => ordersOf(twoAsks.workId).length > baseline, "the resume line of the assignee");
+	await tickRan();
 	const afterSecond = await item(twoAsks.workId);
 	const resumed = ordersOf(twoAsks.workId).slice(baseline);
 	check("S9: after the second answer the item is assigned with both answers", afterSecond.state === "assigned" && afterSecond.answers.length === 2 && fmt(afterSecond.answers.map((entry) => entry.choice).sort()) === fmt(["blue", "short"]), fmt({ state: afterSecond.state, answers: afterSecond.answers.map((entry) => entry.choice) }));
-	check("S9: the launch sink has exactly one resume line, for the assignee's session", resumed.length === 1 && resumed[0].resume === true && resumed[0].sessionId === twoAsks.session && resumed[0].cwd === (await personaById("role-7")).home, fmt(resumed));
+	check("S9: after one more tick the launch sink still has exactly one resume line, for the assignee's session", resumed.length === 1 && resumed[0].resume === true && resumed[0].sessionId === twoAsks.session && resumed[0].cwd === (await personaById("role-7")).home, fmt(resumed));
 
 	// ===== S12: goals by period and the rank they give ================================================
 	console.log("\n== S12 goals");
@@ -624,11 +652,12 @@ try {
 	check("S14: 멈추기 pauses the organization and the page shows 멈춤 with 재개", made.length === 1 && made[0].body.verb === "kernel.pause" && made[0].status === 200 && fs.existsSync(path.join(orgDir, "paused")) && pausedLine.text === "멈춤" && pausedLine.button === "재개", fmt({ made: made.map((entry) => [entry.body.verb, entry.status]), pausedLine }));
 	const sinkBefore = launches().length;
 	const waiting = await order("보라", "회의록 올리기", "회의록을 올려 주세요", ["끝남"]);
-	// A paused tick leaves no trace; the page load below follows the ticks the commands above armed.
+	// A paused tick leaves no trace: the state is read after a second accepted owner command, which armed one more tick.
+	await ok(main, "kernel.pause", {});
 	await open(PHONE);
 	await boardDrawn();
 	await waitFor(`document.querySelector('#workBody .group[data-state=ready] [data-id="${waiting}"]') !== null`, "the order waits in 준비됨");
-	check("S14: an order confirmed while paused stays ready, gets no docket and launches nothing", (await item(waiting)).state === "ready" && !dockets().some((docket) => docket.workId === waiting) && launches().length === sinkBefore, fmt({ state: (await item(waiting)).state, lines: launches().length - sinkBefore }));
+	check("S14: an order confirmed while paused, read after a second accepted owner command armed one more tick, stays ready, gets no docket and launches nothing", (await item(waiting)).state === "ready" && !dockets().some((docket) => docket.workId === waiting) && launches().length === sinkBefore, fmt({ state: (await item(waiting)).state, lines: launches().length - sinkBefore }));
 	for (const next of SIZES) {
 		await resize(next);
 		await shot("s14");
@@ -671,12 +700,19 @@ try {
 	await ok(remote, "calendar.put", { item: { id: "lab-1", org: "lab", start: busyStart, end: busyEnd, title: secret } });
 	const exportText = await (await fetch(`${remote.base}/api/org/export?org=lab`)).text();
 	const exported = JSON.parse(exportText);
-	check("S6: the other PC is confidential and its policy.json holds export.titles true", remoteInit.body.ok === true && readJson(remotePolicyFile).confidential === true && readJson(remotePolicyFile).export.titles === true, fmt(remoteInit.body));
-	check("S6: its real export answer has the busy slot but no title key and no word of the title", exported.busy.length === 1 && !exportText.includes('"title"') && secret.split(" ").every((word) => !exportText.includes(word)), exportText);
+	check("S6: the other PC's home was created confidential", remoteInit.body.ok === true && readJson(remotePolicyFile).confidential === true, fmt(remoteInit.body));
+	// Control: the same export from a home that is not confidential, with titles allowed, carries the title.
+	const localTitle = "출시 회의";
+	await ok(main, "calendar.put", { item: { id: "cal-local", org: "org-1", start: at(30.5), end: at(32), title: localTitle } });
+	const titles = { key: "export.titles", value: true };
+	const grant = await (await fetch(`${A}/api/org/confirm`, { method: "POST", headers: POST, body: JSON.stringify({ subject: { type: "policy", id: titles.key }, choice: JSON.stringify(titles.value) }) })).json();
+	await ok(main, "policy.set", titles, { confirm: grant.token });
+	const controlText = await (await fetch(`${A}/api/org/export?org=org-1`)).text();
+	check("S6 control: the export of a home that is not confidential, with export.titles true, carries the title", readJson(path.join(orgDir, "policy.json")).confidential === false && JSON.parse(controlText).busy.some((slot) => slot.title === localTitle), controlText);
+	check("S6: the confidential home's real export answer, with the same export.titles true, has the busy slot but no title key and no word of the title", exported.busy.length === 1 && !exportText.includes('"title"') && secret.split(" ").every((word) => !exportText.includes(word)), exportText);
 	await ok(main, "registry.addRemote", { id: "lab", name: "연구소", base: remote.base });
 	const imported = await until(async () => (await get("/api/org/calendar")).items.find((entry) => entry.org === "lab"), "the imported slot");
 	check("S6: after add-remote and one tick the busy slot is in the first server's calendar without a title", imported.source === "import" && !Object.hasOwn(imported, "title") && Date.parse(imported.start) === Date.parse(busyStart) && Date.parse(imported.end) === Date.parse(busyEnd), fmt(imported));
-	await ok(main, "calendar.put", { item: { id: "cal-local", org: "org-1", start: at(30.5), end: at(32), title: "출시 회의" } });
 	const clashes = (await get("/api/org/calendar")).conflicts;
 	check("S6: the imported slot overlaps the local item as one conflict", clashes.length === 1 && fmt([clashes[0].a.id, clashes[0].b.id].sort()) === fmt([imported.id, "cal-local"].sort()), fmt(clashes.map((pair) => [pair.a.id, pair.b.id])));
 	await open(PHONE);
@@ -758,10 +794,22 @@ try {
 	await view.close();
 	await stop(main);
 	if (remote) await stop(remote);
-	fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-	console.log(`cleanup: pids ${[main.proc.pid, remote?.proc.pid].filter(Boolean).join(", ")} stopped, browser closed, temp removed ${!fs.existsSync(tmp)}${SCREENS ? `; pictures in ${SCREENS}` : ""}`);
+	console.log(`cleanup: pids ${[main.proc.pid, remote?.proc.pid].filter(Boolean).join(", ")} stopped, browser closed${SCREENS ? `; pictures in ${SCREENS}` : ""}`);
 }
 
+try {
+	const left = await leftovers([main.proc.pid, remote?.proc.pid].filter(Boolean));
+	check("teardown: no process of the run is left (none holds the temp path, none is a spawned server or its child)", left.length === 0, fmt(left));
+} catch (error) {
+	check("teardown: no process of the run is left (none holds the temp path, none is a spawned server or its child)", false, error.message);
+}
+let removal = null;
+try {
+	fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+} catch (error) {
+	removal = error;
+}
+check("teardown: every temp folder of the run is removed", removal === null && !fs.existsSync(tmp), removal ? `${tmp}: ${removal.message}` : tmp);
 check("teardown: ports 4407 and 4409 are free", (await portFree(PORT)) && (await portFree(REMOTE_PORT)));
 const failed = checks.filter((entry) => !entry.ok).length;
 console.log(`${checks.length - failed}/${checks.length} checks passed`);
