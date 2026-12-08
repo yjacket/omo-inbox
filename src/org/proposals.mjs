@@ -203,6 +203,12 @@ function readBack(proposal, choice, text) {
 
 export function answer(proposal, { choice, text, via, tap, confirmed, utterance }, { now, policy }) {
 	if (!isUnanswered(proposal)) return { ok: false, code: "bad_state" };
+	// An answer is one of the listed options or, without a choice, non-blank text; nothing else decides anything.
+	if (via !== "default") {
+		const listed = (proposal.options ?? []).some((option) => option.value === choice);
+		const said = typeof text === "string" && text.trim() !== "";
+		if (choice == null ? !said : !listed) return { ok: false, code: "bad_choice" };
+	}
 	if (needsTap(proposal.effect, policy) && tap !== true) return { ok: false, code: "needs_tap" };
 	if (via === "default") {
 		const expired = expireDefault(proposal, { nowMs: now, vetoMin: policy.nudge.vetoMin });

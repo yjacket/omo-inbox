@@ -243,6 +243,17 @@ test("a confirmation after a new revision must be read back again", () => {
 	);
 });
 
+test("an answer with no listed choice and no text decides nothing on any channel", () => {
+	const p = proposal();
+	for (const via of ["screen", "keyboard", "voice"]) {
+		for (const input of [{}, { text: "   " }, { choice: "nope" }, { choice: "" }]) {
+			const out = answer(p, { ...input, via, tap: true }, { now: NOW, policy: DEFAULT_POLICY });
+			assert.deepEqual([out.ok, out.code], [false, "bad_choice"], `${via} ${JSON.stringify(input)}`);
+		}
+	}
+	assert.equal(answer(p, { text: "내일 다시", via: "screen" }, { now: NOW, policy: DEFAULT_POLICY }).ok, true);
+});
+
 test("a screen answer is accepted at once", () => {
 	const p = proposal();
 	const accepted = answer(p, { choice: "wait", via: "screen" }, { now: NOW, policy: DEFAULT_POLICY });
@@ -339,7 +350,7 @@ test("a confirmation must carry the text that was read back", () => {
 	const pending = answer(proposal(), { text: "raise to ten", via: "voice" }, DEPS).proposal;
 	const confirmed = { via: "voice", confirmed: true, utterance: "네" };
 	assert.equal(answer(pending, { ...confirmed, text: "raise to ninety" }, DEPS).code, "needs_readback");
-	assert.equal(answer(pending, confirmed, DEPS).code, "needs_readback");
+	assert.equal(answer(pending, confirmed, DEPS).code, "bad_choice");
 	const accepted = answer(pending, { ...confirmed, text: "raise to ten" }, DEPS);
 	assert.equal(accepted.proposal.answers[0].text, "raise to ten");
 });

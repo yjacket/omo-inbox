@@ -28,7 +28,7 @@ function fakeOrg({ on = true, deliver = () => true } = {}) {
 	const created = [];
 	const commands = [];
 	const proposals = new Map([
-		["p-261208-spend1", { id: "p-261208-spend1", state: "open", effect: { kind: "spend", reversible: "yes" } }],
+		["p-261208-spend1", { id: "p-261208-spend1", state: "open", effect: { kind: "spend", reversible: "yes" }, options: [{ value: "raise", label: "올리기" }] }],
 		["p-261208-merge1", {
 			id: "p-261208-merge1", state: "open", effect: { kind: "merge", reversible: "yes" },
 			options: [{ value: "merge", label: "두 팀 합치기" }, { value: "keep", label: "그대로 두기" }],
