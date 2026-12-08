@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { level, periodStart } from "./budget.mjs";
 import { tzOffsetMin as offsetOfTz } from "./policy.mjs";
-import { demandFor, expireDefault, guessSilence, isDue, isUnanswered, nextForm, observations } from "./proposals.mjs";
+import { demandFor, expireDefault, guessSilence, isDue, isUnanswered, nextForm, observations, waitsForVeto } from "./proposals.mjs";
 import { conflicts, nextNudgeAt, pushesToday } from "./schedule.mjs";
 import { makeId } from "./store.mjs";
 import { tree } from "./topics.mjs";
@@ -147,8 +147,8 @@ export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, c
 			}
 		} else if (proposal.state === "open" && proposal.asked === "owner") {
 			if (revision.shown.length === 0) {
-				offerProposal(proposal, revision, () => shown(proposal, "push", revision.form));
-			} else if (revision.form !== "default-veto" || proposal.class !== "auto") {
+				offerProposal(proposal, revision, () => shown(proposal, "push", revision.form === "default-veto" && !waitsForVeto(proposal) ? "full" : revision.form));
+			} else if (!waitsForVeto(proposal)) {
 				// A shown default-veto waits out its window: another showing would move its deadline.
 				nudge(proposal, revision);
 			}

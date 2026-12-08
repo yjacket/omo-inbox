@@ -2,9 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { redact } from "./redact.mjs";
 import { shapeSpeech } from "./org/digest.mjs";
-import { readback } from "./org/intake.mjs";
+import { dueText, readback } from "./org/intake.mjs";
 import { hasNegation, tzOffsetMin } from "./org/policy.mjs";
-import { presentAnswer } from "./org/proposals.mjs";
 import { OrgError, appendJsonl, readJson, readJsonl, writeJsonIfChanged } from "./org/store.mjs";
 import { say as topicSay } from "./org/topics.mjs";
 
@@ -62,7 +61,7 @@ const TOOLS = [
 	["confirm_instruction", "Tell the owner to tap the draft card; never sends anything.", { draftId: str }, ["draftId"]],
 	["cancel_instruction", "Drop the open draft.", { draftId: str }, ["draftId"]],
 	["next_item", "The next report, decision or reminder to tell the owner.", {}],
-	["answer", "Draft a decision answer for the owner to confirm on its card.", { proposalId: str, choice: str, text: str }, ["proposalId"]],
+	["answer", "Show the current decision card and name the option the owner mentioned, if any. Only a tap on an option answers it.", { proposalId: str, choice: str }, ["proposalId"]],
 	["later", "Defer a decision to a time.", { id: str, when: str }, ["id"]],
 	["topic", "Move in the topic tree.", {
 		move: { type: "string", enum: ["open", "branch", "merge", "park", "resume", "close", "promote"] },
@@ -131,7 +130,10 @@ function parseReply(text) {
 	}
 }
 
-const numberPattern = /[+−-]?\d+(?:\.\d+)?/g;
+const numberPattern = /[+−-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)/g;
+const numberWords = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+const numberCorrection = /^(?:make (?:it|that)|change (?:it|that) to)\s+([a-z]+)[.!]?$/i;
+const assent = /^(?:yes|yep|ok(?:ay)?|go ahead|sure|네|예|응|그래|좋아요)[.!。]*$/iu;
 const numbersIn = (text) => String(text).match(numberPattern) ?? [];
 const unspaced = (text) => String(text).replace(/\s+/g, "");
 const isSessionMessage = (draft) => typeof draft?.to?.session === "string";
@@ -332,22 +334,34 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	async function drafted(state, result) {
 		if (!result.ok) return refused(result.code);
 		const draft = result.result.draft;
-		const text = readback(draft, await registryOf());
-		state.draft = { ...draft, readback: text };
+		const { tz } = policy();
+		const text = readback(draft, await registryOf(), tz);
+		state.draft = { ...draft, readback: text, deadline: draft.due ? dueText(draft.due, tz) : null };
 		const heard = isSessionMessage(draft) && !draft.to.name ? null : wholeSpeech(`${text} ${SPEECH.needs_tap}`);
 		state.restate = null;
 		return heard === null ? { ...refused("needs_tap"), draft: state.draft } : { ok: true, speech: heard, draft: state.draft };
 	}
 
-	async function answerProposal(args) {
-		const [proposal] = await org.query.proposals({ id: args.proposalId });
-		if (!proposal) return refused("not_found");
-		const result = presentAnswer(proposal, args);
-		if (!result.ok) return refused(result.code);
-		const decision = result.decision;
-		const lines = [decision.label, decision.text].filter((value) => value != null);
-		const readBack = `${decision.question} 답안, ${lines.join(", ")}.`;
-		return { ok: false, code: "needs_tap", speech: cardSpeech(readBack), card: { title: decision.question, lines, decision } };
+	async function decisionCard(id) {
+		if (!id || !org.exists()) return null;
+		const [proposal] = await org.query.proposals({ id });
+		if (!proposal || proposal.state !== "open") return null;
+		const revision = proposal.revisions.at(-1);
+		return {
+			title: proposal.question,
+			lines: revision.text ? revision.text.split("\n") : [],
+			href: `/org#${id}`,
+			decision: { id, revision: revision.n, options: proposal.options.map(({ value, label }) => ({ value, label: label ?? value })) },
+		};
+	}
+
+	async function showDecision(state, id, choice) {
+		const card = await decisionCard(id);
+		if (!card) return refused("not_found");
+		state.decisionId = id;
+		const named = card.decision.options.find((option) => option.value === choice);
+		const readBack = [card.title, ...card.lines, named ? `말씀하신 선택지: ${named.label}.` : ""].filter(Boolean).join(" ");
+		return { ...refused("needs_tap"), speech: cardSpeech(readBack), card };
 	}
 
 	async function plain(convId, id, verb, args, text = SPEECH.done) {
@@ -397,12 +411,19 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			case "next_item": {
 				const [item] = await org.query.digest({ limit: 1 });
 				if (!item) return { ok: true, speech: speak(SPEECH.nothing) };
+				if (item.kind === "ask") {
+					const shown = await showDecision(state, item.id);
+					return { ...shown, item: { kind: item.kind, id: item.id } };
+				}
 				return { ok: true, speech: speak(item.speakable), card: item.card, item: { kind: item.kind, id: item.id } };
 			}
 			case "answer":
-				return answerProposal(args);
-			case "later":
-				return plain(convId, id, "proposal.later", { proposalId: args.id, when: args.when });
+				return showDecision(state, args.proposalId, args.choice);
+			case "later": {
+				const result = await plain(convId, id, "proposal.later", { proposalId: args.id, when: args.when });
+				if (result.ok && state.decisionId === args.id) state.decisionId = null;
+				return result.ok ? { ...result, closedDecision: args.id } : result;
+			}
 			case "topic": {
 				const result = await command(convId, id, "topic.move", args);
 				if (!result.ok) return refused(result.code);
@@ -444,10 +465,9 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return vendor === null || choice().vendor === vendor;
 	}
 
-	async function renumber(convId, state, turnId, text) {
+	async function renumber(convId, state, turnId, said) {
 		const draft = state.draft;
 		const held = new Set(numbersIn([draft.title, draft.body, ...draft.doneWhen].join("\n")));
-		const said = numbersIn(text);
 		if (held.size === 1 && said.length === 1) {
 			const swap = (value) => String(value ?? "").replace(numberPattern, () => said[0]);
 			const patch = { title: swap(draft.title), body: swap(draft.body), doneWhen: draft.doneWhen.map(swap) };
@@ -459,11 +479,15 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 
 	async function fallback(convId, state, turnId, text) {
 		const call = (name, args) => runTool(convId, state, { id: `${turnId}-fallback`, name, args });
-		if (!state.draft) return call("draft_instruction", { title: text.split("\n")[0].slice(0, TITLE_CHARS), body: text });
+		const title = text.split("\n")[0].slice(0, TITLE_CHARS);
+		if (!state.draft) return call("draft_instruction", { title, body: text });
 		const draftId = state.draft.id;
 		if (hasNegation(text)) return call("cancel_instruction", { draftId });
-		if (state.restate === draftId && numbersIn(text).length > 1) return call("revise_instruction", { draftId, patch: { body: text } });
-		if (numbersIn(text).length) return renumber(convId, state, turnId, text);
+		if (assent.test(text.trim())) return refused("needs_tap");
+		if (state.restate === draftId) return call("revise_instruction", { draftId, patch: { title, body: text } });
+		const number = numberWords.indexOf(numberCorrection.exec(text.trim())?.[1]?.toLowerCase());
+		const said = number === -1 ? numbersIn(text) : [String(number)];
+		if (said.length) return renumber(convId, state, turnId, said);
 		return refused("needs_tap");
 	}
 
@@ -482,8 +506,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			}
 			const wanted = isPlain(parsed.tool) && typeof parsed.tool.name === "string" ? parsed.tool : null;
 			if (!wanted || hop === MAX_HOPS) {
-				const verbatim = last?.draft || last?.code === "needs_tap";
-				const own = !verbatim && typeof parsed.say === "string" && parsed.say;
+				const own = typeof parsed.say === "string" && parsed.say;
 				return { say: own ? speak(parsed.say) : last?.speech ?? "", cards };
 			}
 			last = await runTool(convId, state, { id: `${turnId}-${hop}`, name: wanted.name, args: wanted.args });
@@ -643,7 +666,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 
 	async function conversation(convId) {
 		const state = loadState(convId);
-		return { turns: readTurns(convId), draft: state.draft, topic: await topicOf() };
+		return { turns: readTurns(convId), draft: state.draft, topic: await topicOf(), decision: await decisionCard(state.decisionId) };
 	}
 
 	return { choose, session, sessionEnded, tool, appendTurn, turn, watch, policyChanged, draftClosed, conversation, close };

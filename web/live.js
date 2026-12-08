@@ -267,7 +267,11 @@ function runEffect(effect) {
 			restart();
 			return;
 		case "show_card":
+			if (effect.card.decision) removeDecision(effect.card.decision.id);
 			log.push({ kind: "card", card: effect.card });
+			return;
+		case "close_decision":
+			removeDecision(effect.id);
 			return;
 		case "wake_acquire":
 			wakeWanted = true;
@@ -345,7 +349,7 @@ async function sendText({ turnId, text }) {
 	dispatch({ type: "send_result", turnId, ok });
 }
 
-// A tool reads the conversation log (the owner's yes, the read-back), so it runs after every turn seen so far.
+// Store earlier turns before running a tool.
 async function toolResult(id, name, args) {
 	try {
 		const res = await inOrder(() => postJson("/api/live/tool", { convId, id, name, args }, AbortSignal.timeout(REQUEST_TIMEOUT_MS)));
@@ -788,7 +792,7 @@ function restored(saved) {
 	const all = [...turns, ...state.turns.filter((turn) => !stored.has(turn.turnId))];
 	// The core numbers new turns on from here: a number used twice would be taken by the server for the earlier turn.
 	const turnCount = all.reduce((most, turn) => Math.max(most, Number(/-t(\d+)$/.exec(turn.turnId)?.[1] ?? 0)), all.length);
-	return { ...state, turns: all, outbox, turnCount, draft: saved.draft, topic: saved.topic };
+	return { ...state, turns: all, outbox, turnCount, draft: saved.draft, topic: saved.topic, cards: saved.decision ? [saved.decision] : [] };
 }
 
 async function restore() {
@@ -807,6 +811,7 @@ async function restore() {
 	restoring = false;
 	for (const turn of saved.turns) if (turn.role === "assistant") posted.add(turn.turnId);
 	noteTurns();
+	if (saved.decision) runEffect({ type: "show_card", card: saved.decision });
 	if (saved.turns.length > 0) resumedUtterances = 0;
 	els.send.disabled = els.text.value.trim() === "";
 	render();
@@ -937,26 +942,38 @@ async function runSheet() {
 	els.sheetOk.disabled = false;
 }
 
-// The button closes over the answer displayed on this card, not the latest draft or proposal.
-function decisionButton({ id, revision, choice, text }) {
+function removeDecision(id) {
+	const index = log.findIndex((entry) => entry.card?.decision?.id === id);
+	if (index === -1) return;
+	const [entry] = log.splice(index, 1);
+	nodes.get(entry)?.remove();
+	nodes.delete(entry);
+}
+
+// Each button closes over the option and the proposal revision displayed on this card.
+function decisionButtons({ id, revision, options }) {
 	const status = h("span", { role: "status" });
-	const button = h("button", { type: "button", "data-decision-confirm": id }, "확정");
-	button.addEventListener("click", async () => {
-		button.disabled = true;
-		status.textContent = SENDING_TEXT;
-		try {
-			const result = await tapCommand({ type: "proposal", id }, revision, choice, "proposal.answer", { proposalId: id, choice, text });
-			if (result.ok) {
-				status.textContent = "답을 전했습니다";
-				return;
+	const buttons = options.map(({ value, label }) => {
+		const button = h("button", { type: "button", "data-decision-confirm": id, "data-choice": value }, label);
+		button.addEventListener("click", async () => {
+			for (const entry of buttons) entry.disabled = true;
+			status.textContent = SENDING_TEXT;
+			try {
+				const result = await tapCommand({ type: "proposal", id }, revision, value, "proposal.answer", { proposalId: id, choice: value, via: "screen" });
+				if (result.ok) {
+					pageResult({ closedDecision: id });
+					note("답을 전했습니다");
+					return;
+				}
+			} catch (error) {
+				console.error("live: decision not confirmed", error);
 			}
-		} catch (error) {
-			console.error("live: decision not confirmed", error);
-		}
-		status.textContent = FAILED_TEXT;
-		button.disabled = false;
+			status.textContent = FAILED_TEXT;
+			for (const entry of buttons) entry.disabled = false;
+		});
+		return button;
 	});
-	return h("div", { class: "card-foot" }, button, status);
+	return h("div", { class: "card-foot" }, ...buttons, status);
 }
 // ---------- the roster ----------
 
@@ -1114,7 +1131,7 @@ function cardNode(card) {
 	return h(
 		"article",
 		{ class: "msg agent card", "data-card": true },
-		h("div", { class: "bubble" }, h("p", { class: card.failed ? "card-title error" : "card-title", "data-user-content": true }, card.title), lines.length ? h("ul", { class: "card-lines", "data-user-content": true }, lines.map((line) => h("li", null, line))) : null, card.decision ? decisionButton(card.decision) : open),
+		h("div", { class: "bubble" }, h("p", { class: card.failed ? "card-title error" : "card-title", "data-user-content": true }, card.title), lines.length ? h("ul", { class: "card-lines", "data-user-content": true }, lines.map((line) => h("li", null, line))) : null, card.decision?.options.length ? decisionButtons(card.decision) : open),
 	);
 }
 
@@ -1159,6 +1176,7 @@ function renderDraft() {
 	els.draftBody.hidden = toSession || !draft.body;
 	els.draftBody.textContent = draft.body;
 	const facts = [];
+	if (draft.due) facts.push(h("dt", null, "기한"), h("dd", { "data-user-content": true }, draft.deadline ?? draft.due));
 	if (draft.why) facts.push(h("dt", null, "이유"), h("dd", { "data-user-content": true }, draft.why));
 	if (draft.doneWhen.length) facts.push(h("dt", null, "완료 조건"), h("dd", { "data-user-content": true }, h("ul", null, draft.doneWhen.map((line) => h("li", null, line)))));
 	els.draftFacts.replaceChildren(...facts);

@@ -823,7 +823,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	/** What an answered proposal does, by family (Contracts FAMILIES). */
 	function carryOut(ctx, proposal, actor) {
 		const { choice } = proposal.answers.at(-1);
-		const option = proposal.options.find((entry) => entry.value === choice) ?? null;
+		const option = choice == null ? null : proposal.options.find((entry) => entry.value === choice);
 		const { tx } = ctx;
 		switch (proposal.family) {
 			case "ask": {
@@ -843,8 +843,9 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			case "hire":
 			case "retire":
 			case "merge": {
+				if (!option || (choice !== "accept" && choice !== "reject")) return;
 				if (choice === "accept") tx.cascade("approve", OWNER, APPROVE_VERB[proposal.family], option.args);
-				else tx.cascade("reject", OWNER, "registry.reject", proposal.options.find((entry) => entry.value === "reject").args);
+				else tx.cascade("reject", OWNER, "registry.reject", option.args);
 				for (const item of allItems()) {
 					if (item.state === "hold" && item.hold?.wake === proposal.id) tx.cascade(`resume-${item.id}`, SYSTEM, "work.resume", { workId: item.id });
 				}
@@ -1203,7 +1204,6 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				fail("forbidden", `the owner does not answer by ${via}`);
 			}
 			// A screen answer settles the revision its card showed, never one written while it waited in the queue.
-			if (args.revision !== undefined && args.revision !== proposal.revisions.at(-1)?.n) fail("stale_revision", `${proposal.id} was revised`);
 			if ((via === "screen" || args.revision !== undefined) && args.revision !== proposal.revisions.at(-1)?.n) fail("stale_revision", `${proposal.id} was revised`);
 			const answered = answer(proposal, { choice: args.choice, text: args.text, via, tap: args.tap === true }, { now: ctx.at, policy: ctx.policy });
 			if (!answered.ok) fail(answered.code);

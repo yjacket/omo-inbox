@@ -51,7 +51,7 @@ export const INVARIANT_KEYS = ["decision", "export", "confidential", "voice.allo
 // Leaves whose change is a public effect, and the lists that set what needs a tap or an owner, so that floor
 // cannot be lowered by voice: only a write of the leaf itself, with a tap, changes them.
 const TAPPED_KEYS = ["voice.allowed", "export.titles", "decision.tap", "decision.owner"];
-const NEGATIVE = ["안", "말고", "아니", "취소", "하지 마", "no", "don't"];
+const NEGATIVE = /(?<![\p{L}\p{M}\p{N}_])(?:안|말고|아니(?:요)?|취소(?:해|하세요|해줘)?|하지\s+마(?:요|세요)?|no|don['’]t)(?![\p{L}\p{M}\p{N}_])/iu;
 
 function isPlain(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -93,8 +93,7 @@ export function validatePolicy(policy) {
 
 // Keyless cancellation interprets negation; it is not an approval classifier.
 export function hasNegation(text) {
-	const lower = text.toLowerCase();
-	return NEGATIVE.some((marker) => marker === "no" ? /\bno\b/.test(lower) : lower.includes(marker));
+	return NEGATIVE.test(text);
 }
 
 /** Minutes east of UTC of a policy time zone such as "+09:00". */

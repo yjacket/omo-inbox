@@ -4,7 +4,6 @@ import {
 	addRevision,
 	addSignal,
 	answer,
-	presentAnswer,
 	demandFor,
 	escalate,
 	expireDefault,
@@ -196,27 +195,24 @@ test("a spend answer is refused without a tap on every channel and accepted with
 	assert.equal(accepted.proposal.answers[0].choice, "raise");
 });
 
-test("a reversible budget answer is presented without settlement, and only the screen tap accepts it", () => {
+test("a reversible budget answer with a note requires the exact option and a tap", () => {
 	const p = proposal();
-	const { decision } = presentAnswer(p, { choice: "raise", text: "to ninety" });
-	assert.equal(decision.revision, 1);
-	assert.equal(decision.label, "raise the cap");
-	assert.equal(decision.text, "to ninety");
 	assert.equal(answer(p, { choice: "raise", via: "voice", confirmed: true, utterance: "네" }, DEPS).code, "needs_tap");
 	assert.equal(p.state, "open");
-	const accepted = answer(p, { choice: decision.choice, text: decision.text, via: "screen", tap: true }, DEPS);
+	const accepted = answer(p, { choice: "raise", text: "to ninety", via: "screen", tap: true }, DEPS);
 	assert.deepEqual(accepted.proposal.answers, [{ choice: "raise", text: "to ninety", via: "screen", at: NOW, revision: 1 }]);
 });
 
 test("an answer with no listed choice and no text decides nothing on any channel", () => {
 	const p = proposal();
 	for (const via of ["screen", "keyboard"]) {
-		for (const input of [{}, { text: "   " }, { choice: "nope" }, { choice: "" }]) {
+		for (const input of [{}, { text: "   " }, { text: "내일 다시" }, { choice: "nope" }, { choice: "" }]) {
 			const out = answer(p, { ...input, via, tap: true }, { now: NOW, policy: DEFAULT_POLICY });
 			assert.deepEqual([out.ok, out.code], [false, "bad_choice"], `${via} ${JSON.stringify(input)}`);
 		}
 	}
-	assert.equal(answer(p, { text: "내일 다시", via: "screen", tap: true }, { now: NOW, policy: DEFAULT_POLICY }).ok, true);
+	const openText = { ...p, options: [] };
+	assert.equal(answer(openText, { text: "내일 다시", via: "screen", tap: true }, DEPS).ok, true);
 });
 
 test("a screen answer is accepted at once", () => {
@@ -276,9 +272,7 @@ test("expireDefault accepts only a shown default-veto of an auto proposal after 
 	assert.equal(expired.answers[0].choice, "raise");
 	assert.equal(expired.answers[0].revision, 2);
 
-	const owner = addRevision(proposal(OWNER_EFFECT), { form: "default-veto", text: "veto", speakable: "veto" }, HEAD);
-	const ownerShown = markShown(owner, { at: NOW, via: "push" });
-	assert.equal(expireDefault(ownerShown, { nowMs: NOW + 10 * vetoMin * MINUTE, vetoMin }).state, "open");
+	assert.throws(() => addRevision(proposal(OWNER_EFFECT), { form: "default-veto" }, HEAD), { code: "bad_form" });
 
 	const full = markShown(proposal(AUTO_EFFECT), { at: NOW, via: "push" });
 	assert.equal(expireDefault(full, { nowMs: NOW + 10 * vetoMin * MINUTE, vetoMin }).state, "open");
@@ -358,17 +352,14 @@ test("a default-veto revision that was never shown never expires", () => {
 	assert.equal(expireDefault(unshown, { nowMs: NOW + 1_000_000 * MINUTE, vetoMin: 60 }).state, "open");
 });
 
-test("a spoken answer with a choice and free text reads both back", () => {
-	const proposal = {
-		v: 1, id: "p-261208-readbk", family: "ask", org: "acme", workId: null, question: "q",
-		options: [{ value: "raise", label: "raise the cap" }],
-		effect: { kind: "plain", reversible: "yes", withinGoal: true, withinBudget: true },
-		class: "auto", asked: "owner", state: "open",
-		revisions: [{ n: 1, form: "full", text: "t", speakable: "s", shown: [] }],
-		silence: { guess: "unknown", signals: [] }, nextAt: null, answers: [],
-	};
-	const first = presentAnswer(proposal, { choice: "raise", text: "to ninety a week" });
-	assert.equal(first.ok, true);
-	assert.equal(first.decision.label, "raise the cap");
-	assert.equal(first.decision.text, "to ninety a week");
+test("G5 veto: legacy missing defaults stay open and new default-veto forms require a declared option", () => {
+	const form = { form: "default-veto", text: "veto text", speakable: "veto speech" };
+	const p = proposal(AUTO_EFFECT);
+	const shown = markShown(addRevision(p, form, HEAD), { at: NOW, via: "push" });
+	const expiry = { nowMs: NOW + 60 * MINUTE, vetoMin: 60 };
+	for (const options of [[], [{ value: "raise" }], [{ value: "raise", rec: true }, { value: "wait", rec: true }]]) {
+		assert.equal(expireDefault({ ...shown, options }, expiry).state, "open");
+		assert.throws(() => addRevision({ ...p, options }, form, HEAD), { code: "bad_form" });
+	}
+	assert.equal(expireDefault({ ...shown, options: [...p.options].reverse() }, expiry).answers[0].choice, "raise");
 });

@@ -482,7 +482,7 @@ try {
 	await waitFor(`document.getElementById(${fmt(plain.id)}) === null`, "the answered card leaves");
 	let made = await posts(mark);
 	const plainNow = (await get("/api/org/proposals")).items.find((proposal) => proposal.id === plain.id);
-	check("S4: a proposal answered by tap is one proposal.answer, accepted at once, and leaves 내 결정", made.length === 1 && made[0].body.verb === "proposal.answer" && made[0].status === 200 && plainNow.state === "accepted", fmt(made.map((entry) => [entry.url, entry.body.verb, entry.status])));
+	check("S4: tapping a listed option records exactly its value and removes the card", made.length === 1 && made[0].body.verb === "proposal.answer" && made[0].status === 200 && plainNow.state === "accepted" && plainNow.answers.length === 1 && plainNow.answers[0].choice === "post", fmt({ posts: made.map((entry) => [entry.url, entry.body.verb, entry.status]), answers: plainNow.answers }));
 	mark = (await posts()).length;
 	await click(`#decideBody [data-id="${tap.id}"] .opt[data-choice="buy"]`);
 	await waitFor("document.getElementById('confirmSheet').open", "the confirm sheet");

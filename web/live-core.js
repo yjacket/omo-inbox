@@ -395,8 +395,17 @@ function applyToolResult(state, effects, event) {
 		state.draft = result.draft && typeof result.draft === "object" ? { ...result.draft } : null;
 	}
 	if (result.card && typeof result.card === "object") {
-		state.cards.push(result.card);
-		effects.push({ type: "show_card", card: result.card });
+		const decision = result.card.decision;
+		const prior = decision && state.cards.find((card) => card.decision?.id === decision.id);
+		if (!prior || prior.decision.revision < decision.revision) {
+			if (prior) state.cards = state.cards.filter((card) => card !== prior);
+			state.cards.push(result.card);
+			effects.push({ type: "show_card", card: result.card });
+		}
+	}
+	if (result.closedDecision) {
+		state.cards = state.cards.filter((card) => card.decision?.id !== result.closedDecision);
+		effects.push({ type: "close_decision", id: result.closedDecision });
 	}
 	if (result.topic && typeof result.topic === "object") {
 		state.topic = { ...result.topic };

@@ -8,6 +8,7 @@ import { cancel, confirm, createDraft, readback, revise } from "../src/org/intak
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import { answer } from "../src/org/proposals.mjs";
 import { OrgError } from "../src/org/store.mjs";
+import { initialState, reduce } from "../web/live-core.js";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 
 const LIVE_TOOLS = ["get_brief", "org_status", "draft_instruction", "revise_instruction", "confirm_instruction", "cancel_instruction", "next_item", "answer", "later", "topic", "where_are_we", "say_to_session", "show", "proposal_signal"];
@@ -68,7 +69,7 @@ function fakeOrg({ on = true, deliver = () => true } = {}) {
 		},
 	};
 	return {
-		drafts, created, commands, proposals, personaSessions,
+		drafts, created, commands, proposals, personaSessions, digest,
 		exists: () => on,
 		execute: async (command) => {
 			commands.push(command);
@@ -641,8 +642,8 @@ test("a decision answer is a presentation of the option, not a command", async (
 	const { ask, hear, confirm, proposal } = decisions(ctx);
 	const shown = await ask("merge");
 	assert.equal(shown.code, "needs_tap");
-	assert.equal(shown.card.decision.choice, "merge");
-	assert.ok(shown.card.lines.includes("두 팀 합치기"));
+	assert.deepEqual(shown.card.decision.options.map(({ value }) => value), ["merge", "keep"]);
+	assert.ok(shown.speech.includes("두 팀 합치기"));
 	await hear(shown.speech);
 	assert.equal((await confirm("merge")).code, "needs_tap");
 	assert.equal(proposal().state, "open");
@@ -758,7 +759,7 @@ test("a decision whose read-back voice cannot carry needs a tap, also on the yes
 	const { ask, hear, confirm, proposal } = decisions(ctx);
 	const asked = await ask("merge");
 	assert.equal(asked.code, "needs_tap");
-	assert.ok(asked.card.lines.join("\n").includes("두 팀 합치기"));
+	assert.deepEqual(asked.card.decision.options.map(({ label }) => label), ["두 팀 합치기", "그대로 두기"]);
 	assert.equal(asked.card.decision.id, proposal().id);
 	await hear(asked.card.lines.join("\n"));
 	const result = await confirm("merge");
@@ -766,6 +767,97 @@ test("a decision whose read-back voice cannot carry needs a tap, also on the yes
 	assert.deepEqual(result.card, asked.card);
 	assert.equal(proposal().state, "open");
 	ctx.cleanup();
+});
+
+test("G5 card identity: naming different options leaves one decision with both buttons", async (t) => {
+	const ctx = setup();
+	t.after(ctx.cleanup);
+	const { ask, proposal } = decisions(ctx);
+	const first = await ask("merge");
+	const second = await ask("keep");
+	let state = initialState("c1");
+	for (const [id, result] of [["a", first], ["b", second]]) state = reduce(state, { type: "tool_result", id, result }).state;
+	assert.equal(state.cards.length, 1);
+	assert.deepEqual(state.cards[0].decision.options.map(({ value }) => value), ["merge", "keep"]);
+	assert.match(second.speech, /그대로 두기/);
+	assert.deepEqual(ctx.org.commands, []);
+	assert.equal(proposal().state, "open");
+});
+
+test("G5 displayed terms: next_item and answer show the latest revision's exact terms", async (t) => {
+	const ctx = setup();
+	t.after(ctx.cleanup);
+	const { ask, proposal } = decisions(ctx);
+	const p = proposal();
+	p.question = "Proceed?";
+	p.revisions[0].text = "Limit 50";
+	ctx.org.digest.unshift({ id: p.id, kind: "ask", speakable: "Old summary", card: { title: p.question, lines: ["Limit 50"] } });
+	const first = await ctx.live.tool({ convId: "c1", id: "next", name: "next_item", args: {} });
+	p.revisions.push({ n: 2, text: "Limit 100" });
+	const second = await ask("merge");
+	assert.deepEqual(second.card.lines, ["Limit 100"]);
+	assert.deepEqual(first.card.lines, ["Limit 50"]);
+	assert.equal(first.card.decision.revision, 1);
+	assert.equal(second.card.title, "Proceed?");
+	assert.equal(second.card.decision.revision, 2);
+});
+
+test("G5 resume: reload the current open proposal, not the earlier spoken option or terms", async (t) => {
+	const ctx = setup();
+	t.after(ctx.cleanup);
+	const { ask, proposal } = decisions(ctx);
+	await ask("merge");
+	const p = proposal();
+	p.revisions.push({ n: 2, text: "Limit 100" });
+	const { decision } = await ctx.live.conversation("c1");
+	assert.equal(decision?.decision.revision, 2);
+	assert.deepEqual(decision.lines, ["Limit 100"]);
+	p.state = "accepted";
+	assert.equal((await ctx.live.conversation("c1")).decision, null);
+});
+
+test("G5 deadline: the spoken and card read-backs include local time, offset and completion conditions", async (t) => {
+	const ctx = setup({ speakable: scrub });
+	t.after(ctx.cleanup);
+	for (const [i, [due, expected]] of [
+		["2026-12-10T15:30:00+09:00", "2026년 12월 10일 15:30"],
+		["2026-12-10T15:30:00-05:00", "2026년 12월 10일 15:30 (UTC-05:00)"],
+	].entries()) {
+		const { draft, speech } = await ctx.live.tool({ convId: "c1", id: `dated-${i}`, name: "draft_instruction", args: { title: "Temperature -5", body: "Not above -5", due, doneWhen: ["Not before -2"] } });
+		assert.ok(speech.includes(expected), speech);
+		assert.ok(speech.includes("Not before -2"), speech);
+		assert.equal(draft.deadline, expected);
+		assert.ok(draft.readback.includes(expected));
+	}
+});
+
+test("G5 quantity: keyless numeric corrections preserve signs, decimals and grouping in draft and speech", async (t) => {
+	const ctx = setup({ speakable: scrub });
+	t.after(ctx.cleanup);
+	await ctx.live.turn({ convId: "c1", turnId: "t0", text: "Temperature 0.5" });
+	for (const [i, value] of ["-.25", "-0.5", "+3", "1,000"].entries()) {
+		const { draft, say } = await ctx.live.turn({ convId: "c1", turnId: `t${i + 1}`, text: `make it ${value}` });
+		assert.equal(draft.body, `Temperature ${value}`);
+		assert.equal(draft.revision, i + 2);
+		assert.ok(say.includes(`Temperature ${value}`), say);
+	}
+	assert.equal(ctx.org.created.length, 0);
+});
+
+test("G5 correction: keyless restatements replace title and body without treating agenda words as a cancellation", async (t) => {
+	const ctx = setup();
+	t.after(ctx.cleanup);
+	const turn = (convId, turnId, text) => ctx.live.turn({ convId, turnId, text });
+	for (const [i, text] of ["Book the patio instead", "Book 1 table", "안건과 안내를 정리해"].entries()) {
+		const conv = `restating${i}`;
+		await turn(conv, "one", "Book 2 tables for 4");
+		assert.equal((await turn(conv, "ambiguous", "make that 3")).draft.revision, 1);
+		const { draft } = await turn(conv, "restated", text);
+		assert.deepEqual([draft?.revision, draft?.title, draft?.body], [2, text, text]);
+	}
+	await turn("numeric", "one", "Book 2 tables");
+	assert.equal((await turn("numeric", "three", "make that three")).draft.body, "Book 3 tables");
+	assert.equal((await turn("numeric", "cancel", "취소해 주세요")).draft, null);
 });
 
 test("appended turns come back from conversation, and a repeated turnId is stored once", async () => {

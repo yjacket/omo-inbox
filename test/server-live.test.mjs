@@ -239,6 +239,7 @@ test("card-only proposal: a voice answer stays open until a tap", async (t) => {
 	await initOrg(ctx);
 	const proposal = openProposal({
 		family: "general", org: "vlay", question: "계획을 이어 갈까요?",
+		text: "-5도 기준",
 		options: [{ value: "keep", label: "이어 가기" }],
 		effect: { kind: "plain", reversible: "yes", withinGoal: false, withinBudget: true },
 	}, { now: START, makeId: () => "p-261207-aaaaaa", policy: DEFAULT_POLICY });
@@ -255,12 +256,68 @@ test("card-only proposal: a voice answer stays open until a tap", async (t) => {
 	assert.equal(current().state, "open");
 	assert.deepEqual(current().answers, []);
 	assert.equal(drafted.code, "needs_tap");
-	assert.deepEqual(drafted.card.lines, ["이어 가기", args.text]);
+	assert.deepEqual(drafted.card.lines, ["-5도 기준"]);
+	assert.deepEqual(drafted.card.decision.options, [{ value: "keep", label: "이어 가기" }]);
 	await postJson(ctx, "/api/org/cmd", { commandId: "owner-voice", verb: "proposal.answer", args: { ...args, via: "voice", confirmed: true, utterance: "네" } });
 	assert.equal(current().state, "open");
 	await cardCommand(ctx, { type: "proposal", id: proposal.id }, drafted.card.decision.revision, args.choice, "proposal.answer", args);
 	assert.equal(current().state, "accepted");
 	assert.deepEqual(current().answers.map(({ choice, text, via }) => ({ choice, text, via })), [{ choice: args.choice, text: args.text, via: "screen" }]);
+});
+
+async function proposeHire(ctx) {
+	await initOrg(ctx);
+	const made = (await postJson(ctx, "/api/org/cmd", {
+		commandId: "propose-designer", verb: "registry.hirePropose",
+		args: { persona: { id: "designer", org: "vlay", name: "디자이너", role: "designer" } },
+	})).body;
+	assert.equal(made.ok, true, made.code);
+	const { proposalId, personaId } = made.result;
+	const org = path.join(ctx.tmp.home, "org");
+	const proposal = () => JSON.parse(fs.readFileSync(path.join(org, "proposals", `${proposalId}.json`), "utf8"));
+	const persona = () => JSON.parse(fs.readFileSync(path.join(org, "registry.json"), "utf8")).personas.find((entry) => entry.id === personaId);
+	const effects = () => fs.readFileSync(path.join(org, "ledger", "commands-2026-12.jsonl"), "utf8").trim().split("\n").map(JSON.parse)
+		.filter((entry) => entry.result?.ok && ["registry.hireApprove", "registry.reject"].includes(entry.verb)).map((entry) => entry.verb);
+	return { proposalId, proposal, persona, effects };
+}
+
+test("G5 exact effect: even a granted text-only hire answer cannot reject a designer", async (t) => {
+	const ctx = await withServer(t);
+	const { proposalId, proposal, persona, effects } = await proposeHire(ctx);
+	const text = "Please hire this designer";
+	const { token } = (await postJson(ctx, "/api/org/confirm", { subject: { type: "proposal", id: proposalId }, revision: 1, choice: null, text })).body;
+	const out = (await postJson(ctx, "/api/org/cmd", {
+		commandId: "text-hire", verb: "proposal.answer", confirm: token, args: { proposalId, text, via: "screen" },
+	})).body;
+	assert.deepEqual([out.ok, out.code, proposal().answers, persona()?.state, effects()], [false, "bad_choice", [], "proposed", []]);
+});
+
+for (const [choice, state, verb] of [["accept", "active", "registry.hireApprove"], ["reject", undefined, "registry.reject"]]) {
+	test(`G5 hire option ${choice} applies only its own effect once`, async (t) => {
+		const ctx = await withServer(t);
+		const { proposalId, proposal, persona, effects } = await proposeHire(ctx);
+		const { card } = (await liveTool(ctx, "show-hire", "answer", { proposalId })).body;
+		const option = card.decision.options.find(({ value }) => value === choice);
+		await cardCommand(ctx, { type: "proposal", id: proposalId }, card.decision.revision, option.value, "proposal.answer", { proposalId, choice: option.value, via: "screen" });
+		assert.deepEqual(proposal().answers.map(({ choice, via }) => [choice, via]), [[choice, "screen"]]);
+		assert.equal(persona()?.state, state);
+		assert.deepEqual(effects(), [verb]);
+	});
+}
+
+test("G5 revision grant: a revision 1 screen grant cannot settle revision 2", async (t) => {
+	const ctx = await withServer(t);
+	const { proposalId, proposal, persona, effects } = await proposeHire(ctx);
+	const { token } = (await postJson(ctx, "/api/org/confirm", { subject: { type: "proposal", id: proposalId }, revision: 1, choice: "accept" })).body;
+	const file = path.join(ctx.tmp.home, "org", "proposals", `${proposalId}.json`);
+	const p = proposal();
+	p.revisions.push({ n: 2, form: "full", text: "Revised terms", speakable: "Revised terms", shown: [] });
+	fs.writeFileSync(file, JSON.stringify(p));
+	const out = (await postJson(ctx, "/api/org/cmd", { commandId: "stale-card", verb: "proposal.answer", confirm: token, args: { proposalId, choice: "accept", via: "screen" } })).body;
+	assert.equal(out.code, "stale_revision");
+	assert.deepEqual(proposal().answers, []);
+	assert.equal(persona()?.state, "proposed");
+	assert.deepEqual(effects(), []);
 });
 
 test("a draft confirmed with the button is no longer the open draft of its conversation", async (t) => {

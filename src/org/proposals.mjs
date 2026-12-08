@@ -50,7 +50,13 @@ function shownTimes(proposal) {
 }
 
 function formAllowed(proposal, form) {
-	return form !== "default-veto" || proposal.class === "auto";
+	return form !== "default-veto" || (proposal.class === "auto" && defaultChoice(proposal) !== null);
+}
+
+function defaultChoice(proposal) {
+	const recommended = (proposal.options ?? []).filter((option) => option.rec === true);
+	const value = recommended.length === 1 ? recommended[0].value : null;
+	return typeof value === "string" && value.trim() !== "" && proposal.options.filter((option) => option.value === value).length === 1 ? value : null;
 }
 
 export function openProposal(input, { now, makeId, policy }) {
@@ -148,7 +154,7 @@ export function addRevision(proposal, { form, text, speakable }, actor) {
 	if (!actor || (actor.kind !== "head" && actor.kind !== "role")) {
 		fail("forbidden", `${actor?.kind ?? "nobody"} may not revise a proposal`);
 	}
-	if (!FORMS.includes(form)) fail("bad_form", `${form} is not a proposal form`);
+	if (!FORMS.includes(form) || !formAllowed(proposal, form)) fail("bad_form", `${form} is not available for this proposal`);
 	const revision = latestRevision(proposal);
 	const next = revision ? revision.n + 1 : 1;
 	const revisions = [...(proposal.revisions ?? []), { n: next, form, text: text ?? "", speakable: speakable ?? "", shown: [] }];
@@ -169,6 +175,7 @@ export function markShown(proposal, { at, via, nextAt, form }) {
 	const revision = latestRevision(proposal);
 	if (!revision) fail("bad_state", `${proposal.id} has no revision to show`);
 	const shownForm = form ?? revision.form;
+	if (!formAllowed(proposal, shownForm)) fail("bad_form", `${shownForm} is not available for this proposal`);
 	const entry = { at, via, form: shownForm };
 	const revisions = (proposal.revisions ?? []).map((item, index) =>
 		index === (proposal.revisions ?? []).length - 1
@@ -191,23 +198,9 @@ export function addSignal(proposal, { kind, value }) {
 
 function validAnswer(proposal, choice, text) {
 	if (text != null && typeof text !== "string") return false;
-	if (choice == null) return typeof text === "string" && text.trim() !== "";
-	return (proposal.options ?? []).some((option) => option.value === choice);
-}
-
-// A presentation is not an answer or a write to the proposal.
-export function presentAnswer(proposal, { choice, text }) {
-	if (!isUnanswered(proposal)) return { ok: false, code: "bad_state" };
-	if (!validAnswer(proposal, choice, text)) return { ok: false, code: "bad_choice" };
-	const option = (proposal.options ?? []).find((entry) => entry.value === choice);
-	return { ok: true, decision: {
-		id: proposal.id,
-		revision: latestRevision(proposal)?.n,
-		question: latestRevision(proposal)?.question ?? proposal.question,
-		choice: choice ?? null,
-		label: option ? String(option.label ?? option.value) : null,
-		text: text ?? null,
-	} };
+	const options = proposal.options ?? [];
+	if (options.length === 0) return choice == null && typeof text === "string" && text.trim() !== "";
+	return typeof choice === "string" && choice.trim() !== "" && options.some((option) => option.value === choice);
 }
 
 export function answer(proposal, { choice, text, via, tap }, { now, policy }) {
@@ -259,13 +252,17 @@ export function expireDefault(proposal, { nowMs, vetoMin }) {
 	if (!revision || revision.form !== "default-veto") return proposal;
 	const shown = (revision.shown ?? [])[revision.shown.length - 1];
 	if (!shown || nowMs < shown.at + vetoMin * MINUTE_MS) return proposal;
-	const options = proposal.options ?? [];
-	const chosen = options.find((option) => option.rec === true) ?? options[0] ?? null;
-	const entry = { choice: chosen?.value ?? null, text: null, via: "default", at: nowMs, revision: revision.n };
+	const choice = defaultChoice(proposal);
+	if (choice === null) return proposal;
+	const entry = { choice, text: null, via: "default", at: nowMs, revision: revision.n };
 	return {
 		...proposal,
 		state: "accepted",
 		nextAt: null,
 		answers: [...(proposal.answers ?? []), entry],
 	};
+}
+
+export function waitsForVeto(proposal) {
+	return latestRevision(proposal)?.form === "default-veto" && formAllowed(proposal, "default-veto");
 }

@@ -357,8 +357,10 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 		const actor = actorFor(body, access);
 		if (!actor) return { status: 403, body: { ok: false, code: "unknown_actor" } };
 		const { tap, ...args } = isPlain(body.args) ? body.args : {};
-		if (args.via === "screen") delete args.via;
 		const grant = redeem(body.confirm, body.verb, args);
+		// An attempted proposal tap never falls back to a keyboard answer when its grant is invalid.
+		if (!grant && body.verb === "proposal.answer" && body.confirm !== undefined) args.via = "screen";
+		else if (args.via === "screen" && body.verb !== "proposal.answer") delete args.via;
 		// The kernel checks the granted revision again when the command runs, after anything queued before it.
 		if (grant) Object.assign(args, { tap: true, via: "screen" }, REVISED.has(grant.type) ? { revision: grant.revision } : {});
 		const result = await kernel.execute({ commandId: body.commandId, actor, verb: body.verb, args });

@@ -133,22 +133,26 @@ function addresseeName(draft, registry) {
 	return "담당자";
 }
 
-function dueText(due) {
-	const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(due));
-	if (match) return `${match[1]}년 ${Number(match[2])}월 ${Number(match[3])}일`;
-	const date = new Date(due);
-	if (Number.isNaN(date.getTime())) return String(due);
-	return `${date.getUTCFullYear()}년 ${date.getUTCMonth() + 1}월 ${date.getUTCDate()}일`;
+export function dueText(due, tz = "+09:00") {
+	const match = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}(?:\.\d+)?))? *(Z|[+-]\d{2}:?\d{2})?)?$/i.exec(String(due));
+	if (!match) return String(due);
+	const [, year, month, day, hour, minute, second, zone] = match;
+	const date = `${year}년 ${Number(month)}월 ${Number(day)}일`;
+	if (hour === undefined) return date;
+	const offset = zone?.toUpperCase() === "Z" ? "+00:00" : zone?.replace(/^([+-]\d{2})(\d{2})$/, "$1:$2");
+	const time = `${hour}:${minute}${second && !/^00(?:\.0+)?$/.test(second) ? `:${second}` : ""}`;
+	return `${date} ${time}${offset && offset !== tz ? ` (UTC${offset})` : ""}`;
 }
 
-export function readback(draft, registry) {
+export function readback(draft, registry, tz) {
 	// One sentence each, with no particle whose form depends on the last sound of a name, a title or a number.
 	// A session gets the body alone, so that is what is read back, whatever the draft's title.
 	if (typeof draft.to?.session === "string") return `${draft.to.name ?? draft.to.session}에게 보낼 말, "${draft.body}".`;
 	const name = addresseeName(draft, registry);
-	const due = draft.due ? `, 기한 ${dueText(draft.due)}` : "";
+	const due = draft.due ? `, 기한 ${dueText(draft.due, tz)}` : "";
 	const body = draft.body === draft.title ? "" : `, "${draft.body}"`;
-	return `${name}에게 보낼 지시, "${draft.title}"${body}${due}.`;
+	const done = draft.doneWhen?.length ? `, 완료 조건 ${draft.doneWhen.join("; ")}` : "";
+	return `${name}에게 보낼 지시, "${draft.title}"${body}${done}${due}.`;
 }
 
 export function revise(draft, patch, { registry }) {

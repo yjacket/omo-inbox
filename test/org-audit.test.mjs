@@ -286,6 +286,15 @@ test("the default answer the sweep emits settles the proposal, so it is not emit
 	assert.deepEqual(verbs(run({ proposals: [applied.proposal], nowMs: nowMs + MIN, last: first.last })), []);
 });
 
+test("a shown legacy veto without a default returns to the nudge path", () => {
+	const valid = addRevision(shownProposal({ auto: true, signal: "asked_evidence" }), { form: "default-veto", text: "t", speakable: "s" }, { kind: "head" });
+	const legacy = { ...markShown(valid, { at: NOW, via: "push", nextAt: NOW + GAP }), options: [] };
+	const result = run({ proposals: [legacy], nowMs: NOW + 2 * HOUR });
+	assert.equal(only(result, "proposal.answer").length, 0);
+	assert.equal(result.dockets[0].subject.id, legacy.id);
+	assert.notEqual(result.dockets[0].facts.form, "default-veto");
+});
+
 test("a done item without heardAt is noticed once per report and starts with the sender's name", () => {
 	const items = [work({ state: "done", report: { speakable: "finished" } })];
 	const events = [ev(5, "reported", NOW - HOUR)];

@@ -629,11 +629,11 @@ async function s12() {
 	if (!steps.every(Boolean) || proposal.effect.kind !== "spend") throw new Error(`ask not opened: ${fmt({ steps, effect: proposal.effect })}`);
 	await say("현수막 주문해");
 	const answer = await callTool("answer", { proposalId: proposal.id, choice: "buy" });
-	const selector = `[data-decision-confirm="${proposal.id}"]`;
+	const selector = `[data-decision-confirm="${proposal.id}"][data-choice="buy"]`;
 	await waitFor(`document.querySelector(${fmt(selector)})`, "decision card");
 	const card = await ev(`document.querySelector(${fmt(selector)}).closest("[data-card]").textContent`);
 	const open = (await proposalOf(proposal.id)).state;
-	check("S12 a spoken answer leaves the decision open and shows the exact choice with a confirm button", answer.code === "needs_tap" && open === "open" && card.includes(label) && card.includes(proposal.question), fmt({ code: answer.code, open, card }));
+	check("S12 a spoken answer leaves the decision open and shows both option buttons", answer.code === "needs_tap" && open === "open" && card.includes(label) && card.includes("보류") && card.includes(proposal.question), fmt({ code: answer.code, open, card }));
 	await shots("S12");
 	await tap(selector);
 	const settled = await until(async () => { const p = await proposalOf(proposal.id); return p.state === "accepted" && p; }, "decision accepted after tap");
@@ -651,16 +651,29 @@ async function s13() {
 	check("S13 a spoken answer to a budget change produces a card without settling", first.code === "needs_tap" && !!first.card && (await proposalOf(proposal.id)).state === "open", fmt(first));
 	await reply(first.speech);
 	await say("네 200달러로 해 줘");
-	check("S13 a spoken correction leaves the decision open", (await proposalOf(proposal.id)).state === "open");
+	const other = await callTool("answer", { proposalId: proposal.id, choice: "wait" });
+	const all = `[data-decision-confirm="${proposal.id}"]`;
+	const cardInfo = () => ev(`(() => {
+		const buttons = [...document.querySelectorAll(${fmt(all)})];
+		return { choices: buttons.map((button) => button.dataset.choice), terms: buttons[0]?.closest("[data-card]").textContent };
+	})()`);
+	const before = await cardInfo();
+	check("S13 naming a different option leaves one decision card with the current terms and both options", (await proposalOf(proposal.id)).state === "open" && other.speech.includes("기다리기") && fmt(before.choices) === fmt(["raise", "wait"]) && before.terms.includes(proposal.revisions[0].text), fmt(before));
 	await say("네");
 	check("S13 a spoken yes still leaves the decision open", (await proposalOf(proposal.id)).state === "open");
-	const selector = `[data-decision-confirm="${proposal.id}"]`;
+	const selector = `${all}[data-choice="raise"]`;
 	await waitFor(`document.querySelector(${fmt(selector)})`, "budget answer card");
+	await visit(`?c=${await convId()}`);
+	await waitFor(`document.querySelector(${fmt(selector)})`, "restored budget card");
+	const restored = await cardInfo();
+	check("S13 reloading restores the decision terms and both option buttons", fmt(restored) === fmt(before), fmt(restored));
+	await waitChip("듣는 중");
+	await shots("S13");
 	await tap(selector);
 	const after = await until(async () => { const p = await proposalOf(proposal.id); return p.state === "accepted" && p; }, "budget accepted after tap");
+	await waitFor(`!document.querySelector(${fmt(selector)}) && [...document.querySelectorAll("#log .msg.sys")].some((node) => node.textContent === "답을 전했습니다")`, "browser acknowledged the budget decision");
 	const shop = (await orgState()).orgs.find((entry) => entry.id === "shop");
 	check("S13 the card tap accepts the revision and applies the displayed budget exactly once", after.answers.length === 1 && after.answers[0].via === "screen" && shop.budget.usd === 150, fmt({ state: after.state, budget: shop.budget }));
-	await shots("S13");
 }
 
 async function s15() {
