@@ -1073,3 +1073,39 @@ test("round 6 K5: two overlapping items of different organizations appear once u
 	assert.equal(calendar.conflicts.length, 1);
 	assert.deepEqual([calendar.conflicts[0].a.id, calendar.conflicts[0].b.id], ["c1", "c2"]);
 });
+
+test("round 7 K6: a showing by voice without nextAt gets the sweep's next nudge time and no push follows at once", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { proposalId } = await w.ok(SYSTEM, "proposal.open", {
+		family: "ask",
+		org: "vlay",
+		question: "q?",
+		text: "q?",
+		speakable: "q?",
+		options: [{ value: "a" }, { value: "b" }],
+		effect: { kind: "plain", reversible: "yes", withinGoal: false, withinBudget: true },
+	});
+	const proposal = () => w.proposals().find((entry) => entry.id === proposalId);
+	const notices = () => w.noticesFor(`proposal:${proposalId}`).length;
+	await w.tick();
+	assert.equal(notices(), 1);
+	w.clock += 50 * MIN;
+	assert.ok(proposal().nextAt < w.clock);
+	const heardAt = w.clock;
+	await w.ok(OWNER, "proposal.shown", { proposalId, at: heardAt, via: "voice", form: "full" });
+	assert.equal(proposal().nextAt, heardAt + 45 * MIN);
+	await w.tick();
+	assert.equal(notices(), 1);
+	w.clock = heardAt + 46 * MIN;
+	await w.tick();
+	assert.equal(notices(), 2);
+
+	// A showing that names its next time keeps it.
+	await w.ok(SYSTEM, "proposal.shown", { proposalId, at: w.clock, via: "push", nextAt: w.clock + 7 * MIN, form: "medium" });
+	assert.equal(proposal().nextAt, w.clock + 7 * MIN);
+	// Heard at 22:50 local (+09:00): the next nudge waits for the end of the quiet hours at 08:00.
+	w.clock = Date.UTC(2026, 11, 7, 13, 50);
+	await w.ok(OWNER, "proposal.shown", { proposalId, at: w.clock, via: "voice", form: "full" });
+	assert.equal(proposal().nextAt, Date.UTC(2026, 11, 7, 23, 0));
+});

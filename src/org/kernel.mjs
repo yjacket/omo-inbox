@@ -15,7 +15,7 @@ import { isId, orgPaths } from "./paths.mjs";
 import { loadPolicy, needsTap, policyChangeEffect, policyFor, tzOffsetMin, validatePolicy, validatePolicyChange } from "./policy.mjs";
 import { addRevision, addSignal, answer, escalate, isUnanswered, later, markShown, openProposal, reopenDue } from "./proposals.mjs";
 import { createRegistry } from "./registry.mjs";
-import { conflicts, importSlots, putItem, removeItem } from "./schedule.mjs";
+import { conflicts, importSlots, nextNudgeAt, putItem, removeItem } from "./schedule.mjs";
 import { OrgError, appendJsonl, makeId, readJson, readJsonl, writeJsonIfChanged } from "./store.mjs";
 import { createTelemetry, metrics } from "./telemetry.mjs";
 import { applyMove, tree, whereAreWe } from "./topics.mjs";
@@ -1176,7 +1176,15 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			return { proposalId: proposal.id, class: proposal.class, asked: proposal.asked };
 		},
 		"proposal.revise": proposalVerb((proposal, ctx) => addRevision(proposal, ctx.args, ctx.actor)),
-		"proposal.shown": proposalVerb((proposal, ctx) => markShown(proposal, { at: ctx.args.at ?? ctx.at, via: ctx.args.via, nextAt: ctx.args.nextAt, form: ctx.args.form })),
+		"proposal.shown": proposalVerb((proposal, ctx) => {
+			const at = ctx.args.at ?? ctx.at;
+			const form = ctx.args.form ?? proposal.revisions.at(-1).form;
+			// A showing that names no next time (the live page's) gets the one the sweep gives its own showings.
+			const { minGapMin, vetoMin, quiet } = ctx.policy.nudge;
+			const gap = form === "default-veto" ? Math.max(minGapMin, vetoMin) : minGapMin;
+			const nextAt = ctx.args.nextAt ?? nextNudgeAt({ nowMs: at, lastNudgeAt: at, minGapMin: gap, quiet, tzOffsetMin: tzOffsetMin(ctx.policy.tz) });
+			return markShown(proposal, { at, via: ctx.args.via, nextAt, form });
+		}),
 		"proposal.reopen": proposalVerb((proposal, ctx) => reopenDue(proposal, ctx.at)),
 		"proposal.escalate": proposalVerb((proposal) => escalate(proposal)),
 		"proposal.signal": proposalVerb((proposal, ctx) => addSignal(proposal, isPlain(ctx.args.signal) ? ctx.args.signal : { kind: ctx.args.signal, value: true })),
