@@ -210,6 +210,38 @@ export function createUsageReader(agentDir) {
 	};
 }
 
+// --- memory reflection usage: the engine's own runs for a persona, outside its sessions --------------------------
+
+// Only real folders and files are walked, so a link never leads out of the runs folder.
+function transcriptsBelow(dir) {
+	let entries;
+	try {
+		entries = fs.readdirSync(dir, { withFileTypes: true });
+	} catch {
+		return [];
+	}
+	return entries.flatMap((entry) => {
+		const full = path.join(dir, entry.name);
+		if (entry.isDirectory()) return transcriptsBelow(full);
+		return entry.isFile() && entry.name.endsWith(".jsonl") ? [full] : [];
+	});
+}
+
+export function createMemoryUsageReader(memoryRoot) {
+	return (memoryId, fromMs, toMs) => {
+		if (!plainName(memoryId)) return null;
+		const runs = path.join(memoryRoot, "agents", memoryId, "runtime", "reflection", "runs");
+		try {
+			if (!fs.lstatSync(runs).isDirectory()) return null;
+		} catch {
+			return null;
+		}
+		const total = { usd: 0, tokens: 0 };
+		for (const file of transcriptsBelow(runs)) addUsage(total, readEntries(file), fromMs, toMs);
+		return total;
+	};
+}
+
 // --- routes -----------------------------------------------------------------------------------------------
 
 export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBody, allow, home, now }) {
@@ -449,6 +481,7 @@ export function createOrgRuntime({
 		notify,
 		speakable,
 		readUsage: createUsageReader(agentDirOf(env, homedir)),
+		readMemoryUsage: createMemoryUsageReader(memoryRoot),
 		memoryExists: (memoryId) => fs.existsSync(path.join(memoryRoot, "agents", memoryId, "repo")),
 		isRunning: async (sessionId) => (await launcher.isRunning(sessionId)) || isLive(sessionId),
 		closeSession,

@@ -70,6 +70,8 @@ export function world({ fetchImpl, model } = {}) {
 		usage: new Map(),
 		// Sessions whose usage is reported in tokens only, priced by policy.budget.usdPerMTok.
 		tokens: new Map(),
+		// Memory reflection runs per memory id, each `{ at, tokens }`.
+		reflections: new Map(),
 		noMemory: new Set(),
 		feedback: [],
 		hold: null,
@@ -161,6 +163,10 @@ export function world({ fetchImpl, model } = {}) {
 			readUsage: (sessionId) => {
 				if (w.tokens.has(sessionId)) return { usd: 0, tokens: w.tokens.get(sessionId) };
 				return w.usage.has(sessionId) ? { usd: w.usage.get(sessionId), tokens: 0 } : null;
+			},
+			readMemoryUsage: (memoryId, fromMs, toMs) => {
+				const runs = (w.reflections.get(memoryId) ?? []).filter((run) => run.at >= fromMs && run.at <= toMs);
+				return { usd: 0, tokens: runs.reduce((sum, run) => sum + run.tokens, 0) };
 			},
 			memoryExists: (memoryId) => !w.noMemory.has(memoryId),
 			isRunning: async (sessionId) => w.running.has(sessionId),

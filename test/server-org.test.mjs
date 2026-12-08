@@ -8,7 +8,7 @@ import { createServer } from "../src/server.mjs";
 import { createPusher } from "../src/push.mjs";
 import { createScheduler } from "../src/policy.mjs";
 import { createThreads } from "../src/threads.mjs";
-import { QA_HOOKS, createOrgRuntime, createUsageReader, moduleEnv } from "../src/org-http.mjs";
+import { QA_HOOKS, createMemoryUsageReader, createOrgRuntime, createUsageReader, moduleEnv } from "../src/org-http.mjs";
 
 const START = Date.UTC(2026, 11, 7, 1, 0);
 const MIN = 60000;
@@ -632,4 +632,34 @@ test("readUsage never follows a task id out of its store", (t) => {
 	f.write(path.join(f.store, "tasks", "t3.json"), JSON.stringify({ task_id: "../../x", parent_session_id: "sid-main" }));
 	f.write(path.join(f.cwd, ".omo", "x", "2026-12-07T01-01-00-000Z_outside.jsonl"), f.lines([f.entry]));
 	assert.deepEqual(f.read("sid-main", START, START + 60 * MIN), { usd: 1, tokens: 100 });
+});
+
+test("readMemoryUsage sums the reflection runs of one persona and nothing else", (t) => {
+	const tmp = makeTmpHome("org-memory-");
+	t.after(tmp.cleanup);
+	const root = path.join(tmp.home, "memory");
+	const runs = (memoryId) => path.join(root, "agents", memoryId, "runtime", "reflection", "runs");
+	const entry = (at, usd, tokens) => JSON.stringify({ type: "message", timestamp: new Date(at).toISOString(), message: { role: "assistant", usage: { totalTokens: tokens, cost: { total: usd } } } });
+	const write = (file, text) => {
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, text);
+	};
+	const name = "2026-12-07T01-00-00-000Z_run.jsonl";
+	write(path.join(runs("dev-1"), "reflection-run-1", name), `${entry(START + MIN, 1, 100)}\n${entry(START - 10 * MIN, 50, 5000)}\n`);
+	write(path.join(runs("dev-1"), "reflection-run-2", name), `${entry(START + 2 * MIN, 2, 200)}\n`);
+	write(path.join(runs("dev-1"), "reflection-run-3", name), entry(START + MIN, 9, 900).slice(0, 40));
+	fs.mkdirSync(path.join(runs("dev-1"), "reflection-run-4", name), { recursive: true });
+	write(path.join(runs("qa-1"), "reflection-run-1", name), `${entry(START + MIN, 7, 700)}\n`);
+	// Beside the runs folder, behind a link inside it, and where "../x" would lead: none of these is a run.
+	write(path.join(root, "agents", "dev-1", "runtime", "reflection", name), `${entry(START + MIN, 30, 3000)}\n`);
+	write(path.join(tmp.home, "elsewhere", name), `${entry(START + MIN, 40, 4000)}\n`);
+	fs.symlinkSync(path.join(tmp.home, "elsewhere"), path.join(runs("dev-1"), "linked"), "junction");
+	write(path.join(root, "x", "runtime", "reflection", "runs", "reflection-run-1", name), `${entry(START + MIN, 60, 6000)}\n`);
+	const read = createMemoryUsageReader(root);
+	assert.deepEqual(read("dev-1", START, START + 60 * MIN), { usd: 3, tokens: 300 });
+	assert.equal(read("../x", START, START + 60 * MIN), null);
+	assert.equal(read("head-1", START, START + 60 * MIN), null);
+	fs.mkdirSync(path.dirname(runs("linked-1")), { recursive: true });
+	fs.symlinkSync(path.join(tmp.home, "elsewhere"), runs("linked-1"), "junction");
+	assert.equal(read("linked-1", START, START + 60 * MIN), null);
 });

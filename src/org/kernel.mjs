@@ -168,7 +168,7 @@ async function readCapped(response, max) {
 	return Buffer.concat(chunks).toString("utf8");
 }
 
-export function createKernel({ home, now, launcher, model, notify, speakable, readUsage, memoryExists, isRunning, closeSession, stopSession, readFeedback, fetch, git, log, cli }) {
+export function createKernel({ home, now, launcher, model, notify, speakable, readUsage, readMemoryUsage, memoryExists, isRunning, closeSession, stopSession, readFeedback, fetch, git, log, cli }) {
 	const P = orgPaths(home);
 	const telemetry = createTelemetry({ home, now });
 	const rel = (file) => path.relative(home, file).replaceAll("\\", "/");
@@ -240,7 +240,10 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		for (const session of sessions) byPersona.set(session.personaId, new Set([...(byPersona.get(session.personaId) ?? []), session.sessionId]));
 		const usage = { personas: {}, orgs: {} };
 		for (const persona of registry.personas) {
-			const { usd } = usageOf(byPersona.get(persona.id) ?? [], readUsage, policy.budget.usdPerMTok, { fromMs, toMs: at });
+			const period = { fromMs, toMs: at };
+			const usd =
+				usageOf(byPersona.get(persona.id) ?? [], readUsage, policy.budget.usdPerMTok, period).usd +
+				usageOf([persona.memoryId], readMemoryUsage, policy.budget.usdPerMTok, period).usd;
 			usage.personas[persona.id] = usd;
 			usage.orgs[persona.org] = (usage.orgs[persona.org] ?? 0) + usd;
 		}

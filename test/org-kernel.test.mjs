@@ -1109,3 +1109,38 @@ test("round 7 K6: a showing by voice without nextAt gets the sweep's next nudge 
 	await w.ok(OWNER, "proposal.shown", { proposalId, at: w.clock, via: "voice", form: "full" });
 	assert.equal(proposal().nextAt, Date.UTC(2026, 11, 7, 23, 0));
 });
+
+test("reflection runs count toward the persona's cap and its organization, and the next order is held", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const sessionId = await activate(w, await order(w));
+	w.running.delete(sessionId);
+	const { memoryId } = w.registry().personas.find((persona) => persona.id === "dev");
+	// 2 usd of sessions and, at 2 usd per million tokens, 24 usd of reflection runs against dev's cap of 25.
+	w.usage.set(sessionId, 2);
+	w.reflections.set(memoryId, [{ at: w.clock, tokens: 12_000_000 }]);
+	const state = await w.kernel.query.state();
+	const dev = state.personas.find((entry) => entry.id === "dev");
+	assert.deepEqual([dev.usedUsd, dev.budgetLevel], [26, "stop"]);
+	assert.equal(state.orgs.find((entry) => entry.id === "vlay").usedUsd, 26);
+	const second = await order(w, { title: "두 번째" });
+	await w.tick();
+	await w.ok(HEAD, "work.assign", { workId: second, assignee: "dev" });
+	await finishDockets(w, "route", second);
+	await w.tick();
+	assert.equal(w.item(second).state, "hold");
+	assert.equal(w.launches.filter((launch) => launch.message === `org-order ${second}`).length, 0);
+});
+
+test("a reflection run from before the budget period is not counted", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { memoryId } = w.registry().personas.find((persona) => persona.id === "dev");
+	// The period starts on Monday 00:00 at +09:00, ten hours before START.
+	w.reflections.set(memoryId, [
+		{ at: START - 11 * 60 * MIN, tokens: 12_000_000 },
+		{ at: START, tokens: 1_000_000 },
+	]);
+	const dev = (await w.kernel.query.state()).personas.find((entry) => entry.id === "dev");
+	assert.deepEqual([dev.usedUsd, dev.budgetLevel], [2, "ok"]);
+});
