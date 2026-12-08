@@ -314,7 +314,8 @@ test("G5 revision grant: a revision 1 screen grant cannot settle revision 2", as
 	p.revisions.push({ n: 2, form: "full", text: "Revised terms", speakable: "Revised terms", shown: [] });
 	fs.writeFileSync(file, JSON.stringify(p));
 	const out = (await postJson(ctx, "/api/org/cmd", { commandId: "stale-card", verb: "proposal.answer", confirm: token, args: { proposalId, choice: "accept", via: "screen" } })).body;
-	assert.equal(out.code, "stale_revision");
+	assert.equal(out.code, "stale_card");
+	assert.match(out.message, new RegExp(`proposal ${proposalId}`));
 	assert.deepEqual(proposal().answers, []);
 	assert.equal(persona()?.state, "proposed");
 	assert.deepEqual(effects(), []);

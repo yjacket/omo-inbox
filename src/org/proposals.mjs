@@ -164,11 +164,6 @@ export function decisionEffectLine({ family, reportCloses }, option = { value: n
 export const displayOptions = (proposal) => optionsOf(proposal)
 	.map((option) => ({ ...option, effectLine: decisionEffectLine(proposal, option) }));
 
-export function displayDecision(proposal, reportCard) {
-	if (!reportCard) return proposal;
-	return { ...proposal, cardEpoch: reportCard.closeEpoch ?? reportCard.recordEpoch, reportCloses: reportCard.closeEpoch !== null };
-}
-
 function lastShown(proposal) {
 	const revisions = proposal.revisions ?? [];
 	for (let index = revisions.length - 1; index >= 0; index -= 1) {

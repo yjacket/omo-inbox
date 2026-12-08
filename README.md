@@ -816,7 +816,7 @@ The chief secretary doesn't speak in `/live`; the owner talks with the voice ass
 | Stuck `again`, `stop`, `cancel` | Retry resets the named failures and stages one eligible docket, not a launch. Stop records a durable kind/subject barrier. Cancel closes the named work. | The named failures must still support the option; Retry also requires eligibility under current dispatch rules. A changed subject requires a fresh decision. |
 | Calendar conflict `keep`, `drop` | Keep records the answer and leaves the calendar alone; Drop removes only the named slot. | A missing or changed slot refuses Drop, including different content under the same ID; refresh the calendar. |
 
-The server rechecks each effect target inside settlement: the linked work must still be eligible, the pending registry operation must still match, and a persona receiving work, headship, a budget change, or a new docket must still be active. A target refusal does not change the card or business records. Refresh and use a fresh proposal for a changed target.
+A card settles only if the records and fields the selected option depended on are unchanged since it was shown. Otherwise the server returns `stale_card` and names the changed record, without changing the card or business records. Show a fresh card to answer again if the operation is still eligible.
 
 For a decision with listed options, only an exact option value answers it; free text is an optional note, never the choice. A text-only answer is valid only without listed options. A default-veto revision requires one declared default option (`rec: true`). After the veto window, only that option is applied. If an older proposal has no valid default, it stays open and returns to the normal nudge path.
 

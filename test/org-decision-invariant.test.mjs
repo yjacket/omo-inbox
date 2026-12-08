@@ -492,7 +492,9 @@ test("gate 7 a failing merge follow-up leaves the proposal open and registry unc
 	const retirement = await f.screen("org", retire);
 	assert.equal((await f.submit(retirement, "accept", (await f.grant(retirement, "accept")).token)).ok, true);
 	const prior = f.w.registry();
-	assert.equal((await f.submit(card, "accept", token)).code, "bad_state");
+	const receipt = await f.submit(card, "accept", token);
+	assert.equal(receipt.code, "stale_card");
+	assert.match(receipt.message, /persona qa/);
 	assert.deepEqual(f.w.registry(), prior);
 	assert.equal(f.proposal(proposalId).state, "open");
 	assert.deepEqual(f.proposal(proposalId).answers, []);

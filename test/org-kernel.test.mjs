@@ -777,7 +777,8 @@ test("a screen token for a proposal does not answer a rewrite queued between the
 	};
 	const { token } = await post("confirm", { subject: { type: "proposal", id: owned.id }, revision: owned.revisions.at(-1).n, choice: "finish" });
 	const answered = await post("cmd", { commandId: "screen-answer", verb: "proposal.answer", args: { proposalId: owned.id, choice: "finish" }, confirm: token });
-	assert.equal(answered.code, "stale_revision");
+	assert.equal(answered.code, "stale_card");
+	assert.match(answered.message, new RegExp(`proposal ${owned.id}`));
 	const stored = w.proposals().find((proposal) => proposal.id === owned.id);
 	assert.equal(stored.revisions.length, 2);
 	assert.equal((stored.answers ?? []).length, 0);

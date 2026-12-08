@@ -772,4 +772,90 @@ test.describe("pre-gate class: target removed or retired after display", () => {
 		const id = await f.open("conflict", [opt("keep"), opt("drop", { id: item.id })]);
 		await expectRefusal(f, id, "drop", () => f.w.ok(OWNER, "calendar.put", { item: { ...item, title: "New slot" } }), "live");
 	});
+
+	const staleDependency = async (f, id, choice, change, record, { fresh = false, grantLate = false } = {}) => {
+		const old = await f.shown(id, "live");
+		const bound = grantLate ? null : (await f.grant(old, choice)).token;
+		if (!grantLate) assert.ok(bound);
+		await change();
+		const before = await f.snapshot();
+		const stops = [...f.w.stops];
+		const granted = grantLate ? await f.grant(old, choice) : { token: bound };
+		const receipt = granted.token ? await f.submit(old, choice, granted.token) : granted;
+		assert.equal(receipt.code, "stale_card", JSON.stringify(receipt));
+		assert.match(receipt.message, new RegExp(record));
+		assert.deepEqual(await f.snapshot(), before);
+		assert.deepEqual(f.w.stops, stops);
+		assert.equal(f.p(id).state, "open");
+		if (fresh) {
+			const card = await f.shown(id);
+			const { token } = await f.grant(card, choice);
+			assert.ok(token);
+			assert.equal((await f.submit(card, choice, token)).ok, true);
+			assert.equal((await f.submit(card, choice, token)).ok, false);
+			assert.equal(f.p(id).answers.length, 1);
+		}
+	};
+
+	test("fingerprint ask/report: depends on the report assignee's authority", async (t) => {
+		const f = await fixture(t);
+		const { cards: [card] } = await checked(f.w, ["finish"]);
+		await staleDependency(f, card.id, "finish", () => retire(f, HEAD.personaId, "dev"), "dev");
+	});
+
+	test("fingerprint hire: candidate identity in the displayed hire changed", async (t) => {
+		const f = await fixture(t);
+		const { proposalId } = await f.w.ok(HEAD, "registry.hirePropose", { persona: candidate });
+		await staleDependency(f, proposalId, "accept", () => f.w.ok(OWNER, "registry.rename", { personaId: candidate.id, name: "New name" }), candidate.id, { fresh: true, grantLate: true });
+	});
+
+	for (const [family, verb, args] of [
+		["retire/succession", "registry.retirePropose", { personaId: "dev", successor: "qa" }],
+		["merge", "registry.mergePropose", { from: "dev", into: "qa" }],
+	]) {
+		test(`fingerprint ${family}: role card cannot become a headship transfer`, async (t) => {
+			const f = await fixture(t);
+			const { proposalId } = await f.w.ok(OWNER, verb, args);
+			await staleDependency(f, proposalId, "accept", () => retire(f, HEAD.personaId, "dev"), "dev");
+			assert.equal(f.persona("dev").kind, "head");
+			assert.equal(f.persona("qa").kind, "role");
+		});
+	}
+
+	test("fingerprint goal: target's weight changed under the same ID", async (t) => {
+		const f = await fixture(t);
+		await f.w.ok(OWNER, "goal.set", { org: "vlay", goal: GOAL });
+		const { proposalId } = await f.w.ok(HEAD, "goal.set", { org: "vlay", goal: { ...GOAL, title: "New objective" } });
+		await staleDependency(f, proposalId, "accept", () => f.w.ok(OWNER, "goal.set", { org: "vlay", goal: { ...GOAL, weight: 2 } }), GOAL.id);
+	});
+
+	test("fingerprint budget: target's kind changed without changing its cap", async (t) => {
+		const f = await fixture(t);
+		const id = await f.open("budget", [opt("raise", { id: "qa", usd: 37 }), opt("wait")]);
+		await staleDependency(f, id, "raise", () => retire(f, HEAD.personaId, "qa"), "qa", { fresh: true });
+	});
+
+	test("fingerprint rework: the receiving persona changed from role to head", async (t) => {
+		const f = await fixture(t);
+		const workId = await active(f.w, "Held for rerouting");
+		await f.w.ok(SYSTEM, "work.hold", { workId, reason: "rework" });
+		const id = await f.open("rework", [opt("reroute", { workId, assignee: "qa" })], { workId });
+		await staleDependency(f, id, "reroute", () => retire(f, HEAD.personaId, "qa"), "qa");
+	});
+
+	test("fingerprint stuck: Cancel cannot act after successful routing", async (t) => {
+		const f = await fixture(t);
+		const { options, workId, subject } = await stuck(f, "route");
+		const id = await f.open("stuck", options, { workId, subject });
+		await staleDependency(f, id, "cancel", () => f.w.ok(HEAD, "work.assign", { workId, assignee: "qa" }), workId);
+		assert.equal(f.w.item(workId).assignee, "qa");
+	});
+
+	test("fingerprint calendar conflict: changing the slot time invalidates Drop", async (t) => {
+		const f = await fixture(t);
+		const item = slot("moved");
+		await f.w.ok(OWNER, "calendar.put", { item });
+		const id = await f.open("conflict", [opt("keep"), opt("drop", { id: item.id })]);
+		await staleDependency(f, id, "drop", () => f.w.ok(OWNER, "calendar.put", { item: { ...item, end: "2026-12-08T03:00:00Z" } }), item.id, { fresh: true });
+	});
 });

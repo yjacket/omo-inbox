@@ -4,7 +4,7 @@ import { redact } from "./redact.mjs";
 import { shapeSpeech } from "./org/digest.mjs";
 import { dueText, readback } from "./org/intake.mjs";
 import { hasNegation, tzOffsetMin } from "./org/policy.mjs";
-import { decisionEffectLine, displayDecision, displayOptions } from "./org/proposals.mjs";
+import { decisionEffectLine, displayOptions } from "./org/proposals.mjs";
 import { OrgError, appendJsonl, readJson, readJsonl, writeJsonIfChanged } from "./org/store.mjs";
 import { say as topicSay } from "./org/topics.mjs";
 
@@ -357,9 +357,8 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		if (!id || !org.exists()) return null;
 		const [record] = await org.query.proposals({ id });
 		if (!record || record.state !== "open") return null;
-		const reportCard = org.query.reportCard?.(record);
-		let proposal = displayDecision(record, reportCard);
-		if (reportCard && epoch === reportCard.recordEpoch) proposal = { ...proposal, reportCloses: false, cardEpoch: epoch };
+		const view = org.query.cardView?.(record, epoch);
+		const proposal = view ? { ...record, cardEpoch: view.cardEpoch, reportCloses: view.reportCloses } : record;
 		const revision = proposal.revisions.at(-1);
 		const cardEpoch = proposal.cardEpoch ?? 0;
 		if (epoch !== undefined && epoch !== cardEpoch) return null;
