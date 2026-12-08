@@ -859,6 +859,25 @@ test("message_end alone can supply the turn text", async () => {
 	assert.equal(harness.items()[0].raw.text, "배포 준비가 끝났습니다.");
 });
 
+test("an omo-health budget block never reaches the phone line or the final; a fenced example stays", async () => {
+	const block = '<omo-budget kind="estimate">\n{"v":1,"requestId":"req-1","remainingUsd":{"p10":2,"p50":4,"p90":9}}\n</omo-budget>';
+	const harness = makeCapture();
+	const ctx = fakeCtx();
+	harness.capture.onSessionStart(ctx);
+	await runLineTurn(harness, ctx, { text: `QA 라운드 2를 끝냈습니다.\n\n${block}` });
+	await harness.advance(2500);
+	const [line, final] = harness.items();
+	assert.equal(line.raw.text, "QA 라운드 2를 끝냈습니다.");
+	assert.equal(final.raw.final, "QA 라운드 2를 끝냈습니다.");
+
+	const fenced = `예시:\n\`\`\`\n${block}\n\`\`\``;
+	const kept = makeCapture();
+	kept.capture.onSessionStart(ctx);
+	await runLineTurn(kept, ctx, { text: fenced });
+	await kept.flush();
+	assert.equal(kept.items()[0].raw.text, fenced);
+});
+
 test("the cache post only fires when warmUntil moves by more than 30 s", async () => {
 	const tracker = { value: { warmUntil: START_AT + 300_000, ttlSec: 300 }, onAssistantStart: () => tracker.value };
 	const harness = makeCapture({ cacheTracker: tracker });

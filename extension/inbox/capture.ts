@@ -39,6 +39,32 @@ const REQUEST_META_LIMIT = 600;
 const QUEUE_LIMIT = 200;
 const STATE_REASONS_MAX = 10;
 const STATE_REASON_LIMIT = 40;
+// omo-health's budget block (omo-health#54): a line-start `<omo-budget kind="estimate|change">`, a JSON body and
+// `</omo-budget>`, outside ``` fences. It is for the health daemon, not the phone, so captured text leaves it out.
+const BUDGET_OPEN = /^<omo-budget\s+kind\s*=\s*"(?:estimate|change)"\s*>\s*$/;
+const BUDGET_CLOSE = /^\s*<\/omo-budget>\s*$/;
+const FENCE_LINE = /^\s*```/;
+
+/** Drops omo-health budget blocks (and one still open at the end) from a message text; fenced examples stay. */
+export function withoutBudgetBlocks(text: string): string {
+	if (!text.includes("<omo-budget")) return text;
+	const kept: string[] = [];
+	let fence = false;
+	let inBlock = false;
+	for (const line of text.split(/\r?\n/)) {
+		if (inBlock) {
+			if (BUDGET_CLOSE.test(line)) inBlock = false;
+			continue;
+		}
+		if (FENCE_LINE.test(line)) fence = !fence;
+		if (!fence && BUDGET_OPEN.test(line)) {
+			inBlock = true;
+			continue;
+		}
+		kept.push(line);
+	}
+	return kept.join("\n").replace(/\n{3,}/g, "\n\n");
+}
 const STATE_BOARDS_MAX = 5;
 /** C8: resolvedBy of an answer that came through the phone bridge. */
 const BRIDGE_RESOLVED_BY = "omo_inbox";
@@ -141,13 +167,13 @@ export function createCapture(deps: CaptureDeps) {
 
 	function messageText(message: any): string {
 		const content = message?.content;
-		if (typeof content === "string") return content.trim();
+		if (typeof content === "string") return withoutBudgetBlocks(content).trim();
 		if (!Array.isArray(content)) return "";
 		let text = "";
 		for (const part of content) {
 			if (part && part.type === "text" && typeof part.text === "string") text += part.text;
 		}
-		return text.trim();
+		return withoutBudgetBlocks(text).trim();
 	}
 
 	function lastAssistantText(messages: any): string {
