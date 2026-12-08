@@ -316,7 +316,7 @@ test("remote exports: exact URL, redirects refused and logged, a valid export im
 	assert.ok(w.launches.length > 0);
 	answer = "ok";
 	await w.ok(OWNER, "calendar.sync", { org: "corp" });
-	assert.equal(w.kernel.query.calendar().filter((entry) => entry.org === "corp").length, 1);
+	assert.equal(w.kernel.query.calendar().items.filter((entry) => entry.org === "corp").length, 1);
 	const pulls = w.fetches.length;
 	await w.tick();
 	assert.equal(w.fetches.length, pulls);
@@ -936,4 +936,140 @@ test("round 5: after one tick has settled an order, a tick with nothing to do ru
 	await w.tick();
 	assert.equal(w.launches.length, 1);
 	assert.equal(w.runningChecks, held);
+});
+
+test("round 6 K1: state shows what each persona and organization used, priced from tokens, with its level", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const devSession = await activate(w, await order(w));
+	const qaSession = await activate(w, await order(w, { to: "검수자", title: "검수" }), { assignee: "qa" });
+	// 2 USD per million tokens: dev uses 20 of its 25 (warn), qa 25 of its 25 (stop).
+	w.tokens.set(devSession, 10_000_000);
+	w.tokens.set(qaSession, 12_500_000);
+	const state = await w.kernel.query.state();
+	const persona = (id) => state.personas.find((entry) => entry.id === id);
+	assert.deepEqual([persona("dev").usedUsd, persona("dev").budgetLevel], [20, "warn"]);
+	assert.deepEqual([persona("qa").usedUsd, persona("qa").budgetLevel], [25, "stop"]);
+	assert.deepEqual([persona("vlay-head").usedUsd, persona("vlay-head").budgetLevel], [0, "ok"]);
+	const org = () => w.kernel.query.state().then((next) => next.orgs.find((entry) => entry.id === "vlay"));
+	assert.deepEqual(await org().then(({ usedUsd, budgetLevel }) => [usedUsd, budgetLevel]), [45, "ok"]);
+	await w.ok(OWNER, "budget.set", { id: "vlay", usd: 50 });
+	assert.deepEqual(await org().then(({ usedUsd, budgetLevel }) => [usedUsd, budgetLevel]), [45, "warn"]);
+	await w.ok(OWNER, "budget.set", { id: "vlay", usd: 45 });
+	assert.deepEqual(await org().then(({ usedUsd, budgetLevel }) => [usedUsd, budgetLevel]), [45, "stop"]);
+});
+
+async function hireForOrder(w) {
+	const workId = await order(w, { to: "브이레이", title: "로고 그리기" });
+	await w.tick();
+	const { proposalId, personaId } = await w.ok(HEAD, "registry.hirePropose", { persona: { id: "designer", org: "vlay", name: "디자이너", role: "designer" }, workId });
+	assert.equal(w.item(workId).state, "hold");
+	return { workId, proposalId, personaId };
+}
+
+const proposalOf = (w, id) => w.proposals().find((proposal) => proposal.id === id);
+const onboardOf = (w, personaId) => w.dockets().filter((docket) => docket.kind === "onboard" && docket.personaId === personaId);
+
+test("round 6 K2: a direct hireApprove answers the open hire proposal and resumes the held order", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { workId, proposalId, personaId } = await hireForOrder(w);
+	await w.ok(OWNER, "registry.hireApprove", { personaId });
+	assert.equal(w.registry().personas.find((persona) => persona.id === personaId).state, "active");
+	assert.equal(onboardOf(w, personaId).length, 1);
+	const proposal = proposalOf(w, proposalId);
+	assert.equal(proposal.state, "accepted");
+	assert.deepEqual(proposal.answers.map(({ choice, via }) => [choice, via]), [["accept", "keyboard"]]);
+	assert.equal((await w.kernel.query.state()).waiting.some((entry) => entry.id === proposalId), false);
+	assert.equal(w.item(workId).state, "routed");
+	assert.equal(w.item(workId).hold, null);
+	await w.tick();
+	w.clock += 60 * MIN;
+	await w.tick();
+	assert.equal(w.noticesFor(`proposal:${proposalId}`).length, 0);
+	assert.equal((await w.exec(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" })).code, "bad_state");
+	assert.equal(onboardOf(w, personaId).length, 1);
+});
+
+test("round 6 K2: a direct reject of a proposed hire closes its proposal and resumes the held order", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { workId, proposalId, personaId } = await hireForOrder(w);
+	await w.ok(OWNER, "registry.reject", { kind: "hire", id: personaId });
+	assert.equal(w.registry().personas.some((persona) => persona.id === personaId), false);
+	const proposal = proposalOf(w, proposalId);
+	assert.equal(proposal.state, "accepted");
+	assert.deepEqual(proposal.answers.map(({ choice, via }) => [choice, via]), [["reject", "keyboard"]]);
+	assert.equal((await w.kernel.query.state()).waiting.some((entry) => entry.id === proposalId), false);
+	assert.equal(w.item(workId).state, "routed");
+	assert.equal(onboardOf(w, personaId).length, 0);
+});
+
+test("round 6 K2: a direct retireApprove answers the open retirement proposal", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	await activate(w, workId);
+	const { proposalId } = await w.ok(OWNER, "registry.retirePropose", { personaId: "dev", successor: "qa", reason: "역할 정리" });
+	await w.ok(OWNER, "registry.retireApprove", { personaId: "dev" });
+	assert.equal(w.registry().personas.find((persona) => persona.id === "dev").state, "retired");
+	assert.deepEqual(proposalOf(w, proposalId).answers.map(({ choice, via }) => [choice, via]), [["accept", "keyboard"]]);
+	assert.equal(w.item(workId).assignee, "qa");
+});
+
+test("round 6 K2: an answer through proposal.answer still applies the hire exactly once", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { workId, proposalId, personaId } = await hireForOrder(w);
+	await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" }, "hire-answer");
+	assert.equal(w.registry().personas.find((persona) => persona.id === personaId).state, "active");
+	assert.equal(onboardOf(w, personaId).length, 1);
+	assert.deepEqual(proposalOf(w, proposalId).answers.map(({ choice, via }) => [choice, via]), [["accept", "screen"]]);
+	assert.equal(w.commandLines().filter((line) => line.commandId === "hire-answer:approve" && line.result?.ok === true).length, 1);
+	assert.equal(w.events().filter((event) => event.workId === workId && event.type === "resumed").length, 1);
+	assert.equal(w.item(workId).state, "routed");
+	assert.equal((await w.exec(OWNER, "registry.hireApprove", { personaId })).code, "bad_state");
+	assert.equal(onboardOf(w, personaId).length, 1);
+});
+
+test("round 6 K3: state carries the policy, each organization's goals and the session ids of persona sessions", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	await w.ok(OWNER, "goal.set", { org: "vlay", goal: GOAL });
+	const workId = await order(w);
+	const sessionId = await activate(w, workId);
+	const state = await w.kernel.query.state();
+	assert.deepEqual(state.policy.voice.allowed, ["webspeech", "openai-live", "gemini-live"]);
+	assert.equal(state.policy.budget.usdPerMTok, 2);
+	assert.deepEqual(state.orgs.find((org) => org.id === "vlay").goals.map((goal) => goal.id), [GOAL.id]);
+	assert.ok(state.personaSessions.includes(sessionId));
+	assert.equal(new Set(state.personaSessions).size, state.personaSessions.length);
+	assert.equal(state.personaSessions.includes("an-inbox-session"), false);
+});
+
+test("round 6 K4: query.work ranks the items, so the later one that serves a weight-5 goal comes first", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	await w.ok(OWNER, "goal.set", { org: "vlay", goal: { id: "g5", period: "week", weight: 5, title: "출시" } });
+	const first = await order(w, { title: "첫째" });
+	w.clock += MIN;
+	const second = await order(w, { title: "둘째" });
+	w.clock += MIN;
+	const third = await order(w, { title: "셋째" });
+	await w.tick();
+	await w.ok(HEAD, "work.assign", { workId: third, assignee: "dev", goalId: "g5" });
+	assert.deepEqual(w.kernel.query.work().map((item) => item.id), [third, first, second]);
+	assert.deepEqual(w.kernel.query.work({ state: "routed" }).map((item) => item.id), [first, second]);
+});
+
+test("round 6 K5: two overlapping items of different organizations appear once under conflicts", async (t) => {
+	const w = await setup({ biz: true });
+	t.after(w.cleanup);
+	await w.ok(OWNER, "calendar.put", { item: { id: "c1", org: "vlay", start: "2026-12-08T01:00:00.000Z", end: "2026-12-08T03:00:00.000Z", title: "출시 회의" } });
+	await w.ok(OWNER, "calendar.put", { item: { id: "c2", org: "biz", start: "2026-12-08T02:00:00.000Z", end: "2026-12-08T04:00:00.000Z", title: "고객 미팅" } });
+	await w.ok(OWNER, "calendar.put", { item: { id: "c3", org: "biz", start: "2026-12-08T05:00:00.000Z", end: "2026-12-08T06:00:00.000Z", title: "정리" } });
+	const calendar = w.kernel.query.calendar();
+	assert.deepEqual(calendar.items.map((item) => item.id), ["c1", "c2", "c3"]);
+	assert.equal(calendar.conflicts.length, 1);
+	assert.deepEqual([calendar.conflicts[0].a.id, calendar.conflicts[0].b.id], ["c1", "c2"]);
 });

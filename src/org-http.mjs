@@ -262,7 +262,7 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 			case "proposals":
 				return { body: { items: kernel.query.proposals(filter(["state", "org", "workId", "family"])) } };
 			case "calendar":
-				return { body: { items: kernel.query.calendar({ from: q("from"), to: q("to") }) } };
+				return { body: kernel.query.calendar({ from: q("from"), to: q("to") }) };
 			case "export":
 				return { body: kernel.query.export(q("org")) };
 			case "metrics": {

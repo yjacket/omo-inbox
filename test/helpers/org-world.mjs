@@ -68,6 +68,8 @@ export function world({ fetchImpl, model } = {}) {
 		fetches: [],
 		modelCalls: [],
 		usage: new Map(),
+		// Sessions whose usage is reported in tokens only, priced by policy.budget.usdPerMTok.
+		tokens: new Map(),
 		noMemory: new Set(),
 		feedback: [],
 		hold: null,
@@ -156,7 +158,10 @@ export function world({ fetchImpl, model } = {}) {
 				w.notices.push(notice);
 			},
 			speakable: (text) => text,
-			readUsage: (sessionId) => (w.usage.has(sessionId) ? { usd: w.usage.get(sessionId), tokens: 0 } : null),
+			readUsage: (sessionId) => {
+				if (w.tokens.has(sessionId)) return { usd: 0, tokens: w.tokens.get(sessionId) };
+				return w.usage.has(sessionId) ? { usd: w.usage.get(sessionId), tokens: 0 } : null;
+			},
 			memoryExists: (memoryId) => !w.noMemory.has(memoryId),
 			isRunning: async (sessionId) => w.running.has(sessionId),
 			closeSession: async (sessionId) => {

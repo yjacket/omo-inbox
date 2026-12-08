@@ -15,7 +15,7 @@ import { isId, orgPaths } from "./paths.mjs";
 import { loadPolicy, needsTap, policyChangeEffect, policyFor, tzOffsetMin, validatePolicy, validatePolicyChange } from "./policy.mjs";
 import { addRevision, addSignal, answer, escalate, isUnanswered, later, markShown, openProposal, reopenDue } from "./proposals.mjs";
 import { createRegistry } from "./registry.mjs";
-import { importSlots, putItem, removeItem } from "./schedule.mjs";
+import { conflicts, importSlots, putItem, removeItem } from "./schedule.mjs";
 import { OrgError, appendJsonl, makeId, readJson, readJsonl, writeJsonIfChanged } from "./store.mjs";
 import { createTelemetry, metrics } from "./telemetry.mjs";
 import { applyMove, tree, whereAreWe } from "./topics.mjs";
@@ -899,6 +899,34 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		return { docketId: docket.id, state: next.state };
 	};
 
+	function answeredTelemetry(ctx, proposal, choice) {
+		const shownAt = firstShown(proposal);
+		ctx.tx.telemetry.push({
+			event: "proposal.answered",
+			reason: proposal.options.some((option) => option.value === choice) ? "accept" : "rework",
+			measures: { waitedMs: shownAt === null ? 0 : ctx.at - shownAt },
+		});
+	}
+
+	/**
+	 * A direct approval or rejection answers the approval proposal still open for the same subject (the id its
+	 * reject option names), as the owner by keyboard, and resumes what waited on it. Run as that proposal's own
+	 * follow-up it finds the proposal answered and does nothing.
+	 */
+	function settleApproval(ctx, family, subjectId, choice) {
+		const proposal = allProposals().find(
+			(entry) => entry.family === family && isUnanswered(entry) && entry.options.find((option) => option.value === "reject")?.args?.id === subjectId,
+		);
+		if (!proposal) return;
+		const answered = answer(proposal, { choice, via: "keyboard" }, { now: ctx.at, policy: ctx.policy });
+		if (!answered.ok) fail(answered.code, `${proposal.id} cannot be answered`);
+		ctx.tx.put(P.proposalFile(proposal.id), answered.proposal);
+		answeredTelemetry(ctx, proposal, choice);
+		for (const item of allItems()) {
+			if (item.state === "hold" && item.hold?.wake === proposal.id) ctx.tx.cascade(`resume-${item.id}`, SYSTEM, "work.resume", { workId: item.id });
+		}
+	}
+
 	function proposeApproval(ctx, family, persona, question, acceptArgs, rejectArgs, workId = null) {
 		return openIn(ctx, { family, org: persona.org, workId, question, text: question, speakable: question, options: acceptReject(acceptArgs, rejectArgs), effect: approvalEffect(family) });
 	}
@@ -927,12 +955,14 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		},
 		"registry.hireApprove"(ctx) {
 			const persona = registryOf(ctx).hireApprove(ctx.args.personaId);
+			settleApproval(ctx, "hire", persona.id, "accept");
 			onboardDocket(ctx, persona);
 			ctx.tx.definitions(`hire ${persona.id}`, ["registry.json"]);
 			return { personaId: persona.id, state: persona.state };
 		},
 		"registry.reject"(ctx) {
 			const record = registryOf(ctx).reject(ctx.args.kind, ctx.args.id);
+			settleApproval(ctx, ctx.args.kind, ctx.args.id, "reject");
 			ctx.tx.definitions(`reject ${ctx.args.kind} ${record.id}`, ["registry.json"]);
 			return { personaId: record.id };
 		},
@@ -955,6 +985,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		},
 		async "registry.retireApprove"(ctx) {
 			const persona = registryOf(ctx).retireApprove(ctx.args.personaId);
+			settleApproval(ctx, "retire", persona.id, "accept");
 			await retireEffects(ctx, persona.id, persona.successors.at(-1) ?? null);
 			ctx.tx.definitions(`retire ${persona.id}`, ["registry.json"]);
 			return { personaId: persona.id, state: persona.state };
@@ -969,6 +1000,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		async "registry.mergeApprove"(ctx) {
 			const { from, into } = ctx.args;
 			const source = registryOf(ctx).mergeApprove({ from, into });
+			settleApproval(ctx, "merge", from, "accept");
 			await retireEffects(ctx, source.id, into);
 			ctx.tx.definitions(`merge ${from} into ${into}`, ["registry.json"]);
 			return { personaId: source.id, state: source.state };
@@ -1182,12 +1214,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				ctx.tx.put(P.reminderFile(key), { key, at: ctx.at, org, from, speakable: spoken, card });
 			}
 			const chosen = next.answers.at(-1).choice;
-			const shownAt = firstShown(proposal);
-			ctx.tx.telemetry.push({
-				event: "proposal.answered",
-				reason: proposal.options.some((option) => option.value === chosen) ? "accept" : "rework",
-				measures: { waitedMs: shownAt === null ? 0 : ctx.at - shownAt },
-			});
+			answeredTelemetry(ctx, proposal, chosen);
 			carryOut(ctx, next, actor);
 			return { proposalId: proposal.id, state: next.state, choice: chosen };
 		},
@@ -1535,9 +1562,15 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				});
 			return {
 				paused: paused(),
-				orgs: registry.orgs,
+				orgs: registry.orgs.map((org) => ({
+					...org,
+					goals: goalsOf(org.id),
+					usedUsd: usage.orgs[org.id] ?? 0,
+					budgetLevel: level(usage.orgs[org.id] ?? 0, org.budget.usd).level,
+				})),
 				personas: registry.personas.map((persona) => ({
 					...persona,
+					usedUsd: usage.personas[persona.id] ?? 0,
 					budgetLevel: level(usage.personas[persona.id] ?? 0, persona.budget.usd).level,
 					running: running[persona.id] ?? 0,
 					memoryReady: memoryExists(persona.memoryId),
@@ -1546,10 +1579,15 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				openProposals: waiting.length,
 				oldestWaitMs: Math.max(0, ...waiting.map((entry) => entry.waitedMs)),
 				waiting,
+				policy,
+				personaSessions: [...new Set(sessionList().map((session) => session.sessionId))],
 			};
 		},
+		/** In the order of the digest: rank() by goals and due time. */
 		work(filter = {}) {
-			return allItems().filter((item) => Object.entries(filter).every(([key, value]) => item[key] === value));
+			const items = allItems().filter((item) => Object.entries(filter).every(([key, value]) => item[key] === value));
+			const registry = registryData();
+			return rank(items, { goalsByOrg: registry ? goalsByOrg(registry) : {}, nowMs: now() });
 		},
 		workItem(id) {
 			const item = itemOf(id);
@@ -1606,7 +1644,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		calendar({ from, to } = {}) {
 			const fromMs = from ? Date.parse(from) : -Infinity;
 			const toMs = to ? Date.parse(to) : Infinity;
-			return calendarNow().items.filter((entry) => Date.parse(entry.start) < toMs && Date.parse(entry.end) > fromMs);
+			const items = calendarNow().items.filter((entry) => Date.parse(entry.start) < toMs && Date.parse(entry.end) > fromMs);
+			return { items, conflicts: conflicts({ items }) };
 		},
 		export(org) {
 			return buildExport({ calendar: calendarNow(), items: allItems(), proposals: allProposals(), org, policy: policyNow(), nowMs: now() });
