@@ -191,6 +191,23 @@ test("a draft confirmed with the button is no longer the open draft of its conve
 	assert.equal(turn.body.draft.body, "로그도 정리해 줘");
 });
 
+test("a topic move answers with where the talk is now, by name", async (t) => {
+	const ctx = await withServer(t);
+	await initOrg(ctx);
+	const move = async (id, args) => (await postJson(ctx, "/api/live/tool", { convId: "p1", id, name: "topic", args })).body;
+	const opened = await move("m1", { move: "open", title: "봄 행사", question: "봄 행사를 어떻게 열까" });
+	assert.equal(opened.ok, true);
+	const branched = await move("m2", { move: "branch", parent: opened.topic.current.id, title: "행사장 대관" });
+	assert.ok(branched.speech.includes("행사장 대관"), branched.speech);
+	const branchId = branched.topic.current.id;
+	const parked = await move("m3", { move: "park", id: branchId, resume: { when: "2027-01-02" } });
+	assert.ok(parked.speech.includes("행사장 대관"), parked.speech);
+	const resumed = await move("m4", { move: "resume", id: branchId });
+	assert.ok(resumed.speech.includes("행사장 대관"), resumed.speech);
+	const merged = await move("m5", { move: "merge", id: branchId, conclusion: "시청 홀로 정함", effect: "adopted" });
+	assert.ok(merged.speech.includes("봄 행사를 어떻게 열까"), merged.speech);
+});
+
 test("closing the server answers a held watch and leaves no timer", async (t) => {
 	const ctx = await withServer(t);
 	const watch = postJson(ctx, "/api/live/watch", { convId: "w2", vendor: "webspeech" });

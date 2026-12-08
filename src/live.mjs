@@ -5,6 +5,7 @@ import { shapeSpeech } from "./org/digest.mjs";
 import { readback } from "./org/intake.mjs";
 import { hasNumber, tzOffsetMin, utteranceVerdict } from "./org/policy.mjs";
 import { OrgError, appendJsonl, readJson, readJsonl, writeJsonIfChanged } from "./org/store.mjs";
+import { say as topicSay } from "./org/topics.mjs";
 
 /**
  * Live voice on the server (plan todo 26): picks the voice vendor, mints its short-lived session, runs the
@@ -296,6 +297,15 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return { orgs: state.orgs, personas: state.personas };
 	}
 
+	// What is said after a topic move: where the talk is now, by name.
+	function topicSpeech(args, topic) {
+		if (args.move === "branch" || args.move === "resume") return topicSay("branch", topic.current);
+		if (args.move === "park") return topicSay("parked", topic.parked.find((node) => node.id === args.id));
+		// After a merge or a close the talk is back at the topic that is current now, unless that one was closed itself.
+		if ((args.move === "merge" || args.move === "close") && topic.current.state === "open") return topicSay("back", null, topic.current);
+		return SPEECH.done;
+	}
+
 	async function topicOf() {
 		if (!org.exists()) return null;
 		try {
@@ -464,7 +474,9 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 				return plain(convId, id, "proposal.later", { proposalId: args.id, when: args.when });
 			case "topic": {
 				const result = await command(convId, id, "topic.move", args);
-				return result.ok ? { ok: true, speech: speak(SPEECH.done), topic: await topicOf() } : refused(result.code);
+				if (!result.ok) return refused(result.code);
+				const topic = await topicOf();
+				return { ok: true, speech: speak(topicSpeech(args, topic)), topic };
 			}
 			case "where_are_we": {
 				const topic = await topicOf();
