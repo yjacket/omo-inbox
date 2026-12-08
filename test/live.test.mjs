@@ -22,7 +22,8 @@ const REGISTRY = {
 	bannedNames: [],
 };
 
-function fakeOrg({ on = true } = {}) {
+/** `deliver` stands for the server's facade, which sends a confirmed session message itself. */
+function fakeOrg({ on = true, deliver = () => true } = {}) {
 	const drafts = new Map();
 	const created = [];
 	const commands = [];
@@ -58,7 +59,7 @@ function fakeOrg({ on = true } = {}) {
 			if (!verdict.ok) return verdict;
 			drafts.set(draft.id, { ...draft, state: "confirmed" });
 			if (verdict.work) created.push(verdict.work);
-			return ok(verdict.work ? { workId: "w-261208-bbbbbb" } : { message: verdict.message });
+			return ok(verdict.work ? { workId: "w-261208-bbbbbb" } : { message: verdict.message, delivered: deliver(verdict.message) });
 		},
 		"work.cancel": (args) => {
 			drafts.set(args.draftId, cancel(drafts.get(args.draftId)));
@@ -95,7 +96,7 @@ function setup({ keys = {}, env = {}, voice = {}, config = {}, model, fetchImpl,
 	const completes = [];
 	const logs = [];
 	const box = { policy: { ...DEFAULT_POLICY, voice: { ...DEFAULT_POLICY.voice, ...voice } } };
-	const org = fakeOrg({ on });
+	const org = fakeOrg({ on, deliver: (message) => (sends.push(message), true) });
 	const fetchFake = fetchImpl ?? (async (url, init) => {
 		fetches.push({ url, init, body: JSON.parse(init.body) });
 		const answer = url.includes("auth_tokens") ? { name: "auth_tokens/eph-1" } : { session: { id: "live_1" }, transport: { type: "webrtc", sdp: "v=0 answer" } };
@@ -110,7 +111,7 @@ function setup({ keys = {}, env = {}, voice = {}, config = {}, model, fetchImpl,
 		env,
 		policy: () => box.policy,
 		org,
-		inbox: { brief: async () => ({ text: "세션: 2건." }), send: async (session, text) => sends.push({ session, text }), title: async (session) => titles[session] ?? null },
+		inbox: { brief: async () => ({ text: "세션: 2건." }), title: async (session) => titles[session] ?? null },
 		model: model ?? { complete: async (request) => (completes.push(request), { ok: false, code: "unavailable" }) },
 		speakable,
 		voiceText: () => "음성 비서 규칙",
@@ -914,6 +915,35 @@ test("watch answers false at once when the vendor leaves the allow list and true
 	ctx.live.policyChanged();
 	ctx.timers[1].fn();
 	assert.deepEqual(await kept, { vendorAllowed: true });
+	ctx.cleanup();
+});
+
+test("a session message the facade could not deliver still settles the confirm", async () => {
+	const ctx = setup();
+	const org = fakeOrg({ deliver: () => false });
+	const live = createLive({
+		home: ctx.home, now: () => ctx.clock.ms, fetchImpl: async () => { throw new Error("offline"); }, keys: { openai: null, gemini: null }, config: {}, env: {},
+		policy: () => ctx.box.policy, org, inbox: { brief: async () => ({ text: "" }), title: async () => "빌드 서버" },
+		model: { complete: async () => ({ ok: false, code: "unavailable" }) }, speakable: (text, max) => text.slice(0, max), voiceText: () => "",
+		log: () => {}, setTimer: () => 0, clearTimer: () => {},
+	});
+	const drafted = await live.tool({ convId: "u1", id: "s1", name: "say_to_session", args: { thread: "sid-free", text: "빌드 다시 돌려" } });
+	await say(live, "u1", "assistant", drafted.speech);
+	await say(live, "u1", "owner", "응");
+	const done = await live.tool({ convId: "u1", id: "s2", name: "confirm_instruction", args: { draftId: drafted.draft.id } });
+	assert.equal(done.ok, true);
+	assert.equal((await live.conversation("u1")).draft, null);
+	ctx.cleanup();
+});
+
+test("draftClosed clears that draft from every conversation that holds it and leaves other drafts", async () => {
+	const ctx = setup();
+	const draft = (convId, body) => ctx.live.tool({ convId, id: `d-${convId}`, name: "draft_instruction", args: { to: "한결", title: "정리", body } });
+	const first = await draft("k1", "문서를 정리해 주세요");
+	const second = await draft("k2", "로그를 정리해 주세요");
+	await ctx.live.draftClosed(first.draft.id);
+	assert.equal((await ctx.live.conversation("k1")).draft, null);
+	assert.equal((await ctx.live.conversation("k2")).draft.id, second.draft.id);
 	ctx.cleanup();
 });
 

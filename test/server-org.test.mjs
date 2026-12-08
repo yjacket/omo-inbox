@@ -379,19 +379,48 @@ test("closing the server while a tick runs leaves nothing armed in the scheduler
 	assert.deepEqual(ctx.server.scheduler.pending(), []);
 });
 
-test("only the owner's accepted live.session_ended ends the metering of a voice session", async (t) => {
-	const ctx = await withOrg(t);
-	await initOrg(ctx);
-	addSession(ctx, { sessionId: "sid-dev", personaId: "dev", workId: "w-000000-abcdef" });
+/** A paid voice session of conversation m1, metered from now on (the watch of a paid vendor opens its entry). */
+async function meteredSession(ctx) {
 	assert.deepEqual((await postJson(ctx, "/api/live/watch", { convId: "m1", vendor: "gemini-live" })).body, { vendorAllowed: false });
 	const entry = () => JSON.parse(fs.readFileSync(path.join(ctx.home, "data", "live", "sessions.json"), "utf8")).sessions.find((session) => session.convId === "m1");
+	const left = async () => (await postJson(ctx, "/api/live/vendor", { convId: "m2" })).body.limits.maxSessionMin;
 	assert.equal(entry().endedAt, null);
-	const args = { event: "live.session_ended", convId: "m1", to: "gemini-live", measures: { minutes: 1 } };
-	const persona = await cmd(ctx, "telemetry.record", args, { sessionId: "sid-dev" });
-	assert.equal(persona.body.code, "forbidden");
-	assert.equal(entry().endedAt, null);
-	await ok(ctx, "telemetry.record", args);
-	assert.equal(entry().endedAt, ctx.clock.at);
+	return { entry, left };
+}
+
+/** /api/live/end stops the minutes: later time no longer counts against the day. */
+async function endStopsMinutes(ctx) {
+	const session = await meteredSession(ctx);
+	ctx.clock.at += 10 * MIN;
+	const out = await postJson(ctx, "/api/live/end", { convId: "m1" });
+	assert.equal(out.status, 200);
+	assert.deepEqual(out.body, { ok: true, ended: true });
+	assert.equal(session.entry().endedAt, ctx.clock.at);
+	const left = await session.left();
+	ctx.clock.at += 10 * MIN;
+	assert.equal(await session.left(), left);
+	assert.deepEqual((await postJson(ctx, "/api/live/end", { convId: "m1" })).body, { ok: true, ended: false });
+}
+
+test("POST /api/live/end closes a voice session without an organization", async (t) => {
+	const ctx = await withOrg(t);
+	assert.deepEqual((await getJson(ctx, "/api/org/state")).body, { exists: false });
+	await endStopsMinutes(ctx);
+});
+
+test("POST /api/live/end closes a voice session with an organization and refuses a body naming a session", async (t) => {
+	const ctx = await withOrg(t);
+	await initOrg(ctx);
+	assert.equal((await postJson(ctx, "/api/live/end", { convId: "m1", sessionId: "sid-1" })).status, 403);
+	await endStopsMinutes(ctx);
+});
+
+test("a telemetry.record of live.session_ended only records telemetry and leaves the voice session open", async (t) => {
+	const ctx = await withOrg(t);
+	await initOrg(ctx);
+	const session = await meteredSession(ctx);
+	await ok(ctx, "telemetry.record", { event: "live.session_ended", convId: "m1", to: "gemini-live", measures: { minutes: 1 } });
+	assert.equal(session.entry().endedAt, null);
 });
 
 test("an org home that cannot be read never stops the inbox's own pushes and is logged once", async (t) => {

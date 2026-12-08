@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { redact } from "./redact.mjs";
 import { shapeSpeech } from "./org/digest.mjs";
@@ -40,6 +41,7 @@ const SPEECH = {
 	negated: "보내지 않았습니다. 무엇을 바꿀까요?",
 	persona_session: "그 세션에는 이렇게 보낼 수 없습니다.",
 	sent: "보냈습니다.",
+	unsent: "확인했지만 세션에 전하지 못했습니다.",
 	cancelled: "초안을 취소했습니다.",
 	answered: "답을 전했습니다.",
 	done: "처리했습니다.",
@@ -371,8 +373,8 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		state.draft = null;
 		state.pending = null;
 		state.readBack = null;
-		if (result.result.message) await inbox.send(result.result.message.session, result.result.message.text);
-		return { ok: true, speech: speak(SPEECH.sent), draft: null };
+		// The org facade delivers a session message itself and says whether it arrived.
+		return { ok: true, speech: speak(result.result.delivered === false ? SPEECH.unsent : SPEECH.sent), draft: null };
 	}
 
 	// The decision's own sentence is what has to be heard: whole, and only for the answer it was made for.
@@ -688,10 +690,31 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		for (const entry of [...watchers]) entry.settle({ vendorAllowed: vendorAllowed(entry.vendor) });
 	}
 
+	/** A draft confirmed or cancelled outside the conversation is no longer the open draft of any conversation. */
+	function draftClosed(draftId) {
+		let convIds;
+		try {
+			convIds = fs.readdirSync(liveDir).filter((name) => CONV_RE.test(name));
+		} catch (error) {
+			if (error.code === "ENOENT") return Promise.resolve();
+			throw error;
+		}
+		return Promise.all(
+			convIds.map((convId) =>
+				serial(convId, () => {
+					const state = loadState(convId);
+					if (state.draft?.id !== draftId) return;
+					Object.assign(state, { draft: null, pending: null, readBack: null, restate: null });
+					writeJsonIfChanged(stateFile(convId), state);
+				}),
+			),
+		);
+	}
+
 	async function conversation(convId) {
 		const state = loadState(convId);
 		return { turns: readTurns(convId), draft: state.draft, topic: await topicOf() };
 	}
 
-	return { choose, session, sessionEnded, tool, appendTurn, turn, watch, policyChanged, conversation, close };
+	return { choose, session, sessionEnded, tool, appendTurn, turn, watch, policyChanged, draftClosed, conversation, close };
 }

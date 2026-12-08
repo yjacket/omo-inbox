@@ -114,6 +114,83 @@ test("a held watch is answered vendorAllowed:false right after policy.set takes 
 	assert.deepEqual((await watch).body, { vendorAllowed: false });
 });
 
+async function initOrg(ctx) {
+	assert.equal((await postJson(ctx, "/api/org/cmd", { commandId: "init", verb: "registry.init", args: INIT })).body.ok, true);
+}
+
+/** A thread with a sayable title, so voice can address it. */
+async function thread(ctx, sid) {
+	assert.equal((await postJson(ctx, `/api/threads/${sid}/meta`, { title: "빌드 서버" })).status, 200);
+}
+
+async function answersOf(ctx, sid) {
+	const res = await fetch(`${ctx.base}/api/threads/${sid}`);
+	return (await res.json()).events.filter((event) => event.type === "answer").map((event) => event.payload.text);
+}
+
+/** A session message drafted and confirmed with a screen token, under one commandId. */
+async function buttonSend(ctx, sid, commandId) {
+	const { draft } = (await postJson(ctx, "/api/org/cmd", { commandId: `${commandId}-d`, verb: "work.draft", args: { to: { session: sid }, title: "", body: "빌드 다시 돌려" } })).body.result;
+	const { token } = (await postJson(ctx, "/api/org/confirm", { subject: { type: "draft", id: draft.id }, revision: draft.revision, choice: "confirm" })).body;
+	return { draft, confirm: () => postJson(ctx, "/api/org/cmd", { commandId, verb: "work.confirm", args: { draftId: draft.id }, confirm: token }) };
+}
+
+test("a button confirm of a session message is delivered once by the server, also when the command is repeated", async (t) => {
+	const ctx = await withServer(t);
+	await initOrg(ctx);
+	await thread(ctx, "sid-free");
+	const sent = await buttonSend(ctx, "sid-free", "b1");
+	const first = await sent.confirm();
+	assert.equal(first.body.ok, true);
+	assert.equal(first.body.result.delivered, true);
+	assert.deepEqual(await answersOf(ctx, "sid-free"), ["빌드 다시 돌려"]);
+	const again = await postJson(ctx, "/api/org/cmd", { commandId: "b1", verb: "work.confirm", args: { draftId: sent.draft.id } });
+	assert.equal(again.body.ok, true);
+	assert.equal(again.body.result.delivered, true);
+	assert.deepEqual(await answersOf(ctx, "sid-free"), ["빌드 다시 돌려"]);
+});
+
+test("a session message that cannot be delivered is still confirmed and answers delivered:false", async (t) => {
+	const ctx = await withServer(t);
+	await initOrg(ctx);
+	const sent = await buttonSend(ctx, "sid-gone", "g1");
+	const out = await sent.confirm();
+	assert.equal(out.body.ok, true);
+	assert.equal(out.body.result.delivered, false);
+	const again = await postJson(ctx, "/api/org/cmd", { commandId: "g1", verb: "work.confirm", args: { draftId: sent.draft.id } });
+	assert.equal(again.body.result.delivered, false);
+});
+
+test("a voice confirm of a session message is delivered exactly once", async (t) => {
+	const ctx = await withServer(t);
+	await initOrg(ctx);
+	await thread(ctx, "sid-free");
+	const tool = (id, name, args) => postJson(ctx, "/api/live/tool", { convId: "v1", id, name, args });
+	const drafted = (await tool("s1", "say_to_session", { thread: "sid-free", text: "빌드 다시 돌려" })).body;
+	assert.equal(drafted.ok, true);
+	await postJson(ctx, "/api/live/turns", { convId: "v1", turnId: "a1", role: "assistant", via: "voice", text: drafted.speech, final: true });
+	await postJson(ctx, "/api/live/turns", { convId: "v1", turnId: "o1", role: "owner", via: "voice", text: "응", final: true });
+	const done = (await tool("s2", "confirm_instruction", { draftId: drafted.draft.id })).body;
+	assert.equal(done.ok, true);
+	assert.deepEqual(await answersOf(ctx, "sid-free"), ["빌드 다시 돌려"]);
+});
+
+test("a draft confirmed with the button is no longer the open draft of its conversation", async (t) => {
+	const ctx = await withServer(t);
+	await initOrg(ctx);
+	const drafted = (await postJson(ctx, "/api/live/tool", { convId: "k1", id: "d1", name: "draft_instruction", args: { to: "조직장", title: "문서 정리", body: "문서를 정리해 주세요" } })).body;
+	assert.equal(drafted.ok, true);
+	const { token } = (await postJson(ctx, "/api/org/confirm", { subject: { type: "draft", id: drafted.draft.id }, revision: drafted.draft.revision, choice: "confirm" })).body;
+	const confirmed = await postJson(ctx, "/api/org/cmd", { commandId: "k1-c", verb: "work.confirm", args: { draftId: drafted.draft.id }, confirm: token });
+	assert.equal(confirmed.body.ok, true);
+	assert.equal((await (await fetch(`${ctx.base}/api/live/conversation/k1`)).json()).draft, null);
+	const turn = await postJson(ctx, "/api/live/turn", { convId: "k1", turnId: "t1", text: "로그도 정리해 줘" });
+	assert.equal(turn.status, 200);
+	assert.ok(turn.body.draft);
+	assert.notEqual(turn.body.draft.id, drafted.draft.id);
+	assert.equal(turn.body.draft.body, "로그도 정리해 줘");
+});
+
 test("closing the server answers a held watch and leaves no timer", async (t) => {
 	const ctx = await withServer(t);
 	const watch = postJson(ctx, "/api/live/watch", { convId: "w2", vendor: "webspeech" });

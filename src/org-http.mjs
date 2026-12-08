@@ -12,8 +12,9 @@ import { createOrgModel } from "./org-model.mjs";
 import { renderVoice } from "./org/charter.mjs";
 import { createKernel } from "./org/kernel.mjs";
 import { orgHome, orgPaths } from "./org/paths.mjs";
+import { ORG_PRODUCER } from "./policy.mjs";
 import { loadPolicy } from "./org/policy.mjs";
-import { OrgError, readJson, readJsonl } from "./org/store.mjs";
+import { OrgError, readJson, readJsonl, writeJsonIfChanged } from "./org/store.mjs";
 
 /**
  * The organization and live routes of the inbox server (plan todo 27), and the runtime behind them: the kernel with
@@ -29,7 +30,7 @@ const FAILED_TICKS = 3;
 const OWNER = { kind: "owner", personaId: null };
 const NOTICES = "_notices";
 const GEMINI_ORIGIN = "wss://generativelanguage.googleapis.com";
-const LIVE_POSTS = new Set(["vendor", "session", "tool", "turns", "turn", "watch"]);
+const LIVE_POSTS = new Set(["vendor", "session", "tool", "turns", "turn", "watch", "end"]);
 const STATUS = { forbidden: 403, unknown_actor: 403, not_found: 404, no_org: 404, vendor_unreachable: 502, vendor_refused: 502 };
 
 const liveCsp = (csp) => `${csp.replace("connect-src 'self'", `connect-src 'self' ${GEMINI_ORIGIN}`)}; media-src 'self' blob:`;
@@ -328,8 +329,9 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 		const grant = redeem(body.confirm, body.verb, args);
 		if (grant) Object.assign(args, { tap: true, via: "screen" }, grant.type === "draft" ? { revision: grant.revision } : {});
 		const result = await kernel.execute({ commandId: body.commandId, actor, verb: body.verb, args });
-		const ended = result.ok && actor.kind === "owner" && body.verb === "telemetry.record" && args.event === "live.session_ended";
-		if (ended && typeof args.convId === "string") live.sessionEnded({ convId: args.convId });
+		// A conversation whose open draft was settled here must not take the next words as an answer to it.
+		const settled = result.ok && (body.verb === "work.confirm" || body.verb === "work.cancel") && typeof args.draftId === "string";
+		if (settled) await live.draftClosed(args.draftId);
 		return { status: result.ok ? 200 : statusOf(result.code), body: result };
 	}
 
@@ -352,8 +354,10 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 		if (!orgRoute && !liveRoute) return false;
 		if (!allow(access, "feedback")) return forbidden(res);
 		const body = await readBody(req);
-		if (parts[3] === "confirm") {
+		if (parts[3] === "confirm" || (liveRoute && parts[3] === "end")) {
 			if (body.sessionId !== undefined || body.session !== undefined) return forbidden(res);
+			// The end of a voice session is the live module's own record, with or without an organization.
+			if (parts[3] === "end") return answer(res, () => ({ body: { ok: true, ended: live.sessionEnded({ convId: body.convId }) } }));
 			return answer(res, () => confirmToken(body));
 		}
 		if (parts[3] === "cmd") return answer(res, () => command(body, access));
@@ -405,7 +409,7 @@ export function createOrgRuntime({
 	const policy = () => loadPolicy(readJson(P.policy, {}));
 
 	async function notify(notice) {
-		const fields = { v: 1, producer: "omo-org", dedupeKey: notice.key, title: notice.title, body: notice.body, urgency: notice.urgency, url: notice.href };
+		const fields = { v: 1, producer: ORG_PRODUCER, dedupeKey: notice.key, title: notice.title, body: notice.body, urgency: notice.urgency, url: notice.href };
 		const checked = validateNotice(Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined && value !== null)));
 		if (!checked.ok) {
 			log(`notice ${notice.key} refused: ${checked.errors.join("; ")}`);
@@ -503,6 +507,26 @@ export function createOrgRuntime({
 		else arm(now());
 	}
 
+	/**
+	 * The one place a confirmed session message is delivered, whichever way it was confirmed. The record is written
+	 * before the send, so a replay or a crash in between never sends it twice; a failed send is reported, not retried.
+	 */
+	const deliveredFile = (draftId) => path.join(home, "data", "org-delivered", `${draftId}.json`);
+	async function deliver(draftId, { session, text }) {
+		const file = deliveredFile(draftId);
+		const known = readJson(file, null);
+		if (known) return known.delivered;
+		writeJsonIfChanged(file, { draftId, session, delivered: false });
+		try {
+			await sendToSession(session, text);
+		} catch (error) {
+			log(`message of ${draftId} to ${session} not delivered: ${error && error.code ? error.code : error}`);
+			return false;
+		}
+		writeJsonIfChanged(file, { draftId, session, delivered: true });
+		return true;
+	}
+
 	let live = null;
 	const kernel = {
 		exists: core.exists,
@@ -515,11 +539,12 @@ export function createOrgRuntime({
 		},
 		async execute(command) {
 			const result = await core.execute(command);
-			if (result.ok) {
-				poke();
-				if (command.verb === "policy.set") live.policyChanged();
-			}
-			return result;
+			if (!result.ok) return result;
+			poke();
+			if (command.verb === "policy.set") live.policyChanged();
+			const message = command.verb === "work.confirm" ? result.result?.message : undefined;
+			if (!message) return result;
+			return { ...result, result: { ...result.result, delivered: await deliver(command.args.draftId, message) } };
 		},
 	};
 
@@ -542,7 +567,6 @@ export function createOrgRuntime({
 		org: kernel,
 		inbox: {
 			brief: async () => buildBrief({ facts: threads.briefFacts(), boards: store.waitingOnOwner(), now: new Date(now()) }),
-			send: async (session, text) => sendToSession(session, text),
 			async title(session) {
 				try {
 					const { thread } = threads.getThread(session);
