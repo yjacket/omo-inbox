@@ -311,3 +311,11 @@ test("a demand on the organization carries the sweep's defect and its measuremen
 	assert.deepEqual([budget.defect, budget.scope, budget.ratio, budget.period], ["budget", measured.scope, 0.84, NOW]);
 	assert.equal(budget.personas.length, 2);
 });
+
+test("route facts carry the organization's open goals", () => {
+	const goals = [
+		{ id: "g1", title: "goal one", period: "week", weight: 3, state: "open", target: null, due: null, parent: null },
+		{ id: "g2", title: "goal two", period: "year", weight: 5, state: "met", target: null, due: null, parent: null },
+	];
+	assert.deepEqual(facts("route", {}, { goals }).goals, [{ id: "g1", title: "goal one", period: "week", weight: 3 }]);
+});

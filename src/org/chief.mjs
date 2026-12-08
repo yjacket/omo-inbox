@@ -165,7 +165,8 @@ const FACTS = {
 		};
 	},
 	route(context) {
-		return { work: workFacts(context.item), personas: activePersonas(context) };
+		const goals = context.goals.filter((goal) => goal.state === "open").map(({ id, title, period, weight }) => ({ id, title, period, weight }));
+		return { work: workFacts(context.item), personas: activePersonas(context), goals };
 	},
 	check({ item, reworkRounds }) {
 		return { work: workFacts(item), report: item.report, reworkRounds };
