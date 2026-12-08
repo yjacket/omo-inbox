@@ -199,6 +199,16 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	const calendarNow = () => readJson(P.calendar, { v: 1, items: [] });
 	const goalsOf = (org) => (isId(org) ? readJson(P.orgGoals(org), []) : []);
 	const goalsByOrg = (registry) => Object.fromEntries(registry.orgs.map((org) => [org.id, goalsOf(org.id)]));
+	const pausedForStop = new Map();
+
+	function hasPendingStop(sessionId) {
+		const pending = pausedForStop.get(sessionId);
+		if (!pending) return false;
+		const proposal = proposalOf(pending);
+		if (proposal && isUnanswered(proposal)) return true;
+		pausedForStop.delete(sessionId);
+		return false;
+	}
 
 	function ledgerFiles(prefix) {
 		let names;
@@ -281,6 +291,19 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	}
 
 	const roundClass = (round) => (round.length > 0 && round.every((proposal) => proposal.class === "auto") ? "auto" : "owner");
+
+	function reportCard(proposal) {
+		if (proposal.family !== "ask") return null;
+		const item = itemOf(proposal.workId);
+		const round = askRound(proposal.workId, allProposals(), eventsOf(proposal.workId));
+		const belongs = item?.state === "decide" && round.some(({ id }) => id === proposal.id);
+		const closing = belongs && !round.some((sibling) => sibling.id !== proposal.id && isUnanswered(sibling));
+		const recordEpoch = (proposal.cardEpoch ?? 0) * 2;
+		const closeEpoch = closing
+			? Number.parseInt(digest([recordEpoch, round.map(({ id }) => id).sort()]).slice(0, 12), 16) * 2 + 1
+			: null;
+		return { belongs, recordEpoch, closeEpoch };
+	}
 
 	// --- the command ledger and transactions --------------------------------
 
@@ -551,6 +574,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 					if (next.commandId === `${command.commandId}:effect`) outcome.effect = result;
 					applied.push(next);
 				}
+				checkAnswerWrites(tx);
 			}
 		} catch (error) {
 			if (!(error instanceof OrgError)) throw error;
@@ -562,11 +586,13 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		}
 		if (command.verb === "proposal.answer") {
 			const stoppedSessionIds = [];
-			for (const effect of tx.effects.filter(({ kind }) => kind === "stop")) {
+			const stops = tx.effects.filter(({ kind }) => kind === "stop");
+			for (const effect of stops) {
 				try {
-					if (await runEffect(effect) !== true && await isRunning(effect.sessionId)) throw new Error("session did not stop");
+					if (await runEffect(effect) !== true) throw new Error("session exit is not proven");
 				} catch (error) {
 					const { sessionId: failedSessionId } = effect;
+					for (const { sessionId } of stops) pausedForStop.set(sessionId, command.args.proposalId);
 					log(`org kernel: stop ${failedSessionId} failed: ${error.message}`);
 					return { ok: false, code: "session_stop_failed", stoppedSessionIds, failedSessionId };
 				}
@@ -740,8 +766,149 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (!isUnanswered(previous)) fail("bad_state");
 			ctx.tx.put(P.proposalFile(previous.id), { ...previous, state: "superseded", nextAt: null });
 		}
+		if (["hire", "retire", "merge"].includes(proposal.family)) {
+			registryOperation(ctx, proposal);
+			if (allProposals().some((record) => {
+				const current = ctx.tx.read(P.proposalFile(record.id), null);
+				return current && current.family === proposal.family && current.subject?.id === proposal.subject.id && isUnanswered(current);
+			})) fail("pending_represented", "the pending operation already has a decision card");
+		}
+		if (proposal.family === "rework") {
+			const item = need(ctx.tx.read(P.workFile(proposal.workId), null), "rework target");
+			proposal.reworkTarget = { assignee: item.assignee, rev: item.rev };
+		}
 		ctx.tx.put(P.proposalFile(proposal.id), proposal);
 		return proposal;
+	}
+
+	function registryOperation(ctx, proposal) {
+		const { family, subject, org, workId } = proposal;
+		const persona = regNow(ctx).personas.find(({ id }) => id === subject?.id);
+		const accept = optionsOf(proposal).find(({ value }) => value === "accept")?.args;
+		const reject = optionsOf(proposal).find(({ value }) => value === "reject")?.args;
+		if (!persona || subject.type !== "persona" || persona.org !== org ||
+			!isDeepStrictEqual(reject, { kind: family, id: persona.id })) fail("no_pending", "no matching staged operation");
+		const matches = family === "hire"
+			? persona.state === "proposed" && (persona.pending?.workId ?? null) === workId && isDeepStrictEqual(accept, { personaId: persona.id })
+			: persona.state === "active" && workId === null && (family === "retire"
+				? persona.retirePending && isDeepStrictEqual(accept, { personaId: persona.id, successor: persona.retirePending.successor })
+				: persona.pendingMerge && isDeepStrictEqual(accept, { from: persona.id, into: persona.pendingMerge.into }));
+		if (!matches) fail("no_pending", "the card does not represent the staged operation");
+		return persona;
+	}
+
+	// Check the staged result, not only the reducer's receipt. Paths outside this
+	// decision's contract cannot be published even if a cascade returned success.
+	function checkAnswerWrites(tx) {
+		const { proposal, option, workState, newRecords } = tx.answerCheck;
+		const choice = option?.value;
+		const args = option?.args;
+		const permit = new Set([rel(P.proposalFile(proposal.id)), ...newRecords]);
+		const allow = (file) => permit.add(rel(file));
+		const check = (condition) => { if (!condition) fail("effect_mismatch", "the staged change does not match the decision"); };
+		const work = (id, state) => {
+			allow(P.workFile(id));
+			check(tx.read(P.workFile(id), null)?.state === state);
+		};
+		const restricted = (before, after, fields) => {
+			const rest = (value) => Object.fromEntries(Object.entries(value).filter(([field]) => !fields.includes(field)));
+			check(isDeepStrictEqual(rest(before), rest(after)));
+		};
+		switch (proposal.family) {
+			case "ask": {
+				work(proposal.workId, workState);
+				const item = itemOf(proposal.workId);
+				const next = tx.read(P.workFile(item.id), null);
+				check(next.answers.at(-1)?.proposalId === proposal.id && next.assignee === item.assignee);
+				if (workState === "decide") restricted(item, next, ["answers", "rev", "updatedAt"]);
+				if (workState === "done" && item.parent) allow(P.workFile(item.parent));
+				break;
+			}
+			case "hire":
+			case "retire":
+			case "merge": {
+				allow(P.registry);
+				const before = registryData();
+				const after = tx.read(P.registry, null);
+				const id = proposal.subject.id;
+				const prior = before.personas.find((row) => row.id === id);
+				const person = after.personas.find((row) => row.id === id);
+				const successor = choice === "accept" && (args.successor ?? args.into);
+				const changedOrgs = choice === "accept" && prior.kind === "head" ? [prior.org] : [];
+				check(isDeepStrictEqual(before.personas.filter((row) => row.id !== id && row.id !== successor),
+					after.personas.filter((row) => row.id !== id && row.id !== successor)));
+				check(isDeepStrictEqual(before.orgs.filter((row) => !changedOrgs.includes(row.id)),
+					after.orgs.filter((row) => !changedOrgs.includes(row.id))));
+				if (changedOrgs.length) {
+					const org = after.orgs.find((row) => row.id === prior.org);
+					check(org.headId === (successor || id));
+					restricted(before.orgs.find((row) => row.id === org.id), org, ["headId"]);
+				}
+				if (proposal.family === "hire") {
+					check(choice === "accept" ? person?.state === "active" && !person.pending : !person);
+					if (person) restricted(prior, person, ["state", "rev", "pending"]);
+					if (proposal.workId) work(proposal.workId, "routed");
+				} else {
+					const pending = proposal.family === "merge" ? "pendingMerge" : "retirePending";
+					check(person?.state === (choice === "accept" ? "retired" : "active") && !person[pending]);
+					restricted(prior, person, [pending, "state", "rev", "successors"]);
+					if (successor) {
+						const next = after.personas.find((row) => row.id === successor);
+						check(next?.state === "active" && next.predecessors.includes(id) && person.successors.includes(successor));
+						restricted(before.personas.find((row) => row.id === successor), next, ["kind", "rev", "predecessors"]);
+					}
+					if (choice === "accept") {
+						for (const item of allItems().filter((row) => row.assignee === id && !CLOSED_WORK.has(row.state))) {
+							allow(P.workFile(item.id));
+							check(tx.read(P.workFile(item.id), null)?.assignee === (successor || null));
+						}
+						for (const docket of allDockets().filter((row) => row.personaId === id && ["queued", "launched"].includes(row.state))) {
+							allow(P.docketFile(docket.id));
+							check(tx.read(P.docketFile(docket.id), null)?.state === "done");
+						}
+					}
+				}
+				break;
+			}
+			case "goal":
+				if (choice === "accept") {
+					const file = P.orgGoals(proposal.org);
+					allow(file);
+					const goals = readJson(file, []);
+					check(isDeepStrictEqual(tx.read(file, []), args.verb === "goal.set" ? setGoal(goals, args.args.goal) : removeGoal(goals, args.args.id)));
+				}
+				break;
+			case "budget":
+				if (choice === "raise") {
+					allow(P.registry);
+					const old = registryData();
+					const next = tx.read(P.registry, null);
+					const collection = old.personas.some(({ id }) => id === args.id) ? "personas" : "orgs";
+					const before = old[collection].find(({ id }) => id === args.id);
+					const after = next[collection].find(({ id }) => id === args.id);
+					check(after?.budget.usd === args.usd);
+					restricted(before, after, ["budget", "rev"]);
+					check(isDeepStrictEqual({ ...next, rev: old.rev, [collection]: next[collection].map((row) => row.id === args.id ? before : row) }, old));
+				}
+				break;
+			case "rework":
+				work(args.workId, choice === "cancel" ? "cancelled" : choice === "again" ? itemOf(args.workId).hold.from : args.assignee ? "assigned" : "routed");
+				break;
+			case "stuck":
+				if (choice === "cancel") work(args.workId, "cancelled");
+				break;
+			case "conflict":
+				if (choice === "drop") {
+					allow(P.calendar);
+					check(isDeepStrictEqual(tx.read(P.calendar, null), removeItem(calendarNow(), args.id)));
+				}
+				break;
+		}
+		if (choice === "cancel" && args?.workId) {
+			const parent = itemOf(args.workId)?.parent;
+			if (parent) allow(P.workFile(parent));
+		}
+		check([...tx.writes.keys(), ...tx.removes].every((key) => permit.has(key)));
 	}
 
 	function acceptReject(acceptArgs, rejectArgs) {
@@ -761,6 +928,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	/** The launch is carried out by settle() after the intent line names its session. */
 	function launchIn(ctx, spec, personaId, target) {
 		if (!isPlain(spec) || typeof spec.sessionId !== "string" || spec.sessionId === "") fail("bad_launch", "a launch names the session it starts");
+		if (hasPendingStop(spec.sessionId)) fail("session_stop_pending", "the session has an unresolved stop decision");
 		ctx.tx.launch = spec;
 		// The launching command marks its own line, so a resume of an older session is told apart from it.
 		ctx.tx.session = { sessionId: spec.sessionId, personaId, ...target, at: ctx.at, commandId: ctx.tx.command.commandId };
@@ -780,7 +948,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 
 	async function stopIfRunning(ctx, sessionId, runtime) {
 		const answering = ctx.tx.atomicAnswer === true;
-		if (sessionId && (await (answering ? isRunning : launcher.isRunning)(sessionId))) {
+		if (sessionId && (answering || await launcher.isRunning(sessionId))) {
 			ctx.tx.effects.push({ kind: !answering && runtime === "tab" ? "close" : "stop", sessionId });
 		}
 	}
@@ -803,6 +971,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			result: null,
 		};
 		ctx.tx.put(P.docketFile(docket.id), docket);
+		ctx.tx.answerCheck?.newRecords.add(rel(P.docketFile(docket.id)));
 	}
 
 	async function retireEffects(ctx, retiredId, successor) {
@@ -812,6 +981,10 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (session.personaId !== retiredId || seen.has(session.sessionId)) continue;
 			seen.add(session.sessionId);
 			await stopIfRunning(ctx, session.sessionId, persona.runtime);
+		}
+		for (const docket of allDockets()) {
+			if (docket.personaId !== retiredId || !["queued", "launched"].includes(docket.state)) continue;
+			ctx.tx.put(P.docketFile(docket.id), { ...docket, state: "done", result: "persona_retired" });
 		}
 		for (const item of allItems()) {
 			if (item.assignee !== retiredId || CLOSED_WORK.has(item.state)) continue;
@@ -861,7 +1034,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	}
 
 	/** What an answered proposal does, by family (Contracts FAMILIES). */
-	function carryOut(ctx, proposal) {
+	async function carryOut(ctx, proposal) {
 		const { choice } = proposal.answers.at(-1);
 		const option = answeredOption(proposal);
 		const args = option?.args;
@@ -870,27 +1043,43 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			case "ask": {
 				const workId = option ? args.workId : proposal.subject.id;
 				const item = need(tx.read(P.workFile(workId), null), `work item ${workId}`);
+				const card = reportCard(proposal);
+				if (!card.belongs) fail("bad_state");
 				const last = proposal.answers.at(-1);
 				const answers = [...item.answers, { proposalId: proposal.id, choice: last.choice, text: last.text, via: last.via, at: ctx.at }];
 				tx.put(P.workFile(item.id), { ...item, answers, rev: item.rev + 1, updatedAt: ctx.at });
-				if (choice === null || choice === "answer-only") return { workId, state: item.state };
-				if (item.state !== "decide") fail("bad_state");
 				const round = askRound(item.id, allProposals(), eventsOf(item.id)).map((entry) => (entry.id === proposal.id ? proposal : entry));
 				if (round.some(isUnanswered)) return { workId, state: item.state };
-				// A round the chief could decide alone closes as system; any owner ask makes it the owner's decision.
-				const closer = roundClass(round) === "auto" ? SYSTEM : OWNER;
-				const finished = round.some((entry) => answeredOption(entry)?.value === "finish");
-				tx.cascade("effect", closer, "work.decide", { workId, rework: !finished });
-				return;
+				const mayClose = ctx.args.reportEpoch === undefined || ctx.args.reportEpoch === card.closeEpoch;
+				if (mayClose && (choice === "finish" || choice === "continue")) {
+					tx.answerCheck.workState = choice === "finish" ? "done" : "assigned";
+					const closer = roundClass(round) === "auto" ? SYSTEM : OWNER;
+					tx.cascade("effect", closer, "work.decide", { workId, rework: choice === "continue" });
+					return;
+				}
+				const closing = openIn(ctx, {
+					family: "ask", org: item.org, workId,
+					question: `${item.title}: 작업을 마칠까요, 계속할까요?`,
+					options: [
+						{ value: "finish", label: "완료", args: { workId } },
+						{ value: "continue", label: "계속", args: { workId } },
+					],
+					effect: { kind: "plain", reversible: "yes", withinGoal: false, withinBudget: true },
+				});
+				tx.answerCheck.newRecords.add(rel(P.proposalFile(closing.id)));
+				return { workId, state: item.state };
 			}
 			case "hire":
 			case "retire":
 			case "merge": {
+				registryOperation(ctx, proposal);
 				const effect = registryDecision(proposal, option);
 				if (!effect) fail("bad_choice");
 				tx.cascade("effect", OWNER, effect.verb, effect.args);
-				for (const item of allItems()) {
-					if (item.state === "hold" && item.hold?.wake === proposal.id) tx.cascade(`resume-${item.id}`, SYSTEM, "work.resume", { workId: item.id });
+				if (proposal.family === "hire" && proposal.workId) {
+					const item = need(tx.read(P.workFile(proposal.workId), null), "linked hiring order");
+					if (item.state !== "hold" || item.hold?.reason !== "hire" || item.hold?.wake !== proposal.id) fail("bad_state");
+					tx.cascade(`resume-${item.id}`, SYSTEM, "work.resume", { workId: item.id });
 				}
 				return;
 			}
@@ -904,6 +1093,11 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				if (choice === "raise") tx.cascade("effect", OWNER, "budget.set", args);
 				return;
 			case "rework":
+				{
+					const item = need(tx.read(P.workFile(args.workId), null), "rework target");
+					if (item.state !== "hold" || item.hold?.reason !== "rework" ||
+						!isDeepStrictEqual(proposal.reworkTarget, { assignee: item.assignee, rev: item.rev })) fail("bad_state");
+				}
 				if (choice === "again" || choice === "reroute") tx.cascade(choice === "again" ? "effect" : "resume", SYSTEM, "work.resume", { workId: args.workId });
 				if (choice === "reroute") tx.cascade("effect", SYSTEM, "work.reassign", args);
 				if (choice === "cancel") tx.cascade("effect", OWNER, "work.cancel", args);
@@ -914,9 +1108,28 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 					return;
 				}
 				if (args.subject.type === "work" && itemOf(args.workId)?.state !== (args.kind === "route" ? "routed" : args.kind)) fail("bad_state");
-				if (args.subject.type === "proposal" && recordOf(P.proposalFile, args.subject.id)?.state !== "open") fail("bad_state");
+				if (args.subject.type === "proposal") {
+					const target = recordOf(P.proposalFile, args.subject.id);
+					if (target?.state !== "open" || target.asked !== "chief") fail("bad_state");
+				}
 				if (args.subject.type === "persona" && !regNow(ctx).personas.some(({ id, state }) => id === args.subject.id && state === "active")) fail("bad_state");
 				if (!canChangeRetryBarrier(args, args.workId ? eventsOf(args.workId) : [], allDockets(), allProposals())) fail("no_change");
+				if (choice === "again") {
+					const items = allItems();
+					const dockets = allDockets();
+					const registry = regNow(ctx);
+					const actions = planDispatch({
+						items, dockets, registry, events: allEvents(),
+						proposals: allProposals().map((record) => record.id === proposal.id ? proposal : record),
+						usage: usageFor(registry, ctx.policy, ctx.at), policy: ctx.policy, nowMs: ctx.at,
+						uuid: crypto.randomUUID, memoryExists, running: await runningSet(items, dockets),
+					});
+					const docket = actions.find(({ docket }) => docket?.kind === args.kind &&
+						docket.subject.type === args.subject.type && docket.subject.id === args.subject.id)?.docket;
+					if (!docket) fail("bad_state", "the retry target is no longer eligible");
+					tx.put(P.docketFile(docket.id), docket);
+					tx.answerCheck.newRecords.add(rel(P.docketFile(docket.id)));
+				}
 				return { subject: args.subject, kind: args.kind, dockets: args.dockets };
 			case "conflict":
 				if (choice === "drop") tx.cascade("effect", OWNER, "calendar.remove", args);
@@ -1205,9 +1418,10 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		},
 
 		"proposal.open"(ctx) {
-			const { family, org, workId, subject, supersedes, question, text, speakable: spoken, options, effect } = ctx.args;
+			if (Object.hasOwn(ctx.args, "supersedes")) fail("bad_proposal", "only retirement and merge re-proposal may replace a card");
+			const { family, org, workId, subject, question, text, speakable: spoken, options, effect } = ctx.args;
 			if (ctx.item && ctx.item.org !== org) fail("forbidden", `${workId} belongs to ${ctx.item.org}`);
-			const proposal = openIn(ctx, { family, org, workId, subject, supersedes, question, text, speakable: spoken, options, effect });
+			const proposal = openIn(ctx, { family, org, workId, subject, question, text, speakable: spoken, options, effect });
 			ctx.tx.meta = { ...ctx.tx.meta, proposalId: proposal.id };
 			return { proposalId: proposal.id, class: proposal.class, asked: proposal.asked };
 		},
@@ -1229,7 +1443,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (when !== undefined && when !== null && !Number.isFinite(when)) fail("bad_time", "when is not a time");
 			return later(proposal, { when: when ?? undefined }, { nowMs: ctx.at, policy: ctx.policy });
 		}),
-		"proposal.answer"(ctx) {
+		async "proposal.answer"(ctx) {
 			const proposal = need(ctx.proposal, "proposal");
 			const { args, actor } = ctx;
 			ctx.tx.atomicAnswer = true;
@@ -1251,11 +1465,16 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				if (via !== "screen" || args.tap !== true) fail("needs_tap");
 				if (proposal.state !== "open") fail("bad_state");
 				if (args.revision !== proposal.revisions.at(-1)?.n || (args.cardEpoch ?? 0) !== (proposal.cardEpoch ?? 0)) fail("stale_revision", `${proposal.id} changed since the card was shown`);
+				if (proposal.family === "ask" && args.tapGrant) {
+					const card = reportCard(proposal);
+					if (!card.belongs || (args.reportEpoch !== card.recordEpoch && args.reportEpoch !== card.closeEpoch)) fail("stale_revision");
+				}
 			}
 			validateDecision(proposal);
 			const answered = answer(proposal, { choice: args.choice, text: args.text, via, tap: args.tap === true }, { now: ctx.at, policy: ctx.policy });
 			if (!answered.ok) fail(answered.code);
 			const next = answered.proposal;
+			ctx.tx.answerCheck = { proposal: next, option: answeredOption(next), workState: "decide", newRecords: new Set() };
 			if (args.alias) {
 				const effect = registryDecision(next, answeredOption(next));
 				if (!effect || effect.verb !== args.alias.verb ||
@@ -1266,10 +1485,11 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (afterReport) {
 				const { id: key, org, from, speakable: spoken, card } = afterReport;
 				ctx.tx.put(P.reminderFile(key), { key, at: ctx.at, org, from, speakable: spoken, card });
+				ctx.tx.answerCheck.newRecords.add(rel(P.reminderFile(key)));
 			}
 			const chosen = next.answers.at(-1).choice;
 			answeredTelemetry(ctx, proposal, chosen);
-			const appliedEffect = carryOut(ctx, next);
+			const appliedEffect = await carryOut(ctx, next);
 			return { proposalId: proposal.id, state: next.state, choice: chosen, ...(appliedEffect ? { effect: appliedEffect } : {}) };
 		},
 
@@ -1397,6 +1617,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		},
 		"docket.launched"(ctx) {
 			const docket = need(ctx.docket, "docket");
+			if (!["queued", "launched"].includes(docket.state) ||
+				!ctx.registry.personas.some(({ id, state }) => id === docket.personaId && state === "active")) fail("bad_state");
 			const next = { ...docket, state: "launched", sessionId: ctx.args.launch?.sessionId ?? ctx.args.sessionId, attempt: docket.attempt + 1, launchedAt: ctx.at };
 			ctx.tx.put(P.docketFile(docket.id), next);
 			if (ctx.args.launch !== undefined) launchIn(ctx, ctx.args.launch, docket.personaId, { docketId: docket.id });
@@ -1706,6 +1928,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		proposals(filter = {}) {
 			return allProposals().filter((proposal) => Object.entries(filter).every(([key, value]) => proposal[key] === value));
 		},
+		reportCard,
 		calendar({ from, to } = {}) {
 			const fromMs = from ? Date.parse(from) : -Infinity;
 			const toMs = to ? Date.parse(to) : Infinity;

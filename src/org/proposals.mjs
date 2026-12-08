@@ -1,4 +1,5 @@
 import { classify, needsTap } from "./policy.mjs";
+import { normalizeGoal } from "./goals.mjs";
 import { OrgError } from "./store.mjs";
 
 /**
@@ -41,12 +42,14 @@ export function validateOptions(options) {
 	}
 }
 
-function decisionOptions(options) {
+function decisionOptions(family, options) {
 	validateOptions(options);
 	return (options ?? []).map((option) => ({
 		...option,
 		label: typeof option.label === "string" && option.label.trim() ? option.label : option.value,
-		args: structuredClone(option.args ?? null),
+		args: family === "goal" && option.value === "accept" && option.args?.verb === "goal.set"
+			? { ...option.args, args: { ...option.args.args, goal: normalizeGoal(option.args.args?.goal) } }
+			: structuredClone(option.args ?? null),
 	}));
 }
 
@@ -134,11 +137,11 @@ export function registryDecision(proposal, option) {
 	return null;
 }
 
-export function decisionEffectLine({ family }, option = { value: null, args: null }) {
+export function decisionEffectLine({ family, reportCloses }, option = { value: null, args: null }) {
 	const { value, args } = option;
 	if (!args) return value === null ? "답변만 기록" : "변경 없음";
 	switch (family) {
-		case "ask": return value === "answer-only" ? "답변만 기록" : `${args.workId} ${value === "finish" ? "작업 완료" : "작업 계속"}`;
+		case "ask": return value === "answer-only" || reportCloses === false ? "답변만 기록" : `${args.workId} ${value === "finish" ? "작업 완료" : "작업 계속"}`;
 		case "hire": return value === "accept" ? `${args.personaId} 채용` : `${args.id} 채용 거부`;
 		case "retire": return value === "accept" ? `${args.personaId} 퇴임 · ${args.successor ? `후임자 ${args.successor} 지정` : "후임자 없음"}` : `${args.id} 퇴임 거부`;
 		case "merge": return value === "accept" ? `${args.from}을(를) ${args.into}에 병합` : `${args.id} 병합 거부`;
@@ -160,6 +163,11 @@ export function decisionEffectLine({ family }, option = { value: null, args: nul
 
 export const displayOptions = (proposal) => optionsOf(proposal)
 	.map((option) => ({ ...option, effectLine: decisionEffectLine(proposal, option) }));
+
+export function displayDecision(proposal, reportCard) {
+	if (!reportCard) return proposal;
+	return { ...proposal, cardEpoch: reportCard.closeEpoch ?? reportCard.recordEpoch, reportCloses: reportCard.closeEpoch !== null };
+}
 
 function lastShown(proposal) {
 	const revisions = proposal.revisions ?? [];
@@ -205,7 +213,7 @@ export function openProposal(input, { now, makeId, policy }) {
 		withinBudget: input.effect.withinBudget,
 	};
 	const proposalClass = classify(effect, policy);
-	const options = decisionOptions(input.options);
+	const options = decisionOptions(input.family, input.options);
 	const identity = { ...input, workId: input.workId ?? null };
 	const targets = options.map((option) => optionTarget(identity, option));
 	const subject = input.subject === undefined
@@ -300,7 +308,7 @@ export function addRevision(proposal, wording, actor) {
 	}
 	if (!isUnanswered(proposal)) fail("bad_state");
 	if (Object.keys(wording).some((key) => !["proposalId", "question", "form", "text", "speakable"].includes(key))) {
-		fail("bad_revision", "a revision can change only wording; open a proposal that supersedes this one to change its effect");
+		fail("bad_revision", "a revision can change only wording; only the retirement and merge re-proposal commands can replace a card");
 	}
 	const revision = latestRevision(proposal);
 	const { form = revision?.form, text = revision?.text ?? "", speakable = revision?.speakable ?? "", question = proposal.question } = wording;

@@ -924,7 +924,7 @@ test("round 3 N2: a session launched before a crash and ended during it is not l
 	assert.equal(jsonLines(path.join(w.home, "sessions.jsonl")).filter((line) => line.sessionId === launched.sessionId).length, 1);
 });
 
-test("gate 8: failed retirement stops no answer or reassignment and dispatch resumes stopped assigned work", async (t) => {
+test("gate 8: failed retirement leaves records unchanged and blocks dispatch until stop can retry", async (t) => {
 	const w = await setup();
 	t.after(w.cleanup);
 	const workId = await order(w);
@@ -945,13 +945,14 @@ test("gate 8: failed retirement stops no answer or reassignment and dispatch res
 	assert.equal(w.running.has(otherSession), true);
 	w.clock += 11 * MIN;
 	await w.tick();
-	assert.equal(w.running.has(sessionId), true);
-	assert.equal(w.launches.findLast((launch) => launch.sessionId === sessionId).resume, true);
+	assert.equal(w.running.has(sessionId), false);
+	assert.equal(w.launches.filter((launch) => launch.sessionId === sessionId).length, 1);
 	assert.equal(w.item(workId).assignee, "dev");
 	w.stopFails.delete(otherSession);
 	assert.equal((await w.exec(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" }, "retire-answer")).ok, true);
 	assert.equal(w.item(workId).assignee, "qa");
 	assert.equal(w.item(otherId).assignee, "qa");
+	assert.deepEqual(w.stops, [sessionId, otherSession]);
 });
 
 test("round 4: a work.cancel whose stop throws once still succeeds and cancels the item", async (t) => {

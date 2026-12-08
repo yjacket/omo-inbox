@@ -676,6 +676,7 @@ try {
 	await click("#confirmClose");
 	await waitFor("!document.getElementById('confirmSheet').open", "the sheet closes");
 	check("S11: closing the sheet leaves policy.voice.allowed as it was", allowed().includes("openai-live") && (await posts(mark)).length === 1);
+	await waitFor(`document.querySelector('#settingsBody input[data-vendor="openai-live"]').getAttribute("aria-disabled") !== "true"`, "the switch unlocks after dismissal");
 	mark = (await posts()).length;
 	await click('#settingsBody input[data-vendor="openai-live"]');
 	await waitFor("document.getElementById('confirmSheet').open", "the confirm sheet again");

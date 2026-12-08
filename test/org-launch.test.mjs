@@ -42,7 +42,10 @@ test("a tab spec opens a tab in the org window with the message last", async (t)
 	assert.deepEqual(await launcher.launch(spec()), { via: "wt", pid: null });
 	assert.equal(spawned.length, 1);
 	assert.equal(spawned[0].cmd, WT);
-	assert.deepEqual(spawned[0].args, ["-w", "org", "new-tab", "-d", home.replaceAll("\\", "/"), "--title", "Head", OMO,
+	assert.deepEqual(spawned[0].args.slice(0, 8), ["-w", "org", "new-tab", "-d", home.replaceAll("\\", "/"), "--title", "Head", process.execPath]);
+	assert.match(spawned[0].args[8], /org-launch\.mjs$/);
+	assert.equal(spawned[0].args[9], "--org-tab-supervisor");
+	assert.deepEqual(spawned[0].args.slice(11), ["0", OMO,
 		"--session-id", SID, "--model", "provider/model-1", "--thinking", "high", "--name", "Head", "org-order w-261207-abc123"]);
 });
 

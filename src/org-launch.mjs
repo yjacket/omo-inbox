@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { RUNTIMES, THINKING_LEVELS } from "./org/registry.mjs";
 import { readJson, writeJsonIfChanged } from "./org/store.mjs";
 import { SID_RE, omoPathFor, pathExists, runAttempts, safePath, safeTitle, wtPathFor } from "./reopen.mjs";
@@ -10,6 +12,34 @@ const MODEL_RE = /^[A-Za-z0-9._\/:-]{1,80}$/;
 const CMD_UNSAFE_RE = /[<>()&|^%!"]/;
 const STDERR_TAIL = 2000;
 const COMMAND_LINE_TIMEOUT_MS = 5000;
+const EXIT_RECEIPT_TIMEOUT_MS = 5000;
+const SUPERVISOR = fileURLToPath(import.meta.url);
+
+function superviseTab(prefix, verbatim, cmd, args) {
+	let child;
+	const start = (pid) => writeJsonIfChanged(`${prefix}.start.json`, { pid });
+	const end = (pid, code, signal, error) => writeJsonIfChanged(`${prefix}.exit.json`, { pid, code, signal, error });
+	try {
+		child = spawn(cmd, args, { stdio: "inherit", windowsVerbatimArguments: verbatim === "1" });
+	} catch (error) {
+		start(null);
+		end(null, null, null, error.code ?? "spawn_failed");
+		return;
+	}
+	start(child.pid ?? null);
+	child.once("error", (error) => {
+		if (!child.pid) end(null, null, null, error.code ?? "spawn_failed");
+	});
+	child.once("exit", (code, signal) => {
+		end(child.pid, code, signal, null);
+		process.exitCode = code ?? 1;
+	});
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url && process.argv[2] === "--org-tab-supervisor") {
+	const [prefix, verbatim, cmd, ...args] = process.argv.slice(3);
+	superviseTab(prefix, verbatim, cmd, args);
+}
 
 function isDirectory(p) {
 	try {
@@ -110,24 +140,76 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 	const logFile = path.join(home, "logs", "org-sessions.log");
 	const runFile = (sessionId) => path.join(home, "data", "org-runs", `${sessionId}.json`);
 	const forget = (sessionId) => fs.rmSync(runFile(sessionId), { force: true });
+	const root = path.join(home, "data", "org-attempts");
+	const latestFile = (id) => path.join(root, `${id}.json`);
+	const prefixOf = (id, attempt) => path.join(root, `${id}.${attempt}`);
+	const receiptOf = (prefix, kind) => readJson(`${prefix}.${kind}.json`, null);
+
+	function newAttempt(sessionId, runtime) {
+		const attempt = randomUUID();
+		writeJsonIfChanged(latestFile(sessionId), { attempt, runtime });
+		return prefixOf(sessionId, attempt);
+	}
+
+	function readAttempt(sessionId) {
+		if (typeof sessionId !== "string" || !SID_RE.test(sessionId)) return null;
+		const current = readJson(latestFile(sessionId), null);
+		if (!current || !SID_RE.test(current.attempt)) return null;
+		const prefix = prefixOf(sessionId, current.attempt);
+		return { ...current, prefix, start: receiptOf(prefix, "start"), exit: receiptOf(prefix, "exit") };
+	}
+
+	const terminal = ({ start, exit }) => Boolean(start && exit && start.pid === exit.pid &&
+		(start.pid === null ? typeof exit.error === "string" : Number.isInteger(exit.code) || typeof exit.signal === "string"));
+
+	function waitForExit(sessionId, attempt) {
+		return new Promise((resolve) => {
+			let timer;
+			const done = (value) => {
+				watch.close();
+				clearTimer(timer);
+				resolve(value);
+			};
+			const check = () => {
+				const current = readAttempt(sessionId);
+				if (!current || current.attempt !== attempt) done(false);
+				else if (terminal(current)) done(true);
+			};
+			const watch = fs.watch(root, check);
+			watch.once("error", () => done(false));
+			timer = setTimer(() => done(false), EXIT_RECEIPT_TIMEOUT_MS);
+			check();
+		});
+	}
 
 	function startHeadless(plan, sessionId) {
+		const prefix = newAttempt(sessionId, "headless");
+		const notStarted = (error) => {
+			writeJsonIfChanged(`${prefix}.start.json`, { pid: null });
+			writeJsonIfChanged(`${prefix}.exit.json`, { pid: null, code: null, signal: null, error });
+		};
 		let child;
 		try {
 			child = spawnImpl(plan.cmd, plan.args, { cwd: plan.cwd, env, detached: true, windowsHide: true, windowsVerbatimArguments: plan.verbatim === true, stdio: ["ignore", "ignore", "pipe"] });
 		} catch (error) {
+			notStarted(error.code ?? "spawn_failed");
 			log(`org launch ${sessionId} failed ${error.message}`);
 			return { error: "launch_failed" };
 		}
-		child.on("error", (error) => log(`org launch ${sessionId} failed ${error.message}`));
+		child.on("error", (error) => {
+			if (!child.pid) notStarted(error.code ?? "spawn_failed");
+			log(`org launch ${sessionId} failed ${error.message}`);
+		});
 		if (!child.pid) return { error: "launch_failed" };
+		writeJsonIfChanged(`${prefix}.start.json`, { pid: child.pid });
 		let stderr = "";
 		child.stderr.setEncoding?.("utf8");
 		child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-STDERR_TAIL); });
 		handles.set(sessionId, child);
 		writeJsonIfChanged(runFile(sessionId), { pid: child.pid, startedAt: now() });
 		// "exit" ends the run; "close" can come later and is when all of stderr has arrived.
-		child.on("exit", () => {
+		child.on("exit", (code, signal) => {
+			writeJsonIfChanged(`${prefix}.exit.json`, { pid: child.pid, code, signal: signal ?? null, error: null });
 			if (handles.get(sessionId) !== child) return;
 			handles.delete(sessionId);
 			forget(sessionId);
@@ -149,6 +231,14 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 		if (typeof sessionId !== "string" || !SID_RE.test(sessionId)) return null;
 		const held = handles.get(sessionId);
 		if (held) return { pid: held.pid, verified: true };
+		const attempt = readAttempt(sessionId);
+		if (attempt?.runtime === "tab") {
+			const pid = attempt.start?.pid;
+			if (terminal(attempt) || !Number.isInteger(pid) || pid <= 0 || !pidAlive(pid)) return null;
+			const line = await commandLineOf(pid);
+			if (readAttempt(sessionId)?.attempt !== attempt.attempt) return null;
+			return line === null || line.includes(sessionId) ? { pid, verified: line !== null } : null;
+		}
 		const run = readJson(runFile(sessionId), null);
 		if (run === null) return null;
 		if (Number.isInteger(run.pid) && run.pid > 0 && pidAlive(run.pid)) {
@@ -172,18 +262,45 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 			const sink = env.INBOX_ORG_LAUNCH_SINK || (spec.runtime === "tab" && env.INBOX_ORG_TAB_SINK);
 			if (sink) {
 				appendFile(sink, `${JSON.stringify(spec)}\n`);
+				const prefix = newAttempt(spec.sessionId, spec.runtime);
+				writeJsonIfChanged(`${prefix}.start.json`, { pid: null });
+				writeJsonIfChanged(`${prefix}.exit.json`, { pid: null, code: null, signal: null, error: "launch_sink" });
 				return { via: "sink" };
 			}
 			const plan = planOrgLaunch(spec, { env, exists, isDir });
 			if (plan.error) return plan;
 			if (plan.runtime === "headless") return startHeadless(plan, spec.sessionId);
-			const result = await runAttempts([{ via: "wt", cmd: plan.cmd, args: plan.args }], { spawnImpl });
+			const prefix = newAttempt(spec.sessionId, "tab");
+			const [omo, ...engineArgs] = plan.args.slice(7);
+			const shim = /\.cmd$/i.test(omo);
+			const engine = shim ? env.ComSpec ?? "cmd.exe" : omo;
+			const args = shim ? ["/d", "/s", "/c", `"${[omo, ...engineArgs].map((arg) => `"${arg}"`).join(" ")}"`] : engineArgs;
+			const result = await runAttempts([{
+				via: "wt", cmd: plan.cmd, args: [...plan.args.slice(0, 7), process.execPath, SUPERVISOR, "--org-tab-supervisor", prefix, shim ? "1" : "0", engine, ...args],
+			}], { spawnImpl: (cmd, args, opts) => spawnImpl(cmd, args, { ...opts, env }), setTimer, clearTimer });
 			if (result.ok) return { via: "wt", pid: null };
 			log(`org launch ${spec.sessionId} failed ${JSON.stringify(result.tried)}`);
 			return { error: "launch_failed" };
 		},
 		async isRunning(sessionId) {
 			return (await findRun(sessionId)) !== null;
+		},
+		sessionEvidence(sessionId) {
+			const current = readAttempt(sessionId);
+			return current ? { ...current, terminal: terminal(current) } : null;
+		},
+		async stopProven(sessionId) {
+			const current = readAttempt(sessionId);
+			if (!current) return false;
+			if (terminal(current)) return true;
+			const run = await findRun(sessionId);
+			const latest = readAttempt(sessionId);
+			if (!latest || latest.attempt !== current.attempt) return false;
+			if (terminal(latest)) return true;
+			if (!run?.verified || run.pid !== latest.start?.pid || latest.runtime === "headless" && !handles.has(sessionId)) return false;
+			const stopped = await runAttempts([{ via: "taskkill", cmd: "taskkill", args: ["/pid", String(run.pid), "/t", "/f"] }], { spawnImpl, setTimer, clearTimer });
+			if (!stopped.ok) return terminal(readAttempt(sessionId) ?? {});
+			return waitForExit(sessionId, current.attempt);
 		},
 		async stop(sessionId) {
 			const run = await findRun(sessionId);

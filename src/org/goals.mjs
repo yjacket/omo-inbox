@@ -7,14 +7,20 @@ import { OrgError } from "./store.mjs";
 
 const PERIODS = ["year", "quarter", "month", "week"];
 const STATES = ["open", "met", "missed", "dropped"];
+const FIELDS = new Set(["id", "period", "title", "target", "due", "state", "weight", "parent"]);
 const CONTRIBUTION_ORDER = { critical: 0, direct: 1, support: 2, unmapped: 3 };
 
 function bad(code, message) {
 	throw new OrgError(code, message);
 }
 
-function normalizeGoal(goal) {
-	if (!goal || typeof goal !== "object") bad("bad_goal", "a goal object is required");
+export function normalizeGoal(goal) {
+	if (!goal || typeof goal !== "object" || Array.isArray(goal)) bad("bad_goal", "a goal object is required");
+	if (Object.keys(goal).some((key) => !FIELDS.has(key))) bad("bad_goal", "unsupported goal field");
+	if (goal.title !== undefined && typeof goal.title !== "string") bad("bad_goal", "goal title must be text");
+	if (goal.target != null && typeof goal.target !== "string" && !Number.isFinite(goal.target)) bad("bad_goal", "goal target must be text or a finite number");
+	if (goal.due != null && !(Number.isFinite(goal.due) || (typeof goal.due === "string" && Number.isFinite(Date.parse(goal.due))))) bad("bad_goal", "invalid goal due date");
+	if (goal.parent != null && typeof goal.parent !== "string") bad("bad_goal", "goal parent must be an id");
 	if (typeof goal.id !== "string" || goal.id.length === 0) bad("bad_goal", "the goal needs an id");
 	if (!PERIODS.includes(goal.period)) bad("bad_period", `${goal.period} is not a goal period`);
 	if (!Number.isInteger(goal.weight) || goal.weight < 1 || goal.weight > 5) {

@@ -181,7 +181,7 @@ export function scaffold({ home, registry, exists, read, write, cli }) {
 	}
 	const byId = new Map((registry.personas ?? []).map((p) => [p.id, p]));
 	for (const persona of registry.personas ?? []) {
-		if (persona.state === "retired") continue;
+		if (persona.state === "retired" || persona.state === "proposed") continue;
 		const org = (registry.orgs ?? []).find((o) => o.id === persona.org);
 		const dir = persona.home ?? personaHome(home, persona.org, persona.id);
 		const predecessorMemory = (persona.predecessors ?? []).map((id) => {

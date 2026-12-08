@@ -14,7 +14,7 @@ import { createKernel } from "./org/kernel.mjs";
 import { orgHome, orgPaths } from "./org/paths.mjs";
 import { ORG_PRODUCER } from "./policy.mjs";
 import { loadPolicy } from "./org/policy.mjs";
-import { decisionEffectLine, displayOptions, REGISTRY_APPROVAL } from "./org/proposals.mjs";
+import { decisionEffectLine, displayDecision, displayOptions, REGISTRY_APPROVAL } from "./org/proposals.mjs";
 import { OrgError, readJson, readJsonl, writeJsonIfChanged } from "./org/store.mjs";
 
 /**
@@ -295,11 +295,10 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 				return { body: { items: kernel.query.digest(Number.isInteger(limit) ? { limit } : {}) } };
 			}
 			case "proposals":
-				return { body: { items: kernel.query.proposals(filter(["state", "org", "workId", "family"])).map((proposal) => ({
-					...proposal,
-					textEffectLine: decisionEffectLine(proposal),
-					options: displayOptions(proposal),
-				})) } };
+				return { body: { items: kernel.query.proposals(filter(["state", "org", "workId", "family"])).map((record) => {
+					const proposal = displayDecision(record, kernel.query.reportCard?.(record));
+					return { ...proposal, textEffectLine: decisionEffectLine(proposal), options: displayOptions(proposal) };
+				}) } };
 			case "calendar":
 				return { body: kernel.query.calendar({ from: q("from"), to: q("to") }) };
 			case "export":
@@ -359,7 +358,7 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 	async function command(body, access) {
 		const actor = actorFor(body, access);
 		if (!actor) return { status: 403, body: { ok: false, code: "unknown_actor" } };
-		let { tap, cardEpoch, alias, tapGrant, ...args } = isPlain(body.args) ? body.args : {};
+		let { tap, cardEpoch, alias, tapGrant, reportEpoch, ...args } = isPlain(body.args) ? body.args : {};
 		let verb = body.verb;
 		if (SETTLEMENTS.has(verb)) {
 			if (actor.kind !== "owner") return { status: 403, body: { ok: false, code: "forbidden" } };
@@ -372,7 +371,7 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 		if (!grant && args.via === "screen" && verb !== "proposal.answer") delete args.via;
 		// The kernel checks the granted revision again when the command runs, after anything queued before it.
 		if (grant) Object.assign(args, { tap: true, via: "screen" }, REVISED.has(grant.type) ? { revision: grant.revision } : {});
-		if (grant?.type === "proposal") Object.assign(args, { cardEpoch: grant.cardEpoch, tapGrant: true });
+		if (grant?.type === "proposal") Object.assign(args, { cardEpoch: grant.cardEpoch, reportEpoch: grant.reportEpoch, tapGrant: true });
 		const result = await kernel.execute({ commandId: body.commandId, actor, verb, args });
 		if (grant && result.code === "session_stop_failed") tokens.set(body.confirm, grant);
 		// A conversation whose open draft was settled here must not take the next words as an answer to it.
@@ -390,18 +389,24 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 			return { status: 400, body: { ok: false, code: "bad_confirm" } };
 		}
 		let cardEpoch;
+		let reportEpoch;
 		if (proposal) {
 			const [record] = kernel.query.proposals({ id: subject.id });
 			if (!record || record.state !== "open") return { status: 409, body: { ok: false, code: "bad_state" } };
 			cardEpoch = record.cardEpoch ?? 0;
-			if (revision !== record.revisions.at(-1)?.n || (body.cardEpoch !== undefined && body.cardEpoch !== cardEpoch)) {
+			const reportCard = kernel.query.reportCard?.(record);
+			if (reportCard) reportEpoch = body.cardEpoch ?? reportCard.recordEpoch;
+			const validEpoch = reportCard
+				? reportCard.belongs && (reportEpoch === reportCard.recordEpoch || reportEpoch === reportCard.closeEpoch)
+				: body.cardEpoch === undefined || body.cardEpoch === cardEpoch;
+			if (revision !== record.revisions.at(-1)?.n || !validEpoch) {
 				return { status: 409, body: { ok: false, code: "stale_revision" } };
 			}
 		}
 		prune();
 		const token = crypto.randomBytes(18).toString("base64url");
 		const expiresAt = now() + TOKEN_MS;
-		tokens.set(token, { type: subject.type, id: subject.id, revision, choice, text, cardEpoch, expiresAt });
+		tokens.set(token, { type: subject.type, id: subject.id, revision, choice, text, cardEpoch, reportEpoch, expiresAt });
 		return { body: { token, expiresAt } };
 	}
 
@@ -510,7 +515,7 @@ export function createOrgRuntime({
 		memoryExists: (memoryId) => fs.existsSync(path.join(memoryRoot, "agents", memoryId, "repo")),
 		isRunning: async (sessionId) => (await launcher.isRunning(sessionId)) || isLive(sessionId),
 		closeSession,
-		stopSession: (sessionId) => launcher.stop(sessionId),
+		stopSession: (sessionId) => launcher.stopProven(sessionId),
 		readFeedback,
 		fetch: fetchImpl,
 		git: createOrgGit({ home: orgDir }),

@@ -175,6 +175,8 @@ export function world({ fetchImpl, model } = {}) {
 				w.closes.push(sessionId);
 			},
 			stopSession: async (sessionId) => {
+				if (w.stopThrough) return w.stopThrough(sessionId);
+				if (w.stops.includes(sessionId) && !w.running.has(sessionId)) return true;
 				if (w.stopFails.has(sessionId)) return false;
 				if (w.stopThrows > 0) {
 					w.stopThrows -= 1;

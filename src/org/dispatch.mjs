@@ -165,6 +165,8 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 
 	const launchDocket = (docket, resume) => {
 		const persona = personas.get(docket.personaId);
+		if (persona?.state !== "active") return;
+		if (retryBarrier(docket.kind, docket.subject, history.get(docket.subject?.id) ?? [], dockets, proposals).stopped) return;
 		if (admit(persona, docket.kind) !== "launch") return;
 		launch(
 			persona,
@@ -208,6 +210,7 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 			if (!wanted) continue;
 		}
 		const persona = personas.get(item.assignee);
+		if (persona?.state !== "active") continue;
 		const verdict = admit(persona);
 		if (verdict === "budget") command("work.hold", { workId: item.id, reason: "budget" });
 		if (verdict !== "launch") continue;

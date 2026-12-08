@@ -426,6 +426,7 @@ export function createRegistry({ home, now = Date.now, store, seeds } = {}) {
 		}
 		if (persona.kind === "head") {
 			if (!next) fail("successor_required", "retiring a head needs a successor");
+			if (next.org !== persona.org || next.kind === "head") fail("bad_successor", `successor ${next.id} is no longer eligible to head ${persona.org}`);
 			orgOf(persona.org).headId = next.id;
 			next.kind = "head";
 		}
@@ -459,7 +460,8 @@ export function createRegistry({ home, now = Date.now, store, seeds } = {}) {
 		ensure();
 		const source = personaOf(from);
 		const target = personaOf(into);
-		if (!source.pendingMerge || source.pendingMerge.into !== target.id) fail("no_pending", `no proposed merge ${from} into ${into}`);
+		if (!source.pendingMerge || source.pendingMerge.from !== source.id || source.pendingMerge.into !== target.id) fail("no_pending", `no proposed merge ${from} into ${into}`);
+		if (source.id === target.id || source.state !== "active" || target.state !== "active") fail("bad_state", "merge needs two distinct active personas");
 		if (source.kind === "head") {
 			if (target.kind === "head") fail("bad_merge", "a head cannot merge into another head");
 			if (target.org !== source.org || target.state !== "active") fail("bad_successor", `successor ${into} must be active in ${source.org}`);
