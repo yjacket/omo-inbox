@@ -86,7 +86,7 @@ export function resolveTo(to, registry) {
 
 function resolveAddressee(to, registry) {
 	if (isPlain(to) && typeof to.session === "string" && to.session !== "") {
-		return { to: { session: to.session }, requested: null };
+		return { to: { session: to.session, name: to.name ?? null }, requested: null };
 	}
 	if (isPlain(to) && typeof to.org === "string" && typeof to.personaId === "string") {
 		if (!orgById(registry, to.org)) throw new OrgError("unknown_org", `organization ${to.org} is unknown`);
@@ -133,7 +133,6 @@ export function createDraft(args = {}, { now, makeId, registry }) {
 }
 
 function addresseeName(draft, registry) {
-	if (draft.to && typeof draft.to.session === "string") return draft.to.session;
 	const persona = draft.to && registry ? registry.personas.find((item) => item.id === draft.to.personaId) : null;
 	if (persona) return persona.name;
 	const org = draft.to && registry ? orgById(registry, draft.to.org) : null;
@@ -150,6 +149,8 @@ function dueText(due) {
 }
 
 export function readback(draft, registry) {
+	// A session gets the body alone, so that is what is read back, whatever the draft's title.
+	if (typeof draft.to?.session === "string") return `${draft.to.name ?? draft.to.session}에게 "${draft.body}"라고 보냅니다.`;
 	const name = addresseeName(draft, registry);
 	const due = draft.due ? ` ${dueText(draft.due)}까지` : "";
 	const runs = String(draft.body ?? "").match(/\d+/g) ?? [];

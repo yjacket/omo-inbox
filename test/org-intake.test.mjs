@@ -218,7 +218,7 @@ test("revising the addressee moves requested with it", () => {
 	assert.deepEqual(toOrg.to, { org: "acme", personaId: "mina" });
 	assert.equal(toOrg.requested, null);
 	const toSession = revised(draft, { session: "sess-1" });
-	assert.deepEqual(toSession.to, { session: "sess-1" });
+	assert.deepEqual(toSession.to, { session: "sess-1", name: null });
 	assert.equal(toSession.requested, null);
 });
 
@@ -268,4 +268,18 @@ test("a draft that is no longer a draft gives bad_state before any other code", 
 	assert.equal(confirm(ready, { via: "screen" }, DEFAULT_POLICY).code, "bad_state");
 	const incomplete = cancel(makeDraft({ title: "" }));
 	assert.equal(confirm(incomplete, { utterance: "no", via: "voice" }, DEFAULT_POLICY).code, "bad_state");
+});
+
+test("the read-back of a session message carries the session's name and the body, whatever its title", () => {
+	for (const title of ["", "Rebuild"]) {
+		const message = makeDraft({ to: { session: "sid-7f3a", name: "빌드 서버" }, title, body: "빌드 다시 돌려" });
+		assert.deepEqual(message.to, { session: "sid-7f3a", name: "빌드 서버" });
+		const sentence = readback(message, makeRegistry());
+		assert.ok(sentence.includes("빌드 서버"), title);
+		assert.ok(sentence.includes("빌드 다시 돌려"), title);
+		assert.equal(sentence.includes("sid-7f3a"), false, title);
+	}
+	const unnamed = makeDraft({ to: { session: "sid-7f3a" }, title: "", body: "빌드 다시 돌려" });
+	assert.deepEqual(unnamed.to, { session: "sid-7f3a", name: null });
+	assert.ok(readback(unnamed, makeRegistry()).includes("sid-7f3a"));
 });
