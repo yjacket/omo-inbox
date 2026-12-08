@@ -177,21 +177,24 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	const speak = (text) => shapeSpeech(String(text ?? ""), { ...policy().voice, speakable }).speech;
 	const refused = (code, text = SPEECH[code] ?? SPEECH.failed) => ({ ok: false, code, speech: speak(text) });
 
-	// A session message is heard whole, with where it goes, or not by voice at all: a session without a name
-	// that can be said, or a body that is too long or cut by the scrub, takes the screen.
-	function needsScreen(draft) {
-		if (!isSessionMessage(draft)) return false;
-		if (!speakable(draft.to.name ?? "", Infinity)) return true;
-		const body = String(draft.body ?? "");
-		const heard = speakable(body, Infinity);
-		return heard.length > policy().voice.maxChars || unspaced(heard) !== unspaced(body);
+	// A read-back is never shortened: the whole sentence, scrubbed only, or null when voice cannot carry it
+	// (longer than maxChars, or altered by the scrub).
+	function wholeSpeech(sentence) {
+		const heard = speakable(sentence, Infinity);
+		return heard.length <= policy().voice.maxChars && unspaced(heard) === unspaced(sentence) ? heard : null;
 	}
 
-	// What is said, and shown, for a draft's read-back. A session message is exempt from the sentence limit.
+	// A session message takes the screen also when voice has no name to say for its session.
+	const needsScreen = (draft) => wholeSpeech(draft.readback) === null || (isSessionMessage(draft) && !draft.to.name);
+
+	// What is said, and shown, for a draft's read-back.
 	function readbackSpeech(draft) {
-		if (!isSessionMessage(draft)) return { speech: speak(draft.readback) };
-		if (needsScreen(draft)) return { speech: speak(SPEECH.needs_tap), card: { title: `보낼 메시지 (${draft.to.name ?? draft.to.session})`, lines: String(draft.body).split(/\r?\n/) } };
-		return { speech: speakable(draft.readback, Infinity) };
+		if (!needsScreen(draft)) return { speech: wholeSpeech(draft.readback) };
+		const body = String(draft.body ?? "").split(/\r?\n/);
+		const card = isSessionMessage(draft)
+			? { title: `보낼 메시지 (${draft.to.name ?? draft.to.session})`, lines: body }
+			: { title: "보낼 지시", lines: [draft.readback, ...body] };
+		return { speech: speak(SPEECH.needs_tap), card };
 	}
 
 	function readSessions() {
@@ -351,11 +354,12 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		const text = readback(draft, await registryOf());
 		state.draft = { ...draft, readback: text };
 		const heard = readbackSpeech(state.draft);
-		// A message that voice cannot carry has no speech that would count.
-		state.pending = { subject: `draft:${draft.id}`, draftId: draft.id, revision: draft.revision, speech: needsScreen(state.draft) ? "" : heard.speech };
+		// A draft that voice cannot carry has no speech that would count.
+		const screen = needsScreen(state.draft);
+		state.pending = { subject: `draft:${draft.id}`, draftId: draft.id, revision: draft.revision, speech: screen ? "" : heard.speech };
 		state.readBack = null;
 		state.restate = null;
-		return { ok: true, ...heard, draft: state.draft };
+		return { ...(screen ? { ok: false, code: "needs_tap" } : { ok: true }), ...heard, draft: state.draft };
 	}
 
 	async function confirmDraft(convId, state, id, draftId) {
@@ -378,13 +382,20 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	}
 
 	// The decision's own sentence is what has to be heard: whole, and only for the answer it was made for.
-	function askReadBack(state, subject, sentence) {
+	function askReadBack(state, subject, sentence, proposalId) {
 		// A yes heard before this question answers nothing, even to the same choice: the proposal may have changed.
 		if (state.readBack?.subject === subject) state.readBack = null;
-		const heard = speakable(sentence ?? "", Infinity);
-		if (!sentence || unspaced(heard) !== unspaced(sentence)) {
+		if (!sentence) {
 			if (state.pending?.subject === subject) state.pending = null;
-			return refused("not_read_back", sentence ? SPEECH.needs_tap : SPEECH.failed);
+			return refused("not_read_back", SPEECH.failed);
+		}
+		const heard = wholeSpeech(sentence);
+		if (heard === null) {
+			// No speech counts for it; the card is kept so that a yes gets the same answer.
+			// The card leads to the decision on the organization page, where it can be answered.
+			const card = { title: "결정 확인", lines: sentence.split(/\r?\n/), href: `/org#${proposalId}` };
+			state.pending = { subject, speech: "", card };
+			return { ...refused("needs_tap"), card };
 		}
 		state.pending = { subject, speech: heard };
 		return { ok: false, code: "needs_readback", speech: heard };
@@ -394,6 +405,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		const subject = `proposal:${JSON.stringify([args.proposalId, args.choice ?? null, args.text ?? null])}`;
 		const payload = { proposalId: args.proposalId, choice: args.choice, text: args.text };
 		if (args.confirmed === true) {
+			if (state.pending?.subject === subject && state.pending.card) return { ...refused("needs_tap"), card: state.pending.card };
 			if (state.readBack?.subject !== subject) return state.pending?.subject === subject ? { ok: false, code: "not_read_back", speech: state.pending.speech } : refused("not_read_back");
 			const words = ownerWords(convId, state, subject);
 			if (words === null) return refused("not_affirmed");
@@ -401,7 +413,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		}
 		const result = await command(convId, id, "proposal.answer", payload);
 		if (result.ok) return { ok: true, speech: speak(SPEECH.answered) };
-		return result.code === "needs_readback" ? askReadBack(state, subject, result.readback) : refused(result.code);
+		return result.code === "needs_readback" ? askReadBack(state, subject, result.readback, args.proposalId) : refused(result.code);
 	}
 
 	async function plain(convId, id, verb, args, text = SPEECH.done) {
@@ -552,7 +564,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			const wanted = isPlain(parsed.tool) && typeof parsed.tool.name === "string" ? parsed.tool : null;
 			if (!wanted || hop === MAX_HOPS) {
 				// Only the server's own speech counts as a read-back, so the model's words never take its place.
-				const verbatim = last?.draft || last?.code === "not_read_back" || last?.code === "needs_readback";
+				const verbatim = last?.draft || ["not_read_back", "needs_readback", "needs_tap"].includes(last?.code);
 				const own = !verbatim && typeof parsed.say === "string" && parsed.say;
 				return { say: own ? speak(parsed.say) : last?.speech ?? "", cards };
 			}

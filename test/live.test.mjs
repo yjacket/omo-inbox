@@ -772,7 +772,7 @@ test("a yes heard for one read-back confirms neither another choice nor a newly 
 });
 
 test("a decision without a read-back that can be said cannot be confirmed by voice", async () => {
-	for (const [name, change] of [["no sentence", () => undefined], ["the scrub removes the option", (sentence) => `https://example.com/x ${sentence}`]]) {
+	for (const [name, change, code] of [["no sentence", () => undefined, "not_read_back"], ["the scrub removes the option", (sentence) => `https://example.com/x ${sentence}`, "needs_tap"]]) {
 		const ctx = setup({ speakable: scrub });
 		const execute = ctx.org.execute;
 		ctx.org.execute = async (command) => {
@@ -781,10 +781,10 @@ test("a decision without a read-back that can be said cannot be confirmed by voi
 		};
 		const { ask, hear, confirm, proposal } = decisions(ctx);
 		const asked = await ask("merge");
-		assert.equal(asked.code, "not_read_back", name);
+		assert.equal(asked.code, code, name);
 		await hear(asked.speech);
 		await hear("두 팀 합치기. 이대로 할까요?");
-		assert.equal((await confirm("merge")).code, "not_read_back", name);
+		assert.equal((await confirm("merge")).code, code, name);
 		assert.equal(proposal().state, "open", name);
 		ctx.cleanup();
 	}
@@ -798,6 +798,124 @@ test("a session message without a body is never read back", async () => {
 	const result = await ctx.live.tool({ convId: "c1", id: "e1", name: "confirm_instruction", args: { draftId: drafted.draft.id } });
 	assert.equal(result.code, "not_read_back");
 	assert.equal(ctx.sends.length, 0);
+	ctx.cleanup();
+});
+
+const LINKED_TITLE = "행사 포스터 https://example.com/poster 시안 두 개 만들어 줘";
+
+test("a persona draft whose read-back the scrub would alter needs a tap and is never confirmed by voice", async () => {
+	const ctx = setup({ speakable: scrub });
+	const drafted = await ctx.live.tool({ convId: "c1", id: "k0", name: "draft_instruction", args: { title: LINKED_TITLE, body: "1안과 2안" } });
+	assert.equal(drafted.code, "needs_tap");
+	assert.ok(drafted.card.lines.join("\n").includes(LINKED_TITLE));
+	assert.equal(drafted.speech.includes("행사 포스터"), false);
+	await say(ctx.live, "c1", "assistant", drafted.card.lines.join("\n"));
+	await say(ctx.live, "c1", "owner", "응");
+	const result = await ctx.live.tool({ convId: "c1", id: "k1", name: "confirm_instruction", args: { draftId: drafted.draft.id } });
+	assert.equal(result.ok, false);
+	assert.equal(result.code, "needs_tap");
+	assert.equal(result.speech, drafted.speech);
+	assert.deepEqual(result.card, drafted.card);
+	assert.deepEqual(ctx.org.commands.map((command) => command.verb), ["work.draft"]);
+	assert.equal(ctx.org.created.length, 0);
+	ctx.cleanup();
+});
+
+test("a typed instruction voice cannot say in full is answered with the screen pointer and the card", async () => {
+	const ctx = setup({ speakable: scrub });
+	const text = "행사 https://example.com/ref 포스터 만들어 줘";
+	const opened = await ctx.live.turn({ convId: "c1", turnId: "u1", text });
+	assert.equal(opened.say.includes("행사"), false);
+	assert.ok(opened.cards[0].lines.join("\n").includes(text));
+	await ctx.live.appendTurn({ convId: "c1", turnId: "a1", role: "assistant", via: "vendor", text: opened.say, final: true });
+	const yes = await ctx.live.turn({ convId: "c1", turnId: "u2", text: "응" });
+	assert.equal(yes.say, opened.say);
+	assert.deepEqual(yes.cards, opened.cards);
+	assert.deepEqual(ctx.org.commands.map((command) => command.verb), ["work.draft"]);
+	assert.equal(ctx.org.created.length, 0);
+	ctx.cleanup();
+});
+
+test("a persona draft the scrub leaves unchanged is read back and confirmed by voice", async () => {
+	const ctx = setup({ speakable: scrub });
+	const drafted = await draftAndRead(ctx, "c1", { title: "행사장 대관 계약하기", body: "300000원 안에서", due: "2026-12-15" });
+	assert.equal(drafted.ok, true);
+	assert.equal(drafted.card, undefined);
+	await say(ctx.live, "c1", "owner", "응");
+	const done = await ctx.live.tool({ convId: "c1", id: "k2", name: "confirm_instruction", args: { draftId: drafted.draft.id } });
+	assert.equal(done.ok, true);
+	assert.equal(ctx.org.created.length, 1);
+	ctx.cleanup();
+});
+
+const THREE_PART_TITLE = "포스터 만들어. 두 개로. 금요일까지.";
+
+function instruction(ctx, title) {
+	let calls = 0;
+	const call = (name, args) => ctx.live.tool({ convId: "c1", id: `i${(calls += 1)}`, name, args });
+	const yesAfter = async (heard, draftId) => {
+		await say(ctx.live, "c1", "assistant", heard);
+		await say(ctx.live, "c1", "owner", "응");
+		return call("confirm_instruction", { draftId });
+	};
+	return { draft: () => call("draft_instruction", { title, body: "부탁해" }), yesAfter };
+}
+
+test("a title of three sentences is read back whole and a yes confirms it once", async () => {
+	const ctx = setup();
+	const { draft, yesAfter } = instruction(ctx, THREE_PART_TITLE);
+	const drafted = await draft();
+	assert.ok(drafted.speech.includes(THREE_PART_TITLE));
+	assert.equal((await yesAfter(drafted.speech, drafted.draft.id)).ok, true);
+	await yesAfter(drafted.speech, drafted.draft.id);
+	assert.equal(ctx.org.created.length, 1);
+	ctx.cleanup();
+});
+
+test("a turn holding only the first sentences of a read-back is no read-back", async () => {
+	const ctx = setup();
+	const { draft, yesAfter } = instruction(ctx, THREE_PART_TITLE);
+	const drafted = await draft();
+	const partial = drafted.draft.readback.split("금요일")[0];
+	assert.equal((await yesAfter(partial, drafted.draft.id)).code, "not_read_back");
+	assert.equal(ctx.org.created.length, 0);
+	ctx.cleanup();
+});
+
+test("an instruction whose read-back is longer than maxChars needs a tap and a yes creates nothing", async () => {
+	const ctx = setup({ voice: { maxChars: 40 } });
+	const title = "행사장 대관 계약하고 음향 장비와 출장 뷔페 견적까지 모두 받아 오기";
+	const { draft, yesAfter } = instruction(ctx, title);
+	const drafted = await draft();
+	assert.equal(drafted.code, "needs_tap");
+	assert.ok(drafted.card.lines.join("\n").includes(title));
+	const result = await yesAfter(drafted.draft.readback, drafted.draft.id);
+	assert.equal(result.code, "needs_tap");
+	assert.equal(ctx.org.commands.some((command) => command.verb === "work.confirm"), false);
+	assert.equal(ctx.org.created.length, 0);
+	ctx.cleanup();
+});
+
+test("a session message needs a tap when the whole sentence, not only its body, is too long", async () => {
+	const body = "캐시 지우고 다시 돌려";
+	const ctx = setup({ voice: { maxChars: body.length + 2 } });
+	const drafted = await ctx.live.tool({ convId: "c1", id: "z0", name: "say_to_session", args: { thread: "sid-free", text: body } });
+	assert.equal(drafted.code, "needs_tap");
+	ctx.cleanup();
+});
+
+test("a decision whose read-back voice cannot carry needs a tap, also on the yes", async () => {
+	const ctx = setup({ voice: { maxChars: 5 } });
+	const { ask, hear, confirm, proposal } = decisions(ctx);
+	const asked = await ask("merge");
+	assert.equal(asked.code, "needs_tap");
+	assert.ok(asked.card.lines.join("\n").includes("두 팀 합치기"));
+	assert.equal(asked.card.href, `/org#${proposal().id}`);
+	await hear(asked.card.lines.join("\n"));
+	const result = await confirm("merge");
+	assert.equal(result.code, "needs_tap");
+	assert.deepEqual(result.card, asked.card);
+	assert.equal(proposal().state, "open");
 	ctx.cleanup();
 });
 
