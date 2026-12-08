@@ -181,7 +181,7 @@ const HANDLERS = {
 		requireState(item, ["active"]);
 		const changes = { state: "active" };
 		if (Object.prototype.hasOwnProperty.call(args, "nextCheck")) changes.nextCheck = args.nextCheck ?? null;
-		return commit(item, actor, args.command ?? {}, ctx, [["progress", { nextCheck: changes.nextCheck ?? item.nextCheck }]], changes);
+		return commit(item, actor, args.command ?? {}, ctx, [["progress", { text: args.text ?? null, nextCheck: changes.nextCheck ?? item.nextCheck }]], changes);
 	},
 	coord(item, args, actor, ctx) {
 		requireAssigned(item, actor);

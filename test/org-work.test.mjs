@@ -471,6 +471,11 @@ test("progress may carry nextCheck", () => {
 	assert.equal(result.events[0].type, "progress");
 });
 
+test("a progress event keeps the assignee's text", () => {
+	const result = run(atActive(), "progress", { text: "halfway", nextCheck: NOW + 60_000 }, roleA);
+	assert.deepEqual(result.events[0].data, { text: "halfway", nextCheck: NOW + 60_000 });
+});
+
 test("an assign may name the goal the item serves", () => {
 	const assigned = run(atRouted(), "assign", { assignee: "role-a", goalId: "g1" }, head);
 	assert.equal(assigned.item.goalId, "g1");
