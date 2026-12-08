@@ -286,7 +286,7 @@ One page for talking with the voice assistant. A single tap on the big button st
 
 ### Organization (`/org`)
 
-The organization board. Before `<org home>/registry.json` exists it shows a start panel with the `inbox org init` command. After that: one block per organization with its head, personas, budget gauge and goals; open work orders by state; open proposals with their buttons; the calendar with conflicts; the topic tree; the latest improvement cycles; and a pause switch. Taps that spend money, can't be undone or go public first get a confirm token from `POST /api/org/confirm`.
+The organization board. Before `<org home>/registry.json` exists it shows a start form: the chief's name, one row per organization with its head's name, and a switch that creates the home as confidential. After that: one block per organization with its head, budget use and goals; the personas with their budget use; the owner's open decisions with their buttons, first on a phone; open work orders by state, in priority order; the calendar with conflicts; hire, retire and merge proposals; the latest improvement cycles; and the settings with a pause control. Taps that spend money, can't be undone or go public first get a confirm token from `POST /api/org/confirm`.
 
 ## Brief
 The brief answers three things in a few short lines, written to be read on the phone or heard: where each session stands, what waits on your decision, and what was put off. `inbox brief`, `GET /api/brief` and the card on `/` show the same text.
@@ -451,11 +451,11 @@ Server on `127.0.0.1:4387`. All POSTs need `content-type: application/json` and 
 | GET | `/api/org/state` | read | registry, policy, pause state and counts |
 | GET | `/api/org/work`, `/api/org/work/<id>` | read | work items, one work item; with `?session=<sid>` only for that record's session, else 403 |
 | GET | `/api/org/dockets/<id>` | read | the docket; `?session=<sid>` as above |
-| GET | `/api/org/topics`, `/api/org/digest`, `/api/org/proposals`, `/api/org/calendar` | read | topic tree, digest items, proposals, calendar |
+| GET | `/api/org/topics`, `/api/org/digest`, `/api/org/proposals`, `/api/org/calendar` | read | topic tree, digest items, proposals, calendar (`{items, conflicts}`) |
 | GET | `/api/org/export` | read | busy slots and counts for the other PC (titles only when `export.titles` is true) |
 | GET | `/api/org/metrics`, `/api/org/cycles` | read | metrics, improvement cycles |
 | GET | `/api/live/conversation/<id>` | feedback | the conversation's events, for resume |
-| POST | `/api/org/cmd` | feedback | `{commandId, sessionId?, owner?, verb, args, confirm?}` -> `{ok: true, result}` or `{ok: false, code, message}` |
+| POST | `/api/org/cmd` | feedback | `{commandId, sessionId?, owner?, verb, args, confirm?}` -> `{ok: true, result}` or `{ok: false, code, message}`. A confirmed message to a session is sent by the server, once, and its result carries `delivered` |
 | POST | `/api/org/confirm` | feedback | `{subject: {type, id}, revision, choice}` -> `{token, expiresAt}`; refused with a session id |
 | POST | `/api/live/vendor` | feedback | `{convId}` -> `{vendor, limits}` (the choice only; no vendor is contacted) |
 | POST | `/api/live/session` | feedback | `{convId, vendor, sdp?}`: openai-live gets the answer SDP, gemini-live gets `token`, `wsUrl` and `setup`; a vendor that isn't the current choice is refused with `vendor_changed`, and a paid vendor is refused with `no_watch` unless `/api/live/watch` was called for the conversation within the last 90 s |
@@ -463,6 +463,7 @@ Server on `127.0.0.1:4387`. All POSTs need `content-type: application/json` and 
 | POST | `/api/live/turns` | feedback | `{convId, turnId, role, via, text, final}` -> `{seq, vendorAllowed}` |
 | POST | `/api/live/turn` | feedback | `{convId, turnId, text}` -> the answer; a repeated `turnId` gets the stored answer and runs nothing twice |
 | POST | `/api/live/watch` | feedback | `{convId, vendor}` -> `{vendorAllowed}`, held open until the allow list changes, else answered after 25 s. The page opens it before `/api/live/session` and keeps one open while a vendor runs; the server measures a paid session's minutes by these calls |
+| POST | `/api/live/end` | feedback | `{convId}` -> `{ok, ended}`: ends the metering of that conversation's voice session, with or without an organization |
 
 Items and their views carry `next` (the contract shape, or null). 내 차례 rows and ended rows with an actionable closed final carry `next: {state, label}` or null. The thread view adds `handoff` (`{to, via, status, slug, at}` or null) and `actions` (the provider actions). `/api/here` takes `watch=<n>`, the session's live count of standing monitors.
 

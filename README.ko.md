@@ -286,7 +286,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
 
 ### Organization (`/org`)
 
-조직 보드입니다. `<org home>/registry.json`이 생기기 전에는 `inbox org init` 명령이 적힌 시작 패널을 보여 줍니다. 그 뒤로는 조직마다 조직장, 페르소나, 예산 게이지, 목표를 담은 블록, 상태별 열린 지시서, 버튼이 달린 열린 제안, 충돌이 표시된 일정, 주제 트리, 최근 개선 주기, 일시정지 스위치가 있습니다. 돈을 쓰거나 되돌릴 수 없거나 외부로 나가는 탭은 먼저 `POST /api/org/confirm`에서 확인 토큰을 받습니다.
+조직 보드입니다. `<org home>/registry.json`이 생기기 전에는 시작 양식을 보여 줍니다: 총괄비서 이름, 조직마다 조직 이름과 조직장 이름 한 줄, 홈을 기밀로 만드는 스위치. 그 뒤로는 조직마다 조직장, 예산 사용량, 목표를 담은 블록, 예산 사용량이 달린 페르소나, 버튼이 달린 주인의 열린 결정(폰에서는 맨 위), 우선순위 순서의 상태별 열린 지시서, 충돌이 표시된 일정, 채용·퇴임·통합 제안, 최근 개선 주기, 일시정지 조작이 있는 설정이 있습니다. 돈을 쓰거나 되돌릴 수 없거나 외부로 나가는 탭은 먼저 `POST /api/org/confirm`에서 확인 토큰을 받습니다.
 
 ## 브리핑
 브리핑은 세 가지를 짧은 몇 줄로 답합니다. 폰에서 읽거나 듣기 좋게 씁니다: 세션마다 어디까지 왔는지, 내 결정을 기다리는 것, 미뤄 둔 일. `inbox brief`, `GET /api/brief`, `/` 의 카드가 같은 문장을 보입니다.
@@ -451,18 +451,19 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 | GET | `/api/org/state` | read | 레지스트리, 정책, 일시정지 상태, 개수 |
 | GET | `/api/org/work`, `/api/org/work/<id>` | read | 작업 항목 목록, 항목 하나; `?session=<sid>`이면 그 기록의 세션에만 답하고 아니면 403 |
 | GET | `/api/org/dockets/<id>` | read | 도켓; `?session=<sid>`는 위와 같음 |
-| GET | `/api/org/topics`, `/api/org/digest`, `/api/org/proposals`, `/api/org/calendar` | read | 주제 트리, 다이제스트 항목, 제안, 일정 |
+| GET | `/api/org/topics`, `/api/org/digest`, `/api/org/proposals`, `/api/org/calendar` | read | 주제 트리, 다이제스트 항목, 제안, 일정(`{items, conflicts}`) |
 | GET | `/api/org/export` | read | 다른 PC용 바쁜 시간대와 개수(`export.titles`가 true일 때만 제목) |
 | GET | `/api/org/metrics`, `/api/org/cycles` | read | 지표, 개선 주기 |
 | GET | `/api/live/conversation/<id>` | feedback | 이어 가기용 대화 이벤트 |
-| POST | `/api/org/cmd` | feedback | `{commandId, sessionId?, owner?, verb, args, confirm?}` -> `{ok: true, result}` or `{ok: false, code, message}` |
+| POST | `/api/org/cmd` | feedback | `{commandId, sessionId?, owner?, verb, args, confirm?}` -> `{ok: true, result}` or `{ok: false, code, message}`. 확정된 세션 메시지는 서버가 한 번 보내며 결과에 `delivered`가 들어 있습니다 |
 | POST | `/api/org/confirm` | feedback | `{subject: {type, id}, revision, choice}` -> `{token, expiresAt}`; 세션 id가 있으면 거부 |
 | POST | `/api/live/vendor` | feedback | `{convId}` -> `{vendor, limits}` (선택만 알려 주며 업체에 연결하지 않음) |
 | POST | `/api/live/session` | feedback | `{convId, vendor, sdp?}`: openai-live는 answer SDP, gemini-live는 `token`, `wsUrl`, `setup`을 받습니다; 현재 선택이 아닌 업체는 `vendor_changed`로 거부하고, 유료 업체는 그 대화에 대해 최근 90초 안에 `/api/live/watch`가 호출되지 않았으면 `no_watch`로 거부합니다 |
 | POST | `/api/live/tool` | feedback | `{convId, id, name, args}` -> 도구 결과 |
 | POST | `/api/live/turns` | feedback | `{convId, turnId, role, via, text, final}` -> `{seq, vendorAllowed}` |
 | POST | `/api/live/turn` | feedback | `{convId, turnId, text}` -> 답; 같은 `turnId`는 저장된 답을 받고 아무것도 두 번 실행하지 않음 |
-| POST | `/api/live/watch` | feedback | `{convId, vendor}` -> `{vendorAllowed}`, 허용 목록이 바뀔 때까지 열어 두고, 아니면 25초 뒤 답합니다. 화면은 `/api/live/session`보다 먼저 이 요청을 열고, 업체가 도는 동안 하나를 열어 둡니다. 서버는 이 호출로 유료 세션의 사용 시간을 쟽니다 |
+| POST | `/api/live/watch` | feedback | `{convId, vendor}` -> `{vendorAllowed}`, 허용 목록이 바뀔 때까지 열어 두고, 아니면 25초 뒤 답합니다. 화면은 `/api/live/session`보다 먼저 이 요청을 열고, 업체가 도는 동안 하나를 열어 둡니다. 서버는 이 호출로 유료 세션의 사용 시간을 잽니다 |
+| POST | `/api/live/end` | feedback | `{convId}` -> `{ok, ended}`: 그 대화의 음성 세션 사용 시간 측정을 끝냅니다. 조직이 없어도 동작합니다 |
 
 항목과 그 보기에는 `next`(계약 형태 또는 null)가 붙습니다. 내 차례 줄과 행동 가능한 닫힌 마지막 메시지가 있는 끝남 줄에는 `next: {state, label}` 또는 null이 붙습니다. 대화 보기에는 `handoff`(`{to, via, status, slug, at}` 또는 null)와 `actions`(제공자 행동)가 더해집니다. `/api/here` 는 세션의 상시 감시 수 `watch=<n>` 을 받습니다.
 
