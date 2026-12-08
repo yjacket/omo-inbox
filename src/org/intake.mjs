@@ -149,13 +149,14 @@ function dueText(due) {
 }
 
 export function readback(draft, registry) {
+	// One sentence each (speech keeps two at most), with no particle whose form depends on the last sound of a name, a title or a number.
 	// A session gets the body alone, so that is what is read back, whatever the draft's title.
-	if (typeof draft.to?.session === "string") return `${draft.to.name ?? draft.to.session}에게 "${draft.body}"라고 보냅니다.`;
+	if (typeof draft.to?.session === "string") return `${draft.to.name ?? draft.to.session}에게 보낼 말, "${draft.body}".`;
 	const name = addresseeName(draft, registry);
-	const due = draft.due ? ` ${dueText(draft.due)}까지` : "";
+	const due = draft.due ? `, 기한 ${dueText(draft.due)}` : "";
 	const runs = String(draft.body ?? "").match(/\d+/g) ?? [];
-	const digits = runs.length > 0 ? `, 숫자 ${runs.join(", ")}가 들어 있습니다` : "";
-	return `${name}에게 "${draft.title}"을${due} 보냅니다${digits}.`;
+	const digits = runs.length > 0 ? `, 숫자 ${runs.join(", ")}` : "";
+	return `${name}에게 보낼 지시, "${draft.title}"${due}${digits}.`;
 }
 
 export function revise(draft, patch, { registry }) {
