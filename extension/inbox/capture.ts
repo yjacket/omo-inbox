@@ -43,6 +43,54 @@ const STATE_BOARDS_MAX = 5;
 /** C8: resolvedBy of an answer that came through the phone bridge. */
 const BRIDGE_RESOLVED_BY = "omo_inbox";
 const ANSWER_PREFIX = "[Answer to question";
+// omo-health's budget block (omo-health#54), the grammar of its src/budget/protocol.mjs extractBlocks: a line-start
+// `<omo-budget kind="estimate|change">`, a JSON body of at most 8192 characters, `</omo-budget>`, outside ``` fences.
+const BUDGET_OPEN = /^<omo-budget\s+kind\s*=\s*"(?:estimate|change)"\s*>\s*$/;
+const BUDGET_CLOSE = /^\s*<\/omo-budget>\s*$/;
+const BUDGET_BODY_MAX = 8192;
+const FENCE_LINE = /^\s*```/;
+
+/**
+ * Drops the omo-health budget blocks from a message text: they are for the health daemon, not the phone. Only what the
+ * daemon reads as a block goes; fenced examples, an unclosed tag and an oversized body stay as written. The blank lines
+ * around a removed block become one, and a text with nothing removed comes back unchanged.
+ */
+export function withoutBudgetBlocks(text: string): string {
+	if (!text.includes("<omo-budget")) return text;
+	const kept: string[] = [];
+	let fence = false;
+	let open: string[] | null = null;
+	let removed = false;
+	let gap = false;
+	for (const line of text.split(/\r?\n/)) {
+		if (open !== null) {
+			open.push(line);
+			if (!BUDGET_CLOSE.test(line)) continue;
+			if (open.slice(1, -1).join("\n").trim().length > BUDGET_BODY_MAX) {
+				kept.push(...open);
+			} else {
+				while (kept.length > 0 && kept[kept.length - 1].trim() === "") kept.pop();
+				removed = true;
+				gap = true;
+			}
+			open = null;
+			continue;
+		}
+		if (FENCE_LINE.test(line)) fence = !fence;
+		if (!fence && BUDGET_OPEN.test(line)) {
+			open = [line];
+			continue;
+		}
+		if (gap) {
+			if (line.trim() === "") continue;
+			if (kept.length > 0) kept.push("");
+			gap = false;
+		}
+		kept.push(line);
+	}
+	if (open !== null) kept.push(...open);
+	return removed ? kept.join("\n") : text;
+}
 
 export type CaptureDeps = {
 	post: (path: string, body: unknown) => Promise<any>,
@@ -141,13 +189,13 @@ export function createCapture(deps: CaptureDeps) {
 
 	function messageText(message: any): string {
 		const content = message?.content;
-		if (typeof content === "string") return content.trim();
+		if (typeof content === "string") return withoutBudgetBlocks(content).trim();
 		if (!Array.isArray(content)) return "";
 		let text = "";
 		for (const part of content) {
 			if (part && part.type === "text" && typeof part.text === "string") text += part.text;
 		}
-		return text.trim();
+		return withoutBudgetBlocks(text).trim();
 	}
 
 	function lastAssistantText(messages: any): string {
