@@ -154,7 +154,7 @@ export function readback(draft, registry) {
 	const name = addresseeName(draft, registry);
 	const due = draft.due ? ` ${dueText(draft.due)}까지` : "";
 	const runs = String(draft.body ?? "").match(/\d+/g) ?? [];
-	const digits = runs.length > 0 ? `, 숫자 ${runs.join(", ")}가 들어 있습니다` : "입니다";
+	const digits = runs.length > 0 ? `, 숫자 ${runs.join(", ")}가 들어 있습니다` : "";
 	return `${name}에게 "${draft.title}"을${due} 보냅니다${digits}.`;
 }
 
