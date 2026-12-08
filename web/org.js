@@ -6,6 +6,8 @@
 const POST_HEADERS = { "content-type": "application/json", "x-inbox": "1" };
 const REFRESH_MS = 10000;
 const MINUTE_MS = 60000;
+// How long a placeholder stays unseen (--sk-delay): the board's first drawing waits no longer than that for its reads.
+const FIRST_DRAW_MS = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--sk-delay"));
 
 // A page cannot import src/org, so the server's enum values are repeated here as the keys of their labels.
 const VENDORS = [
@@ -104,6 +106,7 @@ const hearing = new Set();
 let pendingHash = location.hash;
 let renaming = null;
 let timer = null;
+let boardShown = false;
 // The stylesheet's breakpoint for the aside beside the main column.
 const wide = matchMedia("(min-width: 1024px)");
 
@@ -204,11 +207,27 @@ async function read(name) {
 	}
 }
 
+/**
+ * The board is first shown whole: drawn section by section as each read answered, the sections pushed one another
+ * down in the first frames. A read that takes longer than a placeholder stays unseen is not waited for.
+ */
 async function refresh() {
 	await read("state");
-	render();
+	if (boardShown || !data.state?.exists) render();
 	if (!data.state?.exists) return;
-	await Promise.all(BOARD_READS.map((name) => read(name).then(render)));
+	const reads = Promise.all(
+		BOARD_READS.map((name) =>
+			read(name).then(() => {
+				if (boardShown) render();
+			}),
+		),
+	);
+	if (!boardShown) {
+		await Promise.race([reads, new Promise((resolve) => setTimeout(resolve, FIRST_DRAW_MS))]);
+		boardShown = true;
+		render();
+	}
+	await reads;
 }
 
 async function post(path, body) {

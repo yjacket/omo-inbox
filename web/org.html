@@ -173,14 +173,15 @@
 			font-weight: 700;
 			color: var(--accent-ink);
 			background: var(--accent);
-			border: 0;
+			border: 1px solid transparent;
 			border-radius: var(--r-ctl);
 			white-space: nowrap;
 			cursor: pointer;
 			transition: filter var(--t-micro);
 		}
 		.btn:hover:not([aria-disabled="true"]) { filter: brightness(1.06); }
-		.btn[aria-disabled="true"] { opacity: 0.5; cursor: default; }
+		/* while its command runs the button keeps its box and its label, in the quiet ink: dimmed by opacity the label would fall under 3:1 */
+		.btn[aria-disabled="true"] { color: var(--ink-3); background: var(--surface); border-color: var(--line); cursor: default; }
 		.btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
 
 		/* notice: a read that failed, with its retry */
@@ -428,7 +429,8 @@
 
 		/* forms: 조직 만들기, 채용, 이름 바꾸기 */
 		.panel { display: grid; gap: var(--s4); padding: var(--s4); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-row); }
-		.start { max-width: var(--panel); }
+		/* the one panel of a page with nothing else on it stands in the middle of the column */
+		.start { max-width: var(--panel); margin-inline: auto; }
 		.field { display: grid; gap: var(--s1); min-width: 0; }
 		.label { font-size: var(--fs-cap); font-weight: 600; color: var(--ink-2); }
 		input:not([type="checkbox"]), select, textarea {
@@ -439,7 +441,8 @@
 			font-size: var(--fs-input);
 			color: var(--ink);
 			background: var(--bg);
-			border: 1px solid var(--line);
+			/* the edge is what says where a field is: the ink that stands 3:1 off the surface, as the switch's track does */
+			border: 1px solid var(--ink-3);
 			border-radius: var(--r-ctl);
 			caret-color: var(--accent);
 		}
@@ -492,7 +495,8 @@
 		}
 		input[role="switch"]:checked { background: var(--ok); }
 		input[role="switch"]:checked::before { transform: translateX(calc(var(--switch-w) - var(--switch-h))); }
-		input[role="switch"][aria-disabled="true"] { opacity: 0.5; cursor: default; }
+		/* while its command runs the switch keeps its colours: dimmed, its track would fall under 3:1 */
+		input[role="switch"][aria-disabled="true"] { cursor: default; }
 		input[role="switch"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 		/* sheet: a bottom sheet on a phone, a centred panel from 720px (the composer dialog of DESIGN.md) */

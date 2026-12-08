@@ -23,6 +23,8 @@ const CONV_KEY = "inbox.live.conv";
 // Kept per tab: a reload goes on talking the way it was (voice or typed), while a page opened anew never opens
 // the microphone by itself.
 const ON_KEY = "inbox.live.on";
+// Whether the server last offered a voice talk here: the page knows the place of 주머니 잠금 before it asks again.
+const VOICE_KEY = "inbox.live.voice";
 const HEARD = { report: ["work.heard", "workId"], reminder: ["reminder.heard", "key"], ask: ["proposal.shown", "proposalId"] };
 const SVG_NS = "http://www.w3.org/2000/svg";
 const CHECK = "M20 6 9 17l-5-5";
@@ -85,6 +87,9 @@ let wakeWanted = false;
 let wakeAsking = false;
 let wakeLock = null;
 let pocketLocked = false;
+// 주머니 잠금 keeps its place beside the button whenever a talk started there would be a voice one, so the button is
+// the same box before, during and after a talk.
+let voiceOffered = localStorage.getItem(VOICE_KEY) !== "0";
 let holdTimer = null;
 let vendorKind = null;
 let unsubscribe = null;
@@ -474,7 +479,10 @@ async function chooseVendor() {
 	const choice = await res.json();
 	// A browser without speech recognition cannot run the keyless voice: the talk goes on typed.
 	const hears = speechRecognition && globalThis.speechSynthesis;
-	return { ...choice, vendor: choice.vendor === "webspeech" && !hears ? "text" : choice.vendor };
+	const kind = choice.vendor === "webspeech" && !hears ? "text" : choice.vendor;
+	voiceOffered = kind !== "text";
+	localStorage.setItem(VOICE_KEY, voiceOffered ? "1" : "0");
+	return { ...choice, vendor: kind };
 }
 
 /** Every vendor run ends here, a failed start too, so each is reported exactly once. */
@@ -655,10 +663,14 @@ pocketStyle.replaceSync(`
 	.pocket-bar { inline-size: calc(4 * var(--tap)); block-size: var(--s1); overflow: hidden; border-radius: var(--r-pill); background: var(--pocket-line); }
 	.pocket-bar::after { content: ""; display: block; block-size: 100%; background: var(--pocket-ink); transform: scaleX(0); transform-origin: left; }
 	.pocket[data-holding] .pocket-bar::after { transform: scaleX(1); transition: transform var(--hold) linear; }
+	/* the bar is the progress of the hold: it keeps moving when the page's other motion is taken out */
+	@media (prefers-reduced-motion: reduce) {
+		.pocket[data-holding] .pocket-bar::after { transition: transform var(--hold) linear !important; }
+	}
 `);
 document.adoptedStyleSheets = [...document.adoptedStyleSheets, pocketStyle];
 
-const pocketButton = h("button", { type: "button", class: "btn ghost pocket-on", id: "pocketOn", hidden: true }, "주머니 잠금");
+const pocketButton = h("button", { type: "button", class: "btn ghost pocket-on", id: "pocketOn", disabled: true }, "주머니 잠금");
 const pocket = h("dialog", { class: "pocket", id: "pocket", "aria-label": "주머니 잠금" }, h("p", null, "길게 눌러 풀기"), h("div", { class: "pocket-bar", "aria-hidden": "true" }));
 pocket.style.setProperty("--hold", `${holdMs}ms`);
 const talkRow = h("div", { class: "talk-row" });
@@ -1089,8 +1101,9 @@ function renderBand() {
 	els.talk.textContent = on ? "대화 끝내기" : "대화 시작";
 	els.talk.dataset.on = on ? "true" : "false";
 	els.talk.disabled = restoring;
-	// A typed talk is read on the screen, so it is not carried in a pocket.
-	pocketButton.hidden = !on || vendorKind === "text";
+	// A typed talk is read on the screen, so it is not carried in a pocket: the lock is off until a voice talk runs.
+	pocketButton.hidden = !voiceOffered;
+	pocketButton.disabled = !on || vendorKind === "text";
 	els.notice.hidden = !(startFailed || restoreFailed);
 	els.notice.firstElementChild.textContent = restoreFailed ? LOAD_FAILED_TEXT : START_FAILED_TEXT;
 }

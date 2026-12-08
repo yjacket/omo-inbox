@@ -322,9 +322,13 @@
 			padding: var(--s2) var(--s3);
 		}
 		.msg.cut .bubble { color: var(--ink-2); }
-		.msg.interim .bubble { opacity: 0.6; }
+		/* the sentence being heard is lighter than a said one, and still reads 4.5:1 */
+		.msg.interim .bubble { opacity: 0.7; }
+		/* text that arrives whole never ends in a line of one syllable; a reply that streams keeps plain wrapping, where a placed word stays put */
+		.msg.user:not(.interim) .bubble, .say, .draft-body, .card-lines li, .sheet h2, .sheet-lines p { text-wrap: pretty; }
 		.state { margin-top: var(--s1); font-size: var(--fs-micro); color: var(--chat-meta); }
-		.state.warn { color: var(--danger); }
+		/* a turn that was not sent: on the room the danger ink falls under 4.5:1, so its line stands on the surface */
+		.state.warn { padding: 0 var(--s2); border-radius: var(--r-pill); background: var(--surface); color: var(--danger); }
 		.sys .line {
 			max-width: 92%;
 			padding: 2px var(--s3);
@@ -333,6 +337,10 @@
 			color: var(--surface);
 			font-size: var(--fs-micro);
 			text-align: center;
+		}
+		/* in the dark scheme the wash is a light one over a dark room, so the line's text is the ink */
+		@media (prefers-color-scheme: dark) {
+			.sys .line { color: var(--ink); }
 		}
 		/* a card the conversation shows: its title, its lines, and 열기 when it leads somewhere */
 		.msg.card .bubble { width: 100%; padding: var(--s3); white-space: normal; }
@@ -393,7 +401,6 @@
 		}
 		.btn:hover:not(:disabled) { filter: brightness(1.06); }
 		.btn:active:not(:disabled) { transform: translateY(1px); }
-		.btn:disabled { opacity: 0.5; cursor: default; }
 		.btn:focus-visible { outline-color: var(--ink); }
 		.btn.ghost { color: var(--ink); background: var(--surface); border-color: var(--line); }
 		.btn.ghost:hover:not(:disabled) { filter: none; background: var(--wash-1); }
@@ -401,6 +408,8 @@
 		.talk { width: 100%; min-height: var(--talk-h); font-size: var(--fs-title); letter-spacing: -0.01em; }
 		.talk[data-on="true"] { color: var(--ink); background: var(--surface); border-color: var(--line); }
 		.talk[data-on="true"]:hover { filter: none; background: var(--wash-1); }
+		/* a button that cannot be used now keeps its box and its label, in the quiet ink: dimmed by opacity the label would fall under 3:1 */
+		.btn:disabled, .btn.ghost:disabled { color: var(--ink-3); background: var(--surface); border-color: var(--line); cursor: default; }
 		.compose { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s2); align-items: end; }
 		textarea, input[type="text"] {
 			width: 100%;
@@ -411,7 +420,8 @@
 			color: var(--ink);
 			caret-color: var(--accent);
 			background: var(--bg);
-			border: 1px solid var(--line);
+			/* the edge is what says where a field is: the ink that stands 3:1 off the surface, not the hairline */
+			border: 1px solid var(--ink-3);
 			border-radius: var(--r-ctl);
 		}
 		textarea { max-height: 7.5em; resize: none; field-sizing: content; }
