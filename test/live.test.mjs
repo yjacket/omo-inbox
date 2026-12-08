@@ -642,7 +642,11 @@ test("a session message voice cannot carry whole needs a tap and is not sent", a
 		const result = await ctx.live.tool({ convId: "c1", id: "l1", name: "confirm_instruction", args: { draftId: drafted.draft.id } });
 		assert.equal(result.ok, false, name);
 		assert.equal(result.code, "needs_tap", name);
-		for (const card of [drafted.card, result.card]) assert.equal(card.lines.join("\n"), body, name);
+		for (const answered of [drafted, result]) {
+			assert.equal(answered.card, undefined, name);
+			assert.equal(answered.draft.body, body, name);
+			assert.ok(answered.draft.readback.includes(body), name);
+		}
 		assert.equal(ctx.org.commands.some((command) => command.verb === "work.confirm"), false, name);
 		assert.equal(ctx.sends.length, 0, name);
 		ctx.cleanup();
@@ -682,7 +686,7 @@ test("the server names a session by its title, on the draft and on a new address
 	ctx.cleanup();
 });
 
-test("a session voice cannot name needs a tap and the card names it by id", async () => {
+test("a session voice cannot name needs a tap and its draft names it by id", async () => {
 	for (const titles of [{}, { "sid-free": "https://example.com/x" }]) {
 		const ctx = setup({ titles, speakable: scrub });
 		const drafted = await ctx.live.tool({ convId: "c1", id: "u0", name: "say_to_session", args: { thread: "sid-free", text: "다시 돌려" } });
@@ -690,8 +694,9 @@ test("a session voice cannot name needs a tap and the card names it by id", asyn
 		await say(ctx.live, "c1", "owner", "응");
 		const result = await ctx.live.tool({ convId: "c1", id: "u1", name: "confirm_instruction", args: { draftId: drafted.draft.id } });
 		assert.equal(result.code, "needs_tap");
-		if (!titles["sid-free"]) assert.ok(result.card.title.includes("sid-free"));
-		assert.equal(result.card.lines.join("\n"), "다시 돌려");
+		assert.equal(result.card, undefined);
+		assert.equal(result.draft.body, "다시 돌려");
+		if (!titles["sid-free"]) assert.ok(result.draft.readback.includes("sid-free"));
 		assert.equal(ctx.sends.length, 0);
 		ctx.cleanup();
 	}
@@ -807,30 +812,41 @@ test("a persona draft whose read-back the scrub would alter needs a tap and is n
 	const ctx = setup({ speakable: scrub });
 	const drafted = await ctx.live.tool({ convId: "c1", id: "k0", name: "draft_instruction", args: { title: LINKED_TITLE, body: "1안과 2안" } });
 	assert.equal(drafted.code, "needs_tap");
-	assert.ok(drafted.card.lines.join("\n").includes(LINKED_TITLE));
+	assert.equal(drafted.card, undefined);
+	assert.ok(drafted.draft.readback.includes(LINKED_TITLE));
+	assert.equal(drafted.draft.body, "1안과 2안");
 	assert.equal(drafted.speech.includes("행사 포스터"), false);
-	await say(ctx.live, "c1", "assistant", drafted.card.lines.join("\n"));
+	await say(ctx.live, "c1", "assistant", drafted.draft.readback);
 	await say(ctx.live, "c1", "owner", "응");
 	const result = await ctx.live.tool({ convId: "c1", id: "k1", name: "confirm_instruction", args: { draftId: drafted.draft.id } });
 	assert.equal(result.ok, false);
 	assert.equal(result.code, "needs_tap");
 	assert.equal(result.speech, drafted.speech);
-	assert.deepEqual(result.card, drafted.card);
+	assert.equal(result.card, undefined);
+	assert.deepEqual(result.draft, drafted.draft);
 	assert.deepEqual(ctx.org.commands.map((command) => command.verb), ["work.draft"]);
 	assert.equal(ctx.org.created.length, 0);
+	const revised = await ctx.live.tool({ convId: "c1", id: "k3", name: "revise_instruction", args: { draftId: drafted.draft.id, patch: { body: "3안" } } });
+	assert.equal(revised.code, "needs_tap");
+	assert.equal(revised.card, undefined);
+	assert.equal(revised.speech, drafted.speech);
+	assert.equal(revised.draft.body, "3안");
 	ctx.cleanup();
 });
 
-test("a typed instruction voice cannot say in full is answered with the screen pointer and the card", async () => {
+test("a typed instruction voice cannot say in full is answered with the screen pointer and the draft alone", async () => {
 	const ctx = setup({ speakable: scrub });
 	const text = "행사 https://example.com/ref 포스터 만들어 줘";
 	const opened = await ctx.live.turn({ convId: "c1", turnId: "u1", text });
 	assert.equal(opened.say.includes("행사"), false);
-	assert.ok(opened.cards[0].lines.join("\n").includes(text));
+	assert.deepEqual(opened.cards, []);
+	assert.equal(opened.draft.body, text);
+	assert.ok(opened.draft.readback.includes(text));
 	await ctx.live.appendTurn({ convId: "c1", turnId: "a1", role: "assistant", via: "vendor", text: opened.say, final: true });
 	const yes = await ctx.live.turn({ convId: "c1", turnId: "u2", text: "응" });
 	assert.equal(yes.say, opened.say);
-	assert.deepEqual(yes.cards, opened.cards);
+	assert.deepEqual(yes.cards, []);
+	assert.deepEqual(yes.draft, opened.draft);
 	assert.deepEqual(ctx.org.commands.map((command) => command.verb), ["work.draft"]);
 	assert.equal(ctx.org.created.length, 0);
 	ctx.cleanup();
@@ -888,7 +904,8 @@ test("an instruction whose read-back is longer than maxChars needs a tap and a y
 	const { draft, yesAfter } = instruction(ctx, title);
 	const drafted = await draft();
 	assert.equal(drafted.code, "needs_tap");
-	assert.ok(drafted.card.lines.join("\n").includes(title));
+	assert.equal(drafted.card, undefined);
+	assert.ok(drafted.draft.readback.includes(title));
 	const result = await yesAfter(drafted.draft.readback, drafted.draft.id);
 	assert.equal(result.code, "needs_tap");
 	assert.equal(ctx.org.commands.some((command) => command.verb === "work.confirm"), false);

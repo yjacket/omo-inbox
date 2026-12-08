@@ -187,15 +187,8 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	// A session message takes the screen also when voice has no name to say for its session.
 	const needsScreen = (draft) => wholeSpeech(draft.readback) === null || (isSessionMessage(draft) && !draft.to.name);
 
-	// What is said, and shown, for a draft's read-back.
-	function readbackSpeech(draft) {
-		if (!needsScreen(draft)) return { speech: wholeSpeech(draft.readback) };
-		const body = String(draft.body ?? "").split(/\r?\n/);
-		const card = isSessionMessage(draft)
-			? { title: `보낼 메시지 (${draft.to.name ?? draft.to.session})`, lines: body }
-			: { title: "보낼 지시", lines: [draft.readback, ...body] };
-		return { speech: speak(SPEECH.needs_tap), card };
-	}
+	// What is said for a draft. It never has a card: the page's draft panel is the card of a draft.
+	const readbackSpeech = (draft) => (needsScreen(draft) ? speak(SPEECH.needs_tap) : wholeSpeech(draft.readback));
 
 	function readSessions() {
 		return readJson(sessionsFile, { sessions: [] }).sessions;
@@ -353,20 +346,20 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		const draft = result.result.draft;
 		const text = readback(draft, await registryOf());
 		state.draft = { ...draft, readback: text };
-		const heard = readbackSpeech(state.draft);
+		const speech = readbackSpeech(state.draft);
 		// A draft that voice cannot carry has no speech that would count.
 		const screen = needsScreen(state.draft);
-		state.pending = { subject: `draft:${draft.id}`, draftId: draft.id, revision: draft.revision, speech: screen ? "" : heard.speech };
+		state.pending = { subject: `draft:${draft.id}`, draftId: draft.id, revision: draft.revision, speech: screen ? "" : speech };
 		state.readBack = null;
 		state.restate = null;
-		return { ...(screen ? { ok: false, code: "needs_tap" } : { ok: true }), ...heard, draft: state.draft };
+		return { ...(screen ? { ok: false, code: "needs_tap" } : { ok: true }), speech, draft: state.draft };
 	}
 
 	async function confirmDraft(convId, state, id, draftId) {
 		const subject = `draft:${draftId}`;
-		if (state.draft?.id === draftId && needsScreen(state.draft)) return { ok: false, code: "needs_tap", ...readbackSpeech(state.draft) };
+		if (state.draft?.id === draftId && needsScreen(state.draft)) return { ok: false, code: "needs_tap", speech: readbackSpeech(state.draft), draft: state.draft };
 		// The refusal speaks the read-back itself, so that saying it counts.
-		if (state.readBack?.subject !== subject) return state.draft ? { ok: false, code: "not_read_back", ...readbackSpeech(state.draft) } : refused("not_read_back");
+		if (state.readBack?.subject !== subject) return state.draft ? { ok: false, code: "not_read_back", speech: readbackSpeech(state.draft) } : refused("not_read_back");
 		const words = ownerWords(convId, state, subject);
 		if (words === null) return refused("not_affirmed");
 		const result = await addressed(state.draft.to, convId, id, "work.confirm", { draftId, utterance: words });
@@ -542,7 +535,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		const draftId = state.draft.id;
 		if (tokenHas(text, "negated")) return call("cancel_instruction", { draftId });
 		if (state.restate === draftId && !tokenHas(text, null)) return call("revise_instruction", { draftId, patch: { body: text } });
-		if (!tokenHas(text, null)) return { ok: false, code: "not_affirmed", ...readbackSpeech(state.draft) };
+		if (!tokenHas(text, null)) return { ok: false, code: "not_affirmed", speech: readbackSpeech(state.draft) };
 		const result = await call("confirm_instruction", { draftId });
 		if (result.ok || result.code !== "not_affirmed" || state.readBack?.subject !== `draft:${draftId}`) return result;
 		return renumber(convId, state, turnId, text);
