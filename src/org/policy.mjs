@@ -100,7 +100,8 @@ function words(text) {
 }
 
 function hasWord(text, word) {
-	if (/^[a-z']+$/i.test(word)) return new RegExp(`\\b${word.replace(/'/g, "\\'")}\\b`, "i").test(text);
+	// Letters and apostrophes only, so the word needs no escaping inside the pattern.
+	if (/^[a-z']+$/i.test(word)) return new RegExp(`\\b${word}\\b`, "i").test(text);
 	return words(text).some((token) => token === word || (word.length >= 2 && token.startsWith(word)));
 }
 
