@@ -133,8 +133,9 @@ export function utteranceVerdict(utterance) {
 	const text = String(utterance ?? "").trim();
 	const lower = text.toLowerCase();
 	if (NEGATIVE.some((marker) => lower.includes(marker))) return "negated";
-	// A question mark of any width, a number, or more than four words is never a plain yes.
-	if (/[?？]/.test(text) || hasNumber(text) || text.split(/\s+/).length > 4) return "not_affirmed";
+	// A question mark of any width, a number, or more than four words is never a plain yes. Words are counted by
+	// their letters, so a dash or a comma does not join two words and an ellipsis is no word.
+	if (/[?？]/.test(text) || hasNumber(text) || words(lower).length > 4) return "not_affirmed";
 	return assentOnly(lower.replace(/[\s\p{P}\p{S}]+/gu, "")) ? null : "not_affirmed";
 }
 

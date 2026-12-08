@@ -158,7 +158,7 @@ const ASSENT = [
 ];
 
 test("utteranceVerdict returns null for a whole utterance of assent phrases", () => {
-	const spoken = [...ASSENT, "네 네", "보내줘", "그렇게해주세요", "확정해줘", "  OK  ", "Go ahead!", "네.", "응, 보내", "그래, 보내 줘", "응 그래 맞아 좋아"];
+	const spoken = [...ASSENT, "네 네", "보내줘", "그렇게해주세요", "확정해줘", "  OK  ", "Go ahead!", "네.", "응, 보내", "그래, 보내 줘", "응 그래 맞아 좋아", "응 그래 … 맞아 좋아"];
 	for (const utterance of spoken) assert.equal(utteranceVerdict(utterance), null, utterance);
 });
 
@@ -179,7 +179,7 @@ test("utteranceVerdict returns not_affirmed for each reason", () => {
 	const cases = {
 		empty: ["", "   ", undefined, null],
 		question: ["네?", "좋아 보낼까", "yes?", "어？", "네？"],
-		fiveWords: ["응 그래 맞아 좋아 좋아"],
+		fiveWords: ["응 그래 맞아 좋아 좋아", "yes—go ahead, send it."],
 		noMarker: ["알겠습니다"],
 		digit: ["네, 50으로 해"],
 		numberWord: ["응 다섯 명", "yes Five"],
