@@ -157,6 +157,7 @@ const HANDLERS = {
 		if (item.state === "coord") events.push(["coord_resolved", { from: "coord", to: assignee }]);
 		const keepsSession = samePersona(item.assignee, assignee);
 		const changes = { state: "assigned", assignee, sessionId: keepsSession ? item.sessionId : null };
+		if (args.goalId !== undefined) changes.goalId = args.goalId;
 		events.push(["assigned", { assignee, from: item.state }]);
 		return commit(item, actor, args.command ?? {}, ctx, events, changes);
 	},

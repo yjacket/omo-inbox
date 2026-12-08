@@ -470,3 +470,10 @@ test("progress may carry nextCheck", () => {
 	assert.equal(result.item.nextCheck, NOW + 60_000);
 	assert.equal(result.events[0].type, "progress");
 });
+
+test("an assign may name the goal the item serves", () => {
+	const assigned = run(atRouted(), "assign", { assignee: "role-a", goalId: "g1" }, head);
+	assert.equal(assigned.item.goalId, "g1");
+	const again = run({ ...assigned.item, state: "active" }, "assign", { assignee: "role-b" }, head);
+	assert.equal(again.item.goalId, "g1");
+});
