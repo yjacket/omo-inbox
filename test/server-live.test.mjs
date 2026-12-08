@@ -175,6 +175,29 @@ test("a voice confirm of a session message is delivered exactly once", async (t)
 	assert.deepEqual(await answersOf(ctx, "sid-free"), ["빌드 다시 돌려"]);
 });
 
+test("after a read-back, a yes that refuses or corrects creates no work item and a plain yes creates one", async (t) => {
+	const ctx = await withServer(t);
+	await initOrg(ctx);
+	const tool = (id, name, args) => postJson(ctx, "/api/live/tool", { convId: "y1", id, name, args });
+	const say = (turnId, role, text) => postJson(ctx, "/api/live/turns", { convId: "y1", turnId, role, via: "voice", text, final: true });
+	const work = path.join(ctx.tmp.home, "org", "ledger", "work");
+	const items = () => (fs.existsSync(work) ? fs.readdirSync(work) : []);
+	const drafted = (await tool("d1", "draft_instruction", { to: "조직장", title: "문서 정리", body: "문서를 정리해 주세요" })).body;
+	assert.equal(drafted.ok, true);
+	await say("a1", "assistant", drafted.speech);
+	for (const [turnId, text] of [["o1", "네 보내지 마세요"], ["o2", "네 백만 원으로"]]) {
+		await say(turnId, "owner", text);
+		const refused = (await tool(`c-${turnId}`, "confirm_instruction", { draftId: drafted.draft.id })).body;
+		assert.equal(refused.ok, false, text);
+		assert.equal(refused.code, "not_affirmed", text);
+		assert.deepEqual(items(), [], text);
+	}
+	await say("o3", "owner", "네");
+	const done = (await tool("c-o3", "confirm_instruction", { draftId: drafted.draft.id })).body;
+	assert.equal(done.ok, true);
+	assert.equal(items().length, 1);
+});
+
 test("a draft confirmed with the button is no longer the open draft of its conversation", async (t) => {
 	const ctx = await withServer(t);
 	await initOrg(ctx);

@@ -359,7 +359,8 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 		const { tap, ...args } = isPlain(body.args) ? body.args : {};
 		if (args.via === "screen") delete args.via;
 		const grant = redeem(body.confirm, body.verb, args);
-		if (grant) Object.assign(args, { tap: true, via: "screen" }, grant.type === "draft" ? { revision: grant.revision } : {});
+		// The kernel checks the granted revision again when the command runs, after anything queued before it.
+		if (grant) Object.assign(args, { tap: true, via: "screen" }, REVISED.has(grant.type) ? { revision: grant.revision } : {});
 		const result = await kernel.execute({ commandId: body.commandId, actor, verb: body.verb, args });
 		// A conversation whose open draft was settled here must not take the next words as an answer to it.
 		const settled = result.ok && (body.verb === "work.confirm" || body.verb === "work.cancel") && typeof args.draftId === "string";
@@ -437,8 +438,8 @@ export function createOrgRuntime({
 	const hooksEnv = moduleEnv(env, home, homedir);
 	const memoryRoot = env.INBOX_ORG_MEMORY_ROOT || path.join(homedir(), ".omo", "memory");
 	const launcher = createOrgLauncher({ env: hooksEnv, home, orgHome: orgDir, setTimer, clearTimer, log, now });
-	const model = createOrgModel({ env: hooksEnv, spawnImpl: spawn, tmpDir: os.tmpdir(), setTimer, clearTimer, now, log });
 	const policy = () => loadPolicy(readJson(P.policy, {}));
+	const model = createOrgModel({ env: hooksEnv, spawnImpl: spawn, tmpDir: os.tmpdir(), setTimer, clearTimer, now, maxCallsPerHour: () => policy().model.maxCallsPerHour, log });
 
 	async function notify(notice) {
 		const fields = { v: 1, producer: ORG_PRODUCER, dedupeKey: notice.key, title: notice.title, body: notice.body, urgency: notice.urgency, url: notice.href };

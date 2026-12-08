@@ -48,14 +48,20 @@ export const DEFAULT_POLICY = {
 
 export const INVARIANT_KEYS = ["decision", "export", "confidential", "voice.allowed"];
 
-const AFFIRMATIVE = ["응", "네", "예", "그래", "맞아", "보내", "좋아", "yes", "ok"];
+// The closed list of assent phrases; an utterance is a yes only when it is made of these alone.
+const ASSENT = [
+	"네", "예", "응", "어", "그래", "그래요", "좋아", "좋아요", "좋습니다", "맞아", "맞아요", "맞습니다", "보내", "보내 줘", "보내 주세요",
+	"확정", "확정해 줘", "그렇게 해", "그렇게 해 주세요", "yes", "yeah", "yep", "ok", "okay", "sure", "go ahead", "send it",
+].map((phrase) => phrase.replace(/\s+/g, ""));
+// Leaves whose change is a public effect, and the two lists that set what needs a tap and who decides, so that floor
+// cannot be lowered by voice: only a write of the leaf itself, with a tap, changes them.
+const TAPPED_KEYS = ["voice.allowed", "export.titles", "decision.tap", "decision.owner"];
 const NEGATIVE = ["안", "말고", "아니", "취소", "하지 마", "no", "don't"];
 const NUMBER_WORDS = [
 	"하나", "둘", "셋", "넷", "다섯", "여섯", "일곱", "여덟", "아홉", "열",
 	"스물", "서른", "마흔", "쉰", "예순", "일흔", "여든", "아흔",
 	"두", "세", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
 ];
-const QUESTION_ENDINGS = ["까", "까요", "나요", "냐", "니", "죠", "는지", "인지", "가요", "어때", "어때요"];
 
 function isPlain(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -99,10 +105,15 @@ function words(text) {
 	return text.split(/[^A-Za-z0-9가-힣]+/).filter((token) => token !== "");
 }
 
-function hasWord(text, word) {
-	// Letters and apostrophes only, so the word needs no escaping inside the pattern.
-	if (/^[a-z']+$/i.test(word)) return new RegExp(`\\b${word}\\b`, "i").test(text);
-	return words(text).some((token) => token === word || (word.length >= 2 && token.startsWith(word)));
+/** True when the text, without spaces and punctuation, is one or more assent phrases in a row. */
+function assentOnly(text) {
+	const reached = new Array(text.length + 1).fill(false);
+	reached[0] = true;
+	for (let at = 0; at < text.length; at += 1) {
+		if (!reached[at]) continue;
+		for (const phrase of ASSENT) if (text.startsWith(phrase, at)) reached[at + phrase.length] = true;
+	}
+	return text !== "" && reached[text.length];
 }
 
 /** True for a digit or a number word. */
@@ -122,13 +133,8 @@ export function utteranceVerdict(utterance) {
 	const text = String(utterance ?? "").trim();
 	const lower = text.toLowerCase();
 	if (NEGATIVE.some((marker) => lower.includes(marker))) return "negated";
-	const plainYes =
-		!text.includes("?") &&
-		!QUESTION_ENDINGS.some((ending) => text.endsWith(ending)) &&
-		AFFIRMATIVE.some((marker) => hasWord(text, marker)) &&
-		!hasNumber(text) &&
-		text.split(/\s+/).length <= 4;
-	return plainYes ? null : "not_affirmed";
+	if (text.includes("?") || hasNumber(text)) return "not_affirmed";
+	return assentOnly(lower.replace(/[\s\p{P}\p{S}]+/gu, "")) ? null : "not_affirmed";
 }
 
 export function classify(effect, policy) {
@@ -153,8 +159,14 @@ export function policyFor({ confidential } = {}) {
 }
 
 export function policyChangeEffect(policy, key) {
-	const kind = key === "voice.allowed" || key === "export.titles" ? "public" : "plain";
+	const kind = TAPPED_KEYS.includes(key) ? "public" : "plain";
 	return { kind, reversible: "yes", withinGoal: true, withinBudget: true };
+}
+
+/** The tapped leaves whose effective value differs between two loaded policies. */
+export function tappedChanges(before, after) {
+	const leaf = (policy, key) => JSON.stringify(key.split(".").reduce((value, part) => value?.[part], policy));
+	return TAPPED_KEYS.filter((key) => leaf(before, key) !== leaf(after, key));
 }
 
 export function validatePolicyChange(policy, key) {

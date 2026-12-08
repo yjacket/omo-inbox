@@ -12,7 +12,7 @@ import { rank, removeGoal, setGoal } from "./goals.mjs";
 import { isDue as improveDue, rollback, runCycle } from "./improve.mjs";
 import { cancel as cancelDraft, confirm as confirmDraft, createDraft, markReadBack, revise as reviseDraft } from "./intake.mjs";
 import { isId, orgPaths } from "./paths.mjs";
-import { loadPolicy, needsTap, policyChangeEffect, policyFor, tzOffsetMin, validatePolicy, validatePolicyChange } from "./policy.mjs";
+import { loadPolicy, needsTap, policyChangeEffect, policyFor, tappedChanges, tzOffsetMin, validatePolicy, validatePolicyChange } from "./policy.mjs";
 import { addRevision, addSignal, answer, escalate, isUnanswered, later, markShown, openProposal, reopenDue } from "./proposals.mjs";
 import { createRegistry } from "./registry.mjs";
 import { conflicts, importSlots, nextNudgeAt, putItem, removeItem } from "./schedule.mjs";
@@ -593,7 +593,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			case "proposal.open":
 				return args.org;
 			case "calendar.put":
-				return args.item?.org;
+				// Replacing an item is an act on the stored item's organization.
+				return calendarNow().items.find((entry) => entry.id === args.item?.id)?.org ?? args.item?.org;
 			case "calendar.remove":
 				return calendarNow().items.find((entry) => entry.id === args.id)?.org;
 			case "budget.set":
@@ -1213,6 +1214,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			} else if (via === "proxy" || via === "default") {
 				fail("forbidden", `the owner does not answer by ${via}`);
 			}
+			// A screen answer settles the revision its card showed, never one written while it waited in the queue.
+			if (args.revision !== undefined && args.revision !== proposal.revisions.at(-1)?.n) fail("stale_revision", `${proposal.id} was revised`);
 			const answered = answer(proposal, { choice: args.choice, text: args.text, via, tap: args.tap === true, confirmed: args.confirmed === true, utterance: args.utterance }, { now: ctx.at, policy: ctx.policy });
 			if (!answered.ok) {
 				if (answered.proposal) ctx.tx.put(P.proposalFile(proposal.id), answered.proposal);
@@ -1282,7 +1285,10 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (typeof key !== "string" || getAt(ctx.policy, key) === undefined) fail("bad_key", `${key} is no policy key`);
 			if (needsTap(policyChangeEffect(ctx.policy, key), ctx.policy) && ctx.args.tap !== true) fail("needs_tap", `${key} needs a tap`);
 			const stored = setAt(ctx.tx.read(P.policy, {}), key, value);
-			const invalid = validatePolicy(loadPolicy(stored));
+			const next = loadPolicy(stored);
+			const aside = tappedChanges(ctx.policy, next).filter((leaf) => leaf !== key);
+			if (aside.length > 0) fail("protected_leaf", `${aside.join(", ")} changes only through its own key`);
+			const invalid = validatePolicy(next);
 			if (invalid.length > 0) fail(invalid[0].code, `${invalid[0].path} is invalid`);
 			ctx.tx.put(P.policy, stored);
 			ctx.tx.definitions(`policy ${key}`, ["policy.json"], false);

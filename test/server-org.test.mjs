@@ -334,6 +334,21 @@ test("a tap counts only through an unused confirm token for the same subject, re
 	assert.equal((await issue({ subject: { type: "draft", id: draft.id }, revision: 1, choice: "confirm", sessionId: "sid-1" })).status, 403);
 });
 
+test("model.maxCallsPerHour of policy.json limits the model seam at each call", async (t) => {
+	const ctx = await withOrg(t);
+	await initOrg(ctx);
+	const sink = path.join(ctx.tmp.home, "model");
+	const calls = () => fs.readdirSync(sink).filter((name) => /^\d+\.json$/.test(name)).length;
+	const turn = async (turnId) => assert.equal((await postJson(ctx, "/api/live/turn", { convId: "m1", turnId, text: "문서를 정리해 주세요" })).status, 200);
+	await ok(ctx, "policy.set", { key: "model.maxCallsPerHour", value: 2 });
+	const start = calls();
+	for (const turnId of ["t1", "t2", "t3"]) await turn(turnId);
+	assert.equal(calls() - start, 2);
+	await ok(ctx, "policy.set", { key: "model.maxCallsPerHour", value: 120 });
+	await turn("t4");
+	assert.equal(calls() - start, 3);
+});
+
 test("a draft or proposal token needs its revision, so a token cannot confirm a later revision", async (t) => {
 	const ctx = await withOrg(t);
 	await initOrg(ctx);

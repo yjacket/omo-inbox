@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { createOrgHttp } from "../src/org-http.mjs";
+import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import { ACTORS, BIZ_HEAD, CHIEF, CLI, DEV, GOAL, HEAD, MIN, OWNER, START, SYSTEM, activate, ask, finishDockets, jsonDir, jsonLines, mtimes, order, report, setup, world } from "./helpers/org-world.mjs";
 
 /** A queued onboard docket for the persona, as the planner would make one. */
@@ -271,6 +273,26 @@ test("policy.set of voice.allowed without a tap is needs_tap, confidential is fi
 	await w.ok(OWNER, "policy.set", { key: "voice.allowed", value: ["webspeech"], tap: true });
 	assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).voice.allowed, ["webspeech"]);
 	assert.deepEqual(w.commits.at(-1).paths, ["policy.json"]);
+});
+
+test("policy.set of a containing key that changes a tapped leaf is refused, also with a tap, and changes nothing", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const file = path.join(w.home, "policy.json");
+	const before = fs.readFileSync(file, "utf8");
+	const set = (key, value, extra = {}) => w.exec(OWNER, "policy.set", { key, value, ...extra });
+	assert.equal((await set("voice", { ...DEFAULT_POLICY.voice, allowed: [] })).code, "protected_leaf");
+	assert.equal((await set("voice", { ...DEFAULT_POLICY.voice, allowed: [] }, { tap: true })).code, "protected_leaf");
+	assert.equal((await set("export", { ...DEFAULT_POLICY.export, titles: true }, { tap: true })).code, "protected_leaf");
+	assert.equal(fs.readFileSync(file, "utf8"), before);
+
+	await w.ok(OWNER, "policy.set", { key: "voice", value: { ...DEFAULT_POLICY.voice, maxChars: 300 } });
+	assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).voice.maxChars, 300);
+	// A write that leaves the list out would bring the default list back: that changes it too.
+	await w.ok(OWNER, "policy.set", { key: "voice.allowed", value: ["webspeech"], tap: true });
+	const kept = fs.readFileSync(file, "utf8");
+	assert.equal((await set("voice", { maxChars: 200 }, { tap: true })).code, "protected_leaf");
+	assert.equal(fs.readFileSync(file, "utf8"), kept);
 });
 
 test("a retired persona's open item goes to its successor, and its session keeps the old persona", async (t) => {
@@ -712,6 +734,57 @@ test("round 2 B2: a default-veto expiry answering last closes the round", async 
 	assert.deepEqual(closedBy(w, workId), ["owner"]);
 });
 
+test("an owner's answer for a revision is refused with stale_revision once the proposal was rewritten", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { owned } = await mixedRound(w);
+	const shown = owned.revisions.at(-1).n;
+	await w.ok(HEAD, "proposal.revise", { proposalId: owned.id, form: "short", text: "새 안", speakable: "새 안입니다." });
+	const stale = await w.exec(OWNER, "proposal.answer", { proposalId: owned.id, choice: "a2-0", via: "screen", tap: true, revision: shown });
+	assert.equal(stale.code, "stale_revision");
+	assert.equal((w.proposals().find((proposal) => proposal.id === owned.id).answers ?? []).length, 0);
+	await w.ok(OWNER, "proposal.answer", { proposalId: owned.id, choice: "a2-0", via: "screen", tap: true, revision: shown + 1 });
+	assert.equal(w.proposals().find((proposal) => proposal.id === owned.id).answers.length, 1);
+});
+
+test("a screen token for a proposal does not answer a rewrite queued between the token and the answer", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { owned } = await mixedRound(w);
+	// The rewrite runs in the kernel queue after the token was redeemed and before the answer.
+	const kernel = {
+		...w.kernel,
+		execute: async (command) => {
+			if (command.verb === "proposal.answer") {
+				await w.kernel.execute({ commandId: "queued-revise", actor: HEAD, verb: "proposal.revise", args: { proposalId: owned.id, form: "short", text: "새 안", speakable: "새 안입니다." } });
+			}
+			return w.kernel.execute(command);
+		},
+	};
+	const sent = [];
+	const http = createOrgHttp({
+		kernel,
+		live: { draftClosed: async () => {} },
+		webDir: w.home,
+		sendJson: (res, status, body) => sent.push({ status, body }),
+		sendPage: () => {},
+		readBody: async (req) => req.body,
+		allow: () => true,
+		home: w.home,
+		now: () => w.clock,
+	});
+	const post = async (route, body) => {
+		await http.handlePost(null, { body }, ["", "api", "org", route], "local");
+		return sent.at(-1).body;
+	};
+	const { token } = await post("confirm", { subject: { type: "proposal", id: owned.id }, revision: owned.revisions.at(-1).n, choice: "a2-0" });
+	const answered = await post("cmd", { commandId: "screen-answer", verb: "proposal.answer", args: { proposalId: owned.id, choice: "a2-0" }, confirm: token });
+	assert.equal(answered.code, "stale_revision");
+	const stored = w.proposals().find((proposal) => proposal.id === owned.id);
+	assert.equal(stored.revisions.length, 2);
+	assert.equal((stored.answers ?? []).length, 0);
+});
+
 test("round 2 C3: an assignment names a goal of the item's organization, and only that makes an ask inside a goal", async (t) => {
 	const w = await setup();
 	t.after(w.cleanup);
@@ -1072,6 +1145,22 @@ test("round 6 K5: two overlapping items of different organizations appear once u
 	assert.deepEqual(calendar.items.map((item) => item.id), ["c1", "c2", "c3"]);
 	assert.equal(calendar.conflicts.length, 1);
 	assert.deepEqual([calendar.conflicts[0].a.id, calendar.conflicts[0].b.id], ["c1", "c2"]);
+});
+
+test("a head cannot replace another organization's calendar item by reusing its id", async (t) => {
+	const w = await setup({ biz: true });
+	t.after(w.cleanup);
+	const slot = { id: "c1", org: "biz", start: "2026-12-08T01:00:00.000Z", end: "2026-12-08T02:00:00.000Z", title: "고객 미팅" };
+	const rows = () => w.kernel.query.calendar().items.map((item) => [item.id, item.org, item.title]);
+	await w.ok(BIZ_HEAD, "calendar.put", { item: slot });
+	assert.equal((await w.exec(HEAD, "calendar.put", { item: { ...slot, org: "vlay", title: "출시 회의" } })).code, "forbidden");
+	assert.deepEqual(rows(), [["c1", "biz", "고객 미팅"]]);
+	await w.ok(HEAD, "calendar.put", { item: { ...slot, id: "c2", org: "vlay", title: "출시 회의" } });
+	assert.equal((await w.exec(BIZ_HEAD, "calendar.put", { item: { ...slot, id: "c2", org: "biz" } })).code, "forbidden");
+	await w.ok(BIZ_HEAD, "calendar.put", { item: { ...slot, title: "고객 미팅 2" } });
+	assert.deepEqual(rows(), [["c1", "biz", "고객 미팅 2"], ["c2", "vlay", "출시 회의"]]);
+	await w.ok(OWNER, "calendar.put", { item: { ...slot, org: "vlay", title: "주인이 옮김" } });
+	assert.deepEqual(rows()[0], ["c1", "vlay", "주인이 옮김"]);
 });
 
 test("round 7 K6: a showing by voice without nextAt gets the sweep's next nudge time and no push follows at once", async (t) => {

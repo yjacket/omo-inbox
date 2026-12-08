@@ -9,6 +9,7 @@ import {
 	needsTap,
 	policyChangeEffect,
 	policyFor,
+	tappedChanges,
 	tzOffsetMin,
 	utteranceVerdict,
 	validatePolicy,
@@ -89,6 +90,10 @@ test("policy changes name their effect and the confidential key is fixed", () =>
 	assert.equal(publicEffect.kind, "public");
 	assert.equal(needsTap(publicEffect, policy), true);
 	assert.equal(needsTap(policyChangeEffect(policy, "export.titles"), policy), true);
+	// The lists that set what needs a tap and who decides are tapped too, so voice cannot lower that floor.
+	assert.equal(needsTap(policyChangeEffect(policy, "decision.tap"), policy), true);
+	assert.equal(needsTap(policyChangeEffect(policy, "decision.owner"), policy), true);
+	assert.deepEqual(tappedChanges(policy, loadPolicy({ decision: { ...policy.decision, tap: [] } })), ["decision.tap"]);
 	const plainEffect = policyChangeEffect(policy, "nudge.minGapMin");
 	assert.equal(plainEffect.kind, "plain");
 	assert.equal(needsTap(plainEffect, policy), false);
@@ -143,10 +148,21 @@ test("classify reads the owner list of the given policy", () => {
 	assert.equal(classify(effect, edited), "auto");
 });
 
-test("utteranceVerdict returns null for a plain yes", () => {
-	for (const utterance of ["네", "yes", "  OK  ", "응, 보내", "그래, 보내 줘"]) {
-		assert.equal(utteranceVerdict(utterance), null, utterance);
+const ASSENT = [
+	"네", "예", "응", "어", "그래", "그래요", "좋아", "좋아요", "좋습니다", "맞아", "맞아요", "맞습니다", "보내", "보내 줘", "보내 주세요",
+	"확정", "확정해 줘", "그렇게 해", "그렇게 해 주세요", "yes", "yeah", "yep", "ok", "okay", "sure", "go ahead", "send it",
+];
+
+test("utteranceVerdict returns null for a whole utterance of assent phrases", () => {
+	const spoken = [...ASSENT, "네 네", "보내줘", "그렇게해주세요", "확정해줘", "  OK  ", "Go ahead!", "네.", "응, 보내", "그래, 보내 줘", "응 그래 맞아 좋아 좋아"];
+	for (const utterance of spoken) assert.equal(utteranceVerdict(utterance), null, utterance);
+});
+
+test("utteranceVerdict refuses a yes with any other word in it", () => {
+	for (const utterance of ["네 보내지 마세요", "네 백만 원으로", "네 근데 내일로", "ok but tomorrow", "yes please later"]) {
+		assert.equal(utteranceVerdict(utterance), "not_affirmed", utterance);
 	}
+	assert.equal(utteranceVerdict("응 아니 잠깐"), "negated");
 });
 
 test("utteranceVerdict returns negated for a negation marker", () => {
@@ -162,7 +178,7 @@ test("utteranceVerdict returns not_affirmed for each reason", () => {
 		noMarker: ["알겠습니다"],
 		digit: ["네, 50으로 해"],
 		numberWord: ["응 다섯 명", "yes Five"],
-		tooLong: ["응 그래 맞아 좋아 좋아"],
+		otherWord: ["응 그래 맞아 좋아 좋아 내일"],
 	};
 	for (const [reason, utterances] of Object.entries(cases)) {
 		for (const utterance of utterances) assert.equal(utteranceVerdict(utterance), "not_affirmed", `${reason}: ${utterance}`);

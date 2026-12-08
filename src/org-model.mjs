@@ -15,7 +15,7 @@ export const DEFAULT_FAST = ["anthropic-subscription/claude-sonnet-5", "chatgpt-
 const INSTRUCTION = "Follow the attached file and answer with nothing else.";
 const WINDOW_MS = 60 * 60 * 1000;
 
-export function createOrgModel({ env = {}, exists = fs.existsSync, spawnImpl, tmpDir, writeFile = fs.writeFileSync, removeFile = (file) => fs.rmSync(file, { force: true }), setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now, maxCallsPerHour = 120, log = () => {} } = {}) {
+export function createOrgModel({ env = {}, exists = fs.existsSync, spawnImpl, tmpDir, writeFile = fs.writeFileSync, removeFile = (file) => fs.rmSync(file, { force: true }), setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now, maxCallsPerHour = () => 120, log = () => {} } = {}) {
 	let sequence = 0;
 	const calls = [];
 	const sinks = new Map();
@@ -86,8 +86,10 @@ export function createOrgModel({ env = {}, exists = fs.existsSync, spawnImpl, tm
 		const models = Array.isArray(request.models) && request.models.length ? request.models : DEFAULT_FAST;
 		const at = now();
 		while (calls.length && calls[0] <= at - WINDOW_MS) calls.shift();
-		if (calls.length >= maxCallsPerHour) {
-			log(`org-model rate limit ${purpose ?? ""} ${maxCallsPerHour}/h`);
+		// The limit is the policy's at this call, so a changed policy.json counts at once.
+		const limit = maxCallsPerHour();
+		if (calls.length >= limit) {
+			log(`org-model rate limit ${purpose ?? ""} ${limit}/h`);
 			return { ok: false, code: "rate" };
 		}
 		calls.push(at);

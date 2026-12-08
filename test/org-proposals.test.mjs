@@ -207,7 +207,7 @@ test("a voice answer on a reversible budget_change is read back and needs an exp
 	assert.equal(first.proposal.pendingAnswer.revision, 1);
 	const pending = first.proposal;
 
-	for (const bad of ["", "응, 얼마였지?", "아니, 하지 마", "응 그래 맞아 좋아 좋아", "네, 50으로 해"]) {
+	for (const bad of ["", "응, 얼마였지?", "아니, 하지 마", "응 그래 근데 다음 주에", "네 올리지 마세요", "네, 50으로 해"]) {
 		const refused = answer(pending, { choice: "raise", via: "voice", confirmed: true, utterance: bad }, { now: NOW, policy: DEFAULT_POLICY });
 		assert.equal(refused.ok, false, bad);
 		assert.ok(["not_affirmed", "negated"].includes(refused.code), `${bad} -> ${refused.code}`);
