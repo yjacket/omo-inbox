@@ -111,7 +111,9 @@ function list(dir) {
 
 async function serverMain({ url, home, webDir, port, config, engine, model }) {
 	const { default: cp } = await import("node:child_process");
+	const { default: fs } = await import("node:fs");
 	const { default: http } = await import("node:http");
+	const { default: path } = await import("node:path");
 	const { syncBuiltinESMExports } = await import("node:module");
 	const send = (kind, data) => console.log(JSON.stringify({ kind, ...data }));
 	const spawn = cp.spawn;
@@ -126,13 +128,42 @@ async function serverMain({ url, home, webDir, port, config, engine, model }) {
 		}
 		return child;
 	};
+	const controlRoot = path.join(home, "control");
+	const rename = fs.renameSync;
+	fs.renameSync = function (from, to) {
+		const control = typeof to === "string" && to.endsWith(".json") && path.dirname(path.dirname(to)) === controlRoot
+			? JSON.parse(fs.readFileSync(from, "utf8")) : null;
+		const result = rename.call(this, from, to);
+		if (control?.type === "session-control" && control.action === "close") {
+			send("close", { sessionId: path.basename(path.dirname(to)), deliveryId: control.deliveryId });
+		}
+		return result;
+	};
 	syncBuiltinESMExports();
 	const emit = http.Server.prototype.emit;
 	http.Server.prototype.emit = function (event, req, res) {
 		if (event === "request") {
 			const url = new URL(req.url, "http://127.0.0.1");
-			if (req.method === "GET" && url.searchParams.has("session") && /^\/api\/org\/(?:dockets|work)\/[^/]+$/.test(url.pathname)) {
-				res.once("finish", () => send("read", { url: req.url, status: res.statusCode }));
+			const read = req.method === "GET" && url.searchParams.has("session") && /^\/api\/org\/(?:dockets|work)\/[^/]+$/.test(url.pathname);
+			const command = req.method === "POST" && url.pathname === "/api/org/cmd";
+			if (read || command) {
+				const chunks = [];
+				if (command) req.on("data", (chunk) => chunks.push(chunk));
+				let body;
+				const end = res.end;
+				res.end = function (chunk, ...args) {
+					body = chunk;
+					return end.call(this, chunk, ...args);
+				};
+				res.once("finish", () => {
+					const response = body ? JSON.parse(body) : {};
+					if (read) send("read", { url: req.url, status: res.statusCode, state: response.state });
+					else {
+						const payload = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+						const { sessionId, commandId, verb, args } = payload;
+						send("command", { sessionId, commandId, verb, workId: args?.workId, status: res.statusCode, ok: response.ok });
+					}
+				});
 			}
 		}
 		return emit.apply(this, arguments);
@@ -259,18 +290,46 @@ function requestTarget(request, origin) {
 	};
 }
 
-function newestThreadMtime() {
-	let newest = 0;
-	for (const dir of ["threads", path.join("data", "threads")].map((name) => path.join(profile, ".omo-inbox", name))) {
-		if (!fs.existsSync(dir)) continue;
-		for (const file of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
-			if (file.isFile()) newest = Math.max(newest, fs.statSync(path.join(file.parentPath, file.name)).mtimeMs);
+class InboxIsolationError extends Error {}
+
+function assertInboxHasNoRunMarkers(home, startedAt, { sessionIds, docketIds, workIds, root }) {
+	const needles = [
+		...sessionIds.map((id) => ["session ID", id]),
+		...docketIds.map((id) => ["docket ID", id]),
+		...workIds.map((id) => ["work ID", id]),
+		...[...new Set([root, root.replaceAll("\\", "/"), JSON.stringify(root).slice(1, -1)])].map((value) => ["run root", value]),
+	].map(([kind, value]) => [kind, value.toLowerCase()]);
+	const names = sessionIds.map((id) => id.toLowerCase());
+	const problem = (file, finding) => new InboxIsolationError(`Real inbox: ${JSON.stringify(path.relative(home, file) || ".")} (${finding})`);
+	function read(file, operation) {
+		try {
+			return operation();
+		} catch (error) {
+			// Live inbox writers can remove an entry between enumeration and the read.
+			if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+			throw problem(file, `read failed: ${error.code ?? "unknown"}`);
 		}
 	}
-	return newest;
+	function visit(dir) {
+		for (const entry of read(dir, () => fs.readdirSync(dir, { withFileTypes: true })) ?? []) {
+			const file = path.join(dir, entry.name);
+			if (names.some((id) => entry.name.toLowerCase().includes(id))) throw problem(file, "session ID in name");
+			if (entry.isDirectory()) visit(file);
+			if (!entry.isFile()) continue;
+			const stat = read(file, () => fs.lstatSync(file));
+			if (!stat?.isFile() || stat.mtimeMs < startedAt) continue;
+			const text = read(file, () => fs.readFileSync(file, "utf8"))?.toLowerCase();
+			if (text === undefined) continue;
+			const marker = needles.find(([, value]) => text.includes(value));
+			if (marker) throw problem(file, `${marker[0]} in contents`);
+		}
+	}
+	visit(home);
 }
 
 async function runQa({ root, paths, env }) {
+	const startedAt = Date.now();
+	const realInbox = path.join(profile, ".omo-inbox");
 	const inbox = paths.OMO_INBOX_HOME;
 	const org = paths.OMO_ORG_HOME;
 	const agent = paths.OMO_CODING_AGENT_DIR;
@@ -285,6 +344,7 @@ async function runQa({ root, paths, env }) {
 	const refused = new Map();
 	const spawned = new Map();
 	const processReceipt = [];
+	let traceOrder = 0;
 	const children = new Map();
 	let fault;
 	let engineServer;
@@ -301,7 +361,6 @@ async function runQa({ root, paths, env }) {
 		processReceipt.push(running);
 		return running;
 	};
-	const realThreads = newestThreadMtime();
 	const engine = Bun.which("omo", { PATH: env.PATH });
 	const node = Bun.which("node", { PATH: env.PATH });
 	assert(engine && node, "Requires omo and Node on PATH");
@@ -311,6 +370,27 @@ async function runQa({ root, paths, env }) {
 	const workEvents = (id) => list(path.join(org, "ledger")).filter((name) => /^events-.*\.jsonl$/.test(name))
 		.flatMap((name) => readLines(path.join(org, "ledger", name))).filter((event) => event.workId === id);
 	const sessionLog = () => readLines(path.join(org, "sessions.jsonl"));
+	function verifyRealInbox(stage) {
+		const sessions = new Set(sessionLog().map(({ sessionId }) => sessionId));
+		for (const { sessionId } of readLines(tabsFile)) sessions.add(sessionId);
+		for (const { kind, exe, args } of serverRecords) {
+			if (kind !== "spawn" || exe !== engine) continue;
+			const flag = args.findIndex((arg) => arg === "--session" || arg === "--session-id");
+			if (flag !== -1) sessions.add(args[flag + 1]);
+		}
+		for (const { file } of reflections) {
+			for (const transcript of transcriptFiles(path.dirname(file))) {
+				const session = readLines(transcript).find(({ type }) => type === "session");
+				if (session?.id) sessions.add(session.id);
+			}
+		}
+		const recordIds = (dir, prefix) => list(dir).filter((name) => name.startsWith(`${prefix}-`) && name.endsWith(".json"))
+			.map((name) => path.basename(name, ".json"));
+		const docketIds = recordIds(path.join(org, "dockets"), "k");
+		const workIds = recordIds(path.join(org, "ledger", "work"), "w");
+		assertInboxHasNoRunMarkers(realInbox, startedAt, { sessionIds: [...sessions], docketIds, workIds, root });
+		console.log(`Real inbox isolation (${stage}): no matches for ${sessions.size} session IDs, ${docketIds.length} docket IDs, ${workIds.length} work IDs or the run path`);
+	}
 	const personaOf = (id) => readJson(path.join(org, "registry.json")).personas.find((item) => item.id === id);
 	const expectedReceipt = new Set();
 	const pass = (id, description) => {
@@ -326,7 +406,8 @@ async function runQa({ root, paths, env }) {
 				return { criterion, met, evidence: met ? "QA fixture" : "" };
 			}) };
 		json(file, report);
-		return { report, args: [["order", "ack", record.id], ["order", "report", record.id, "--file", file]] };
+		const checkpointRead = resumed && record.title.startsWith("wait:") ? [["order", "show", record.id, "--json"]] : [];
+		return { report, args: [["order", "ack", record.id], ...checkpointRead, ["order", "report", record.id, "--file", file]] };
 	}
 	const check = (label, test) => new Promise((resolve, reject) => {
 		let pending = false;
@@ -367,7 +448,7 @@ async function runQa({ root, paths, env }) {
 		const receipt = recordSpawn({ pid: child.pid, exe: path.basename(args[0]) });
 		children.set(child.pid, child);
 		child.exited.then((code) => {
-			Object.assign(receipt, { stopped: true, code });
+			Object.assign(receipt, { stopped: true, code, exitOrder: ++traceOrder });
 			wake();
 		});
 		return child;
@@ -448,9 +529,9 @@ async function runQa({ root, paths, env }) {
 		const read = await check(`persona ${id} docket show`, () => serverRecords.find((r) =>
 			r.kind === "read" && r.url === `/api/org/dockets/${docketId}?session=${spec.sessionId}` && r.status === 200));
 		if (first) {
-			assert.equal(newestThreadMtime(), realThreads, "The real inbox threads changed");
 			assert.deepEqual(await registry(), before.run);
 			console.log(`First tab ${tab.pid}: ${JSON.stringify(read)}`);
+			verifyRealInbox("first tab");
 		}
 		await check(`onboard docket done for ${id}`, async () => (await docketRecord(docketId)).state === "done");
 		const persona = personaOf(id);
@@ -459,10 +540,13 @@ async function runQa({ root, paths, env }) {
 		const threadEvents = path.join(inbox, "data", "threads", spec.sessionId, "events");
 		await check(`onboarding thread item for ${id}`, () => list(threadEvents).some((name) =>
 			name.endsWith(".json") && readJson(path.join(threadEvents, name))?.type === "item"));
+		assert.equal(tab.exitCode, null, `E5: ${id} tab exited before the closing tick`);
 		await cmd("telemetry.record", { event: "qa.tick" });
 		const exit = await check(`onboarding PTY for ${id} exits via inbox close`, () => spawned.get(tab.pid).stopped && spawned.get(tab.pid));
+		const close = serverRecords.find((record) => record.kind === "close" && record.sessionId === spec.sessionId);
+		assert(close && close.order < exit.exitOrder, `E5: no server close control for ${id} before the tab exited`);
 		assert.equal(exit.code, 0);
-		console.log(`Onboarding ${id}: memory written, docket done, tab ${tab.pid} exited`);
+		console.log(`Onboarding ${id}: memory written, docket done, close ${close.deliveryId} preceded tab ${tab.pid} exit`);
 		return spec;
 	}
 	async function hire(id, name) {
@@ -623,6 +707,7 @@ async function runQa({ root, paths, env }) {
 				pending = lines.pop();
 				for (const line of lines) {
 					const record = JSON.parse(line);
+					record.order = ++traceOrder;
 					serverRecords.push(record);
 					if (record.kind === "spawn") recordSpawn(record);
 					if (record.kind === "exit") Object.assign(spawned.get(record.pid), { stopped: true, code: record.code });
@@ -678,8 +763,10 @@ async function runQa({ root, paths, env }) {
 		const assertResume = (id) => {
 			const [first, resume, ...extra] = launches(id);
 			assert(first && resume && !extra.length, "Expected exactly one launch and one resume");
-			assert(first.args.includes("--session-id") && resume.args.includes("--session"));
-			assert.equal(sessionIdOf(first), sessionIdOf(resume));
+			assert(first.args.includes("--session-id") && resume.args.includes("--session"), "Resume must use --session");
+			assert(!resume.args.includes("--session-id"), "Resume must not use --session-id");
+			assert.equal(resume.args[resume.args.indexOf("--session") + 1], sessionIdOf(first));
+			return resume;
 		};
 		await waitDone(workId);
 		const marker = `QA charter change ${randomUUID()}`;
@@ -728,11 +815,29 @@ async function runQa({ root, paths, env }) {
 		const beforeResume = await workRecord(waitId);
 		assert.equal(beforeResume.state, "active");
 		assert(Number.isInteger(beforeResume.nextCheck) && beforeResume.nextCheck < Date.now());
+		assert.equal(launches(waitId).length, 1, "E12: expected one launch after the first exit and before the tick trigger");
 		await cmd("telemetry.record", { event: "qa.tick" });
 		await check("resumed checkpoint order was checked", () => requests.find(({ action, record }) =>
 			action === "check" && record.workId === waitId));
-		assertResume(waitId);
-		assert(workEvents(waitId).some(({ type, data }) => type === "reported" && data.report.doneWhen.every(({ met }) => met)));
+		const waitResume = assertResume(waitId);
+		const waitSession = sessionIdOf(waitResume);
+		const waitCmd = (verb) => serverRecords.find((record) => record.kind === "command" && record.verb === verb &&
+			record.workId === waitId && record.sessionId === waitSession && record.order > waitResume.order &&
+			record.status === 200 && record.ok === true);
+		const activeAck = waitCmd("work.ack");
+		const report = waitCmd("work.report");
+		assert(activeAck && report, "E12: resumed CLI acknowledgement and report must both succeed");
+		const preReport = serverRecords.find((record) => record.kind === "read" &&
+			record.url === `/api/org/work/${waitId}?session=${waitSession}` && record.status === 200 &&
+			record.order > activeAck.order && record.order < report.order);
+		assert.equal(preReport?.state, "active", "E12: expected active work after the resumed acknowledgement and before the report");
+		const eventsAfterWait = workEvents(waitId);
+		const acks = eventsAfterWait.filter(({ type }) => type === "acked");
+		const progress = eventsAfterWait.find(({ type }) => type === "progress");
+		const delivered = eventsAfterWait.find(({ type, data }) => type === "delivered" && data.resume);
+		assert.equal(acks.length, 1, "E12: repeated active acknowledgement must be a no-op in the ledger");
+		assert(progress && delivered && acks[0].seq < progress.seq && progress.seq < delivered.seq);
+		assert(eventsAfterWait.some(({ type, data }) => type === "reported" && data.report.doneWhen.every(({ met }) => met)));
 		pass(12, "expired checkpoint resumed after the first process exited; active ack and report succeeded");
 		await waitDone(waitId);
 		const waitEngines = () => check("headless persona sessions finish", () =>
@@ -838,18 +943,29 @@ async function runQa({ root, paths, env }) {
 		pass(4, `${sessionTokens} session + ${reflectionTokens} reflection tokens match usage; the task child puts the persona over cap and holds the next order`);
 		await waitEngines();
 
-		for (const [action, kind] of [["assign", "dockets"], ["report", "work"]]) {
-			const turns = requests.filter((turn) => turn.action === action);
-			assert(turns.length > 0);
+		for (const [actions, verb, kind] of [[["assign", "coordinate"], "work.assign", "dockets"], [["report"], "work.report", "work"]]) {
+			const turns = requests.filter((turn) => actions.includes(turn.action));
+			const commands = serverRecords.filter((record) => record.kind === "command" && record.verb === verb &&
+				record.status === 200 && record.ok === true);
+			assert(commands.length > 0);
+			assert.equal(turns.length, commands.length);
+			const previous = new Map();
 			for (const turn of turns) {
 				const id = turn.record.id;
 				const session = turn.record.sessionId;
-				const fromShow = textOf(turn.latest).startsWith("qa-cli:") || (action === "report" &&
+				const fromShow = textOf(turn.latest).startsWith("qa-cli:") || (verb === "work.report" &&
 					requests.slice(0, requests.indexOf(turn)).some((prior) => prior.token === turn.token &&
 						prior.action === "order-memory" && textOf(prior.latest).startsWith("qa-cli:")));
 				assert(fromShow);
-				assert(serverRecords.some(({ url, status }) =>
-					url === `/api/org/${kind}/${id}?session=${session}` && status === 200));
+				const command = commands.find((record) => record.order > (previous.get(session) ?? 0) && record.sessionId === session &&
+					record.workId === (kind === "work" ? id : turn.record.workId));
+				assert(command, `E7: missing successful ${verb} for ${session}`);
+				const launch = serverRecords.findLast((record) => record.kind === "spawn" && record.exe === engine &&
+					record.order < command.order && sessionIdOf(record) === session);
+				assert(launch && serverRecords.some((record) => record.kind === "read" && record.status === 200 &&
+					record.url === `/api/org/${kind}/${id}?session=${session}` && launch.order < record.order &&
+					record.order < command.order), `E7: ${verb} for ${session} has no preceding scoped CLI read in this run`);
+				previous.set(session, command.order);
 			}
 		}
 		pass(7, "provider trace and server log prove CLI reads before assignment and reporting");
@@ -857,13 +973,16 @@ async function runQa({ root, paths, env }) {
 			...readLines(tabsFile).map(({ message }) => message),
 			...serverRecords.filter(({ kind, exe }) => kind === "spawn" && exe === engine).map(({ args }) => args.at(-1)),
 		]);
-		assert(requests.length > 0 && requests.every(({ first, token }) => first === token && tokensLaunched.has(token)));
+		assert(requests.length > 0 && requests.every(({ first }) => tokensLaunched.has(first)));
 		assert(reflections.every(({ identity }) => identityFor(identity)));
+		assert(!refusals().some((record) => record.host === engineServer.url.hostname && record.port === engineServer.port),
+			"E6: refused request to the fake provider's own origin");
 		assert(!refusals().some(({ host }) => modelHost(host)));
 		assert(!fault, fault?.message);
 		pass(6, `${requests.length} fixed-token persona requests and ${reflections.length} engine reflections; no other request kind`);
 		assert.equal(expectedReceipt.size, 12);
 	} catch (error) {
+		if (error instanceof InboxIsolationError) throw error;
 		console.error(`Recent fake turns: ${JSON.stringify(requests.slice(-5).map(({ token, action, latest }) =>
 			({ token, action, role: latest.role, toolId: latest.tool_call_id, result: latest.role === "tool" ? textOf(latest).slice(0, 360) : undefined })))}`);
 		const serverLog = path.join(inbox, "logs", "server.log");
@@ -888,11 +1007,15 @@ async function runQa({ root, paths, env }) {
 				console.log(`Real-state receipt ${JSON.stringify({ before: redact(before), after: redact(after) })}`);
 				await restoreIfChanged(before.run, after.run);
 				assert.deepEqual(after.listeners, before.listeners);
+				verifyRealInbox("teardown");
 			}
 		} finally {
 			if (windows) {
 				const result = await powershell(`$me=$PID; $r='${root.replace(/'/g, "''")}'; Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $me -and ($_.CommandLine -like "*$r*" -or $_.CommandLine -like ("*" + $r.Replace('\\','/') + "*")) } | Select-Object -ExpandProperty ProcessId`);
-				assert(result.code === 0 && !result.stdout, `Processes still using run root: ${result.stdout || result.stderr}`);
+				if (result.code !== 0 || result.stdout) {
+					console.error(`Preserving run folder ${root}; leftover PIDs: ${result.stdout || "(none reported)"}`);
+					assert.fail(`Leftover-process scan failed: ${result.stderr || result.stdout || result.code}`);
+				}
 			}
 			fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
 			console.log(`Process receipt ${JSON.stringify(processReceipt.map(({ pid, exe, stopped, code }) => ({ pid, exe: path.basename(exe), stopped, code })))}; run folder removed=${!fs.existsSync(root)}`);
@@ -905,6 +1028,6 @@ try {
 	await runQa(isolation());
 } catch (error) {
 	console.error(error.message);
-	console.error(error.stack);
+	if (!(error instanceof InboxIsolationError)) console.error(error.stack);
 	process.exitCode = 1;
 }
