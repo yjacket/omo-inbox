@@ -145,7 +145,7 @@ Overrides for tests and sandboxes: `INBOX_USER_HOME` (user home, default `os.hom
 | `org order show\|ack <workId>` | the order (`--json` prints the record) or `ok` | 0; 1; 2 |
 | `org order progress <workId> --text <text> [--next-check <ISO time>]`, `org order coord <workId> --need --reason`, `org order report <workId> --file <report.json>` | `ok <workId> <state>` | 0; 1; 2 |
 | `org docket show\|done <id> [--note <text>]` | the docket (`--json` prints the record) or `ok`; the note is stored as the docket's result | 0; 1; 2 |
-| `org assign <workId> --to <personaId>`, `org split <workId> --file`, `org check <workId> --accept` or `--rework <gap>` | `ok <workId> <state>` | 0; 1; 2 |
+| `org assign <workId> --to <personaId> [--goal <goalId>]`, `org split <workId> --file`, `org check <workId> --accept` or `--rework <gap>` | `ok <workId> <state>` | 0; 1; 2 |
 | `org demand <id> --to <headId> --defect --want` | `ok` | 0; 1; 2 |
 | `org decide <proposalId> --choice <value> --reason <text>` or `--to-owner` | `ok` (the chief secretary's proxy answer is `proposal.answer`; `--to-owner` is `proposal.escalate`) | 0; 1; 2 |
 | `org propose-revise <proposalId> --form --file` | `ok <proposalId> <n>` | 0; 1; 2 |

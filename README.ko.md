@@ -145,7 +145,7 @@ checkout 에서:
 | `org order show\|ack <workId>` | 지시서(`--json`은 기록을 출력) 또는 `ok` | 0; 1; 2 |
 | `org order progress <workId> --text <text> [--next-check <ISO time>]`, `org order coord <workId> --need --reason`, `org order report <workId> --file <report.json>` | `ok <workId> <state>` | 0; 1; 2 |
 | `org docket show\|done <id> [--note <text>]` | 도켓(`--json`은 기록을 출력) 또는 `ok`; 메모는 도켓의 결과로 저장 | 0; 1; 2 |
-| `org assign <workId> --to <personaId>`, `org split <workId> --file`, `org check <workId> --accept` or `--rework <gap>` | `ok <workId> <state>` | 0; 1; 2 |
+| `org assign <workId> --to <personaId> [--goal <goalId>]`, `org split <workId> --file`, `org check <workId> --accept` or `--rework <gap>` | `ok <workId> <state>` | 0; 1; 2 |
 | `org demand <id> --to <headId> --defect --want` | `ok` | 0; 1; 2 |
 | `org decide <proposalId> --choice <value> --reason <text>` or `--to-owner` | `ok` (총괄비서의 대리 답은 `proposal.answer`, `--to-owner`는 `proposal.escalate`) | 0; 1; 2 |
 | `org propose-revise <proposalId> --form --file` | `ok <proposalId> <n>` | 0; 1; 2 |
