@@ -12,7 +12,7 @@ export function orgHome(env = process.env, homedir = os.homedir, inboxHome) {
 	if (env.OMO_ORG_HOME) return env.OMO_ORG_HOME;
 	const base = typeof homedir === "function" ? homedir() : homedir;
 	const inbox = inboxHome ?? env.OMO_INBOX_HOME ?? path.join(base, ".omo-inbox");
-	if (path.resolve(inbox) === path.resolve(base, ".omo-inbox")) return path.join(base, ".omo-org");
+	if (path.relative(inbox, path.join(base, ".omo-inbox")) === "") return path.join(base, ".omo-org");
 	return path.join(inbox, "org");
 }
 

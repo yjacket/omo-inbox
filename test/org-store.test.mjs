@@ -10,6 +10,10 @@ test("orgHome prefers OMO_ORG_HOME", () => {
 	assert.equal(orgHome({ OMO_ORG_HOME: "C:/org" }, "C:/home/u", "C:/tmp/inbox"), "C:/org");
 });
 
+test("orgHome takes the default inbox home written in another letter case as the default one", { skip: process.platform !== "win32" }, () => {
+	assert.equal(orgHome({}, "C:/Home/U", "c:/home/u/.omo-inbox"), path.join("C:/Home/U", ".omo-org"));
+});
+
 test("orgHome uses <home>/.omo-org for the default inbox home", () => {
 	assert.equal(orgHome({}, "C:/home/u"), path.join("C:/home/u", ".omo-org"));
 	assert.equal(orgHome({ OMO_INBOX_HOME: path.join("C:/home/u", ".omo-inbox") }, "C:/home/u"), path.join("C:/home/u", ".omo-org"));
