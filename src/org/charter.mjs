@@ -152,18 +152,24 @@ function factsOf(text) {
 	return [a, b + FACTS_END.length];
 }
 
+export function mergeCharterFacts(old, fresh, { appendUnmarked = false } = {}) {
+	const was = factsOf(old);
+	const now = factsOf(fresh);
+	if (!now) return old;
+	const block = fresh.slice(now[0], now[1]);
+	if (was) return old.slice(0, was[0]) + block + old.slice(was[1]);
+	return appendUnmarked ? `${old}${old.endsWith("\n") ? "\n" : "\n\n"}${block}\n` : old;
+}
+
 function place(file, fresh, { exists, read, write }) {
 	if (!exists(file)) {
 		write(file, fresh);
 		return "created";
 	}
 	const old = read(file);
-	const was = factsOf(old);
-	const now = factsOf(fresh);
-	if (!was || !now) return "kept";
-	const block = fresh.slice(now[0], now[1]);
-	if (old.slice(was[0], was[1]) === block) return "kept";
-	write(file, old.slice(0, was[0]) + block + old.slice(was[1]));
+	const next = mergeCharterFacts(old, fresh);
+	if (old === next) return "kept";
+	write(file, next);
 	return "updated";
 }
 

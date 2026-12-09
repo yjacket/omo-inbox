@@ -820,6 +820,8 @@ The result of a direct command is confirmed by its response, not by a board refr
 
 If backup cleanup fails after a hire is published, the hire still succeeds and its receipt includes `cleanup_failed`, including when the command is replayed after a restart.
 
+Direct hire into an existing home updates only the generated facts block in `AGENTS.md`, appending it if absent. A retirement, merge, or handover refused during publication is rolled back, not completed by recovery. The direct forms show outstanding work and session IDs on a busy refusal and keep success warnings visible. An escalated report must be settled through the owner's granted card, not through a chief disposition command.
+
 The card identity is derived from its dependencies. After a server restart, an already displayed card can receive a new grant only if all those dependencies are unchanged; otherwise the server refuses it as stale. Grants issued before the restart cannot be reused.
 
 For a decision with listed options, only an exact option value answers it; free text is an optional note, never the choice. A text-only answer is valid only without listed options. A default-veto revision requires one declared default option (`rec: true`). After the veto window, only that option is applied. If an older proposal has no valid default, it stays open and returns to the normal nudge path.

@@ -276,8 +276,13 @@ async function run(key, task) {
 	return result;
 }
 
-function setStatus(el, code) {
-	el.textContent = code ? refusalText(code) : "";
+function setStatus(el, code, receipt) {
+	const details = [
+		receipt?.workIds?.length ? `남은 업무: ${receipt.workIds.join(", ")}` : null,
+		receipt?.sessionIds?.length ? `남은 세션: ${receipt.sessionIds.join(", ")}` : null,
+		receipt?.warnings?.length ? `완료 · 경고: ${receipt.warnings.join(", ")}` : null,
+	];
+	el.textContent = [code ? refusalText(code) : null, ...details].filter(Boolean).join(" · ");
 	if (code) el.dataset.code = code;
 	else delete el.dataset.code;
 }
@@ -406,7 +411,8 @@ function openDirect(action) {
 		if (!merge) typed.successor ||= null;
 		const result = await submit("direct", submitButton, status, () => command(verb, typed));
 		if (result?.ok) {
-			dialog.close();
+			if (result.warnings?.length) submitButton.disabled = true;
+			else dialog.close();
 			await refresh();
 		}
 	});
@@ -441,7 +447,7 @@ async function submit(key, button, status, task) {
 	const result = await task();
 	busy.delete(key);
 	button.removeAttribute("aria-disabled");
-	if (!result.ok) setStatus(status, result.code);
+	setStatus(status, result.ok ? null : result.code, result);
 	return result;
 }
 
@@ -1061,7 +1067,7 @@ $("hireForm").addEventListener("submit", async (event) => {
 	});
 	if (!result?.ok) return;
 	form.reset();
-	$("hire").open = false;
+	if (!result.warnings?.length) $("hire").open = false;
 	await refresh();
 });
 

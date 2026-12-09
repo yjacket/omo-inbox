@@ -9,7 +9,7 @@ import { createOrgHttp } from "../src/org-http.mjs";
 import { runOrg } from "../src/org/cli.mjs";
 import { createKernel } from "../src/org/kernel.mjs";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
-import { CHIEF, DEV, HEAD, OWNER, SYSTEM, activate, order, report, setup } from "./helpers/org-world.mjs";
+import { CHIEF, DEV, GOAL, HEAD, OWNER, SYSTEM, activate, order, report, setup } from "./helpers/org-world.mjs";
 
 const expected = {};
 const s3prime = {};
@@ -720,7 +720,7 @@ test("pre-gate: a published hire reports backup cleanup failure as a replayable 
 });
 
 for (const phase of ["intent", "receipt"]) {
-	test(`pre-gate: restart can append after a torn retirement ${phase}`, async (t) => {
+	test(`pre-gate: restart can append after a torn retirement ${phase} without applying the refused request`, async (t) => {
 		const f = await fixture(t);
 		const { w } = f;
 		const { verb, args } = operations.retire;
@@ -747,13 +747,15 @@ for (const phase of ["intent", "receipt"]) {
 		f.restart();
 		const replay = await retire();
 		const later = await f.cmd(operations.hire.verb, operations.hire.args);
-		assert.deepEqual([replay.status, replay.json.ok, later.ok], [200, true, true], JSON.stringify({ replay, later }));
+		assert.deepEqual([replay.status, replay.json.code, later.ok], [409, "publication_failed", true], JSON.stringify({ replay, later }));
+		assert.equal(row(w, "dev").state, "active");
+		assert.equal(w.commandLines().filter(({ commandId: id, result }) => id === commandId && result?.ok).length, 0);
+		assert.equal((await f.cmd(verb, args)).ok, true, "a new owner command can still retire the persona");
 		assert.equal(row(w, "dev").state, "retired");
-		assert.equal(w.commandLines().filter(({ commandId: id, result }) => id === commandId && result?.ok).length, 1);
 	});
 }
 
-test("pre-gate: a short successor charter write leaves the original readable and replay replaces it", async (t) => {
+test("pre-gate: a short successor charter write leaves the original readable and a fresh command replaces it", async (t) => {
 	const f = await fixture(t);
 	const { w } = f;
 	const { verb, args } = operations.retire;
@@ -779,10 +781,76 @@ test("pre-gate: a short successor charter write leaves the original readable and
 	assert.ok(hit);
 	const afterFault = fs.readFileSync(file, "utf8");
 	f.restart();
-	assert.equal((await retire()).status, 200);
+	assert.equal((await retire()).json.code, "publication_failed");
+	assert.equal(fs.readFileSync(file, "utf8"), original);
+	assert.equal((await f.cmd(verb, args)).ok, true);
 	const recovered = fs.readFileSync(file, "utf8");
 	assert.deepEqual([afterFault === original, recovered.includes(memoryId), recovered.length > 32], [true, true, true]);
 	assert.equal(row(w, "dev").state, "retired");
+});
+
+test("gate 11: escalating an auto report blocks chief disposition until the owner's displayed tap", async (t) => {
+	const f = await fixture(t);
+	const { w } = f;
+	await w.ok(OWNER, "goal.set", { org: "vlay", goal: GOAL });
+	const workId = await order(w);
+	await activate(w, workId, { goalId: GOAL.id });
+	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"], [{
+		id: "continue", question: "Continue?", options: [{ value: "continue", label: "Continue" }],
+	}]) });
+	await w.ok(HEAD, "work.check", { workId, accept: true });
+	const [proposal] = w.proposals().filter((p) => p.workId === workId);
+	assert.equal(proposal.asked, "chief");
+	await w.tick();
+	const { sessionId } = w.dockets().find((d) => d.kind === "decide" && d.proposalId === proposal.id);
+	assert.ok(sessionId);
+	await w.ok(CHIEF, "proposal.escalate", { proposalId: proposal.id });
+	const before = snapshot(w);
+	const bypass = await f.call("POST", "/api/org/cmd", { commandId: "chief-bypass", sessionId, verb: "work.decide", args: { workId, rework: false } });
+	refused(bypass.json);
+	refused(await w.exec(SYSTEM, "work.decide", { workId, rework: false }));
+	assert.deepEqual(snapshot(w), before);
+	const shown = (await f.show(proposal.id)).card.decision;
+	assert.equal((await f.answer(shown, "continue")).code, "needs_tap");
+	const { token } = await f.grant(shown, "continue");
+	assert.ok(token);
+	assert.equal((await f.answer(shown, "continue", token)).ok, true);
+	assert.equal(w.item(workId).state, "assigned");
+});
+
+test("gate 11: refused idle retirement restores the charter and is never applied by restart", async (t) => {
+	const f = await fixture(t);
+	const { w } = f;
+	const before = snapshot(w);
+	const registry = path.join(w.home, "registry.json");
+	const { verb, args } = operations.retire;
+	const retire = () => f.call("POST", "/api/org/cmd", { commandId: "refused-retirement", verb, args });
+	const fault = ioFault(t, "renameSync", (_from, to) => to === registry);
+	let refusal;
+	try {
+		refusal = await retire();
+	} finally {
+		fault.restore();
+	}
+	assert.equal(fault.hits(), 1);
+	assert.equal(refusal.json.code, "publication_failed");
+	const after = snapshot(w);
+	f.restart();
+	assert.equal((await f.cmd("kernel.pause", {})).ok, true);
+	assert.deepEqual({ after, restarted: snapshot(w), replay: await retire() }, { after: before, restarted: before, replay: refusal });
+});
+
+test("gate 11: direct hire replaces generated facts without overwriting authored charter text", async (t) => {
+	const f = await fixture(t);
+	const { w } = f;
+	const file = charterFile(w, artist.id);
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	const preserved = "# Owner's handling rules\n\nKeep these instructions.\n";
+	fs.writeFileSync(file, preserved);
+	const { verb, args } = operations.hire;
+	assert.equal((await f.cmd(verb, args)).ok, true);
+	assert.ok(fs.readFileSync(file, "utf8").startsWith(preserved));
+	assert.match(fs.readFileSync(file, "utf8"), /Draw exactly this brief/);
 });
 
 async function shownReport(f, choice) {

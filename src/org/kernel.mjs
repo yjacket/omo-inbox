@@ -4,7 +4,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { sweep } from "./audit.mjs";
 import { canLaunch, level, periodStart, usageOf } from "./budget.mjs";
-import { renderPersona, scaffold } from "./charter.mjs";
+import { mergeCharterFacts, renderPersona, scaffold } from "./charter.mjs";
 import { checkActor, docketFacts, proxyDecision } from "./chief.mjs";
 import { buildDigest } from "./digest.mjs";
 import { canChangeRetryBarrier, planDispatch } from "./dispatch.mjs";
@@ -301,7 +301,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		return ask;
 	}
 
-	const roundClass = (round) => (round.length > 0 && round.every((proposal) => proposal.class === "auto") ? "auto" : "owner");
+	const roundClass = (round) => (round.length > 0 && round.every((proposal) => proposal.class === "auto" && proposal.asked === "chief") ? "auto" : "owner");
 
 	function reportCard(proposal) {
 		if (proposal.family !== "ask") return null;
@@ -636,12 +636,6 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (launched.via) result = { ...result, result: { ...result.result, via: launched.via } };
 		}
 		applyIntent(command.commandId, intent);
-		if (intent.idleStructure) {
-			result = await runAudit(intent.effects, result);
-			receipt(command, at, result);
-			recordTelemetry(command, at, intent.meta, result, intent.telemetry);
-			return result;
-		}
 		// From here the command has taken effect: a failing effect or follow-up is logged, the rest still run
 		// and the receipt keeps the stored result.
 		for (const effect of intent.effects) {
@@ -699,18 +693,43 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			// Finishing one command finishes the commands it issued, whose lines come later.
 			if (ledgerEntry(line.commandId, at)?.result !== undefined) continue;
 			const command = { commandId: line.commandId, actor: line.actor, verb: line.verb };
+			if (line.intent.idleStructure) {
+				// No success receipt: undo a prepared structure change, never apply it.
+				restoreStructure(line.intent);
+				receipt(command, line.at, { ok: false, code: "publication_failed", message: "unacknowledged structure change discarded" });
+				continue;
+			}
 			try {
 				await settle(command, line.intent, line.at);
 			} catch (error) {
-				// An idle structure intent is safe to finish forward. Do not unblock
-				// other writers if the remaining writes are still inaccessible.
-				if (line.intent.idleStructure) throw error;
 				// settle() throws only from its launch or from applying the intent, so this command never took effect.
 				const code = error instanceof OrgError ? error.code : "recover_failed";
 				log(`org kernel: ${line.verb} (${line.commandId}) could not be finished: ${error.message}`);
 				receipt(command, line.at, { ok: false, code, message: error.message });
 			}
 		}
+	}
+
+	function restoreStructure(intent) {
+		for (const [key, entry] of [...intent.writes].reverse()) {
+			// Legacy records have no undo data. Do not attempt to complete them.
+			if (!Object.hasOwn(entry, "beforeText") || markerOf(abs(key)) !== hashOf(bytesOf(entry))) continue;
+			if (entry.beforeText === null) fs.rmSync(abs(key), { force: true });
+			else writeTextIfChanged(abs(key), entry.beforeText);
+		}
+	}
+
+	async function auditStructure(command, at, intent, result) {
+		const audited = await runAudit(intent.effects, result);
+		if (audited !== result) {
+			try {
+				receipt(command, at, audited);
+			} catch (error) {
+				log(`org kernel: could not record structure warnings for ${command.commandId}: ${error.message}`);
+			}
+		}
+		recordTelemetry(command, at, intent.meta, audited, intent.telemetry);
+		return audited;
 	}
 
 	// Hire retains its all-or-nothing home/docket publication.
@@ -904,11 +923,24 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			// Publish the registry last, after the related dockets and charters.
 			intent.writes.sort(([a], [b]) => Number(a === rel(P.registry)) - Number(b === rel(P.registry)));
 			try {
+				for (const [key, entry] of intent.writes) entry.beforeText = readText(abs(key), null);
 				appendJsonl(P.commandsFile(monthOf(at)), { commandId: command.commandId, at, verb: command.verb, actor: command.actor, intent });
-				return await settle(command, intent, at);
+				applyIntent(command.commandId, intent);
+				receipt(command, at, result);
 			} catch (error) {
-				return publicationRefusal(error);
+				const refusal = publicationRefusal(error);
+				try {
+					// If a write reported failure after the complete receipt reached disk,
+					// the result is already committed.
+					if (ledgerEntry(command.commandId, at)?.result?.ok) return auditStructure(command, at, intent, result);
+					restoreStructure(intent);
+					receipt(command, at, refusal);
+				} catch (rollbackError) {
+					log(`org kernel: structure rollback for ${command.commandId} pending: ${rollbackError.message}`);
+				}
+				return refusal;
 			}
+			return auditStructure(command, at, intent, result);
 		}
 		// The intent line comes first: a crash after it is finished by recover(), never run again.
 		appendJsonl(P.commandsFile(monthOf(at)), { commandId: command.commandId, at, verb: command.verb, actor: command.actor, intent });
@@ -1488,7 +1520,9 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			const file = path.join(persona.home, "AGENTS.md");
 			const org = regNow(ctx).orgs.find(({ id }) => id === persona.org);
 			if (args.workId !== undefined) onboardDocket(ctx, persona);
-			ctx.tx.putText(file, renderPersona(persona, org, { cli }));
+			const fresh = renderPersona(persona, org, { cli });
+			const old = readText(file, null);
+			ctx.tx.putText(file, old === null ? fresh : mergeCharterFacts(old, fresh, { appendUnmarked: true }));
 			ctx.tx.definitions(`hire ${persona.id}`, ["registry.json", rel(file)], false);
 			return { personaId: persona.id, state: "active" };
 		},
@@ -1633,6 +1667,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		"work.decide"(ctx) {
 			const before = need(ctx.item, "work item");
 			const round = askRound(before.id, allProposals(), eventsOf(before.id));
+			if (!ctx.tx.atomicAnswer && round.some((proposal) => proposal.asked === "owner" && isUnanswered(proposal))) fail("needs_tap");
 			const item = applyItem(ctx, before, "decide", { rework: ctx.args.rework === true }, ctx.actor, { mayProxy: roundClass(round) === "auto" });
 			ctx.tx.events.find((event) => event.type === "decided").data.proposalIds = round.map((proposal) => proposal.id);
 			joinIfLast(ctx, item);
