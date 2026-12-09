@@ -694,6 +694,97 @@ for (const phase of ["cleanup", "rollback"]) {
 	});
 }
 
+test("pre-gate: a published hire reports backup cleanup failure as a replayable warning", async (t) => {
+	const f = await fixture(t);
+	const { w } = f;
+	const workId = await order(w);
+	await w.ok(SYSTEM, "work.route", { workId });
+	const { verb, args } = operations.hire;
+	const hire = () => f.call("POST", "/api/org/cmd", { commandId: "hire-cleanup", verb, args: { ...args, workId } });
+	const fault = ioFault(t, "rmSync", (file) => path.dirname(file).startsWith(w.home) && path.basename(file).endsWith(".bak"));
+	let first;
+	try {
+		first = await hire();
+	} finally {
+		fault.restore();
+	}
+	assert.equal(fault.hits(), 1);
+	assert.equal(row(w, artist.id).state, "active");
+	assert.ok(fs.existsSync(charterFile(w, artist.id)));
+	assert.equal(w.dockets().filter(({ kind, personaId }) => kind === "onboard" && personaId === artist.id).length, 1);
+	f.restart();
+	const replay = await hire();
+	assert.deepEqual([first.status, first.json.ok, first.json.warnings, replay.status, replay.json.ok, replay.json.warnings],
+		[200, true, ["cleanup_failed"], 200, true, ["cleanup_failed"]]);
+	assert.deepEqual(replay, first);
+});
+
+for (const phase of ["intent", "receipt"]) {
+	test(`pre-gate: restart can append after a torn retirement ${phase}`, async (t) => {
+		const f = await fixture(t);
+		const { w } = f;
+		const { verb, args } = operations.retire;
+		const commandId = `short-${phase}`;
+		const journal = path.join(w.home, "ledger", "commands-2026-12.jsonl");
+		const retire = () => f.call("POST", "/api/org/cmd", { commandId, verb, args });
+		const append = fs.appendFileSync;
+		let hit = false;
+		const fault = t.mock.method(fs, "appendFileSync", (file, data, ...rest) => {
+			if (!hit && file === journal && typeof data === "string" && data.includes(`"commandId":"${commandId}"`) &&
+				Object.hasOwn(JSON.parse(data), phase === "intent" ? "intent" : "result")) {
+				hit = true;
+				append(file, data.slice(0, 32), ...rest);
+				throw Object.assign(new Error("short journal write"), { code: "EACCES" });
+			}
+			return append(file, data, ...rest);
+		});
+		try {
+			assert.equal((await retire()).json.code, "publication_failed");
+		} finally {
+			fault.mock.restore();
+		}
+		assert.ok(hit);
+		f.restart();
+		const replay = await retire();
+		const later = await f.cmd(operations.hire.verb, operations.hire.args);
+		assert.deepEqual([replay.status, replay.json.ok, later.ok], [200, true, true], JSON.stringify({ replay, later }));
+		assert.equal(row(w, "dev").state, "retired");
+		assert.equal(w.commandLines().filter(({ commandId: id, result }) => id === commandId && result?.ok).length, 1);
+	});
+}
+
+test("pre-gate: a short successor charter write leaves the original readable and replay replaces it", async (t) => {
+	const f = await fixture(t);
+	const { w } = f;
+	const { verb, args } = operations.retire;
+	const file = charterFile(w, "qa");
+	const original = fs.readFileSync(file, "utf8");
+	const memoryId = row(w, "dev").memoryId;
+	const retire = () => f.call("POST", "/api/org/cmd", { commandId: "short-charter", verb, args });
+	const write = fs.writeFileSync;
+	let hit = false;
+	const fault = t.mock.method(fs, "writeFileSync", (target, text, ...rest) => {
+		if (!hit && (target === file || target === `${file}.tmp`)) {
+			hit = true;
+			write(target, text.slice(0, 32), ...rest);
+			throw Object.assign(new Error("short charter write"), { code: "EACCES" });
+		}
+		return write(target, text, ...rest);
+	});
+	try {
+		assert.equal((await retire()).json.code, "publication_failed");
+	} finally {
+		fault.mock.restore();
+	}
+	assert.ok(hit);
+	const afterFault = fs.readFileSync(file, "utf8");
+	f.restart();
+	assert.equal((await retire()).status, 200);
+	const recovered = fs.readFileSync(file, "utf8");
+	assert.deepEqual([afterFault === original, recovered.includes(memoryId), recovered.length > 32], [true, true, true]);
+	assert.equal(row(w, "dev").state, "retired");
+});
+
 async function shownReport(f, choice) {
 	const { w } = f;
 	const workId = await order(w);

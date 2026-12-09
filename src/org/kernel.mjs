@@ -17,7 +17,7 @@ import { loadPolicy, needsTap, policyChangeEffect, policyFor, tappedChanges, tzO
 import { addRevision, addSignal, answer, answeredOption, escalate, isStructureDecision, isUnanswered, later, markShown, openProposal, optionsOf, reopenDue, REPORT_CHOICES, validateDecision, validateOptions } from "./proposals.mjs";
 import { createRegistry } from "./registry.mjs";
 import { conflicts, importSlots, nextNudgeAt, putItem, removeItem } from "./schedule.mjs";
-import { OrgError, appendJsonl, makeId, readJson, readJsonl, writeJsonIfChanged } from "./store.mjs";
+import { OrgError, appendJsonl, jsonlPrefix, makeId, readJson, readJsonl, writeJsonIfChanged, writeTextIfChanged } from "./store.mjs";
 import { createTelemetry, metrics } from "./telemetry.mjs";
 import { applyMove, tree, whereAreWe } from "./topics.mjs";
 import { applyWork, createItem } from "./work.mjs";
@@ -102,13 +102,6 @@ function readText(file, fallback) {
 		if (error.code === "ENOENT") return fallback;
 		throw error;
 	}
-}
-
-function writeTextIfChanged(file, text) {
-	if (readText(file, null) === text) return false;
-	fs.mkdirSync(path.dirname(file), { recursive: true });
-	fs.writeFileSync(file, text);
-	return true;
 }
 
 function getAt(value, dotted) {
@@ -583,10 +576,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 					registry: registryData(),
 					exists: fs.existsSync,
 					read: (file) => fs.readFileSync(file, "utf8"),
-					write: (file, text) => {
-						fs.mkdirSync(path.dirname(file), { recursive: true });
-						fs.writeFileSync(file, text);
-					},
+					write: writeTextIfChanged,
 					cli,
 				});
 				for (const [file, result] of Object.entries(results)) if (result !== "kept") paths.add(rel(file));
@@ -608,7 +598,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				log(`org kernel: audit "${effect.message}" failed: ${error.message}`);
 			}
 		}
-		return failed ? { ...result, warnings: ["git_commit_failed"] } : result;
+		return failed ? { ...result, warnings: [...(result.warnings ?? []), "git_commit_failed"] } : result;
 	}
 
 	function receipt(command, at, result) {
@@ -750,24 +740,33 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			fs.writeFileSync(temp, text, stat ? { mode: stat.mode } : undefined);
 		};
 		const cleanup = (undo) => {
+			let failed = false;
 			for (const entry of [...staged].reverse()) {
 				if (undo && entry.published) {
 					if (entry.backup) fs.renameSync(entry.backup, entry.file);
 					else fs.rmSync(entry.file, { force: true });
 				}
-				fs.rmSync(entry.temp, { force: true });
-				if (entry.backup) fs.rmSync(entry.backup, { force: true });
+				for (const file of [entry.temp, entry.backup].filter(Boolean)) {
+					try {
+						fs.rmSync(file, { force: true });
+					} catch (error) {
+						if (undo) throw error;
+						failed = true;
+						log(`org kernel: hire cleanup ${file} failed: ${error.message}`);
+					}
+				}
 			}
 			if (undo) {
 				for (const dir of dirs.reverse()) fs.rmdirSync(dir);
 				lastSeq = beforeSeq;
 			}
+			return failed;
 		};
 		try {
 			const { command, at } = tx;
 			const append = (file, lines) => {
 				const prior = readText(file, "");
-				const content = prior && !prior.endsWith("\n") ? prior + "\n" : prior;
+				const content = jsonlPrefix(prior, prior !== "" && !prior.endsWith("\n") && readJsonl(file).torn);
 				put(file, content + lines.map((line) => JSON.stringify(line) + "\n").join(""));
 			};
 			for (const [key, entry] of tx.writes) put(abs(key), bytesOf(entry));
@@ -837,15 +836,23 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		}
 		const result = { ok: true, result: outcome };
 		if (tx.atomicHire) {
+			let cleanup;
 			try {
-				publishHire(tx, result)(false);
-				const audited = await runAudit(tx.effects, result);
-				if (audited !== result) receipt(command, at, audited);
-				recordTelemetry(command, at, tx.meta, audited, tx.telemetry);
-				return audited;
+				cleanup = publishHire(tx, result);
 			} catch (error) {
 				return publicationRefusal(error);
 			}
+			const published = cleanup(false) ? { ...result, warnings: ["cleanup_failed"] } : result;
+			const audited = await runAudit(tx.effects, published);
+			if (audited !== result) {
+				try {
+					receipt(command, at, audited);
+				} catch (error) {
+					log(`org kernel: could not record hire warnings for ${command.commandId}: ${error.message}`);
+				}
+			}
+			recordTelemetry(command, at, tx.meta, audited, tx.telemetry);
+			return audited;
 		}
 		if (command.verb === "proposal.answer") {
 			const stoppedSessionIds = [];

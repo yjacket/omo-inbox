@@ -29,42 +29,68 @@ export function readJson(file, fallback) {
 }
 
 export function writeJsonIfChanged(file, value) {
-	const text = `${JSON.stringify(value, null, 2)}\n`;
-	let current = null;
+	return writeTextIfChanged(file, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function readText(file, fallback) {
 	try {
-		current = fs.readFileSync(file, "utf8");
+		return fs.readFileSync(file, "utf8");
 	} catch (error) {
-		if (error.code !== "ENOENT") throw error;
+		if (error.code === "ENOENT") return fallback;
+		throw error;
 	}
-	if (current === text) return false;
+}
+
+export function writeTextIfChanged(file, text) {
+	if (readText(file, null) === text) return false;
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	const tmp = `${file}.tmp`;
-	fs.writeFileSync(tmp, text);
-	fs.renameSync(tmp, file);
+	try {
+		fs.writeFileSync(tmp, text);
+		fs.renameSync(tmp, file);
+	} catch (error) {
+		try {
+			fs.rmSync(tmp, { force: true });
+		} catch {
+			// The published path is unchanged even when the failed temp cannot be cleaned.
+		}
+		throw error;
+	}
 	return true;
 }
 
 export function appendJsonl(file, record, { seq } = {}) {
+	const raw = readText(file, "");
 	let next = 1;
+	const tail = raw !== "" && !raw.endsWith("\n");
+	const parsed = seq === undefined || tail ? parseJsonl(file, raw) : null;
 	if (seq === undefined) {
-		const records = readJsonl(file).records;
+		const { records } = parsed;
 		const last = records.length ? Number(records[records.length - 1].seq) : 0;
 		next = Number.isFinite(last) ? last + 1 : 1;
 	}
 	const line = { ...record, seq: seq ?? next };
-	fs.mkdirSync(path.dirname(file), { recursive: true });
-	fs.appendFileSync(file, `${JSON.stringify(line)}\n`);
+	const text = `${JSON.stringify(line)}\n`;
+	if (tail) {
+		// Do not turn an unterminated fragment into a corrupt interior line.
+		writeTextIfChanged(file, jsonlPrefix(raw, parsed.torn) + text);
+	} else {
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.appendFileSync(file, text);
+	}
 	return line;
 }
 
 export function readJsonl(file) {
-	let raw;
-	try {
-		raw = fs.readFileSync(file, "utf8");
-	} catch (error) {
-		if (error.code === "ENOENT") return { records: [], torn: false };
-		throw error;
-	}
+	return parseJsonl(file, readText(file, ""));
+}
+
+export function jsonlPrefix(raw, torn) {
+	if (torn) return raw.slice(0, raw.lastIndexOf("\n") + 1);
+	return raw && !raw.endsWith("\n") ? raw + "\n" : raw;
+}
+
+function parseJsonl(file, raw) {
 	if (!raw) return { records: [], torn: false };
 	const lines = raw.split("\n");
 	const trailing = lines.pop();

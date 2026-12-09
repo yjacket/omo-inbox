@@ -142,7 +142,7 @@ test("readJsonl keeps the full records and reports a torn final line", () => {
 	}
 });
 
-test("appendJsonl does not read the file when a seq is given", () => {
+test("appendJsonl with an explicit seq does not parse completed lines", () => {
 	const tmp = makeTmpHome();
 	try {
 		const file = path.join(tmp.home, "events.jsonl");
@@ -150,6 +150,27 @@ test("appendJsonl does not read the file when a seq is given", () => {
 		const line = appendJsonl(file, { at: "t", type: "created" }, { seq: 42 });
 		assert.equal(line.seq, 42);
 		assert.equal(fs.readFileSync(file, "utf8"), "not json\n" + JSON.stringify(line) + "\n");
+	} finally {
+		tmp.cleanup();
+	}
+});
+
+test("appendJsonl repairs only an unterminated tail and keeps a valid final record without a newline", () => {
+	const tmp = makeTmpHome();
+	try {
+		const file = path.join(tmp.home, "events.jsonl");
+		fs.writeFileSync(file, "{\"seq\":1}\n{\"seq\":");
+		appendJsonl(file, { type: "created" }, { seq: 3 });
+		assert.deepEqual(readJsonl(file), { records: [{ seq: 1 }, { type: "created", seq: 3 }], torn: false });
+		fs.writeFileSync(file, "{\"seq\":4}");
+		assert.equal(appendJsonl(file, { type: "created" }).seq, 5);
+		assert.deepEqual(readJsonl(file).records.map(({ seq }) => seq), [4, 5]);
+
+		const corrupt = "{\"seq\":1}\n{\"seq\":\n{\"seq\":3}";
+		fs.writeFileSync(file, corrupt);
+		assert.throws(() => readJsonl(file), { code: "bad_jsonl" });
+		assert.throws(() => appendJsonl(file, { type: "created" }), { code: "bad_jsonl" });
+		assert.equal(fs.readFileSync(file, "utf8"), corrupt);
 	} finally {
 		tmp.cleanup();
 	}

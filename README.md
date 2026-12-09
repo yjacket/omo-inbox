@@ -818,6 +818,8 @@ The `/org` direct forms and owner CLI commands apply the values submitted at exe
 
 The result of a direct command is confirmed by its response, not by a board refresh. The definitions git subprocesses have a deadline; a failed or timed-out audit commit is logged and successful commands return `warnings: ["git_commit_failed"]` in HTTP and both CLI formats.
 
+If backup cleanup fails after a hire is published, the hire still succeeds and its receipt includes `cleanup_failed`, including when the command is replayed after a restart.
+
 The card identity is derived from its dependencies. After a server restart, an already displayed card can receive a new grant only if all those dependencies are unchanged; otherwise the server refuses it as stale. Grants issued before the restart cannot be reused.
 
 For a decision with listed options, only an exact option value answers it; free text is an optional note, never the choice. A text-only answer is valid only without listed options. A default-veto revision requires one declared default option (`rec: true`). After the veto window, only that option is applied. If an older proposal has no valid default, it stays open and returns to the normal nudge path.
