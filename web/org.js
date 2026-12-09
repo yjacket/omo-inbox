@@ -493,15 +493,15 @@ function drawOrgs() {
 			facts.push(fact("리더", org.headId ? nameOf(org.headId) : none()));
 			facts.push(fact("예산", budgetOf(org)));
 		}
-		const tree = goalTree(org.goals);
-		facts.push(fact("목표", tree ?? (org.remote ? none() : h("button", {
+		const goals = goalTree(org.goals) ?? (org.remote ? null : h("button", {
 			type: "button", class: "ctl", "data-goal-setup": org.id, "data-fk": `goals:${org.id}`,
-		}, "설정"))));
+		}, "목표 설정"));
 		return h(
 			"article",
 			{ class: "block", "data-org": org.id },
 			h("div", { class: "row-head" }, h("h3", null, org.name), org.remote ? h("span", { class: "chip chip-working" }, "다른 PC") : null),
-			h("dl", { class: "facts" }, ...facts),
+			facts.length ? h("dl", { class: "facts" }, ...facts) : null,
+			goals ? h("div", { class: "org-goals" }, goals) : null,
 		);
 	});
 }
