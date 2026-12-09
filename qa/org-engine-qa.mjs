@@ -551,8 +551,16 @@ async function runQa({ root, paths, env }) {
 	}
 	async function hire(id, name) {
 		const { proposalId } = await cmd("registry.hirePropose", { persona: { id, org: lab, kind: "role", name, model } });
-		const { token } = await api("/api/org/confirm", { subject: { type: "proposal", id: proposalId }, revision: 1, choice: "accept" });
-		await api("/api/org/cmd", { commandId: randomUUID(), verb: "proposal.answer", args: { proposalId, revision: 1, choice: "accept" }, confirm: token });
+		const { items: cards } = await api("/api/org/proposals");
+		const card = cards.find(({ id }) => id === proposalId);
+		assert.ok(card);
+		const revision = card.revisions.at(-1).n;
+		const { token } = await api("/api/org/confirm", { subject: { type: "proposal", id: proposalId }, revision, cardEpoch: card.cardEpoch, choice: "accept" });
+		const { result } = await api("/api/org/cmd", { commandId: randomUUID(), verb: "proposal.answer", args: { proposalId, revision, choice: "accept" }, confirm: token });
+		assert.equal(result.state, "answered");
+		assert.equal(personaOf(id).state, "proposed");
+		assert.equal(result.directAction.verb, "registry.hirePropose");
+		await api("/api/org/cmd", { commandId: randomUUID(), ...result.directAction });
 	}
 	fs.mkdirSync(root);
 	try {

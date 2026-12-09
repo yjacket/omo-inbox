@@ -40,7 +40,7 @@ const WORK_GROUPS = [
 ];
 const CLOSED_WORK = new Set(["done", "cancelled"]);
 const REPORTED = new Set(["decide", "done"]);
-const CHANGE_FAMILIES = new Set(["hire", "retire", "merge"]);
+const CHANGE_FAMILIES = new Set(["hire", "retire", "merge", "succession"]);
 const EVENTS = {
 	created: "접수",
 	confirmed: "확정",
@@ -385,14 +385,51 @@ function setVendor(kind) {
 	);
 }
 
-async function retire(personaId) {
-	await run(`person:${personaId}`, async () => {
-		const result = await command("registry.retirePropose", { personaId });
-		// The approval is the next step: it is brought into view as soon as it is drawn.
-		if (result.ok) pendingHash = `#${result.result.proposalId}`;
-		return result;
+function openDirect(action) {
+	const { verb, args } = action;
+	const hire = verb === "registry.hirePropose";
+	const merge = verb === "registry.merge";
+	if (!hire && !merge && verb !== "registry.retire") return;
+	const title = hire ? "직접 채용" : merge ? "직접 병합" : "직접 퇴임 · 승계";
+	const persona = args.persona ?? {};
+	const fields = hire ? [
+		["org", "조직 ID", persona.org], ["id", "페르소나 ID", persona.id], ["name", "이름", persona.name],
+		["role", "역할", persona.role], ["mission", "임무", persona.mission], ["owns", "맡는 일 (쉼표로 구분)", persona.owns?.join(", ")],
+		["notOwns", "맡지 않는 일 (쉼표로 구분)", persona.notOwns?.join(", ")], ["model", "모델", persona.model],
+		["thinking", "사고 수준", persona.thinking], ["runtime", "실행 방식", persona.runtime], ["workId", "연결 작업 ID", args.workId],
+	] : merge ? [["from", "합칠 페르소나 ID", args.from], ["into", "받을 페르소나 ID", args.into], ["reason", "이유", args.reason]]
+		: [["personaId", "퇴임할 페르소나 ID", args.personaId], ["successor", "후임 페르소나 ID", args.successor], ["reason", "이유", args.reason]];
+	const dialog = h("dialog", { class: "sheet", id: "directSheet", "aria-labelledby": "directTitle" });
+	const status = h("p", { class: "status is-error", role: "status", id: "directStatus" });
+	const submitButton = h("button", { type: "submit", class: "btn", id: "directSubmit" }, "실행");
+	const closeButton = h("button", { type: "button", class: "ctl" }, "닫기");
+	const form = h("form", { class: "sheet-in", id: "directForm" }, h("h2", { id: "directTitle" }, title),
+		...fields.map(([name, label, value]) => h("label", { class: "field" }, h("span", { class: "label" }, label),
+			h("input", { type: "text", name, value: value ?? "", autocomplete: "off" }))),
+		status, h("div", { class: "sheet-row" }, submitButton, closeButton));
+	closeButton.addEventListener("click", () => dialog.close());
+	form.addEventListener("submit", async (event) => {
+		event.preventDefault();
+		const typed = Object.fromEntries(fields.map(([name]) => [name, form.elements[name].value]));
+		let input = typed;
+		if (hire) {
+			const { workId, ...spec } = typed;
+			for (const name of ["owns", "notOwns"]) spec[name] = spec[name].split(",").map((value) => value.trim()).filter(Boolean);
+			for (const name of ["thinking", "runtime"]) if (!spec[name]) delete spec[name];
+			input = { approve: true, persona: { ...persona, ...spec }, ...(workId ? { workId } : {}) };
+		} else if (!merge) {
+			input.successor ||= null;
+		}
+		const result = await submit("direct", submitButton, status, () => command(verb, input));
+		if (result?.ok) {
+			dialog.close();
+			await refresh();
+		}
 	});
-	pendingHash = "";
+	dialog.addEventListener("close", () => dialog.remove(), { once: true });
+	dialog.append(form);
+	$("app").append(dialog);
+	dialog.showModal();
 }
 
 async function pause() {
@@ -604,7 +641,7 @@ function proposalCard(proposal, waitedMs) {
 					{ type: "button", class: "opt", "data-choice": option.value, "data-fk": `opt:${proposal.id}:${option.value}`, "aria-disabled": locked },
 					h("span", { class: "opt-label" }, option.label, option.rec ? h("span", { class: "chip rec" }, "추천") : null),
 					option.effectLine ? h("span", { class: "why" }, option.effectLine) : null,
-					option.why ? h("span", { class: "why" }, option.why) : null,
+					option.why && !change ? h("span", { class: "why" }, option.why) : null,
 				),
 			),
 			options.length ? null : h("input", { type: "text", "data-decision-text": true, "data-fk": `text:${proposal.id}`, "aria-label": "답변", placeholder: "답변" }),
@@ -614,6 +651,9 @@ function proposalCard(proposal, waitedMs) {
 		!change && proposal.state === "open"
 			? h("div", { class: "row-actions" }, h("button", { type: "button", class: "ctl", "data-later": proposal.id, "data-fk": `later:${proposal.id}`, "aria-disabled": lock(key) }, "나중에"))
 			: null,
+		proposal.state === "answered" && proposal.directAction ? h("div", { class: "row-actions" },
+			h("span", {}, "답변을 기록했습니다."),
+			h("button", { class: "ctl", type: "button", "data-direct-proposal": proposal.id }, "직접 실행 양식 열기")) : null,
 		noteLine(key),
 	);
 }
@@ -638,7 +678,7 @@ function drawDecide() {
 }
 
 function drawChanges() {
-	const list = waiting().filter((proposal) => CHANGE_FAMILIES.has(proposal.family));
+	const list = data.proposals.items.filter((proposal) => (proposal.state === "answered" || waiting().includes(proposal)) && CHANGE_FAMILIES.has(proposal.family));
 	$("changesSum").textContent = list.length ? `${list.length}건` : "";
 	setCount("changesCount", list.length);
 	if (list.length === 0) return [h("p", { class: "empty" }, "제안이 없습니다")];
@@ -977,6 +1017,14 @@ function render() {
 	paint("settings", drawSettings());
 	placeDecide();
 	for (const section of SECTIONS) renderSection(section);
+	const requested = new URLSearchParams(location.search).get("direct");
+	const action = requested && data.proposals?.items.find(({ id, state }) => id === requested && state === "answered")?.directAction;
+	if (action && !$("directSheet")) {
+		const url = new URL(location.href);
+		url.searchParams.delete("direct");
+		history.replaceState(null, "", url);
+		openDirect(action);
+	}
 	applyHash();
 }
 
@@ -1098,6 +1146,13 @@ $("app").addEventListener("click", (event) => {
 		return;
 	}
 	if (hit("[data-retry]")) return void refresh();
+	const direct = hit("[data-direct-proposal]");
+	if (direct) {
+		const action = data.proposals?.items.find(({ id }) => id === direct.dataset.directProposal)?.directAction;
+		if (action) return openDirect(action);
+	}
+	if (hit("[data-direct-merge]")) return openDirect({ verb: "registry.merge", args: {} });
+	if (hit("[data-direct-retire]")) return openDirect({ verb: "registry.retire", args: {} });
 	const option = hit(".opt, [data-text-answer]");
 	if (option) {
 		const card = option.closest("[data-id]");
@@ -1110,7 +1165,7 @@ $("app").addEventListener("click", (event) => {
 	const rename = hit("[data-rename]");
 	if (rename) return openRename(rename.dataset.rename);
 	const out = hit("[data-retire]");
-	if (out) return void retire(out.dataset.retire);
+	if (out) return openDirect({ verb: "registry.retire", args: { personaId: out.dataset.retire } });
 	const back = hit("[data-rollback]");
 	if (back) return void run(`cycle:${back.dataset.rollback}`, () => command("improve.rollback", { cycleId: Number(back.dataset.rollback) }));
 	if (hit("[data-pause]")) return void pause();

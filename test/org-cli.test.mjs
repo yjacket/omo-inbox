@@ -289,13 +289,14 @@ test("the owner's verbs reach their commands and routes", async (t) => {
 
 	const candidate = (id) => file(ctx, `${id}.json`, { id, org: "vlay", name: id, role: "writer", mission: "글", owns: ["docs"] });
 	assert.match(await good(ctx, ["hire-propose", "--file", candidate("writer")]), /^ok p-/);
-	assert.equal(await good(ctx, ["approve", "hire", "writer"]), "writer 채용 (rev 1)\nok writer active");
+	assert.match(await good(ctx, ["approve", "hire", "writer"]), /^답변만 기록 \(rev 1\)\nok writer answered\ninbox org hire --org 'vlay' --id 'writer'/);
+	assert.equal((await persona("writer")).state, "proposed");
+	assert.equal(await good(ctx, ["hire", "--org", "vlay", "--id", "writer", "--name", "writer", "--role", "writer", "--mission", "글", "--owns", "docs"]), "ok writer active");
 	await good(ctx, ["hire-propose", "--file", candidate("extra")]);
-	assert.equal(await good(ctx, ["reject", "hire", "extra"]), "extra 채용 거부 (rev 1)\nok extra rejected");
-	assert.match(await good(ctx, ["merge", "--from", "writer", "--into", "dev", "--reason", "겹침"]), /^ok p-/);
-	assert.equal(await good(ctx, ["approve", "merge", "writer"]), "writer을(를) dev에 병합 (rev 1)\nok writer retired");
-	assert.match(await good(ctx, ["retire", "dev", "--reason", "끝"]), /^ok p-/);
-	assert.equal(await good(ctx, ["approve", "retire", "dev"]), "dev 퇴임 · 후임자 없음 (rev 1)\nok dev retired");
+	assert.match(await good(ctx, ["reject", "hire", "extra"]), /^답변만 기록 \(rev 1\)\nok extra answered\ninbox org hire --org 'vlay' --id 'extra'/);
+	assert.equal((await persona("extra")).state, "proposed");
+	assert.equal(await good(ctx, ["merge", "--from", "writer", "--into", "dev", "--reason", "겹침"]), "ok writer retired");
+	assert.equal(await good(ctx, ["retire", "dev", "--reason", "끝"]), "ok dev retired");
 
 	const goal = file(ctx, "goal.json", { id: "g1", period: "week", title: "출시", weight: 3 });
 	const goals = () => JSON.parse(fs.readFileSync(path.join(ctx.orgDir, "vlay", "goals.json"), "utf8")).map((entry) => entry.id);
@@ -349,21 +350,21 @@ test("a usage error exits 2 with the usage and sends nothing", async () => {
 	assert.deepEqual(sent, []);
 });
 
-test("gate 8 finding 2: terminal approval and rejection report the applied receipt rather than the request", async () => {
+test("gate 8 finding 2: terminal approval and rejection report the recorded answer rather than a registry change", async () => {
 	const proposal = {
 		id: "p-261207-aaaaaa", family: "hire", revisions: [{ n: 1 }],
 		options: [{ value: "accept", args: { personaId: "designer" } }, { value: "reject", args: { kind: "hire", id: "designer" } }],
 	};
-	for (const [command, state] of [["approve", "active"], ["reject", "rejected"]]) {
+	for (const command of ["approve", "reject"]) {
 		const output = [];
 		const call = async (method, route) => ({
 			status: 200,
 			json: route.startsWith("/api/org/proposals") ? { items: [proposal] } : route === "/api/org/confirm"
-				? { token: "tap" } : { ok: true, result: { effect: { personaId: "applied-id", state } } },
+			? { token: "tap" } : { ok: true, result: { proposalId: proposal.id, state: "answered" } },
 		});
 		const code = await runOrg([command, "hire", "designer"], { call, out: (line) => output.push(line), err: assert.fail, env: {}, cwd: ".", uuid: () => "u", sessionOf: () => ({ id: null }) });
 		assert.equal(code, 0);
-		assert.equal(output.at(-1), `ok applied-id ${state}`);
+		assert.deepEqual(output, ["답변만 기록 (rev 1)", "ok designer answered"]);
 	}
 });
 

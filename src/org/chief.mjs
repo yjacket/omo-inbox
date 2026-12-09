@@ -30,6 +30,8 @@ export const VERBS_BY_ACTOR = {
 	"registry.init": OWNER,
 	"registry.addRemote": OWNER,
 	"registry.hireApprove": OWNER,
+	"registry.retire": OWNER,
+	"registry.merge": OWNER,
 	"registry.rename": OWNER,
 	"registry.retireApprove": OWNER,
 	"registry.mergeApprove": OWNER,

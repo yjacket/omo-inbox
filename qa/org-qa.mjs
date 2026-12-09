@@ -609,7 +609,12 @@ try {
 	await boardDrawn();
 	mark = (await posts()).length;
 	await click('#changesBody .decision[data-family="retire"] .opt[data-choice="accept"]');
-	await waitFor("document.querySelector('#changesBody .decision[data-family=retire]') === null", "the retire card leaves");
+	await waitFor("document.querySelector('#changesBody .decision[data-family=retire][data-state=answered]') !== null", "the retire card records the answer");
+	check("S7: tapping retirement changes neither the persona nor its assigned work", (await personaById("role-3")).state === "active" && (await item(leaving.workId)).assignee === "role-3");
+	await click('#changesBody .decision[data-family="retire"] [data-direct-proposal]');
+	check("S7: the separate retirement form is prefilled", await ev("document.querySelector('#directForm [name=personaId]').value === 'role-3' && document.querySelector('#directForm [name=successor]').value === 'role-4'"));
+	await shot("s7-direct-retire");
+	await click("#directSubmit");
 	await until(async () => (await personaById("role-3")).state === "retired", "role-3 retired");
 	await until(async () => (await item(leaving.workId)).assignee === "role-4", "the open item reassigned");
 	const approval = (await posts(mark)).filter((entry) => entry.body.verb === "proposal.answer");
@@ -624,7 +629,12 @@ try {
 	await open(PHONE);
 	await boardDrawn();
 	await click('#changesBody .decision[data-family="merge"] .opt[data-choice="accept"]');
-	await waitFor("document.querySelector('#changesBody .decision[data-family=merge]') === null", "the merge card leaves");
+	await waitFor("document.querySelector('#changesBody .decision[data-family=merge][data-state=answered]') !== null", "the merge card records the answer");
+	check("S7: tapping merge leaves the source active", (await personaById("role-5")).state === "active");
+	await click('#changesBody .decision[data-family="merge"] [data-direct-proposal]');
+	check("S7: the separate merge form is prefilled", await ev("document.querySelector('#directForm [name=from]').value === 'role-5' && document.querySelector('#directForm [name=into]').value === 'role-6'"));
+	await shot("s7-direct-merge");
+	await click("#directSubmit");
 	await until(async () => (await personaById("role-5")).state === "retired", "role-5 merged");
 	await open(PHONE);
 	await boardDrawn();

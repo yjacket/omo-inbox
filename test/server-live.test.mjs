@@ -163,8 +163,8 @@ test("a session message that cannot be delivered is still confirmed and answers 
 	assert.equal(again.body.result.delivered, false);
 });
 
-async function cardCommand(ctx, subject, revision, choice, verb, args) {
-	const { token } = (await postJson(ctx, "/api/org/confirm", { subject, revision, choice, ...(subject.type === "proposal" ? { text: args.text } : {}) })).body;
+async function cardCommand(ctx, subject, revision, choice, verb, args, cardEpoch) {
+	const { token } = (await postJson(ctx, "/api/org/confirm", { subject, revision, choice, cardEpoch, ...(subject.type === "proposal" ? { text: args.text } : {}) })).body;
 	assert.ok(token);
 	const send = (commandId) => postJson(ctx, "/api/org/cmd", { commandId, verb, args: { ...args, revision }, confirm: token });
 	const first = await send("card-tap");
@@ -285,37 +285,49 @@ test("G5 exact effect: even a granted text-only hire answer cannot reject a desi
 	const ctx = await withServer(t);
 	const { proposalId, proposal, persona, effects } = await proposeHire(ctx);
 	const text = "Please hire this designer";
-	const { token } = (await postJson(ctx, "/api/org/confirm", { subject: { type: "proposal", id: proposalId }, revision: 1, choice: null, text })).body;
+	const { decision: { revision, cardEpoch } } = (await liveTool(ctx, "show-hire", "answer", { proposalId })).body.card;
+	const grant = { subject: { type: "proposal", id: proposalId }, revision, choice: null, text };
+	assert.equal((await postJson(ctx, "/api/org/confirm", grant)).body.code, "stale_card");
+	const { token } = (await postJson(ctx, "/api/org/confirm", { ...grant, cardEpoch })).body;
+	assert.ok(token);
 	const out = (await postJson(ctx, "/api/org/cmd", {
 		commandId: "text-hire", verb: "proposal.answer", confirm: token, args: { proposalId, text, via: "screen" },
 	})).body;
 	assert.deepEqual([out.ok, out.code, proposal().answers, persona()?.state, effects()], [false, "bad_choice", [], "proposed", []]);
 });
 
-for (const [choice, state, verb] of [["accept", "active", "registry.hireApprove"], ["reject", undefined, "registry.reject"]]) {
-	test(`G5 hire option ${choice} applies only its own effect once`, async (t) => {
+for (const choice of ["accept", "reject"]) {
+	test(`G5 hire option ${choice} records only its own answer once`, async (t) => {
 		const ctx = await withServer(t);
 		const { proposalId, proposal, persona, effects } = await proposeHire(ctx);
 		const { card } = (await liveTool(ctx, "show-hire", "answer", { proposalId })).body;
 		const option = card.decision.options.find(({ value }) => value === choice);
-		await cardCommand(ctx, { type: "proposal", id: proposalId }, card.decision.revision, option.value, "proposal.answer", { proposalId, choice: option.value, via: "screen" });
+		const { directAction } = await cardCommand(ctx, { type: "proposal", id: proposalId }, card.decision.revision, option.value, "proposal.answer", { proposalId, choice: option.value, via: "screen" }, card.decision.cardEpoch);
 		assert.deepEqual(proposal().answers.map(({ choice, via }) => [choice, via]), [[choice, "screen"]]);
-		assert.equal(persona()?.state, state);
-		assert.deepEqual(effects(), [verb]);
+		assert.equal(persona().state, "proposed");
+		assert.deepEqual(effects(), []);
+		assert.equal(directAction.args.persona.id, "designer");
+		if (choice === "accept") {
+			const command = (await postJson(ctx, "/api/org/cmd", { commandId: "direct-hire", ...directAction })).body;
+			assert.equal(command.ok, true, command.code);
+			assert.equal(persona().state, "active");
+			assert.equal(proposal().state, "closed");
+		}
 	});
 }
 
 test("G5 revision grant: a revision 1 screen grant cannot settle revision 2", async (t) => {
 	const ctx = await withServer(t);
 	const { proposalId, proposal, persona, effects } = await proposeHire(ctx);
-	const { token } = (await postJson(ctx, "/api/org/confirm", { subject: { type: "proposal", id: proposalId }, revision: 1, choice: "accept" })).body;
+	const { decision: { revision, cardEpoch } } = (await liveTool(ctx, "show-hire", "answer", { proposalId })).body.card;
+	const { token } = (await postJson(ctx, "/api/org/confirm", { subject: { type: "proposal", id: proposalId }, revision, cardEpoch, choice: "accept" })).body;
+	assert.ok(token);
 	const file = path.join(ctx.tmp.home, "org", "proposals", `${proposalId}.json`);
 	const p = proposal();
 	p.revisions.push({ n: 2, form: "full", text: "Revised terms", speakable: "Revised terms", shown: [] });
 	fs.writeFileSync(file, JSON.stringify(p));
 	const out = (await postJson(ctx, "/api/org/cmd", { commandId: "stale-card", verb: "proposal.answer", confirm: token, args: { proposalId, choice: "accept", via: "screen" } })).body;
-	assert.equal(out.code, "stale_card");
-	assert.match(out.message, new RegExp(`proposal ${proposalId}`));
+	assert.equal(out.code, "stale_revision");
 	assert.deepEqual(proposal().answers, []);
 	assert.equal(persona()?.state, "proposed");
 	assert.deepEqual(effects(), []);

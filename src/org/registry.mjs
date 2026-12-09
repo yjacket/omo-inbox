@@ -327,7 +327,15 @@ export function createRegistry({ home, now = Date.now, store, seeds } = {}) {
 		if (kind === "chief") fail("one_chief", "there is exactly one chief");
 		const org = orgOf(input.org);
 		if (org.remote) fail("remote_persona", `organization ${org.id} lives on another PC`);
-		checkPersonaInput(input);
+		const candidate = options.replaceProposed ? registry.personas.find(({ id, state, org: orgId }) =>
+			id === input.id && state === "proposed" && orgId === org.id) : null;
+		if (candidate) registry.personas.splice(registry.personas.indexOf(candidate), 1);
+		try {
+			checkPersonaInput(input);
+		} catch (error) {
+			if (candidate) registry.personas.push(candidate);
+			throw error;
+		}
 		if (kind === "head" && activeHead(org.id)) fail("head_exists", `organization ${org.id} already has a head`);
 		const persona = buildPersona({ ...input, kind, state: "proposed" }, org.id, kind);
 		if (options.workId !== undefined) persona.pending = { workId: options.workId, by };

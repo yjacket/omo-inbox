@@ -137,6 +137,7 @@ export function planOrgLaunch(spec, { env, exists, isDir }) {
 export function createOrgLauncher({ env = process.env, home, orgHome, exists = pathExists, isDir = isDirectory, spawnImpl = spawn, appendFile = appendLine, kill = process.kill, pidAlive = (pid) => processAlive(pid, kill), pidCommandLine, setTimer = setTimeout, clearTimer = clearTimeout, log = () => {}, now = Date.now }) {
 	const commandLineOf = pidCommandLine ?? ((pid) => readCommandLine(pid, { spawnImpl, setTimer, clearTimer, log }));
 	const handles = new Map();
+	const attemptHandles = new Map();
 	const logFile = path.join(home, "logs", "org-sessions.log");
 	const runFile = (sessionId) => path.join(home, "data", "org-runs", `${sessionId}.json`);
 	const forget = (sessionId) => fs.rmSync(runFile(sessionId), { force: true });
@@ -147,16 +148,36 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 
 	function newAttempt(sessionId, runtime) {
 		const attempt = randomUUID();
+		const prefix = prefixOf(sessionId, attempt);
+		writeJsonIfChanged(`${prefix}.attempt.json`, { attempt, runtime });
 		writeJsonIfChanged(latestFile(sessionId), { attempt, runtime });
-		return prefixOf(sessionId, attempt);
+		return prefix;
+	}
+
+	function readAttemptAt(sessionId, attempt) {
+		const prefix = prefixOf(sessionId, attempt);
+		const record = receiptOf(prefix, "attempt") ?? { attempt };
+		return { ...record, attempt, prefix, start: receiptOf(prefix, "start"), exit: receiptOf(prefix, "exit") };
 	}
 
 	function readAttempt(sessionId) {
 		if (typeof sessionId !== "string" || !SID_RE.test(sessionId)) return null;
 		const current = readJson(latestFile(sessionId), null);
 		if (!current || !SID_RE.test(current.attempt)) return null;
-		const prefix = prefixOf(sessionId, current.attempt);
-		return { ...current, prefix, start: receiptOf(prefix, "start"), exit: receiptOf(prefix, "exit") };
+		return { ...readAttemptAt(sessionId, current.attempt), ...current };
+	}
+
+	function allAttempts(sessionId) {
+		const latest = readAttempt(sessionId);
+		if (!latest) return [];
+		const ids = new Set();
+		for (const file of fs.readdirSync(root)) {
+			if (!file.startsWith(`${sessionId}.`)) continue;
+			const attempt = file.slice(sessionId.length + 1).split(".")[0];
+			if (SID_RE.test(attempt)) ids.add(attempt);
+		}
+		ids.add(latest.attempt);
+		return [...ids].map((id) => id === latest.attempt ? latest : readAttemptAt(sessionId, id));
 	}
 
 	const terminal = ({ start, exit }) => Boolean(start && exit && start.pid === exit.pid &&
@@ -164,16 +185,17 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 
 	function waitForExit(sessionId, attempt) {
 		return new Promise((resolve) => {
+			let settled = false;
 			let timer;
 			const done = (value) => {
+				if (settled) return;
+				settled = true;
 				watch.close();
 				clearTimer(timer);
 				resolve(value);
 			};
 			const check = () => {
-				const current = readAttempt(sessionId);
-				if (!current || current.attempt !== attempt) done(false);
-				else if (terminal(current)) done(true);
+				if (terminal(readAttemptAt(sessionId, attempt))) done(true);
 			};
 			const watch = fs.watch(root, check);
 			watch.once("error", () => done(false));
@@ -206,10 +228,12 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 		child.stderr.setEncoding?.("utf8");
 		child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-STDERR_TAIL); });
 		handles.set(sessionId, child);
+		attemptHandles.set(prefix, child);
 		writeJsonIfChanged(runFile(sessionId), { pid: child.pid, startedAt: now() });
 		// "exit" ends the run; "close" can come later and is when all of stderr has arrived.
 		child.on("exit", (code, signal) => {
 			writeJsonIfChanged(`${prefix}.exit.json`, { pid: child.pid, code, signal: signal ?? null, error: null });
+			attemptHandles.delete(prefix);
 			if (handles.get(sessionId) !== child) return;
 			handles.delete(sessionId);
 			forget(sessionId);
@@ -287,20 +311,38 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 		},
 		sessionEvidence(sessionId) {
 			const current = readAttempt(sessionId);
-			return current ? { ...current, terminal: terminal(current) } : null;
+			return current ? { ...current, terminal: terminal(current),
+				attempts: allAttempts(sessionId).map((attempt) => ({ ...attempt, terminal: terminal(attempt) })) } : null;
 		},
-		async stopProven(sessionId) {
-			const current = readAttempt(sessionId);
-			if (!current) return false;
-			if (terminal(current)) return true;
-			const run = await findRun(sessionId);
-			const latest = readAttempt(sessionId);
-			if (!latest || latest.attempt !== current.attempt) return false;
-			if (terminal(latest)) return true;
-			if (!run?.verified || run.pid !== latest.start?.pid || latest.runtime === "headless" && !handles.has(sessionId)) return false;
-			const stopped = await runAttempts([{ via: "taskkill", cmd: "taskkill", args: ["/pid", String(run.pid), "/t", "/f"] }], { spawnImpl, setTimer, clearTimer });
-			if (!stopped.ok) return terminal(readAttempt(sessionId) ?? {});
-			return waitForExit(sessionId, current.attempt);
+		async stopProven(sessionId, { detailed = false } = {}) {
+			const attempted = new Set();
+			const alreadyEnded = new Set();
+			for (const attempt of allAttempts(sessionId)) {
+				attempted.add(attempt.attempt);
+				if (terminal(attempt)) {
+					alreadyEnded.add(attempt.attempt);
+					continue;
+				}
+				const pid = attempt.start?.pid;
+				if (!Number.isInteger(pid) || pid <= 0 || !pidAlive(pid)) continue;
+				const held = attemptHandles.get(attempt.prefix);
+				if (held?.pid !== pid) {
+					// A restarted headless launcher cannot create the missing exit receipt.
+					if (attempt.runtime !== "tab" || !(await commandLineOf(pid))?.includes(sessionId)) continue;
+				}
+				if (terminal(readAttemptAt(sessionId, attempt.attempt))) continue;
+				const stopped = await runAttempts([{ via: "taskkill", cmd: "taskkill", args: ["/pid", String(pid), "/t", "/f"] }], { spawnImpl, setTimer, clearTimer });
+				if (stopped.ok) await waitForExit(sessionId, attempt.attempt);
+			}
+			const missingAttemptIds = [];
+			const stoppedAttemptIds = [];
+			for (const attempt of allAttempts(sessionId)) {
+				if (!terminal(attempt)) missingAttemptIds.push(attempt.attempt);
+				else if (!alreadyEnded.has(attempt.attempt)) stoppedAttemptIds.push(attempt.attempt);
+			}
+			const ok = attempted.size > 0 && missingAttemptIds.length === 0;
+			if (detailed || (!ok && attempted.size > 1)) return { ok, missingAttemptIds, stoppedAttemptIds };
+			return ok;
 		},
 		async stop(sessionId) {
 			const run = await findRun(sessionId);

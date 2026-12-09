@@ -128,6 +128,7 @@ export function answeredOption(proposal) {
 }
 
 export const REGISTRY_APPROVAL = { hire: "registry.hireApprove", retire: "registry.retireApprove", merge: "registry.mergeApprove" };
+export const isRegistryDecision = (family) => Object.hasOwn(REGISTRY_APPROVAL, family) || family === "succession";
 
 export function registryDecision(proposal, option) {
 	const approve = Object.hasOwn(REGISTRY_APPROVAL, proposal.family) && REGISTRY_APPROVAL[proposal.family];
@@ -139,12 +140,10 @@ export function registryDecision(proposal, option) {
 
 export function decisionEffectLine({ family, reportCloses }, option = { value: null, args: null }) {
 	const { value, args } = option;
+	if (isRegistryDecision(family)) return "답변만 기록";
 	if (!args) return value === null ? "답변만 기록" : "변경 없음";
 	switch (family) {
 		case "ask": return value === "answer-only" || reportCloses === false ? "답변만 기록" : `${args.workId} ${value === "finish" ? "작업 완료" : "작업 계속"}`;
-		case "hire": return value === "accept" ? `${args.personaId} 채용` : `${args.id} 채용 거부`;
-		case "retire": return value === "accept" ? `${args.personaId} 퇴임 · ${args.successor ? `후임자 ${args.successor} 지정` : "후임자 없음"}` : `${args.id} 퇴임 거부`;
-		case "merge": return value === "accept" ? `${args.from}을(를) ${args.into}에 병합` : `${args.id} 병합 거부`;
 		case "goal": {
 			const target = args.args;
 			if (args.verb === "goal.remove" && target?.id) return `${target.org} 목표 '${target.id}' 삭제`;
@@ -377,7 +376,7 @@ export function answer(proposal, { choice, text, via, tap }, { now, policy }) {
 		ok: true,
 		proposal: {
 			...proposal,
-			state: "accepted",
+			state: isRegistryDecision(proposal.family) ? "answered" : "accepted",
 			nextAt: null,
 			answers: [...(proposal.answers ?? []), entry],
 		},

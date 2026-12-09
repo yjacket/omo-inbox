@@ -3,7 +3,7 @@ import { parseArgs } from "node:util";
 import { renderPersona } from "./charter.mjs";
 import { orgHome, orgPaths } from "./paths.mjs";
 import { DEFAULT_POLICY, loadPolicy, validatePolicy } from "./policy.mjs";
-import { decisionEffectLine, optionsOf, registryDecision } from "./proposals.mjs";
+import { decisionEffectLine, optionsOf } from "./proposals.mjs";
 import { createRegistry } from "./registry.mjs";
 
 /**
@@ -14,7 +14,7 @@ import { createRegistry } from "./registry.mjs";
 export const ORG_USAGE = [
 	"org init --chief <id>:<name> --org <id>:<name>:<headId>:<headName> [--org ...] [--model id] [--thinking level] [--confidential] [--paused]",
 	"org status | doctor | metrics | pause | resume",
-	"org hire --org o --id i --name n --role r --mission m --owns a,b [--not-owns a,b] [--thinking level] [--model id] [--runtime r]",
+	"org hire --org o --id i --name n --role r --mission m --owns a,b [--not-owns a,b] [--thinking level] [--model id] [--runtime r] [--work workId]",
 	"org hire-propose --file persona.json [--work workId]",
 	"org approve|reject hire|retire|merge <id>",
 	"org rename <id> <name> | update <personaId> --file patch.json",
@@ -147,6 +147,15 @@ async function doctor(c) {
 }
 
 // pos: positional count; need: flags with a value that must be given; may: optional ones; bool: switches.
+function directCommand({ verb, args }) {
+	const quote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+	const flag = (name, value) => value == null ? "" : ` --${name} ${quote(value)}`;
+	if (verb === "registry.retire") return `inbox org retire ${quote(args.personaId)}${flag("successor", args.successor)}${flag("reason", args.reason)}`;
+	if (verb === "registry.merge") return `inbox org merge${flag("from", args.from)}${flag("into", args.into)}${flag("reason", args.reason)}`;
+	const { persona } = args;
+	return `inbox org hire${flag("org", persona.org)}${flag("id", persona.id)}${flag("name", persona.name)}${flag("role", persona.role)}${flag("mission", persona.mission ?? "")}${flag("owns", persona.owns?.join(",") ?? "")}${flag("not-owns", persona.notOwns?.join(","))}${flag("model", persona.model)}${flag("thinking", persona.thinking)}${flag("runtime", persona.runtime)}${flag("work", args.workId)}`;
+}
+
 async function settleApproval(c, choice) {
 	const [kind, id] = [kindOf(c.pos[0]), c.pos[1]];
 	const { items } = await c.get(`/api/org/proposals?family=${kind}&state=open`);
@@ -154,14 +163,14 @@ async function settleApproval(c, choice) {
 		const choices = optionsOf(proposal);
 		if (choices.find((option) => option.value === "reject")?.args?.id !== id) continue;
 		const option = choices.find((entry) => entry.value === choice);
-		const effect = registryDecision(proposal, option);
-		if (!effect) continue;
+		if (!option) continue;
 		const proposalId = proposal.id;
 		const revision = proposal.revisions.at(-1).n;
 		const cardEpoch = proposal.cardEpoch ?? 0;
 		c.out(`${decisionEffectLine(proposal, option)} (rev ${revision})`);
 		const { token } = await c.confirm({ subject: { type: "proposal", id: proposalId }, choice, revision, cardEpoch });
-		return c.command(effect.verb, { proposalId, revision, ...effect.args }, ({ effect: applied }) => `ok ${applied.personaId} ${applied.state}`, token);
+		return c.command("proposal.answer", { proposalId, revision, choice }, (result) =>
+			`ok ${id} ${result.state}${result.directAction ? `\n${directCommand(result.directAction)}` : ""}`, token);
 	}
 	throw new Refused({ status: 404, json: { code: "not_found" } });
 }
@@ -186,12 +195,12 @@ const VERBS = {
 	doctor: { run: doctor },
 	hire: {
 		need: ["org", "id", "name", "role", "mission", "owns"],
-		may: ["not-owns", "thinking", "model", "runtime"],
+		may: ["not-owns", "thinking", "model", "runtime", "work"],
 		run(c) {
 			const persona = given(c.opts, { org: "org", id: "id", name: "name", role: "role", mission: "mission", thinking: "thinking", model: "model", runtime: "runtime" });
 			persona.owns = list(c.opts.owns);
 			if (c.opts["not-owns"] !== undefined) persona.notOwns = list(c.opts["not-owns"]);
-			return c.command("registry.hirePropose", { approve: true, persona }, (result) => `ok ${result.personaId} ${result.state}`);
+			return c.command("registry.hirePropose", { approve: true, persona, ...given(c.opts, { work: "workId" }) }, (result) => `ok ${result.personaId} ${result.state}`);
 		},
 	},
 	"hire-propose": {
@@ -223,11 +232,11 @@ const VERBS = {
 		pos: 1,
 		need: ["reason"],
 		may: ["successor"],
-		run: (c) => c.command("registry.retirePropose", { personaId: c.pos[0], ...given(c.opts, { reason: "reason", successor: "successor" }) }, okProposal),
+		run: (c) => c.command("registry.retire", { personaId: c.pos[0], ...given(c.opts, { reason: "reason", successor: "successor" }) }, (result) => `ok ${result.personaId} ${result.state}`),
 	},
 	merge: {
 		need: ["from", "into", "reason"],
-		run: (c) => c.command("registry.mergePropose", given(c.opts, { from: "from", into: "into", reason: "reason" }), okProposal),
+		run: (c) => c.command("registry.merge", given(c.opts, { from: "from", into: "into", reason: "reason" }), (result) => `ok ${result.personaId} ${result.state}`),
 	},
 	"order show": { pos: 1, run: (c) => show(c, "work") },
 	"order ack": { pos: 1, run: (c) => c.command("work.ack", { workId: c.pos[0] }, ok) },

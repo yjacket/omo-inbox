@@ -185,7 +185,10 @@ test("story 5: a hire named for an order holds it, and the accepted persona is o
 	assert.equal(proposal.family, "hire");
 	assert.equal(proposal.asked, "owner");
 
-	await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	const { directAction } = await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	assert.equal(w.registry().personas.find((persona) => persona.id === personaId).state, "proposed");
+	assert.deepEqual(w.item(workId), held);
+	await w.ok(OWNER, directAction.verb, directAction.args);
 	assert.equal(w.registry().personas.find((persona) => persona.id === personaId).state, "active");
 	for (const file of [path.join(w.homeOf(personaId), "AGENTS.md"), path.join(w.home, "vlay", "AGENTS.md"), path.join(w.home, "AGENTS.md")]) assert.equal(fs.existsSync(file), true, file);
 	const onboard = w.dockets().filter((docket) => docket.kind === "onboard" && docket.personaId === personaId);
@@ -207,7 +210,7 @@ test("story 5: a hire named for an order holds it, and the accepted persona is o
 	assert.equal(w.launches.at(-1).cwd, w.homeOf(personaId));
 });
 
-test("story 5 refused: the held order returns to routed when the owner refuses the hire", async (t) => {
+test("story 5 refused: the held order stays held when the owner records a hire refusal", async (t) => {
 	const w = await story();
 	t.after(w.cleanup);
 	const workId = await order(w, { to: "브이레이", title: "로고 그리기" });
@@ -216,9 +219,9 @@ test("story 5 refused: the held order returns to routed when the owner refuses t
 	const { proposalId, personaId } = await w.ok(HEAD, "registry.hirePropose", { persona: { id: "designer", org: "vlay", name: "디자이너", role: "designer" }, workId });
 	assert.equal(w.item(workId).state, "hold");
 	await w.ok(OWNER, "proposal.answer", { proposalId, choice: "reject", via: "screen" });
-	assert.equal(w.registry().personas.some((persona) => persona.id === personaId), false);
-	assert.equal(w.item(workId).state, "routed");
-	assert.equal(w.item(workId).hold, null);
+	assert.equal(w.registry().personas.find((persona) => persona.id === personaId).state, "proposed");
+	assert.equal(w.item(workId).state, "hold");
+	assert.equal(w.item(workId).hold.wake, proposalId);
 });
 
 test("story 6: retiring the assignee stops its session and the successor gets a new order launch", async (t) => {
@@ -228,7 +231,10 @@ test("story 6: retiring the assignee stops its session and the successor gets a 
 	const sessionId = await activate(w, workId);
 	assert.equal(w.item(workId).state, "active");
 	const { proposalId } = await w.ok(OWNER, "registry.retirePropose", { personaId: "dev", successor: "qa", reason: "역할 정리" });
-	await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	const { directAction } = await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	assert.equal(w.item(workId).assignee, "dev");
+	assert.deepEqual(w.stops, []);
+	await w.ok(OWNER, directAction.verb, directAction.args);
 	assert.equal(w.registry().personas.find((persona) => persona.id === "dev").state, "retired");
 	assert.deepEqual(w.stops, [sessionId]);
 	const item = w.item(workId);

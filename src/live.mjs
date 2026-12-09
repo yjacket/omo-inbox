@@ -698,7 +698,10 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 
 	async function conversation(convId) {
 		const state = loadState(convId);
-		const decisions = (await Promise.all(Object.entries(state.decisions).map(([id, epoch]) => decisionCard(id, epoch)))).filter(Boolean);
+		// The conversation remembers IDs it showed; the stored proposal supplies today's view.
+		const shown = new Set(Object.values(state.tools).map(({ card }) => card?.decision?.id).filter(Boolean));
+		for (const id of Object.keys(state.decisions)) shown.add(id);
+		const decisions = (await Promise.all([...shown].map((id) => decisionCard(id)))).filter(Boolean);
 		return { turns: readTurns(convId), draft: state.draft, topic: await topicOf(), decisions, decision: decisions.at(-1) ?? null };
 	}
 

@@ -202,7 +202,7 @@ test("a deferred ask keeps the item in decide and comes back once at its time", 
 	assert.equal(w.item(workId).state, "decide");
 });
 
-test("a head's hire proposal goes to the owner and his acceptance makes the persona active", async (t) => {
+test("a head's hire proposal goes to the owner and only the direct hire activates the persona", async (t) => {
 	const w = await setup();
 	t.after(w.cleanup);
 	const { proposalId, personaId } = await w.ok(HEAD, "registry.hirePropose", { persona: { id: "designer", org: "vlay", name: "디자이너", role: "designer" } });
@@ -210,7 +210,10 @@ test("a head's hire proposal goes to the owner and his acceptance makes the pers
 	assert.equal(proposals.length, 1);
 	assert.equal(proposals[0].family, "hire");
 	assert.equal(proposals[0].asked, "owner");
-	await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	const { directAction } = await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	assert.equal(w.registry().personas.find((persona) => persona.id === personaId).state, "proposed");
+	assert.equal(fs.existsSync(path.join(w.homeOf(personaId), "AGENTS.md")), false);
+	await w.ok(OWNER, directAction.verb, directAction.args);
 	const registry = JSON.parse(fs.readFileSync(path.join(w.home, "registry.json"), "utf8"));
 	assert.equal(registry.personas.find((persona) => persona.id === personaId).state, "active");
 	assert.equal(fs.existsSync(path.join(w.homeOf(personaId), "AGENTS.md")), true);
@@ -299,7 +302,10 @@ test("a retired persona's open item goes to its successor, and its session keeps
 	const workId = await order(w);
 	const sessionId = await activate(w, workId);
 	const { proposalId } = await w.ok(OWNER, "registry.retirePropose", { personaId: "dev", successor: "qa", reason: "역할 정리" });
-	await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	const { directAction } = await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	assert.deepEqual(w.stops, []);
+	assert.equal(w.item(workId).assignee, "dev");
+	await w.ok(OWNER, directAction.verb, directAction.args);
 	assert.deepEqual(w.stops, [sessionId]);
 	const item = w.item(workId);
 	assert.equal(item.assignee, "qa");
@@ -558,7 +564,9 @@ test("a done onboard docket's session is closed on each tick while it runs", asy
 	const w = await setup();
 	t.after(w.cleanup);
 	const { proposalId, personaId } = await w.ok(OWNER, "registry.hirePropose", { persona: { id: "writer", org: "vlay", name: "작가", role: "writer" } });
-	await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	const { directAction } = await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	assert.equal(w.dockets().some((entry) => entry.kind === "onboard" && entry.personaId === personaId), false);
+	await w.ok(OWNER, directAction.verb, directAction.args);
 	await w.tick();
 	const launch = w.launches.find((entry) => entry.cwd === w.homeOf(personaId));
 	assert.equal(launch.runtime, "tab");
@@ -775,7 +783,11 @@ test("a screen token for a proposal does not answer a rewrite queued between the
 		await http.handlePost(null, { body }, ["", "api", "org", route], "local");
 		return sent.at(-1).body;
 	};
-	const { token } = await post("confirm", { subject: { type: "proposal", id: owned.id }, revision: owned.revisions.at(-1).n, choice: "finish" });
+	const offer = { subject: { type: "proposal", id: owned.id }, revision: owned.revisions.at(-1).n, choice: "finish" };
+	assert.equal((await post("confirm", offer)).ok, false);
+	const { cardEpoch } = kernel.query.cardView(owned);
+	const { token } = await post("confirm", { ...offer, cardEpoch });
+	assert.ok(token);
 	const answered = await post("cmd", { commandId: "screen-answer", verb: "proposal.answer", args: { proposalId: owned.id, choice: "finish" }, confirm: token });
 	assert.equal(answered.code, "stale_card");
 	assert.match(answered.message, new RegExp(`proposal ${owned.id}`));
@@ -925,7 +937,7 @@ test("round 3 N2: a session launched before a crash and ended during it is not l
 	assert.equal(jsonLines(path.join(w.home, "sessions.jsonl")).filter((line) => line.sessionId === launched.sessionId).length, 1);
 });
 
-test("gate 8: failed retirement leaves records unchanged and blocks dispatch until stop can retry", async (t) => {
+test("gate 8: failed direct retirement leaves records unchanged and blocks dispatch until stop can retry", async (t) => {
 	const w = await setup();
 	t.after(w.cleanup);
 	const workId = await order(w);
@@ -937,10 +949,14 @@ test("gate 8: failed retirement leaves records unchanged and blocks dispatch unt
 	const otherId = await order(w, { title: "Another task" });
 	const otherSession = await activate(w, otherId);
 	const { proposalId } = await w.ok(OWNER, "registry.retirePropose", { personaId: "dev", successor: "qa", reason: "역할 정리" });
-	const before = [w.registry(), w.item(workId), w.item(otherId), w.proposals()];
 	w.stopFails.add(otherSession);
-	const answered = await w.exec(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" }, "retire-answer");
-	assert.deepEqual(answered, { ok: false, code: "session_stop_failed", stoppedSessionIds: [sessionId], failedSessionId: otherSession });
+	const business = [w.registry(), w.item(workId), w.item(otherId)];
+	const { directAction } = await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" }, "retire-answer");
+	assert.deepEqual([w.registry(), w.item(workId), w.item(otherId)], business);
+	assert.deepEqual(w.stops, []);
+	const before = [...business, w.proposals()];
+	const failed = await w.exec(OWNER, directAction.verb, directAction.args);
+	assert.deepEqual([failed.ok, failed.code, failed.stoppedSessionIds, failed.failedSessionId], [false, "session_stop_failed", [sessionId], otherSession]);
 	assert.deepEqual([w.registry(), w.item(workId), w.item(otherId), w.proposals()], before);
 	assert.equal(w.running.has(sessionId), false);
 	assert.equal(w.running.has(otherSession), true);
@@ -950,7 +966,7 @@ test("gate 8: failed retirement leaves records unchanged and blocks dispatch unt
 	assert.equal(w.launches.filter((launch) => launch.sessionId === sessionId).length, 1);
 	assert.equal(w.item(workId).assignee, "dev");
 	w.stopFails.delete(otherSession);
-	assert.equal((await w.exec(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" }, "retire-answer")).ok, true);
+	assert.equal((await w.exec(OWNER, directAction.verb, directAction.args)).ok, true);
 	assert.equal(w.item(workId).assignee, "qa");
 	assert.equal(w.item(otherId).assignee, "qa");
 	assert.deepEqual(w.stops, [sessionId, otherSession]);
@@ -1053,15 +1069,19 @@ async function hireForOrder(w) {
 const proposalOf = (w, id) => w.proposals().find((proposal) => proposal.id === id);
 const onboardOf = (w, personaId) => w.dockets().filter((docket) => docket.kind === "onboard" && docket.personaId === personaId);
 
-test("round 6 K2: a screen approval settles the hire proposal and resumes the held order", async (t) => {
+test("round 6 K2: a screen approval records the hire answer and direct hiring resumes the held order", async (t) => {
 	const w = await setup();
 	t.after(w.cleanup);
 	const { workId, proposalId, personaId } = await hireForOrder(w);
-	await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	const { directAction } = await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	assert.equal(proposalOf(w, proposalId).state, "answered");
+	assert.equal(w.item(workId).state, "hold");
+	assert.equal(onboardOf(w, personaId).length, 0);
+	await w.ok(OWNER, directAction.verb, directAction.args);
 	assert.equal(w.registry().personas.find((persona) => persona.id === personaId).state, "active");
 	assert.equal(onboardOf(w, personaId).length, 1);
 	const proposal = proposalOf(w, proposalId);
-	assert.equal(proposal.state, "accepted");
+	assert.equal(proposal.state, "closed");
 	assert.deepEqual(proposal.answers.map(({ choice, via }) => [choice, via]), [["accept", "screen"]]);
 	assert.equal((await w.kernel.query.state()).waiting.some((entry) => entry.id === proposalId), false);
 	assert.equal(w.item(workId).state, "routed");
@@ -1074,37 +1094,45 @@ test("round 6 K2: a screen approval settles the hire proposal and resumes the he
 	assert.equal(onboardOf(w, personaId).length, 1);
 });
 
-test("round 6 K2: a screen rejection closes the hire proposal and resumes the held order", async (t) => {
+test("round 6 K2: a screen rejection records the hire answer without resuming the held order", async (t) => {
 	const w = await setup();
 	t.after(w.cleanup);
 	const { workId, proposalId, personaId } = await hireForOrder(w);
 	await w.ok(OWNER, "proposal.answer", { proposalId, choice: "reject", via: "screen" });
-	assert.equal(w.registry().personas.some((persona) => persona.id === personaId), false);
+	assert.equal(w.registry().personas.find((persona) => persona.id === personaId).state, "proposed");
 	const proposal = proposalOf(w, proposalId);
-	assert.equal(proposal.state, "accepted");
+	assert.equal(proposal.state, "answered");
 	assert.deepEqual(proposal.answers.map(({ choice, via }) => [choice, via]), [["reject", "screen"]]);
 	assert.equal((await w.kernel.query.state()).waiting.some((entry) => entry.id === proposalId), false);
-	assert.equal(w.item(workId).state, "routed");
+	assert.equal(w.item(workId).state, "hold");
 	assert.equal(onboardOf(w, personaId).length, 0);
 });
 
-test("round 6 K2: a screen approval settles the open retirement proposal", async (t) => {
+test("round 6 K2: a screen approval answers the retirement proposal and direct retirement closes it", async (t) => {
 	const w = await setup();
 	t.after(w.cleanup);
 	const workId = await order(w);
 	await activate(w, workId);
 	const { proposalId } = await w.ok(OWNER, "registry.retirePropose", { personaId: "dev", successor: "qa", reason: "역할 정리" });
-	await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	const { directAction } = await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" });
+	assert.equal(proposalOf(w, proposalId).state, "answered");
+	assert.equal(w.registry().personas.find((persona) => persona.id === "dev").state, "active");
+	assert.equal(w.item(workId).assignee, "dev");
+	await w.ok(OWNER, directAction.verb, directAction.args);
+	assert.equal(proposalOf(w, proposalId).state, "closed");
 	assert.equal(w.registry().personas.find((persona) => persona.id === "dev").state, "retired");
 	assert.deepEqual(proposalOf(w, proposalId).answers.map(({ choice, via }) => [choice, via]), [["accept", "screen"]]);
 	assert.equal(w.item(workId).assignee, "qa");
 });
 
-test("round 6 K2: an answer through proposal.answer still applies the hire exactly once", async (t) => {
+test("round 6 K2: proposal.answer records once and direct hire applies the hire exactly once", async (t) => {
 	const w = await setup();
 	t.after(w.cleanup);
 	const { workId, proposalId, personaId } = await hireForOrder(w);
-	await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" }, "hire-answer");
+	const { directAction } = await w.ok(OWNER, "proposal.answer", { proposalId, choice: "accept", via: "screen" }, "hire-answer");
+	assert.equal(w.registry().personas.find((persona) => persona.id === personaId).state, "proposed");
+	assert.equal(onboardOf(w, personaId).length, 0);
+	await w.ok(OWNER, directAction.verb, directAction.args);
 	assert.equal(w.registry().personas.find((persona) => persona.id === personaId).state, "active");
 	assert.equal(onboardOf(w, personaId).length, 1);
 	assert.deepEqual(proposalOf(w, proposalId).answers.map(({ choice, via }) => [choice, via]), [["accept", "screen"]]);

@@ -970,6 +970,13 @@ function decisionButtons({ id, revision, cardEpoch, textEffectLine, options }) {
 			try {
 				const result = await tapCommand({ type: "proposal", id }, revision, value, "proposal.answer", { proposalId: id, revision, choice: value, text, via: "screen" }, cardEpoch);
 				if (result.ok) {
+					if (result.result?.directAction) {
+						input?.remove();
+						for (const entry of buttons) entry.remove();
+						status.textContent = "답변을 기록했습니다.";
+						status.after(h("a", { href: `/org?direct=${encodeURIComponent(id)}` }, "직접 실행 양식 열기"));
+						return;
+					}
 					pageResult({ closedDecision: id });
 					note("답을 전했습니다");
 					return;

@@ -14,7 +14,7 @@ import { createKernel } from "./org/kernel.mjs";
 import { orgHome, orgPaths } from "./org/paths.mjs";
 import { ORG_PRODUCER } from "./policy.mjs";
 import { loadPolicy } from "./org/policy.mjs";
-import { decisionEffectLine, displayOptions, REGISTRY_APPROVAL } from "./org/proposals.mjs";
+import { decisionEffectLine, displayOptions, isRegistryDecision, REGISTRY_APPROVAL } from "./org/proposals.mjs";
 import { OrgError, readJson, readJsonl, writeJsonIfChanged } from "./org/store.mjs";
 
 /**
@@ -298,7 +298,7 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 				return { body: { items: kernel.query.proposals(filter(["state", "org", "workId", "family"])).map((record) => {
 					const view = kernel.query.cardView?.(record);
 					const proposal = view ? { ...record, cardEpoch: view.cardEpoch, reportCloses: view.reportCloses } : record;
-					return { ...proposal, textEffectLine: decisionEffectLine(proposal), options: displayOptions(proposal) };
+					return { ...proposal, cardEpoch: proposal.cardEpoch ?? 0, textEffectLine: decisionEffectLine(proposal), options: displayOptions(proposal) };
 				}) } };
 			case "calendar":
 				return { body: kernel.query.calendar({ from: q("from"), to: q("to") }) };
@@ -367,6 +367,15 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 			args = { proposalId, revision, choice: verb === "registry.reject" ? "reject" : "accept", alias: { verb, args: effectArgs } };
 			verb = "proposal.answer";
 		}
+		if (actor.kind === "owner" && verb === "work.decide") {
+			const { proposalId, workId, revision, rework } = args;
+			const [record] = kernel.query.proposals({ id: proposalId });
+			if (record?.family !== "ask" || record.workId !== workId || (rework !== undefined && typeof rework !== "boolean")) {
+				return { status: 409, body: { ok: false, code: "needs_tap" } };
+			}
+			args = { proposalId, revision, choice: rework === true ? "continue" : "finish" };
+			verb = "proposal.answer";
+		}
 		const grant = actor.kind === "owner" ? redeem(body.confirm, verb, args) : null;
 		if (actor.kind === "owner" && verb === "proposal.answer" && !grant) return { status: 409, body: { ok: false, code: "needs_tap" } };
 		if (!grant && args.via === "screen" && verb !== "proposal.answer") delete args.via;
@@ -376,7 +385,6 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 			cardEpoch: grant.cardEpoch, precondition: grant.precondition, tapGrant: true,
 		});
 		const result = await kernel.execute({ commandId: body.commandId, actor, verb, args });
-		if (grant && result.code === "session_stop_failed") tokens.set(body.confirm, grant);
 		// A conversation whose open draft was settled here must not take the next words as an answer to it.
 		const settledDraft = result.ok && (verb === "work.confirm" || verb === "work.cancel") && result.result?.draftId;
 		if (settledDraft) await live.draftClosed(settledDraft);
@@ -401,8 +409,11 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 				return { status: 409, body: { ok: false, code: "stale_revision" } };
 			}
 			const current = kernel.query.cardView?.(record);
+			if ((current || isRegistryDecision(record.family)) && !Number.isInteger(body.cardEpoch)) {
+				return { status: 409, body: { ok: false, code: "stale_card", message: "the displayed cardEpoch is required" } };
+			}
 			if (current) {
-				const view = body.cardEpoch === undefined ? current : kernel.query.cardView(record, body.cardEpoch);
+				const view = kernel.query.cardView(record, body.cardEpoch);
 				if (!view) return { status: 409, body: { ok: false, code: "stale_card", message: `decision target proposal ${record.id} card is outdated; show it again` } };
 				const fingerprint = view.fingerprints.find(([value]) => value === choice)?.[1];
 				if (fingerprint) precondition = { fingerprint, reportCloses: view.reportCloses };
@@ -522,7 +533,7 @@ export function createOrgRuntime({
 		memoryExists: (memoryId) => fs.existsSync(path.join(memoryRoot, "agents", memoryId, "repo")),
 		isRunning: async (sessionId) => (await launcher.isRunning(sessionId)) || isLive(sessionId),
 		closeSession,
-		stopSession: (sessionId) => launcher.stopProven(sessionId),
+		stopSession: (sessionId) => launcher.stopProven(sessionId, { detailed: true }),
 		readFeedback,
 		fetch: fetchImpl,
 		git: createOrgGit({ home: orgDir }),
