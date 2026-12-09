@@ -60,7 +60,7 @@ export function shapeSpeech(text, { maxSentences, maxQuestions, maxChars, speaka
 
 /** The persona that speaks: the one named, else the organization's head, else the chief. */
 function speaker(registry, personaId, orgId) {
-	const byId = (id) => registry.personas.find((persona) => persona.id === id);
+	const byId = (id) => registry.personas.find((persona) => persona.id === id && persona.state !== "retired");
 	const persona = byId(personaId)
 		?? byId(registry.orgs.find((org) => org.id === orgId)?.headId)
 		?? registry.personas.find((entry) => entry.kind === "chief");

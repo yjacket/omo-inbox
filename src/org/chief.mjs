@@ -31,6 +31,8 @@ export const VERBS_BY_ACTOR = {
 	"registry.addRemote": OWNER,
 	"registry.rename": OWNER,
 	"registry.update": OWNER,
+	"persona.hire": OWNER,
+	"persona.fire": OWNER,
 	"work.draft": OWNER,
 	"work.revise": OWNER,
 	"work.confirm": OWNER,

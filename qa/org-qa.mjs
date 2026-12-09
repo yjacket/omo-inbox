@@ -360,12 +360,33 @@ try {
 	await ok(main, "policy.set", { key: "nudge.maxPerDay", value: 1000 });
 	for (const id of ["chief", "head-1", "head-2"]) memoryFor(id);
 
-	// Empty teams can set a goal; the removed structural controls never render.
+	// Empty teams can set a goal and the owner can add and remove a role.
 	await open(PHONE);
 	await boardDrawn();
 	check("A: the heading says 팀 2개", await ev("document.querySelector('#orgsTitle').textContent === '팀' && document.querySelector('#orgsSum').textContent === '2개'"));
 	check("A: roster uses 총괄 and 리더", await ev("/총괄/.test(document.querySelector('#peopleBody').textContent) && /리더/.test(document.querySelector('#peopleBody').textContent)"));
-	check("D: structure actions and persona status badges do not render", await ev("!document.querySelector('#hire, #changes, [data-retire], [data-links]') && !/채용|퇴임|승계|활동 중|내보냄/.test(document.querySelector('#board').textContent)"));
+	check("D: hire is present; the old structure actions and status badges do not render", await ev("document.querySelector('#hire').textContent === '채용' && !document.querySelector('#changes, [data-retire], [data-links]') && !/퇴임|승계|활동 중|내보냄/.test(document.querySelector('#board').textContent)"));
+	await click("#hire");
+	check("Hire opens the local team and model form with a $25 weekly default", await ev("document.querySelector('dialog[open] h2').textContent === '채용' && document.querySelector('dialog[open] select[name=org]').options.length === 2 && document.querySelector('dialog[open] select[name=model]').options.length > 1 && document.querySelector('dialog[open] [name=budget]').value === '25'"));
+	await setValue("dialog[open] [name=org]", "org-2");
+	await setValue("dialog[open] [name=name]", "새나");
+	await setValue("dialog[open] [name=job]", "문서 확인");
+	await setValue("dialog[open] [name=thinking]", "xhigh");
+	await click("dialog[open] [type=submit]");
+	await waitFor("!document.querySelector('dialog[open]') && document.querySelector('#peopleBody').textContent.includes('새나')", "the hired roster row");
+	const hired = (await get("/api/org/state")).personas.find(({ name }) => name === "새나");
+	check("Hire posts the form, adds one role in the selected team and writes the charter", hired?.org === "org-2" && hired.kind === "role" && hired.thinking === "xhigh" && hired.budget.usd === 25 && fs.readFileSync(path.join(hired.home, "AGENTS.md"), "utf8").includes("문서 확인"));
+	const fireRow = `#peopleBody [data-id="${hired.id}"]`;
+	await click(`${fireRow} summary`);
+	await click(`${fireRow} [data-fire]`);
+	check("Fire asks for confirmation inside the expanded row, not a dialog", await ev(`document.querySelector(${fmt(`${fireRow}[open] [data-fire-confirm]`)})?.textContent === '해고' && !document.querySelector('dialog[open]')`));
+	await click(`${fireRow} [data-fire-cancel]`);
+	check("Cancelling does not send a fire command", !(await posts()).some(({ body }) => body.verb === "persona.fire"));
+	await click(`${fireRow} [data-fire]`);
+	await click(`${fireRow} [data-fire-confirm]`);
+	await waitFor(`!document.querySelector(${fmt(fireRow)})`, "the fired role leaving the roster");
+	const firePost = (await posts()).find(({ body }) => body.verb === "persona.fire");
+	check("Confirm fires exactly the selected role and leaves its home", firePost?.status === 200 && firePost.body.args.personaId === hired.id && !(await personaById(hired.id)) && fs.existsSync(path.join(hired.home, "AGENTS.md")));
 	await click('[data-goal-setup="org-1"]');
 	check("B: setup opens the selected team's form", await ev("document.querySelector('dialog[open] h2').textContent === '제품 목표 설정'"));
 	await setValue('dialog[open] [name=title]', '분기 출시');

@@ -138,6 +138,8 @@ checkout 에서:
 | `org init --chief <id>:<name> --org <id>:<name>:<headId>:<headName> [--org ...] [--model <id>] [--thinking <level>] [--confidential] [--paused]` | `ok`와 팀 홈 경로 | 0; 1 거부(코드는 stderr); 2 사용법 오류 |
 | `org status [--json]` | 팀과 페르소나마다 한 줄: id, 상태, 열린 작업, 그리고 USD 기준 사용액/한도와 수준(`ok`, `warn`, `stop`) | 0; 1; 2 |
 | `org rename <id> <name>` | `ok <id>` | 0; 1; 2 |
+| `org hire --org <orgId> --name <name> --job <한 줄> [--model <id>] [--thinking <level>] [--budget <주간 USD>]` | `ok <personaId>` | 0; 1; 2 |
+| `org fire <personaId>` | `ok <personaId>`; `busy`에는 남은 일과 세션 id도 표시 | 0; 1; 2 |
 | `org order show <workId>`, `org order ack <workId>` | JSON 지시서(`--json` 없이도), 또는 `ok` | 0; 1; 2 |
 | `org order progress <workId> --text <text> [--next-check <ISO time>]`, `org order coord <workId> --need --reason`, `org order report <workId> --file <report.json>` | `ok <workId> <state>` | 0; 1; 2 |
 | `org docket show <id>`, `org docket done <id> [--note <text>] [--ask <question>]` | JSON 도켓(`--json` 없이도), 또는 `ok`; 메모는 도켓의 결과로 저장. 리더은 미배정 라우팅에서 `--ask`로 주인에게 물을 수 있습니다 | 0; 1; 2 |
@@ -786,6 +788,10 @@ pi.events.on("inbox:action", (event) => {
 
 ### Personas
 페르소나는 고정된 `id`(디렉터리)와 바꿀 수 있는 `name`, 종류(`chief`, `head`, `role`), 역할, 임무, 맡는 것과 맡지 않는 것, 모델, 사고 수준(`high`, `xhigh`, `max`; 더 낮으면 거부), 런타임(`tab` 또는 `headless`, 기본 headless), 주간 예산를 가집니다. 홈 `<org home>/<org>/<id>`가 세션 cwd이고, 기억 id는 `<dirname>-<절대 홈 경로 sha256의 앞 8자리 hex>`라서 이름을 바꿔도 기억을 잃지 않습니다. AGENTS.md는 세 층이 적용됩니다: 모든 페르소나, 그 팀, 자기 자신. 금지 목록의 이름은 거부됩니다. 주인은 `/org`에서 모델과 사고 수준을 바꿀 수 있습니다. 변경은 다음 실행부터 적용되며 실행 중인 세션에는 영향을 주지 않습니다. 목록에 없는 모델과 사고 수준은 거부합니다.
+
+주인만 직접 채용하고 해고할 수 있습니다. `/org`의 `담당자`에서 `채용`을 누르고 로컬 팀, 이름, 맡는 일 한 줄, 모델, 생각 깊이, 주 예산(기본 $25)을 고릅니다. HTTP에서는 `POST /api/org/cmd`의 `persona.hire`에 `{org, name, job, model?, thinking?, budget?}`를 보냅니다. 채용하면 팀 리더가 일을 배정할 수 있는 담당자 한 명이 생깁니다. 새 기억 id를 담은 등록부 항목과 생성된 `AGENTS.md`가 든 홈을 커널 저널이 함께 반영합니다. 없거나 원격인 팀, 금지됐거나 이미 쓰는 이름, 목록에 없는 모델이나 생각 깊이, 이미 있는 홈 경로는 거부하며 명단과 홈은 바뀌지 않습니다.
+
+펼친 `담당자` 행에서 `해고`를 누른 뒤 다시 `해고`를 누르거나 `취소`합니다. HTTP에서는 `persona.fire`에 `{personaId}`를 보냅니다. 총괄과 팀 리더는 `not_fireable`로 거부합니다. 배정된 일이 남았거나 실행 중이거나 종료가 증명되지 않은 세션이 있으면 `busy`로 거부하고, `workIds`와 `sessionIds`를 HTTP 응답, CLI 기본 출력과 `--json`, 담당자 행에서 보여 줍니다. 해고 명령은 세션을 멈추거나 실행하거나 일을 재배정하지 않습니다. 담당자는 명단, 배정, 브리핑, `/org`, `/live`에서 빠집니다. 홈과 기억은 그대로 두며 기억은 별도로 관리합니다. 감사 커밋이 실패하면 해고는 성공하고 경고만 표시합니다.
 
 ### Work orders
 지시는 초안이 되고, 되읽기를 거쳐, 주인이 카드의 `보내기`를 누르면 작업 항목이 됩니다. 상태: intake, ready, routed, assigned, active, check, decide, done; 그리고 coord, hold, cancelled(취소는 주인만). 실행된 세션은 고정 메시지 `org-order <workId>`나 `org-docket <docketId>`만 받고 내용은 CLI로 가져옵니다. 페르소나의 세션은 서버가 직접 시작했거나 그 프로세스의 명령줄에 세션 id가 보일 때만 멈춥니다. 항목마다 목표, 이유, 완료 조건, 기한, 되돌릴 수 있는지를 적습니다. 모든 변경은 명령입니다: 같은 `commandId`는 첫 결과를 다시 돌려주고, 낡은 `rev`는 `stale`로 거부됩니다.

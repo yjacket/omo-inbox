@@ -4,7 +4,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { sweep } from "./audit.mjs";
 import { canLaunch, level, periodStart, usageOf } from "./budget.mjs";
-import { scaffold } from "./charter.mjs";
+import { renderPersona, scaffold } from "./charter.mjs";
 import { checkActor, docketFacts, proxyDecision } from "./chief.mjs";
 import { buildDigest } from "./digest.mjs";
 import { canChangeRetryBarrier, planDispatch } from "./dispatch.mjs";
@@ -35,6 +35,7 @@ const RECORD_ID = /^[a-z]-\d{6}-[a-z0-9]{6}$/;
 const REMINDER_KEY = /^[a-z][a-z0-9-]{0,99}$/;
 const ACTOR_KINDS = new Set(["owner", "chief", "head", "role", "system"]);
 const PERSONA_KINDS = new Set(["chief", "head", "role"]);
+const LIFECYCLE = new Set(["persona.hire", "persona.fire"]);
 const CLOSED_WORK = new Set(["done", "cancelled"]);
 const DEPENDENT_FAMILIES = new Set(["ask", "goal", "budget", "rework", "stuck", "conflict"]);
 const CARD_VIEW_LIMIT = 4096;
@@ -700,14 +701,80 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		for (const [key, entry] of [...intent.writes].reverse()) {
 			// Legacy records have no undo data. Do not attempt to complete them.
 			if (!Object.hasOwn(entry, "beforeText") || markerOf(abs(key)) !== hashOf(bytesOf(entry))) continue;
-			if (entry.beforeText === null) fs.rmSync(abs(key), { force: true });
+			if (entry.beforeText === null) {
+				fs.rmSync(abs(key), { force: true });
+				if (key === `${intent.hireHome?.target}/AGENTS.md`) removeEmpty(path.dirname(abs(key)));
+			}
 			else writeTextIfChanged(abs(key), entry.beforeText);
 		}
+		if (intent.hireHome) clearHireStage(abs(intent.hireHome.stage));
+	}
+
+	function removeEmpty(dir) {
+		try {
+			fs.rmdirSync(dir);
+		} catch (error) {
+			if (!["ENOENT", "ENOTEMPTY", "ENOTDIR"].includes(error.code)) throw error;
+		}
+	}
+
+	function clearHireStage(stage) {
+		if (!fs.lstatSync(stage, { throwIfNoEntry: false })?.isDirectory()) return;
+		for (const name of ["AGENTS.md.tmp", "AGENTS.md"]) fs.rmSync(path.join(stage, name), { force: true });
+		removeEmpty(stage);
+	}
+
+	/** A prepared lifecycle intent is rolled back, not replayed, until the success receipt is recorded. */
+	async function publishLifecycle(tx, result) {
+		const { command, at } = tx;
+		const commands = P.commandsFile(monthOf(at));
+		const intent = { ...tx.stored(), idleStructure: true, hireHome: tx.hireHome };
+		for (const [key, entry] of intent.writes) entry.beforeText = readText(abs(key), null);
+		let prepared = false;
+		try {
+			appendJsonl(commands, { commandId: command.commandId, at, verb: command.verb, actor: command.actor, intent });
+			prepared = true;
+			if (intent.hireHome) {
+				const { target, stage } = intent.hireHome;
+				const charter = intent.writes.find(([key]) => key === `${target}/AGENTS.md`)[1];
+				const dir = abs(target);
+				fs.mkdirSync(abs(stage));
+				writeTextIfChanged(path.join(abs(stage), "AGENTS.md"), charter.text);
+				if (fs.lstatSync(dir, { throwIfNoEntry: false })) fail("home_exists", "persona home already exists");
+				fs.renameSync(abs(stage), dir);
+			}
+			const registry = intent.writes.find(([key]) => key === "registry.json")[1];
+			writeJsonIfChanged(P.registry, registry.json);
+			receipt(command, at, result);
+		} catch (error) {
+			if (prepared) restoreStructure(intent);
+			const refused = { ok: false, code: error.code === "home_exists" ? "home_exists" : "publication_failed", message: error.message };
+			if (prepared) receipt(command, at, refused);
+			return refused;
+		}
+		try {
+			if ((await runEffect(tx.effects[0]))?.ok === false) result = { ...result, warnings: ["git_commit_failed"] };
+		} catch (error) {
+			log(`org kernel: audit of ${command.verb} failed: ${error.message}`);
+			result = { ...result, warnings: ["git_commit_failed"] };
+		}
+		if (result.warnings) {
+			try {
+				receipt(command, at, result);
+			} catch (error) {
+				log(`org kernel: could not record warnings for ${command.commandId}: ${error.message}`);
+			}
+		}
+		recordTelemetry(command, at, tx.meta, result, []);
+		return result;
 	}
 
 	async function run(command) {
 		if (!isPlain(command) || typeof command.commandId !== "string" || command.commandId === "" || !isPlain(command.actor) || typeof command.verb !== "string") {
 			return { ok: false, code: "bad_command", message: "a command needs commandId, actor and verb" };
+		}
+		if (LIFECYCLE.has(command.verb) && command.actor.kind !== "owner") {
+			return { ok: false, code: "forbidden", message: `${command.actor.kind} may not run ${command.verb}` };
 		}
 		const known = ledgerEntry(command.commandId, now());
 		if (known && command.verb === "proposal.answer" && command.args?.tapGrant === true) {
@@ -735,12 +802,14 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		} catch (error) {
 			if (!(error instanceof OrgError)) throw error;
 			const result = { ok: false, code: error.code, message: error.message };
+			if (error.code === "busy") Object.assign(result, { workIds: error.workIds, sessionIds: error.sessionIds });
 			if (DAMAGE.has(error.code)) return result;
 			receipt(command, at, result);
 			recordTelemetry(command, at, tx.meta, result, []);
 			return result;
 		}
 		const result = { ok: true, result: outcome };
+		if (LIFECYCLE.has(command.verb)) return publishLifecycle(tx, result);
 		if (command.verb === "proposal.answer") {
 			const stoppedSessionIds = [];
 			const stoppedAttemptIds = [];
@@ -802,6 +871,10 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	function verbOrg({ args, registry }, verb) {
 		const personaOrg = (id) => registry.personas.find((persona) => persona.id === id)?.org;
 		switch (verb) {
+			case "persona.hire":
+				return args.org;
+			case "persona.fire":
+				return personaOrg(args.personaId);
 			case "goal.set":
 			case "goal.remove":
 			case "proposal.open":
@@ -1277,6 +1350,38 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	}
 
 	const HANDLERS = {
+		"persona.hire"(ctx) {
+			const persona = registryOf(ctx).hire({ ...ctx.args, id: ctx.tx.makeId("person") });
+			const file = path.join(persona.home, "AGENTS.md");
+			const stage = path.join(path.dirname(persona.home), `.${persona.id}-hire`);
+			if (fs.lstatSync(stage, { throwIfNoEntry: false })) fail("home_exists", "persona staging path already exists");
+			ctx.tx.hireHome = { target: rel(persona.home), stage: rel(stage) };
+			const org = ctx.registry.orgs.find(({ id }) => id === persona.org);
+			ctx.tx.putText(file, renderPersona(persona, org, { cli }));
+			ctx.tx.definitions(`hire ${persona.id}`, ["registry.json", rel(file)], false);
+			return { personaId: persona.id };
+		},
+		async "persona.fire"(ctx) {
+			const persona = registryOf(ctx).fire(ctx.args.personaId);
+			const items = allItems().filter(({ assignee }) => assignee === persona.id);
+			const workIds = items.filter(({ state }) => !CLOSED_WORK.has(state)).map(({ id }) => id).sort();
+			const sessions = new Set([
+				...sessionList().filter(({ personaId }) => personaId === persona.id).map(({ sessionId }) => sessionId),
+				...items.map(({ sessionId }) => sessionId),
+				...allDockets().filter(({ personaId }) => personaId === persona.id).map(({ sessionId }) => sessionId),
+			].filter(Boolean));
+			const sessionIds = [];
+			for (const id of [...sessions].sort()) {
+				const proof = launcher.sessionEvidence?.(id);
+				if (!proof?.attempts?.length || proof.attempts.some(({ terminal }) => terminal !== true) ||
+					await (isRunning ?? launcher.isRunning)(id)) sessionIds.push(id);
+			}
+			if (workIds.length || sessionIds.length) {
+				throw new OrgError("busy", "finish assigned work and let all sessions exit before firing", { workIds, sessionIds });
+			}
+			ctx.tx.definitions(`fire ${persona.id}`, ["registry.json"], false);
+			return { personaId: persona.id };
+		},
 		"registry.addRemote"(ctx) {
 			const org = registryOf(ctx).addRemote(ctx.args);
 			ctx.tx.definitions(`add remote ${org.id}`, ["registry.json"]);
@@ -1897,7 +2002,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 					usedUsd: usage.orgs[org.id] ?? 0,
 					budgetLevel: level(usage.orgs[org.id] ?? 0, org.budget.usd).level,
 				})),
-				personas: registry.personas.map((persona) => ({
+				personas: registry.personas.filter(({ state }) => state !== "retired").map((persona) => ({
 					...persona,
 					usedUsd: usage.personas[persona.id] ?? 0,
 					budgetLevel: level(usage.personas[persona.id] ?? 0, persona.budget.usd).level,

@@ -288,7 +288,7 @@ test("the owner's verbs reach their commands and routes", async (t) => {
 	assert.equal(await good(ctx, ["budget", "set", "dev", "3"]), "ok");
 	assert.deepEqual([(await persona("dev")).name, (await persona("dev")).mission, (await persona("dev")).budget.usd], ["새 이름", "문서", 3]);
 
-	for (const verb of ["hire", "retire", "merge", "handover", "succession"]) {
+	for (const verb of ["retire", "merge", "handover", "succession"]) {
 		const result = await org(ctx, [verb]);
 		assert.equal(result.code, 2);
 		assert.ok(result.err.includes(`unknown verb ${verb}`));

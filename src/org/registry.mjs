@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { DEFAULT_FAST } from "../org-model.mjs";
 import { DEFAULT_POLICY } from "./policy.mjs";
@@ -128,7 +129,7 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 
 	function checkPersonaNameFree(name, selfId, reg = registry) {
 		const key = normalized(name);
-		if (reg.personas.some((item) => item.id !== selfId && normalized(item.name) === key)) {
+		if (reg.personas.some((item) => item.state === "active" && item.id !== selfId && normalized(item.name) === key)) {
 			fail("duplicate_name", `name: "${name}" is already used`);
 		}
 	}
@@ -293,8 +294,10 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 				if (bannedNames.some((banned) => normalized(banned) === normalized(persona.name))) {
 					errors.push({ code: "banned_name", path: `${at}.name` });
 				}
-				if (personaNames.has(normalized(persona.name))) errors.push({ code: "duplicate_name", path: `${at}.name` });
-				personaNames.add(normalized(persona.name));
+				if (persona.state === "active") {
+					if (personaNames.has(normalized(persona.name))) errors.push({ code: "duplicate_name", path: `${at}.name` });
+					personaNames.add(normalized(persona.name));
+				}
 			}
 			if (!THINKING_LEVELS.includes(persona.thinking)) errors.push({ code: "effort_floor", path: `${at}.thinking` });
 			if (!RUNTIMES.includes(persona.runtime)) errors.push({ code: "bad_runtime", path: `${at}.runtime` });
@@ -327,9 +330,38 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 		return errors;
 	}
 
+	function hire({ id, org: orgId, name, job, model, thinking, budget }) {
+		ensure();
+		const org = orgOf(orgId);
+		if (org.remote) fail("remote_persona", `organization ${orgId} is remote`);
+		if (typeof job !== "string" || !job.trim() || /[\r\n\u2028\u2029]/.test(job)) fail("bad_job", "job must be one non-empty line");
+		if (model !== undefined && !modelOptions.models.includes(model)) fail("bad_model", "model: must be an available model");
+		if (thinking !== undefined) checkThinking(thinking);
+		if (budget !== undefined && !Number.isFinite(budget)) fail("bad_budget", "budget: must be a finite number");
+		const input = { id, name, owns: [job.trim()], model, thinking, ...(budget === undefined ? {} : { budget: { period: "week", usd: budget } }) };
+		checkPersonaInput(input);
+		const persona = buildPersona(input, orgId, "role");
+		if (fs.lstatSync(persona.home, { throwIfNoEntry: false })) fail("home_exists", "persona home already exists");
+		registry.personas.push(persona);
+		persist();
+		return persona;
+	}
+
+	function fire(id) {
+		ensure();
+		const persona = personaOf(id);
+		if (persona.kind !== "role" || persona.state !== "active") fail("not_fireable", `persona ${id} is not an active role`);
+		// Keep the identity for historical work and session authorization, not as a member of the team.
+		persona.state = "retired";
+		persona.rev += 1;
+		persist();
+		return persona;
+	}
+
 	function rename(id, name) {
 		ensure();
 		const persona = personaOf(id);
+		if (persona.state === "retired") fail("unknown_persona", `persona ${id} is not on the roster`);
 		checkName(name, registry.bannedNames);
 		checkPersonaNameFree(name, id);
 		persona.name = name.trim();
@@ -345,6 +377,7 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 			if (!UPDATE_FIELDS.has(key)) fail("bad_field", `patch: ${key} cannot be changed`);
 		}
 		const persona = personaOf(id);
+		if (persona.state === "retired") fail("unknown_persona", `persona ${id} is not on the roster`);
 		if (patch.thinking !== undefined) checkThinking(patch.thinking);
 		if (patch.runtime !== undefined && !RUNTIMES.includes(patch.runtime)) fail("bad_runtime", `runtime: ${patch.runtime} is unknown`);
 		if (patch.budget !== undefined) checkBudget(patch.budget);
@@ -410,6 +443,8 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 		load,
 		validate,
 		init,
+		hire,
+		fire,
 		rename,
 		update,
 		addRemote,
