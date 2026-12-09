@@ -14,7 +14,7 @@ import { isDue as improveDue, rollback, runCycle } from "./improve.mjs";
 import { cancel as cancelDraft, confirm as confirmDraft, createDraft, revise as reviseDraft } from "./intake.mjs";
 import { isId, orgPaths } from "./paths.mjs";
 import { loadPolicy, needsTap, policyChangeEffect, policyFor, tappedChanges, tzOffsetMin, validatePolicy, validatePolicyChange } from "./policy.mjs";
-import { addRevision, addSignal, answer, answeredOption, escalate, isRegistryDecision, isUnanswered, later, markShown, openProposal, optionsOf, registryDecision, reopenDue, REPORT_CHOICES, validateDecision, validateOptions } from "./proposals.mjs";
+import { addRevision, addSignal, answer, answeredOption, escalate, isStructureDecision, isUnanswered, later, markShown, openProposal, optionsOf, reopenDue, REPORT_CHOICES, validateDecision, validateOptions } from "./proposals.mjs";
 import { createRegistry } from "./registry.mjs";
 import { conflicts, importSlots, nextNudgeAt, putItem, removeItem } from "./schedule.mjs";
 import { OrgError, appendJsonl, makeId, readJson, readJsonl, writeJsonIfChanged } from "./store.mjs";
@@ -191,10 +191,13 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	const itemOf = (id) => recordOf(P.workFile, id);
 	const draftOf = (id) => recordOf(P.draftFile, id);
 	const docketOf = (id) => recordOf(P.docketFile, id);
-	const proposalOf = (id) => recordOf(P.proposalFile, id);
+	const proposalOf = (id) => {
+		const record = recordOf(P.proposalFile, id);
+		return isStructureDecision(record?.family) ? null : record;
+	};
 	const allItems = () => listJson(path.join(P.ledger, "work"));
 	const allDockets = () => listJson(P.dockets);
-	const allProposals = () => listJson(P.proposals);
+	const allProposals = () => listJson(P.proposals).filter(({ family }) => !isStructureDecision(family));
 	const allReminders = () => listJson(P.reminders);
 	const sessionList = () => readJsonl(P.sessions).records;
 	const topicEvents = () => readJsonl(P.topicsEvents).records;
@@ -290,7 +293,18 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	/** The ask proposals of an item that no `decided` event has consumed yet. */
 	function askRound(itemId, proposals, events) {
 		const decided = new Set(events.filter((event) => event.workId === itemId && event.type === "decided").flatMap((event) => event.data.proposalIds ?? []));
-		return proposals.filter((proposal) => proposal.family === "ask" && proposal.workId === itemId && proposal.state !== "superseded" && !decided.has(proposal.id));
+		return proposals.filter((proposal) => proposal.family === "ask" && !proposal.routeAsk && proposal.workId === itemId && proposal.state !== "superseded" && !decided.has(proposal.id));
+	}
+
+	function askForRoute(ctx, item, question) {
+		if (item?.state !== "routed" || item.assignee || typeof question !== "string" || !question.trim()) fail("bad_state", "a routed, unassigned order and a question are required");
+		const prior = allProposals().find((p) => p.routeAsk && p.workId === item.id);
+		if (prior) return prior;
+		const ask = openIn(ctx, { family: "ask", org: item.org, workId: item.id, question, text: question, speakable: question,
+			effect: { kind: "plain", reversible: "yes", withinGoal: false, withinBudget: true } });
+		ask.routeAsk = true;
+		ctx.tx.put(P.proposalFile(ask.id), ask);
+		return ask;
 	}
 
 	const roundClass = (round) => (round.length > 0 && round.every((proposal) => proposal.class === "auto") ? "auto" : "owner");
@@ -684,6 +698,79 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		}
 	}
 
+	// The direct transaction publishes reversibly before asking the launcher to do anything irreversible.
+	// Keep old bytes in sibling files so rollback never depends on rewriting the failed destination.
+	function publishRegistry(tx, result) {
+		const beforeSeq = lastSeq;
+		const dirs = [];
+		const staged = [];
+		const prefix = ".structure-" + digest(tx.command.commandId);
+		const mkdir = (dir) => {
+			const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+			if (stat?.isDirectory()) return;
+			if (stat) fail("publication_failed", `${dir} is not a directory`);
+			mkdir(path.dirname(dir));
+			fs.mkdirSync(dir);
+			dirs.push(dir);
+		};
+		const put = (file, text) => {
+			const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+			if (stat && !stat.isFile()) fail("publication_failed", `${file} is not a regular file`);
+			const old = stat ? fs.readFileSync(file) : null;
+			if (old?.equals(Buffer.from(text))) return;
+			mkdir(path.dirname(file));
+			const temp = path.join(path.dirname(file), `${prefix}-${staged.length}`);
+			const entry = { file, temp, backup: old ? temp + ".bak" : null, published: false };
+			staged.push(entry);
+			if (old) fs.writeFileSync(entry.backup, old, { mode: stat.mode });
+			fs.writeFileSync(temp, text, stat ? { mode: stat.mode } : undefined);
+		};
+		const cleanup = (undo) => {
+			for (const entry of [...staged].reverse()) {
+				if (undo && entry.published) {
+					if (entry.backup) fs.renameSync(entry.backup, entry.file);
+					else fs.rmSync(entry.file, { force: true });
+				}
+				fs.rmSync(entry.temp, { force: true });
+				if (entry.backup) fs.rmSync(entry.backup, { force: true });
+			}
+			if (undo) {
+				for (const dir of dirs.reverse()) fs.rmdirSync(dir);
+				lastSeq = beforeSeq;
+			}
+		};
+		try {
+			const { command, at } = tx;
+			const append = (file, lines) => {
+				const prior = readText(file, "");
+				const content = prior && !prior.endsWith("\n") ? prior + "\n" : prior;
+				put(file, content + lines.map((line) => JSON.stringify(line) + "\n").join(""));
+			};
+			for (const [key, entry] of tx.writes) put(abs(key), bytesOf(entry));
+			if (tx.events.length) {
+				append(P.eventsFile(monthOf(at)), tx.events.map((event) => ({ ...event, commandId: command.commandId, seq: nextSeq() })));
+			}
+			const commands = P.commandsFile(monthOf(at));
+			const seq = (readJsonl(commands).records.at(-1)?.seq ?? 0) + 1;
+			append(commands, [{ commandId: command.commandId, at, verb: command.verb, result, seq }]);
+			for (const entry of staged) {
+				fs.renameSync(entry.temp, entry.file);
+				entry.published = true;
+			}
+		} catch (error) {
+			cleanup(true);
+			throw error;
+		}
+		return cleanup;
+	}
+
+	function stageCharters(ctx, message) {
+		const { tx } = ctx;
+		const results = scaffold({ home, registry: regNow(ctx), cli, exists: fs.existsSync,
+			read: (file) => fs.readFileSync(file, "utf8"), write: tx.putText });
+		tx.definitions(message, ["registry.json", ...Object.entries(results).filter(([, state]) => state !== "kept").map(([file]) => rel(file))], false);
+	}
+
 	async function run(command) {
 		if (!isPlain(command) || typeof command.commandId !== "string" || command.commandId === "" || !isPlain(command.actor) || typeof command.verb !== "string") {
 			return { ok: false, code: "bad_command", message: "a command needs commandId, actor and verb" };
@@ -696,6 +783,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		if (known) return settle(command, known.intent, known.at);
 		const at = now();
 		const tx = createTx(command, at);
+		const direct = ["registry.hirePropose", "registry.retire", "registry.merge"].includes(command.verb);
 		let outcome;
 		const applied = [];
 		try {
@@ -712,12 +800,24 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				if (command.verb === "proposal.answer") checkAnswerWrites(tx);
 			}
 		} catch (error) {
-			if (!(error instanceof OrgError)) throw error;
+			if (!(error instanceof OrgError)) {
+				if (direct) return { ok: false, code: "publication_failed", message: error.message };
+				throw error;
+			}
 			const result = { ok: false, code: error.code, message: error.message };
-			if (DAMAGE.has(error.code)) return result;
+			if (direct || DAMAGE.has(error.code)) return result;
 			receipt(command, at, result);
 			recordTelemetry(command, at, tx.meta, result, []);
 			return result;
+		}
+		const result = { ok: true, result: outcome };
+		let cleanup;
+		if (tx.atomicRegistry) {
+			try {
+				cleanup = publishRegistry(tx, result);
+			} catch (error) {
+				return { ok: false, code: "publication_failed", message: error.message };
+			}
 		}
 		if (command.verb === "proposal.answer" || tx.atomicRegistry) {
 			const stoppedSessionIds = [];
@@ -741,6 +841,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				stoppedSessionIds.push(effect.sessionId);
 			}
 			if (failedSessionIds.length) {
+				cleanup?.(true);
 				// Do not relaunch an already stopped session while a direct stop is being retried.
 				for (const { sessionId } of stops) pausedForStop.set(sessionId, command.verb === "proposal.answer" ? command.args.proposalId : null);
 				return { ok: false, code: "session_stop_failed", stoppedSessionIds, failedSessionId: failedSessionIds[0],
@@ -751,7 +852,18 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			for (const { sessionId } of stops) pausedForStop.delete(sessionId);
 			tx.effects = tx.effects.filter(({ kind }) => kind !== "stop");
 		}
-		const result = { ok: true, result: outcome };
+		if (cleanup) {
+			cleanup(false);
+			for (const effect of tx.effects) {
+				try {
+					await runEffect(effect);
+				} catch (error) {
+					log(`org kernel: direct command effect ${effect.kind} failed: ${error.message}`);
+				}
+			}
+			recordTelemetry(command, at, tx.meta, result, tx.telemetry);
+			return result;
+		}
 		const intent = {
 			...tx.stored(),
 			appends: tx.appends,
@@ -784,10 +896,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			case "registry.hirePropose":
 				return args.persona?.org;
 			case "registry.retire":
-			case "registry.retirePropose":
 				return personaOrg(args.personaId);
 			case "registry.merge":
-			case "registry.mergePropose":
 				return personaOrg(args.from);
 			case "goal.set":
 			case "goal.remove":
@@ -817,6 +927,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		const staged = (file, id) => typeof id === "string" && RECORD_ID.test(id) ? ctx.tx.read(file(id), null) : null;
 		ctx.item = staged(P.workFile, args.workId);
 		ctx.proposal = staged(P.proposalFile, args.proposalId);
+		if (isStructureDecision(ctx.proposal?.family)) fail("structure_owner_only");
 		ctx.docket = staged(P.docketFile, args.docketId);
 		const work = ctx.item ?? itemOf(ctx.proposal?.workId) ?? itemOf(ctx.docket?.workId);
 		ctx.org = verbOrg(ctx, verb) ?? ctx.item?.org ?? ctx.proposal?.org ?? ctx.docket?.org ?? null;
@@ -864,6 +975,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	async function perform(tx) {
 		const { actor, verb } = tx.command;
 		const args = isPlain(tx.command.args) ? tx.command.args : {};
+		if ((verb === "proposal.open" && isStructureDecision(args.family)) ||
+			(verb === "registry.hirePropose" && args.approve !== true)) fail("structure_owner_only", "organization structure changes require a direct owner command");
 		const handler = Object.hasOwn(HANDLERS, verb) ? HANDLERS[verb] : null;
 		if (!handler) fail("bad_verb", `unknown verb ${verb}`);
 		const registry = tx.read(P.registry, null);
@@ -912,42 +1025,12 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 
 	function openIn(ctx, input) {
 		const proposal = openProposal(input, { now: ctx.at, makeId: ctx.tx.makeId, policy: ctx.policy });
-		if (input.supersedes !== undefined) {
-			if (typeof input.supersedes !== "string" || !RECORD_ID.test(input.supersedes)) fail("bad_proposal");
-			const previous = need(ctx.tx.read(P.proposalFile(input.supersedes), null), "superseded proposal");
-			if (previous.org !== proposal.org || previous.family !== proposal.family) fail("bad_proposal");
-			if (!isUnanswered(previous)) fail("bad_state");
-			ctx.tx.put(P.proposalFile(previous.id), { ...previous, state: "superseded", nextAt: null });
-		}
-		if (["hire", "retire", "merge"].includes(proposal.family)) {
-			registryOperation(ctx, proposal);
-			if (allProposals().some((record) => {
-				const current = ctx.tx.read(P.proposalFile(record.id), null);
-				return current && current.family === proposal.family && current.subject?.id === proposal.subject.id && isUnanswered(current);
-			})) fail("pending_represented", "the pending operation already has a decision card");
-		}
 		if (proposal.family === "goal" && isId(proposal.org)) {
 			const current = ctx.tx.read(P.orgGoals(proposal.org), []);
 			proposal.goalExisted = current.some(({ id }) => id === proposal.subject?.id);
 		}
 		ctx.tx.put(P.proposalFile(proposal.id), proposal);
 		return proposal;
-	}
-
-	function registryOperation(ctx, proposal) {
-		const { family, subject, org, workId } = proposal;
-		const persona = regNow(ctx).personas.find(({ id }) => id === subject?.id);
-		const accept = optionsOf(proposal).find(({ value }) => value === "accept")?.args;
-		const reject = optionsOf(proposal).find(({ value }) => value === "reject")?.args;
-		if (!persona || subject.type !== "persona" || persona.org !== org ||
-			!isDeepStrictEqual(reject, { kind: family, id: persona.id })) fail("no_pending", "decision target has no matching staged operation");
-		const matches = family === "hire"
-			? persona.state === "proposed" && (persona.pending?.workId ?? null) === workId && isDeepStrictEqual(accept, { personaId: persona.id })
-			: persona.state === "active" && workId === null && (family === "retire"
-				? persona.retirePending && isDeepStrictEqual(accept, { personaId: persona.id, successor: persona.retirePending.successor })
-				: persona.pendingMerge && isDeepStrictEqual(accept, { from: persona.id, into: persona.pendingMerge.into }));
-		if (!matches) fail("no_pending", "decision target no longer matches the staged operation");
-		return persona;
 	}
 
 	function checkDecisionTarget(ctx, proposal, option) {
@@ -969,6 +1052,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		switch (family) {
 			case "ask": {
 				const item = work();
+				if (proposal.routeAsk) break;
 				if (item.state !== "decide") refused("is no longer in the report round");
 				if (item.assignee) active(item.assignee, org);
 				break;
@@ -1042,6 +1126,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		};
 		switch (proposal.family) {
 			case "ask": {
+				if (proposal.routeAsk) break;
 				work(proposal.workId, workState);
 				const item = itemOf(proposal.workId);
 				const next = tx.read(P.workFile(item.id), null);
@@ -1220,6 +1305,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		const { tx } = ctx;
 		switch (proposal.family) {
 			case "ask": {
+				if (proposal.routeAsk) return;
 				const workId = option ? args.workId : proposal.subject.id;
 				const item = need(tx.read(P.workFile(workId), null), `work item ${workId}`);
 				const card = reportCard(proposal);
@@ -1326,48 +1412,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		});
 	}
 
-	function supersedeApproval(ctx, family, subjectId) {
-		return allProposals().find((proposal) => proposal.family === family && isUnanswered(proposal) && proposal.subject?.id === subjectId)?.id;
-	}
-
-	function proposeApproval(ctx, family, persona, question, acceptArgs, rejectArgs, offeredAction, workId = null, supersedes) {
-		const proposal = openIn(ctx, { family, org: persona.org, workId, subject: { type: "persona", id: rejectArgs.id }, question, text: question, speakable: question, options: acceptReject(acceptArgs, rejectArgs), effect: approvalEffect(family), supersedes });
-		proposal.offeredAction = offeredAction;
-		ctx.tx.put(P.proposalFile(proposal.id), proposal);
-		return proposal;
-	}
-
-	function registryAction(ctx, proposal) {
-		if (proposal.offeredAction) return proposal.offeredAction;
-		// Older cards stored target IDs in the options and the proposed details in the registry.
-		const accept = optionsOf(proposal).find(({ value }) => value === "accept")?.args;
-		if (!accept) return null;
-		const source = ctx.registry.personas.find(({ id }) => id === proposal.subject?.id);
-		if (proposal.family === "hire") {
-			if (source?.state !== "proposed") return null;
-			const { id, org, kind, name, role, mission, owns, notOwns, model, thinking, runtime, budget } = source;
-			return { verb: "registry.hirePropose", args: { approve: true, persona: { id, org, kind, name, role, mission, owns, notOwns, model, thinking, runtime, budget },
-				...(proposal.workId ? { workId: proposal.workId } : {}) } };
-		}
-		if (proposal.family === "merge") {
-			const pending = source?.pendingMerge;
-			const reason = pending?.into === accept.into ? pending.reason : "";
-			return { verb: "registry.merge", args: { ...accept, reason } };
-		}
-		const pending = source?.retirePending;
-		const reason = pending?.successor === accept.successor ? pending.reason : "";
-		return { verb: "registry.retire", args: { ...accept, reason } };
-	}
-
-	function closeMatching(ctx, verb, matches) {
-		for (const proposal of allProposals()) {
-			const action = proposal.directAction;
-			if (proposal.state !== "answered" || action?.verb !== verb || !matches(action.args)) continue;
-			ctx.tx.put(P.proposalFile(proposal.id), { ...proposal, state: "closed", performedBy: ctx.tx.command.commandId });
-		}
-	}
-
-	function directRetire(ctx, merge, staged = false) {
+	function directRetire(ctx, merge) {
 		ctx.tx.atomicRegistry = true;
 		const { args } = ctx;
 		const registry = registryOf(ctx);
@@ -1376,17 +1421,12 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		if (!isId(sourceId) || (successor !== null && !isId(successor)) ||
 			(merge && successor === null) || (args.reason !== undefined && typeof args.reason !== "string")) fail("bad_args");
 		const source = regNow(ctx).personas.find(({ id }) => id === sourceId);
-		if (!staged) {
-			if (merge) registry.mergePropose(args);
-			else registry.retirePropose(sourceId, { successor, reason: args.reason });
-		}
+		if (merge) registry.mergePropose(args);
+		else registry.retirePropose(sourceId, { successor, reason: args.reason });
 		if (source?.kind === "chief") fail("one_chief", "the chief cannot be removed");
 		const persona = merge ? registry.mergeApprove(args) : registry.retireApprove(sourceId, successor);
 		retireEffects(ctx, persona.id, successor);
-		closeMatching(ctx, merge ? "registry.merge" : "registry.retire", (offered) => merge
-			? offered.from === sourceId && offered.into === successor
-			: offered.personaId === sourceId && offered.successor === successor);
-		ctx.tx.definitions(merge ? `merge ${sourceId} into ${successor}` : `retire ${sourceId}`, ["registry.json"]);
+		stageCharters(ctx, merge ? `merge ${sourceId} into ${successor}` : `retire ${sourceId}`);
 		return { personaId: persona.id, state: persona.state };
 	}
 
@@ -1397,62 +1437,20 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			return { orgId: org.id };
 		},
 		"registry.hirePropose"(ctx) {
-			const { args, actor } = ctx;
+			const { args } = ctx;
+			ctx.tx.atomicRegistry = true;
 			const registry = registryOf(ctx);
-			if (actor.kind === "owner" && args.approve === true) {
-				ctx.tx.atomicRegistry = true;
-				const proposed = regNow(ctx).personas.find(({ id, state }) => id === args.persona?.id && state === "proposed");
-				if (args.workId !== undefined) {
-					const item = ctx.item;
-					if (!item || item.org !== args.persona?.org || !["routed", "hold"].includes(item.state) ||
-						(item.state === "hold" && (item.hold?.reason !== "hire" || proposed?.pending?.workId !== item.id))) fail("bad_state", "work is not waiting for this hire");
-					if (item.state === "hold") applyItem(ctx, item, "resume", {}, SYSTEM);
-				}
-				const candidate = registry.hirePropose(args.persona, "owner", { replaceProposed: true });
-				const persona = registry.hireApprove(candidate.id);
-				const file = path.join(persona.home, "AGENTS.md");
-				const org = regNow(ctx).orgs.find(({ id }) => id === persona.org);
-				if (proposed || args.workId !== undefined) onboardDocket(ctx, persona);
-				closeMatching(ctx, "registry.hirePropose", (offered) => offered.persona.id === persona.id && offered.persona.org === persona.org &&
-					(offered.workId ?? null) === (args.workId ?? null));
-				let created;
-				try {
-					created = fs.mkdirSync(persona.home, { recursive: true });
-					if (!fs.lstatSync(persona.home).isDirectory()) fail("home_failed", `${persona.home} is not a directory`);
-					const charter = fs.lstatSync(file, { throwIfNoEntry: false });
-					if (charter && !charter.isFile()) fail("home_failed", `${file} is not a file`);
-					writeTextIfChanged(file, renderPersona(persona, org, { cli }));
-				} catch (error) {
-					if (created) {
-						try {
-							fs.rmdirSync(persona.home);
-						} catch (cleanup) {
-							log(`org kernel: could not remove unused home ${persona.home}: ${cleanup.message}`);
-						}
-					}
-					fail("home_failed", error.message);
-				}
-				ctx.tx.definitions(`hire ${persona.id}`, ["registry.json", rel(file)], false);
-				return { personaId: persona.id, state: "active" };
+			if (args.workId !== undefined && (!ctx.item || ctx.item.org !== args.persona?.org || ctx.item.state !== "routed")) {
+				fail("bad_state", "work is not waiting for assignment");
 			}
-			const persona = registry.hirePropose(args.persona, actor.personaId ?? actor.kind, args.workId !== undefined ? { workId: args.workId } : {});
-			const question = `${persona.name}(${persona.role}) 채용을 승인할까요?`;
-			const proposal = proposeApproval(ctx, "hire", persona, question, { personaId: persona.id }, { kind: "hire", id: persona.id },
-				{ verb: "registry.hirePropose", args: { persona: args.persona, approve: true, ...(args.workId ? { workId: args.workId } : {}) } }, args.workId ?? null);
-			if (ctx.item?.state === "routed") applyItem(ctx, ctx.item, "hold", { reason: "hire", wake: proposal.id }, SYSTEM);
-			ctx.tx.definitions(`propose hire ${persona.id}`, ["registry.json"]);
-			return { personaId: persona.id, proposalId: proposal.id };
-		},
-		"registry.hireApprove"(ctx) {
-			const persona = registryOf(ctx).hireApprove(ctx.args.personaId);
-			onboardDocket(ctx, persona);
-			ctx.tx.definitions(`hire ${persona.id}`, ["registry.json"]);
-			return { personaId: persona.id, state: persona.state };
-		},
-		"registry.reject"(ctx) {
-			const record = registryOf(ctx).reject(ctx.args.kind, ctx.args.id);
-			ctx.tx.definitions(`reject ${ctx.args.kind} ${record.id}`, ["registry.json"]);
-			return { personaId: record.id, state: "rejected" };
+			const candidate = registry.hirePropose(args.persona, "owner", { replaceProposed: true });
+			const persona = registry.hireApprove(candidate.id);
+			const file = path.join(persona.home, "AGENTS.md");
+			const org = regNow(ctx).orgs.find(({ id }) => id === persona.org);
+			if (args.workId !== undefined) onboardDocket(ctx, persona);
+			ctx.tx.putText(file, renderPersona(persona, org, { cli }));
+			ctx.tx.definitions(`hire ${persona.id}`, ["registry.json", rel(file)], false);
+			return { personaId: persona.id, state: "active" };
 		},
 		"registry.rename"(ctx) {
 			const persona = registryOf(ctx).rename(ctx.args.personaId, ctx.args.name);
@@ -1464,28 +1462,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			ctx.tx.definitions(`update ${persona.id}`, ["registry.json"]);
 			return { personaId: persona.id, rev: persona.rev };
 		},
-		"registry.retirePropose"(ctx) {
-			const { personaId, successor, reason } = ctx.args;
-			const persona = registryOf(ctx).retirePropose(personaId, { successor, reason });
-			const supersedes = supersedeApproval(ctx, "retire", personaId);
-			const proposal = proposeApproval(ctx, "retire", persona, `${persona.name} 퇴임을 승인할까요?`, { personaId, successor: successor ?? null }, { kind: "retire", id: personaId },
-				{ verb: "registry.retire", args: { personaId, successor: successor ?? null, reason: persona.retirePending.reason } }, null, supersedes);
-			ctx.tx.definitions(`propose retire ${personaId}`, ["registry.json"]);
-			return { personaId, proposalId: proposal.id };
-		},
 		"registry.retire": (ctx) => directRetire(ctx, false),
-		"registry.retireApprove": (ctx) => directRetire(ctx, false, true),
-		"registry.mergePropose"(ctx) {
-			const { from, into, reason } = ctx.args;
-			const source = registryOf(ctx).mergePropose({ from, into, reason });
-			const supersedes = supersedeApproval(ctx, "merge", from);
-			const proposal = proposeApproval(ctx, "merge", source, `${source.name}을(를) ${into}에 합칠까요?`, { from, into }, { kind: "merge", id: from },
-				{ verb: "registry.merge", args: { from, into, reason: source.pendingMerge.reason } }, null, supersedes);
-			ctx.tx.definitions(`propose merge ${from}`, ["registry.json"]);
-			return { personaId: from, proposalId: proposal.id };
-		},
 		"registry.merge": (ctx) => directRetire(ctx, true),
-		"registry.mergeApprove": (ctx) => directRetire(ctx, true, true),
 
 		"work.draft"(ctx) {
 			const draft = createDraft(ctx.args, { now: ctx.at, makeId: ctx.tx.makeId, registry: ctx.registry });
@@ -1652,10 +1630,12 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		},
 
 		"proposal.open"(ctx) {
-			if (Object.hasOwn(ctx.args, "supersedes")) fail("bad_proposal", "only retirement and merge re-proposal may replace a card");
+			if (Object.hasOwn(ctx.args, "supersedes")) fail("bad_proposal", "a proposal cannot replace an existing card");
 			const { family, org, workId, subject, question, text, speakable: spoken, options, effect } = ctx.args;
 			if (ctx.item && ctx.item.org !== org) fail("forbidden", `${workId} belongs to ${ctx.item.org}`);
-			const proposal = openIn(ctx, { family, org, workId, subject, question, text, speakable: spoken, options, effect });
+			const proposal = ctx.actor.kind === "system" && family === "ask" && ctx.args.routeAsk === true
+				? askForRoute(ctx, ctx.item, question)
+				: openIn(ctx, { family, org, workId, subject, question, text, speakable: spoken, options, effect });
 			ctx.tx.meta = { ...ctx.tx.meta, proposalId: proposal.id };
 			return { proposalId: proposal.id, class: proposal.class, asked: proposal.asked };
 		},
@@ -1707,16 +1687,6 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (!answered.ok) fail(answered.code);
 			const next = answered.proposal;
 			const option = answeredOption(next);
-			if (args.alias) {
-				const effect = registryDecision(next, option);
-				if (!effect || effect.verb !== args.alias.verb ||
-					Object.keys(effect.args).length !== Object.keys(args.alias.args).length ||
-					Object.entries(effect.args).some(([key, value]) => value !== args.alias.args[key])) fail("bad_choice");
-			}
-			if (isRegistryDecision(proposal.family)) {
-				const action = registryAction(ctx, proposal);
-				if (action) next.directAction = action;
-			}
 			checkDecisionTarget(ctx, proposal, option);
 			ctx.tx.answerCheck = { proposal: next, option, workState: "decide", newRecords: new Set() };
 			ctx.tx.put(P.proposalFile(proposal.id), next);
@@ -1729,7 +1699,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			answeredTelemetry(ctx, proposal, chosen);
 			const appliedEffect = await carryOut(ctx, next);
 			return { proposalId: proposal.id, state: next.state, choice: chosen,
-				...(next.directAction ? { directAction: next.directAction } : {}), ...(appliedEffect ? { effect: appliedEffect } : {}) };
+				...(appliedEffect ? { effect: appliedEffect } : {}) };
 		},
 
 		"topic.move"(ctx) {
@@ -1864,7 +1834,13 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			return { docketId: docket.id, state: next.state };
 		},
 		"docket.fail": docketVerb(() => ({ state: "failed" })),
-		"docket.done": docketVerb((docket, ctx) => ({ state: "done", result: ctx.args.note ?? null })),
+		"docket.done": docketVerb((docket, ctx) => {
+			if (ctx.args.ask !== undefined) {
+				if (docket.kind !== "route" || ctx.actor.kind !== "head") fail("bad_state");
+				askForRoute(ctx, itemOf(docket.workId), ctx.args.ask);
+			}
+			return { state: "done", result: ctx.args.note ?? null };
+		}),
 
 		"telemetry.record"(ctx) {
 			const { via, ...line } = ctx.args;

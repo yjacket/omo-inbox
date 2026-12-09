@@ -104,8 +104,8 @@ const proxy = (extra = {}, { item = ITEM, usage = USAGE, choice = "yes" } = {}) 
 
 test("VERBS_BY_ACTOR lists the actor kinds of the Contracts for every verb", () => {
 	const table = {
-		owner: "registry.init registry.addRemote registry.hireApprove registry.rename registry.retire registry.merge registry.retireApprove registry.mergeApprove registry.reject registry.update work.draft work.revise work.confirm work.cancel work.heard work.open reminder.heard proposal.later proposal.signal topic.move calendar.sync policy.set kernel.resume",
-		"owner head": "registry.hirePropose registry.retirePropose registry.mergePropose goal.set goal.remove calendar.put calendar.remove budget.set",
+		owner: "registry.init registry.addRemote registry.hirePropose registry.rename registry.retire registry.merge registry.update work.draft work.revise work.confirm work.cancel work.heard work.open reminder.heard proposal.later proposal.signal topic.move calendar.sync policy.set kernel.resume",
+		"owner head": "goal.set goal.remove calendar.put calendar.remove budget.set",
 		system: "work.route work.deliver work.remind work.overdue work.reassign work.join proposal.reopen calendar.import docket.create docket.launched docket.fail",
 		head: "work.assign work.split work.check",
 		"head role": "work.ack work.progress work.coord work.report proposal.revise",
@@ -155,7 +155,6 @@ test("each condition refuses when its part of the context is missing", () => {
 		["proposal.revise", ROLE, { isAssignee: false }],
 		["proposal.open", HEAD, { family: "goal" }],
 		["proposal.open", HEAD, { isHead: false }],
-		["registry.hirePropose", HEAD, { approve: true }],
 		["budget.set", HEAD, { personaBudget: false }],
 		["budget.set", HEAD, { withinOrgBudget: false }],
 	];
@@ -163,12 +162,14 @@ test("each condition refuses when its part of the context is missing", () => {
 		assert.equal(checkActor(verb, actor, ALL), true, `${verb} ${actor.kind}`);
 		assert.equal(checkActor(verb, actor, { ...ALL, ...missing }), "forbidden", `${verb} ${actor.kind} ${JSON.stringify(missing)}`);
 	}
+	assert.equal(checkActor("registry.hirePropose", HEAD, { ...ALL, approve: true }), "forbidden");
 	assert.equal(checkActor("work.decide", OWNER, { proposalClass: "owner" }), true);
 });
 
-test("system opens a proposal of family ask and of every other family", () => {
+test("system opens a proposal of family ask and budget but not structure", () => {
 	assert.equal(checkActor("proposal.open", SYSTEM, { family: "ask" }), true);
 	assert.equal(checkActor("proposal.open", SYSTEM, { family: "budget" }), true);
+	for (const family of ["hire", "retire", "merge", "succession"]) assert.equal(checkActor("proposal.open", SYSTEM, { family }), "forbidden");
 });
 
 test("a reversible in-goal in-budget effect is answered by the chief and reported afterwards", () => {

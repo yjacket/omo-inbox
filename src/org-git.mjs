@@ -4,6 +4,7 @@ import path from "node:path";
 import { orgPaths } from "./org/paths.mjs";
 
 const AUTHOR = ["-c", "user.name=omo-org", "-c", "user.email=omo-org@localhost"];
+const COMMAND_TIMEOUT_MS = 3000;
 
 // Anchored at the root, so an organization whose id equals a record folder keeps its definition files tracked.
 function ignoreText(home) {
@@ -14,7 +15,7 @@ function ignoreText(home) {
 	return [...folders.map((key) => `${line(key)}/`), ...files.map(line)].join("\n") + "\n";
 }
 
-export function createOrgGit({ home, spawnImpl = spawn }) {
+export function createOrgGit({ home, spawnImpl = spawn, setTimer = setTimeout, clearTimer = clearTimeout }) {
 	// The explicit git dir keeps a missing or inherited GIT_DIR from reaching a repository around the org home.
 	const base = ["--git-dir", path.join(home, ".git"), "--work-tree", home];
 	// A path such as `:/` is a file name, never pathspec magic that reaches other files.
@@ -23,7 +24,15 @@ export function createOrgGit({ home, spawnImpl = spawn }) {
 	function run(args) {
 		return new Promise((resolve) => {
 			let out = "";
-			const unavailable = () => resolve({ ok: false, code: "git_unavailable" });
+			let timer;
+			let settled = false;
+			const finish = (result) => {
+				if (settled) return;
+				settled = true;
+				clearTimer(timer);
+				resolve(result);
+			};
+			const unavailable = () => finish({ ok: false, code: "git_unavailable" });
 			let child;
 			try {
 				child = spawnImpl("git", [...base, ...args], { cwd: home, env, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
@@ -33,7 +42,11 @@ export function createOrgGit({ home, spawnImpl = spawn }) {
 			}
 			child.stdout.on("data", (chunk) => { out += chunk; });
 			child.on("error", unavailable);
-			child.on("close", (status) => resolve(status === 0 ? { ok: true, out: out.trim() } : { ok: false, code: "git_failed", status }));
+			child.on("close", (status) => finish(status === 0 ? { ok: true, out: out.trim() } : { ok: false, code: "git_failed", status }));
+			timer = setTimer(() => {
+				finish({ ok: false, code: "git_timeout" });
+				child.kill();
+			}, COMMAND_TIMEOUT_MS);
 		});
 	}
 

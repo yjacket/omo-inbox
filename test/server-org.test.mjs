@@ -505,6 +505,51 @@ test("an item of a persona's session is push-suppressed and sends neither its pu
 	assert.ok(pushes.every((line) => !JSON.stringify(line).includes(persona.id) && !JSON.stringify(line).includes("sid-persona")));
 });
 
+test("HTTP direct retirement of a sink session needs proof but does not wait for an exit timer", async (t) => {
+	const ctx = await withOrg(t);
+	await initOrg(ctx);
+	await ok(ctx, "registry.hirePropose", { approve: true, persona: { ...DEV, id: "next", name: "후임" } });
+	const workId = await order(ctx);
+	const route = await tickUntilLaunch(ctx, /^org-docket /);
+	const asHead = { sessionId: route.sessionId };
+	await ok(ctx, "work.assign", { workId, assignee: DEV.id }, asHead);
+	await ok(ctx, "docket.done", { docketId: route.message.slice("org-docket ".length) }, asHead);
+	const { sessionId } = await tickUntilLaunch(ctx, new RegExp(`^org-order ${workId}$`));
+	await ok(ctx, "work.ack", { workId }, { sessionId });
+
+	const dir = path.join(ctx.home, "data", "org-attempts");
+	const { attempt } = JSON.parse(fs.readFileSync(path.join(dir, `${sessionId}.json`), "utf8"));
+	const exitFile = path.join(dir, `${sessionId}.${attempt}.exit.json`);
+	const receipt = fs.readFileSync(exitFile, "utf8");
+	assert.equal(JSON.parse(receipt).error, "launch_sink");
+	const stopTimers = [];
+	const timers = ctx.timers.timers;
+	t.mock.method(timers, "set", (id, timer) => {
+		if ([5000, 15000].includes(timer.ms)) {
+			stopTimers.push(timer.ms);
+			queueMicrotask(() => {
+				if (timers.delete(id)) timer.fn();
+			});
+		}
+		return Map.prototype.set.call(timers, id, timer);
+	});
+	const retire = () => cmd(ctx, "registry.retire", { personaId: DEV.id, successor: "next", reason: "자리 이동" }, { commandId: "retire-from-sink" });
+	fs.unlinkSync(exitFile);
+	const failed = await retire();
+	assert.equal(failed.status, 409);
+	assert.equal(failed.body.code, "session_stop_failed");
+	assert.equal(failed.body.failedSessionId, sessionId);
+	assert.deepEqual(failed.body.missingAttemptIds, [attempt]);
+	assert.equal((await getJson(ctx, `/api/org/work/${workId}`)).body.assignee, DEV.id);
+
+	fs.writeFileSync(exitFile, receipt);
+	const done = await retire();
+	assert.equal(done.status, 200);
+	assert.deepEqual(done.body, { ok: true, result: { personaId: DEV.id, state: "retired" } });
+	assert.equal((await getJson(ctx, `/api/org/work/${workId}`)).body.assignee, "next");
+	assert.deepEqual(stopTimers, [], "the HTTP reply needed no launcher deadline, with or without a sink receipt");
+});
+
 test("deferring one of two asks and answering the other keeps the item in decide; the deferred one comes back open with one notice", async (t) => {
 	const ctx = await withOrg(t);
 	await initOrg(ctx);

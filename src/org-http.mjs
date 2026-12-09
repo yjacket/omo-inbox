@@ -14,7 +14,7 @@ import { createKernel } from "./org/kernel.mjs";
 import { orgHome, orgPaths } from "./org/paths.mjs";
 import { ORG_PRODUCER } from "./policy.mjs";
 import { loadPolicy } from "./org/policy.mjs";
-import { decisionEffectLine, displayOptions, isRegistryDecision, REGISTRY_APPROVAL } from "./org/proposals.mjs";
+import { decisionEffectLine, displayOptions } from "./org/proposals.mjs";
 import { OrgError, readJson, readJsonl, writeJsonIfChanged } from "./org/store.mjs";
 
 /**
@@ -39,7 +39,6 @@ const PAGES = { live: { file: "live.html", csp: liveCsp }, org: { file: "org.htm
 // A screen confirms a draft or a proposal at the revision its card showed; a policy change has no revision.
 const REVISED = new Set(["draft", "proposal"]);
 const CONFIRMABLE = new Set([...REVISED, "policy"]);
-const SETTLEMENTS = new Set([...Object.values(REGISTRY_APPROVAL), "registry.reject"]);
 
 function isPlain(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -361,12 +360,6 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 		if (!actor) return { status: 403, body: { ok: false, code: "unknown_actor" } };
 		let { tap, cardEpoch, alias, tapGrant, reportEpoch, precondition, ...args } = isPlain(body.args) ? body.args : {};
 		let verb = body.verb;
-		if (SETTLEMENTS.has(verb)) {
-			if (actor.kind !== "owner") return { status: 403, body: { ok: false, code: "forbidden" } };
-			const { proposalId, revision, via, ...effectArgs } = args;
-			args = { proposalId, revision, choice: verb === "registry.reject" ? "reject" : "accept", alias: { verb, args: effectArgs } };
-			verb = "proposal.answer";
-		}
 		if (actor.kind === "owner" && verb === "work.decide") {
 			const { proposalId, workId, revision, rework } = args;
 			const [record] = kernel.query.proposals({ id: proposalId });
@@ -409,7 +402,7 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 				return { status: 409, body: { ok: false, code: "stale_revision" } };
 			}
 			const current = kernel.query.cardView?.(record);
-			if ((current || isRegistryDecision(record.family)) && !Number.isInteger(body.cardEpoch)) {
+			if (current && !Number.isInteger(body.cardEpoch)) {
 				return { status: 409, body: { ok: false, code: "stale_card", message: "the displayed cardEpoch is required" } };
 			}
 			if (current) {
@@ -536,7 +529,7 @@ export function createOrgRuntime({
 		stopSession: (sessionId) => launcher.stopProven(sessionId, { detailed: true }),
 		readFeedback,
 		fetch: fetchImpl,
-		git: createOrgGit({ home: orgDir }),
+		git: createOrgGit({ home: orgDir, setTimer, clearTimer }),
 		log,
 		cli,
 	});

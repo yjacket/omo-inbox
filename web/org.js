@@ -40,7 +40,6 @@ const WORK_GROUPS = [
 ];
 const CLOSED_WORK = new Set(["done", "cancelled"]);
 const REPORTED = new Set(["decide", "done"]);
-const CHANGE_FAMILIES = new Set(["hire", "retire", "merge", "succession"]);
 const EVENTS = {
 	created: "접수",
 	confirmed: "확정",
@@ -387,17 +386,10 @@ function setVendor(kind) {
 
 function openDirect(action) {
 	const { verb, args } = action;
-	const hire = verb === "registry.hirePropose";
 	const merge = verb === "registry.merge";
-	if (!hire && !merge && verb !== "registry.retire") return;
-	const title = hire ? "직접 채용" : merge ? "직접 병합" : "직접 퇴임 · 승계";
-	const persona = args.persona ?? {};
-	const fields = hire ? [
-		["org", "조직 ID", persona.org], ["id", "페르소나 ID", persona.id], ["name", "이름", persona.name],
-		["role", "역할", persona.role], ["mission", "임무", persona.mission], ["owns", "맡는 일 (쉼표로 구분)", persona.owns?.join(", ")],
-		["notOwns", "맡지 않는 일 (쉼표로 구분)", persona.notOwns?.join(", ")], ["model", "모델", persona.model],
-		["thinking", "사고 수준", persona.thinking], ["runtime", "실행 방식", persona.runtime], ["workId", "연결 작업 ID", args.workId],
-	] : merge ? [["from", "합칠 페르소나 ID", args.from], ["into", "받을 페르소나 ID", args.into], ["reason", "이유", args.reason]]
+	if (!merge && verb !== "registry.retire") return;
+	const title = merge ? "직접 병합" : "직접 퇴임 · 승계";
+	const fields = merge ? [["from", "합칠 페르소나 ID", args.from], ["into", "받을 페르소나 ID", args.into], ["reason", "이유", args.reason]]
 		: [["personaId", "퇴임할 페르소나 ID", args.personaId], ["successor", "후임 페르소나 ID", args.successor], ["reason", "이유", args.reason]];
 	const dialog = h("dialog", { class: "sheet", id: "directSheet", "aria-labelledby": "directTitle" });
 	const status = h("p", { class: "status is-error", role: "status", id: "directStatus" });
@@ -411,16 +403,8 @@ function openDirect(action) {
 	form.addEventListener("submit", async (event) => {
 		event.preventDefault();
 		const typed = Object.fromEntries(fields.map(([name]) => [name, form.elements[name].value]));
-		let input = typed;
-		if (hire) {
-			const { workId, ...spec } = typed;
-			for (const name of ["owns", "notOwns"]) spec[name] = spec[name].split(",").map((value) => value.trim()).filter(Boolean);
-			for (const name of ["thinking", "runtime"]) if (!spec[name]) delete spec[name];
-			input = { approve: true, persona: { ...persona, ...spec }, ...(workId ? { workId } : {}) };
-		} else if (!merge) {
-			input.successor ||= null;
-		}
-		const result = await submit("direct", submitButton, status, () => command(verb, input));
+		if (!merge) typed.successor ||= null;
+		const result = await submit("direct", submitButton, status, () => command(verb, typed));
 		if (result?.ok) {
 			dialog.close();
 			await refresh();
@@ -438,12 +422,11 @@ async function pause() {
 	if (result?.ok) $("resume").focus();
 }
 
-/** The number after the highest one taken: by the registry, retired personas included, and by a proposal, which still names a rejected hire. */
+/** The number after the highest one taken in the registry, retired personas included. */
 function freeId(prefix) {
 	const ids = [
 		...data.state.orgs.map((org) => org.id),
 		...data.state.personas.map((persona) => persona.id),
-		...(data.proposals?.items ?? []).flatMap((proposal) => proposal.options.map((option) => option.args?.personaId ?? "")),
 	];
 	const numbers = ids.map((id) => new RegExp(`^${prefix}-(\\d+)$`).exec(id)).filter(Boolean).map((match) => Number(match[1]));
 	return `${prefix}-${Math.max(0, ...numbers) + 1}`;
@@ -518,7 +501,6 @@ function drawOrgs() {
 function personRow(persona) {
 	const key = `person:${persona.id}`;
 	const [stateLabel, stateChip] = PERSONA_STATES[persona.state];
-	const pending = persona.retirePending ? "내보내기 승인 대기" : persona.pendingMerge ? "통폐합 승인 대기" : null;
 	const links = [
 		persona.predecessors.length ? `전임 ${persona.predecessors.map(nameOf).join(", ")}` : null,
 		persona.successors.length ? `후임 ${persona.successors.map(nameOf).join(", ")}` : null,
@@ -531,7 +513,6 @@ function personRow(persona) {
 			KINDS[persona.kind] ? h("span", { class: "chip chip-working" }, KINDS[persona.kind]) : null,
 			h("span", { class: `chip ${stateChip}` }, stateLabel),
 			persona.state === "active" && !persona.memoryReady ? h("span", { class: "chip chip-working", "data-first-run": true }, "첫 가동 대기") : null,
-			pending ? h("span", { class: "chip chip-needs", "data-pending": true }, pending) : null,
 		),
 		h("span", { class: persona.running > 0 ? "side on" : "side" }, `실행 ${persona.running}`),
 		h(
@@ -558,7 +539,7 @@ function personRow(persona) {
 				"div",
 				{ class: "row-actions" },
 				h("button", { type: "button", class: "ctl", "data-rename": persona.id, "data-fk": `rename:${persona.id}` }, "이름 바꾸기"),
-				persona.kind === "role" && persona.state === "active" && !pending
+				persona.kind === "role" && persona.state === "active"
 					? h("button", { type: "button", class: "ctl", "data-retire": persona.id, "data-fk": `retire:${persona.id}`, "aria-disabled": lock(key) }, "내보내기")
 					: null,
 			),
@@ -598,25 +579,15 @@ function drawHireOrgs() {
 
 const waiting = () => data.proposals.items.filter((proposal) => proposal.asked === "owner" && (proposal.state === "open" || proposal.state === "parked"));
 
-function changeDetail(proposal, options) {
-	const args = options.find((option) => option.value === "accept")?.args ?? {};
-	const persona = personaOf(args.personaId ?? args.from);
-	if (!persona) return null;
-	if (proposal.family === "hire") return [persona.role, persona.mission].filter(Boolean).join(" · ");
-	return null;
-}
-
 function proposalTerms(question, revision) {
 	return [...new Set([revision?.text, revision?.speakable].filter((line) => line?.trim() && line !== question))];
 }
 
 function proposalCard(proposal, waitedMs) {
 	const key = `proposal:${proposal.id}`;
-	const change = CHANGE_FAMILIES.has(proposal.family);
 	const revision = proposal.revisions.at(-1);
 	const choices = proposal.options;
 	const terms = proposalTerms(proposal.question, revision);
-	if (change) terms.push(changeDetail(proposal, choices));
 	const item = proposal.workId ? data.work?.items.find((entry) => entry.id === proposal.workId) : null;
 	const meta = [
 		orgName(proposal.org),
@@ -641,19 +612,16 @@ function proposalCard(proposal, waitedMs) {
 					{ type: "button", class: "opt", "data-choice": option.value, "data-fk": `opt:${proposal.id}:${option.value}`, "aria-disabled": locked },
 					h("span", { class: "opt-label" }, option.label, option.rec ? h("span", { class: "chip rec" }, "추천") : null),
 					option.effectLine ? h("span", { class: "why" }, option.effectLine) : null,
-					option.why && !change ? h("span", { class: "why" }, option.why) : null,
+					option.why ? h("span", { class: "why" }, option.why) : null,
 				),
 			),
 			options.length ? null : h("input", { type: "text", "data-decision-text": true, "data-fk": `text:${proposal.id}`, "aria-label": "답변", placeholder: "답변" }),
 			options.length ? null : h("span", { class: "why" }, proposal.textEffectLine),
 			options.length ? null : h("button", { type: "button", class: "ctl", "data-text-answer": true, "aria-disabled": locked }, "답변 보내기"),
 		),
-		!change && proposal.state === "open"
+		proposal.state === "open"
 			? h("div", { class: "row-actions" }, h("button", { type: "button", class: "ctl", "data-later": proposal.id, "data-fk": `later:${proposal.id}`, "aria-disabled": lock(key) }, "나중에"))
 			: null,
-		proposal.state === "answered" && proposal.directAction ? h("div", { class: "row-actions" },
-			h("span", {}, "답변을 기록했습니다."),
-			h("button", { class: "ctl", type: "button", "data-direct-proposal": proposal.id }, "직접 실행 양식 열기")) : null,
 		noteLine(key),
 	);
 }
@@ -667,7 +635,7 @@ function drawDecide() {
 	const order = data.digest?.items ?? [];
 	const place = new Map(order.map((entry, index) => [entry.proposalId, index]));
 	const waits = new Map(data.state.waiting.map((entry) => [entry.id, entry.waitedMs]));
-	const mine = waiting().filter((proposal) => !CHANGE_FAMILIES.has(proposal.family));
+	const mine = waiting();
 	const open = mine.filter((proposal) => proposal.state === "open").sort((left, right) => (place.get(left.id) ?? order.length) - (place.get(right.id) ?? order.length));
 	const parked = mine.filter((proposal) => proposal.state === "parked").sort((left, right) => left.nextAt - right.nextAt);
 	const oldest = Math.max(0, ...mine.map((proposal) => waits.get(proposal.id) ?? 0));
@@ -675,14 +643,6 @@ function drawDecide() {
 	setCount("decideCount", mine.length);
 	if (mine.length === 0) return [h("p", { class: "empty" }, "기다리는 결정이 없습니다")];
 	return [h("div", { class: "rows" }, ...[...open, ...parked].map((proposal) => proposalCard(proposal, waits.get(proposal.id) ?? 0)))];
-}
-
-function drawChanges() {
-	const list = data.proposals.items.filter((proposal) => (proposal.state === "answered" || waiting().includes(proposal)) && CHANGE_FAMILIES.has(proposal.family));
-	$("changesSum").textContent = list.length ? `${list.length}건` : "";
-	setCount("changesCount", list.length);
-	if (list.length === 0) return [h("p", { class: "empty" }, "제안이 없습니다")];
-	return [h("div", { class: "rows" }, ...list.map((proposal) => proposalCard(proposal, 0)))];
 }
 
 // --- 일 -------------------------------------------------------------------------------------------------
@@ -939,7 +899,6 @@ const SECTIONS = [
 	{ id: "decide", needs: ["proposals"], draw: drawDecide },
 	{ id: "work", needs: ["work"], draw: drawWork },
 	{ id: "calendar", needs: ["calendar"], draw: drawCalendar },
-	{ id: "changes", needs: ["proposals"], draw: drawChanges },
 	{ id: "improve", needs: ["metrics", "cycles"], draw: drawImprove },
 ];
 
@@ -982,7 +941,7 @@ function applyHash() {
 /** Whether 내 결정 lists anything. Until the proposals are read the state's count stands in; it counts 채용·통폐합 제안 too. */
 function deciding() {
 	if (data.proposals === null) return data.state.openProposals > 0;
-	return waiting().some((proposal) => !CHANGE_FAMILIES.has(proposal.family));
+	return waiting().length > 0;
 }
 
 /** On one column 내 결정 leads the board while a decision waits; otherwise, and beside the aside, it heads the main column. */
@@ -1017,14 +976,6 @@ function render() {
 	paint("settings", drawSettings());
 	placeDecide();
 	for (const section of SECTIONS) renderSection(section);
-	const requested = new URLSearchParams(location.search).get("direct");
-	const action = requested && data.proposals?.items.find(({ id, state }) => id === requested && state === "answered")?.directAction;
-	if (action && !$("directSheet")) {
-		const url = new URL(location.href);
-		url.searchParams.delete("direct");
-		history.replaceState(null, "", url);
-		openDirect(action);
-	}
 	applyHash();
 }
 
@@ -1146,11 +1097,6 @@ $("app").addEventListener("click", (event) => {
 		return;
 	}
 	if (hit("[data-retry]")) return void refresh();
-	const direct = hit("[data-direct-proposal]");
-	if (direct) {
-		const action = data.proposals?.items.find(({ id }) => id === direct.dataset.directProposal)?.directAction;
-		if (action) return openDirect(action);
-	}
 	if (hit("[data-direct-merge]")) return openDirect({ verb: "registry.merge", args: {} });
 	if (hit("[data-direct-retire]")) return openDirect({ verb: "registry.retire", args: {} });
 	const option = hit(".opt, [data-text-answer]");

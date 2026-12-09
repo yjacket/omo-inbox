@@ -550,17 +550,10 @@ async function runQa({ root, paths, env }) {
 		return spec;
 	}
 	async function hire(id, name) {
-		const { proposalId } = await cmd("registry.hirePropose", { persona: { id, org: lab, kind: "role", name, model } });
-		const { items: cards } = await api("/api/org/proposals");
-		const card = cards.find(({ id }) => id === proposalId);
-		assert.ok(card);
-		const revision = card.revisions.at(-1).n;
-		const { token } = await api("/api/org/confirm", { subject: { type: "proposal", id: proposalId }, revision, cardEpoch: card.cardEpoch, choice: "accept" });
-		const { result } = await api("/api/org/cmd", { commandId: randomUUID(), verb: "proposal.answer", args: { proposalId, revision, choice: "accept" }, confirm: token });
-		assert.equal(result.state, "answered");
-		assert.equal(personaOf(id).state, "proposed");
-		assert.equal(result.directAction.verb, "registry.hirePropose");
-		await api("/api/org/cmd", { commandId: randomUUID(), ...result.directAction });
+		await cmd("registry.hirePropose", { approve: true, persona: { id, org: lab, kind: "role", name, model } });
+		assert.equal(personaOf(id).state, "active");
+		const { items } = await api("/api/org/proposals");
+		assert.ok(!items.some(({ family }) => family === "hire"));
 	}
 	fs.mkdirSync(root);
 	try {
@@ -732,11 +725,10 @@ async function runQa({ root, paths, env }) {
 			{ id: lab, name: "QA Lab", head: { id: headId, name: "QA Head" } },
 		], model });
 		await hire(firstId, "QA First");
-		const roleTab = await onboard(firstId, { first: true });
 		await hire(secondId, "QA Second");
-		const secondTab = await onboard(secondId);
 		const workId = await openOrder("Engine fixture", firstId);
-		const headTab = await onboard(headId);
+		const headTab = await onboard(headId, { first: true });
+		const roleTab = await onboard(firstId);
 		const route = await check("route docket obtained through CLI", () => requests.find(({ record, action }) =>
 			action === "assign" && record.workId === workId));
 		const systemOf = (request) => request.messages.filter((message) => message.role === "system").map(textOf).join("\n");
@@ -788,12 +780,12 @@ async function runQa({ root, paths, env }) {
 		await waitDone(memoId);
 		assert(mentionsFile(path.join(memory, "agents", role.memoryId, "repo"), `order-${memoId}`), "Order sentinel is missing from durable memory");
 		assert(!mentionsFile(path.join(memory, "transient-runs"), `order-${memoId}`), "Order sentinel leaked into transient memory");
+		const coordId = await openOrder("coord: Route to the second role", firstId);
+		const secondTab = await onboard(secondId);
 		for (const [personaId, tab] of [[headId, headTab], [firstId, roleTab], [secondId, secondTab]]) {
 			assert.equal(sessionLog().find((session) => session.personaId === personaId).sessionId, tab.sessionId);
 		}
 		pass(5, "all three first launches were onboard tabs that exited via inbox close; memo stayed durable");
-
-		const coordId = await openOrder("coord: Route to the second role", firstId);
 		await waitDone(coordId);
 		const coordWork = await workRecord(coordId);
 		assert.equal(coordWork.assignee, secondId);

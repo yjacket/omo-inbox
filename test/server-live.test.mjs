@@ -265,72 +265,52 @@ test("card-only proposal: a voice answer stays open until a tap", async (t) => {
 	assert.deepEqual(current().answers.map(({ choice, text, via }) => ({ choice, text, via })), [{ choice: args.choice, text: args.text, via: "screen" }]);
 });
 
-async function proposeHire(ctx) {
+async function seedDecision(ctx, family) {
 	await initOrg(ctx);
-	const made = (await postJson(ctx, "/api/org/cmd", {
-		commandId: "propose-designer", verb: "registry.hirePropose",
-		args: { persona: { id: "designer", org: "vlay", name: "디자이너", role: "designer" } },
-	})).body;
-	assert.equal(made.ok, true, made.code);
-	const { proposalId, personaId } = made.result;
+	const proposalId = "p-261207-aaaaaa";
+	const record = openProposal({ family: "general", org: "vlay", question: "Keep this plan?", options: [{ value: "keep", label: "Keep" }],
+		effect: { kind: "plain", reversible: "yes", withinGoal: false, withinBudget: true },
+	}, { now: START, makeId: () => proposalId, policy: DEFAULT_POLICY });
 	const org = path.join(ctx.tmp.home, "org");
-	const proposal = () => JSON.parse(fs.readFileSync(path.join(org, "proposals", `${proposalId}.json`), "utf8"));
-	const persona = () => JSON.parse(fs.readFileSync(path.join(org, "registry.json"), "utf8")).personas.find((entry) => entry.id === personaId);
-	const effects = () => fs.readFileSync(path.join(org, "ledger", "commands-2026-12.jsonl"), "utf8").trim().split("\n").map(JSON.parse)
-		.flatMap((entry) => entry.intent?.applied ?? []).filter((entry) => ["registry.hireApprove", "registry.reject"].includes(entry.verb)).map((entry) => entry.verb);
-	return { proposalId, proposal, persona, effects };
+	const dir = path.join(org, "proposals");
+	fs.mkdirSync(dir, { recursive: true });
+	const file = path.join(dir, `${proposalId}.json`);
+	fs.writeFileSync(file, JSON.stringify({ ...record, family }));
+	const proposal = () => JSON.parse(fs.readFileSync(file, "utf8"));
+	const registry = () => fs.readFileSync(path.join(org, "registry.json"), "utf8");
+	return { proposalId, proposal, file, registry };
 }
 
-test("G5 exact effect: even a granted text-only hire answer cannot reject a designer", async (t) => {
-	const ctx = await withServer(t);
-	const { proposalId, proposal, persona, effects } = await proposeHire(ctx);
-	const text = "Please hire this designer";
-	const { decision: { revision, cardEpoch } } = (await liveTool(ctx, "show-hire", "answer", { proposalId })).body.card;
-	const grant = { subject: { type: "proposal", id: proposalId }, revision, choice: null, text };
-	assert.equal((await postJson(ctx, "/api/org/confirm", grant)).body.code, "stale_card");
-	const { token } = (await postJson(ctx, "/api/org/confirm", { ...grant, cardEpoch })).body;
-	assert.ok(token);
-	const out = (await postJson(ctx, "/api/org/cmd", {
-		commandId: "text-hire", verb: "proposal.answer", confirm: token, args: { proposalId, text, via: "screen" },
-	})).body;
-	assert.deepEqual([out.ok, out.code, proposal().answers, persona()?.state, effects()], [false, "bad_choice", [], "proposed", []]);
-});
-
-for (const choice of ["accept", "reject"]) {
-	test(`G5 hire option ${choice} records only its own answer once`, async (t) => {
+for (const choice of [null, "accept", "reject"]) {
+	test(`G5 legacy hire cannot be displayed or settled (${choice})`, async (t) => {
 		const ctx = await withServer(t);
-		const { proposalId, proposal, persona, effects } = await proposeHire(ctx);
-		const { card } = (await liveTool(ctx, "show-hire", "answer", { proposalId })).body;
-		const option = card.decision.options.find(({ value }) => value === choice);
-		const { directAction } = await cardCommand(ctx, { type: "proposal", id: proposalId }, card.decision.revision, option.value, "proposal.answer", { proposalId, choice: option.value, via: "screen" }, card.decision.cardEpoch);
-		assert.deepEqual(proposal().answers.map(({ choice, via }) => [choice, via]), [[choice, "screen"]]);
-		assert.equal(persona().state, "proposed");
-		assert.deepEqual(effects(), []);
-		assert.equal(directAction.args.persona.id, "designer");
-		if (choice === "accept") {
-			const command = (await postJson(ctx, "/api/org/cmd", { commandId: "direct-hire", ...directAction })).body;
-			assert.equal(command.ok, true, command.code);
-			assert.equal(persona().state, "active");
-			assert.equal(proposal().state, "closed");
-		}
+		const { proposalId, proposal, registry } = await seedDecision(ctx, "hire");
+		const before = [proposal(), registry()];
+		const shown = (await liveTool(ctx, "show-hire", "answer", { proposalId })).body;
+		assert.equal(shown.card?.decision, undefined);
+		const text = choice === null ? "Please hire this designer" : null;
+		const grant = (await postJson(ctx, "/api/org/confirm", { subject: { type: "proposal", id: proposalId }, revision: 1, cardEpoch: 0, choice, text })).body;
+		assert.equal(grant.token, undefined);
+		const out = (await postJson(ctx, "/api/org/cmd", { commandId: "no-hire-card", verb: "proposal.answer", args: { proposalId, choice, text } })).body;
+		assert.equal(out.code, "needs_tap");
+		assert.deepEqual([proposal(), registry()], before);
 	});
 }
 
 test("G5 revision grant: a revision 1 screen grant cannot settle revision 2", async (t) => {
 	const ctx = await withServer(t);
-	const { proposalId, proposal, persona, effects } = await proposeHire(ctx);
-	const { decision: { revision, cardEpoch } } = (await liveTool(ctx, "show-hire", "answer", { proposalId })).body.card;
-	const { token } = (await postJson(ctx, "/api/org/confirm", { subject: { type: "proposal", id: proposalId }, revision, cardEpoch, choice: "accept" })).body;
+	const { proposalId, proposal, file, registry } = await seedDecision(ctx, "general");
+	const before = registry();
+	const { decision: { revision, cardEpoch } } = (await liveTool(ctx, "show-plan", "answer", { proposalId })).body.card;
+	const { token } = (await postJson(ctx, "/api/org/confirm", { subject: { type: "proposal", id: proposalId }, revision, cardEpoch, choice: "keep" })).body;
 	assert.ok(token);
-	const file = path.join(ctx.tmp.home, "org", "proposals", `${proposalId}.json`);
 	const p = proposal();
 	p.revisions.push({ n: 2, form: "full", text: "Revised terms", speakable: "Revised terms", shown: [] });
 	fs.writeFileSync(file, JSON.stringify(p));
-	const out = (await postJson(ctx, "/api/org/cmd", { commandId: "stale-card", verb: "proposal.answer", confirm: token, args: { proposalId, choice: "accept", via: "screen" } })).body;
+	const out = (await postJson(ctx, "/api/org/cmd", { commandId: "stale-card", verb: "proposal.answer", confirm: token, args: { proposalId, choice: "keep", via: "screen" } })).body;
 	assert.equal(out.code, "stale_revision");
 	assert.deepEqual(proposal().answers, []);
-	assert.equal(persona()?.state, "proposed");
-	assert.deepEqual(effects(), []);
+	assert.equal(registry(), before);
 });
 
 test("a draft confirmed with the button is no longer the open draft of its conversation", async (t) => {

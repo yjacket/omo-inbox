@@ -18,7 +18,13 @@ const SUPERVISOR = fileURLToPath(import.meta.url);
 function superviseTab(prefix, verbatim, cmd, args) {
 	let child;
 	const start = (pid) => writeJsonIfChanged(`${prefix}.start.json`, { pid });
-	const end = (pid, code, signal, error) => writeJsonIfChanged(`${prefix}.exit.json`, { pid, code, signal, error });
+	const end = (pid, code, signal, error) => {
+		try {
+			writeJsonIfChanged(`${prefix}.exit.json`, { pid, code, signal, error });
+		} catch (writeError) {
+			console.error(`org tab exit receipt not written: ${writeError.message}`);
+		}
+	};
 	try {
 		child = spawn(cmd, args, { stdio: "inherit", windowsVerbatimArguments: verbatim === "1" });
 	} catch (error) {
@@ -232,7 +238,11 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 		writeJsonIfChanged(runFile(sessionId), { pid: child.pid, startedAt: now() });
 		// "exit" ends the run; "close" can come later and is when all of stderr has arrived.
 		child.on("exit", (code, signal) => {
-			writeJsonIfChanged(`${prefix}.exit.json`, { pid: child.pid, code, signal: signal ?? null, error: null });
+			try {
+				writeJsonIfChanged(`${prefix}.exit.json`, { pid: child.pid, code, signal: signal ?? null, error: null });
+			} catch (error) {
+				log(`org launch ${sessionId} exit receipt not written: ${error.message}`);
+			}
 			attemptHandles.delete(prefix);
 			if (handles.get(sessionId) !== child) return;
 			handles.delete(sessionId);

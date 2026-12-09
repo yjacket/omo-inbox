@@ -29,16 +29,10 @@ const HOLD = { owner: always, head: ownOrg, chief: always, system: always };
 export const VERBS_BY_ACTOR = {
 	"registry.init": OWNER,
 	"registry.addRemote": OWNER,
-	"registry.hireApprove": OWNER,
 	"registry.retire": OWNER,
 	"registry.merge": OWNER,
 	"registry.rename": OWNER,
-	"registry.retireApprove": OWNER,
-	"registry.mergeApprove": OWNER,
-	"registry.reject": OWNER,
-	"registry.hirePropose": { owner: always, head: (context) => ownOrg(context) && context.approve !== true },
-	"registry.retirePropose": OWNER_HEAD,
-	"registry.mergePropose": OWNER_HEAD,
+	"registry.hirePropose": OWNER,
 	"registry.update": OWNER,
 	"work.draft": OWNER,
 	"work.revise": OWNER,
@@ -65,7 +59,7 @@ export const VERBS_BY_ACTOR = {
 	"work.decide": { owner: always, chief: autoClass, system: autoClass },
 	"work.hold": HOLD,
 	"work.resume": HOLD,
-	"proposal.open": { head: (context) => ownOrg(context) && askFamily(context), role: (context) => assignee(context) && askFamily(context), system: always },
+	"proposal.open": { head: (context) => ownOrg(context) && askFamily(context), role: (context) => assignee(context) && askFamily(context), system: (context) => !isStructureDecision(context.family) },
 	"proposal.revise": { head: ownOrg, role: assignee },
 	"proposal.answer": { owner: always, chief: (context) => autoClass(context) && context.asked === "chief", system: (context) => context.defaultExpiry === true },
 	"proposal.later": OWNER,
@@ -218,3 +212,4 @@ const FACTS = {
 export function docketFacts(kind, context) {
 	return FACTS[kind](context);
 }
+import { isStructureDecision } from "./proposals.mjs";

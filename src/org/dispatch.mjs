@@ -101,6 +101,10 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 		if (barriers.some((proposal) => isUnanswered(proposal) && optionsOf(proposal).some((option) =>
 			appliesTo({ kind, subject }, option) && option.args.dockets?.some((id) => fruitless.includes(id))))) return;
 		openStuck(kind, fields, title, fruitless);
+		if (kind === "route" && !proposals.some((p) => p.routeAsk && p.workId === fields.workId)) {
+			command("proposal.open", { family: "ask", routeAsk: true, org: fields.org, workId: fields.workId,
+				question: `${title}: 기존 담당자를 정하지 못했습니다. 지시를 어떻게 조정할까요?` });
+		}
 	};
 
 	const openStuck = (kind, { org, subject, workId = null }, title, counted) => {

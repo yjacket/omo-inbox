@@ -57,7 +57,9 @@ const target = (type, id) => typeof id === "string" && id.length > 0 ? { type, i
 const matches = (a, b) => a?.type === b?.type && a?.id === b?.id;
 const exactArgs = (args, keys) => args !== null && typeof args === "object" &&
 	Object.keys(args).length === keys.length && keys.every((key) => Object.hasOwn(args, key));
-const OPTION_FAMILIES = new Set(["hire", "retire", "merge", "goal", "budget", "rework", "stuck", "conflict"]);
+const STRUCTURE_FAMILIES = new Set(["hire", "retire", "merge", "succession"]);
+export const isStructureDecision = (family) => STRUCTURE_FAMILIES.has(family);
+const OPTION_FAMILIES = new Set(["goal", "budget", "rework", "stuck", "conflict"]);
 const STUCK_KIND = { route: "work", coord: "work", check: "work", decide: "proposal", onboard: "persona" };
 export const REPORT_CHOICES = ["finish", "continue", "answer-only"];
 
@@ -70,17 +72,6 @@ function optionTarget(proposal, option) {
 	switch (family) {
 		case "ask":
 			return REPORT_CHOICES.includes(value) && exactArgs(args, ["workId"]) && !Object.hasOwn(option, "next") ? work() : bad();
-		case "hire":
-		case "retire":
-		case "merge":
-			if (!args) return bad();
-			if (value === "reject" && exactArgs(args, ["kind", "id"]) && args.kind === family) return target("persona", args.id);
-			if (value !== "accept") return bad();
-			if (family === "hire" && exactArgs(args, ["personaId"])) return target("persona", args.personaId);
-			if (family === "merge" && exactArgs(args, ["from", "into"]) && typeof args.into === "string") return target("persona", args.from);
-			if (family === "retire" && exactArgs(args, ["personaId", "successor"]) &&
-				(args.successor === null || typeof args.successor === "string")) return target("persona", args.personaId);
-			return bad();
 		case "goal":
 			if (value === "reject") return none();
 			if (value !== "accept" || !exactArgs(args, ["verb", "args"]) || args.args?.org !== org) return bad();
@@ -127,20 +118,8 @@ export function answeredOption(proposal) {
 	return answer?.choice != null ? optionsOf(proposal).find((option) => option.value === answer.choice) : undefined;
 }
 
-export const REGISTRY_APPROVAL = { hire: "registry.hireApprove", retire: "registry.retireApprove", merge: "registry.mergeApprove" };
-export const isRegistryDecision = (family) => Object.hasOwn(REGISTRY_APPROVAL, family) || family === "succession";
-
-export function registryDecision(proposal, option) {
-	const approve = Object.hasOwn(REGISTRY_APPROVAL, proposal.family) && REGISTRY_APPROVAL[proposal.family];
-	if (!approve || !option?.args) return null;
-	if (option.value === "accept") return { verb: approve, args: option.args };
-	if (option.value === "reject" && option.args.kind === proposal.family) return { verb: "registry.reject", args: option.args };
-	return null;
-}
-
 export function decisionEffectLine({ family, reportCloses }, option = { value: null, args: null }) {
 	const { value, args } = option;
-	if (isRegistryDecision(family)) return "답변만 기록";
 	if (!args) return value === null ? "답변만 기록" : "변경 없음";
 	switch (family) {
 		case "ask": return value === "answer-only" || reportCloses === false ? "답변만 기록" : `${args.workId} ${value === "finish" ? "작업 완료" : "작업 계속"}`;
@@ -198,6 +177,7 @@ function defaultChoice(proposal) {
 export function openProposal(input, { now, makeId, policy }) {
 	if (!input || typeof input !== "object") fail("bad_proposal", "a proposal input is required");
 	if (typeof input.family !== "string" || input.family.length === 0) fail("bad_proposal", "the proposal names no family");
+	if (isStructureDecision(input.family)) fail("structure_owner_only");
 	if (typeof input.org !== "string" || input.org.length === 0) fail("bad_proposal", "the proposal names no organization");
 	if (!input.effect || typeof input.effect !== "object") fail("bad_proposal", "the proposal needs an effect");
 	const effect = {
@@ -220,7 +200,6 @@ export function openProposal(input, { now, makeId, policy }) {
 		org: input.org,
 		workId: input.workId ?? null,
 		subject,
-		...(input.supersedes ? { supersedes: input.supersedes } : {}),
 		question: input.question ?? "",
 		options,
 		effect,
@@ -376,7 +355,7 @@ export function answer(proposal, { choice, text, via, tap }, { now, policy }) {
 		ok: true,
 		proposal: {
 			...proposal,
-			state: isRegistryDecision(proposal.family) ? "answered" : "accepted",
+			state: "accepted",
 			nextAt: null,
 			answers: [...(proposal.answers ?? []), entry],
 		},

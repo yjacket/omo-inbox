@@ -123,68 +123,17 @@ async function targetWork(w) {
 }
 
 const removal = {
-	retire: { propose: "registry.retirePropose", legacy: "registry.retireApprove", direct: "registry.retire", args: { personaId: "dev", successor: "qa", reason: "Retirement proposed" } },
-	merge: { propose: "registry.mergePropose", legacy: "registry.mergeApprove", direct: "registry.merge", args: { from: "dev", into: "qa", reason: "Merge proposed" } },
-	succession: { propose: "registry.retirePropose", legacy: "registry.retireApprove", direct: "registry.retire", args: { personaId: HEAD.personaId, successor: "dev", reason: "Handover proposed" } },
+	retire: { direct: "registry.retire", args: { personaId: "dev", successor: "qa", reason: "Retirement proposed" } },
+	merge: { direct: "registry.merge", args: { from: "dev", into: "qa", reason: "Merge proposed" } },
+	succession: { direct: "registry.retire", args: { personaId: HEAD.personaId, successor: "dev", reason: "Handover proposed" } },
 };
-const hire = { propose: "registry.hirePropose", direct: "registry.hirePropose", args: { persona: artist, approve: true } };
+const hire = { direct: "registry.hirePropose", args: { persona: artist, approve: true } };
 
-async function propose(f, family, workId) {
-	const { w } = f;
-	if (family === "hire") {
-		return (await w.ok(HEAD, hire.propose, { persona: artist, ...(workId ? { workId } : {}) })).proposalId;
-	}
-	const { propose: verb, args } = removal[family];
-	return (await w.ok(OWNER, verb, args)).proposalId;
-}
-
-for (const family of ["hire", "retire", "merge", "succession"]) {
-	for (const choice of ["accept", "reject"]) {
-		test(`N1 ${family} ${choice} records exactly once without applying the proposal`, expected, async (t) => {
-			const f = await fixture(t);
-			const { w } = f;
-			let workId;
-			if (family === "hire") {
-				workId = await order(w, { title: "Waiting on a hiring answer" });
-				await w.ok(SYSTEM, "work.route", { workId });
-			} else if (family !== "succession") {
-				await targetWork(w);
-			}
-			const id = await propose(f, family, workId);
-			const card = await f.card(id, choice === "accept" ? "live" : "org");
-			assert.ok(card.options.some(({ value }) => value === choice));
-			assert.notEqual(card.cardEpoch, undefined);
-			const before = f.snapshot(id);
-			const text = "Owner's exact note: keep 2.50.";
-			const { token } = await f.grant(card, choice, text);
-			assert.ok(token);
-			refused(await f.answer(card, choice === "accept" ? "reject" : "accept", token, text));
-			refused(await f.answer({ ...card, revision: card.revision + 1 }, choice, token, text));
-			refused(await f.answer(card, choice, token, `${text} changed`));
-			assert.deepEqual(f.proposal(id).answers, []);
-			assert.deepEqual(f.snapshot(id), before);
-			assert.equal((await f.answer(card, choice, token, text)).ok, true);
-			assert.deepEqual(f.proposal(id).answers.map(({ choice, revision, text }) => ({ choice, revision, text })),
-				[{ choice, revision: card.revision, text }]);
-			assert.deepEqual(f.snapshot(id), before, "the tap changed business state");
-			const answered = f.proposal(id);
-			refused(await f.answer(card, choice, token, text));
-			assert.deepEqual(f.proposal(id), answered);
-			const after = await f.card(id);
-			const action = family === "hire" ? hire : removal[family];
-			assert.deepEqual(after.directAction, {
-				verb: action.direct,
-				args: { ...action.args, ...(workId ? { workId } : {}) },
-			}, "the answered card offers a prefilled, separate owner command");
-		});
-	}
-}
-
-test("N1 a prior epoch of an unchanged registry proposal cannot grant or record an answer", expected, async (t) => {
+test("N1 a prior epoch of an unchanged budget proposal cannot grant or record an answer", expected, async (t) => {
 	const f = await fixture(t);
-	const id = await propose(f, "hire");
+	const id = await f.open("budget", [option("wait")]);
 	const card = await f.card(id);
-	const { token } = await f.grant(card, "accept");
+	const { token } = await f.grant(card, "wait");
 	assert.ok(token);
 	await f.w.ok(OWNER, "proposal.later", { proposalId: id });
 	f.w.clock = f.proposal(id).nextAt;
@@ -193,18 +142,18 @@ test("N1 a prior epoch of an unchanged registry proposal cannot grant or record 
 	assert.equal(fresh.revision, card.revision);
 	assert.notEqual(fresh.cardEpoch, card.cardEpoch);
 	const before = f.snapshot();
-	const oldGrant = await f.grant(card, "accept");
+	const oldGrant = await f.grant(card, "wait");
 	assert.equal(oldGrant.token, undefined, JSON.stringify(oldGrant));
-	refused(await f.answer(card, "accept", token));
+	refused(await f.answer(card, "wait", token));
 	assert.deepEqual(f.snapshot(), before);
 });
 
-test("N1 a registry answer grant requires the epoch the owner was shown", expected, async (t) => {
+test("N1 a budget answer grant requires the epoch the owner was shown", expected, async (t) => {
 	const f = await fixture(t);
-	const id = await propose(f, "hire");
+	const id = await f.open("budget", [option("wait")]);
 	const card = await f.card(id);
 	const before = f.snapshot();
-	const receipt = await f.grant(card, "accept", undefined, {});
+	const receipt = await f.grant(card, "wait", undefined, {});
 	assert.equal(receipt.token, undefined, JSON.stringify(receipt));
 	refused(receipt);
 	assert.deepEqual(f.snapshot(), before);
@@ -242,15 +191,14 @@ test("N2 direct hire with EEXIST leaves no persona, work change, home changes, o
 });
 
 for (const family of ["retire", "merge", "succession"]) {
-	const { propose: stage, legacy, direct, args } = removal[family];
+	const { direct, args } = removal[family];
 	const typedArgs = { ...args, reason: `Typed ${family} reason` };
 	test(`control ${family} owner operation applies the typed target without a card tap`, expected, async (t) => {
 		const f = await fixture(t);
 		const { w } = f;
 		const { workId, sessionId } = family === "succession" ? {} : await targetWork(w);
-		// Baseline owner implementation: the kernel split the operation into staging and approval.
-		const { proposalId } = await w.ok(OWNER, stage, typedArgs);
-		const receipt = await w.exec(OWNER, legacy, typedArgs);
+		const cards = w.proposals();
+		const receipt = await w.exec(OWNER, direct, typedArgs);
 		assert.equal(receipt.ok, true, JSON.stringify(receipt));
 		const source = typedArgs.from ?? typedArgs.personaId;
 		const target = typedArgs.into ?? typedArgs.successor;
@@ -258,7 +206,7 @@ for (const family of ["retire", "merge", "succession"]) {
 		assert.equal(f.persona(source).state, "retired");
 		assert.deepEqual(f.persona(source).successors, [target]);
 		assert.ok(f.persona(target).predecessors.includes(source));
-		assert.deepEqual(f.proposal(proposalId).answers, []);
+		assert.deepEqual(w.proposals(), cards);
 		if (family === "succession") {
 			assert.equal(byId(w.registry().orgs, "vlay").headId, target);
 			assert.equal(f.persona(target).kind, "head");
@@ -337,11 +285,9 @@ for (const family of ["retire", "merge"]) {
 		fs.writeFileSync(`${second}.start.json`, JSON.stringify({ pid: 302 }));
 		fs.writeFileSync(`${second}.exit.json`, JSON.stringify({ pid: 302, code: 0, signal: null, error: null }));
 
-		// Run the baseline owner's final operation so this regression reaches the real stop logic on dbc89f9.
-		const { propose: stage, legacy, args } = removal[family];
-		await w.ok(OWNER, stage, args);
+		const { direct, args } = removal[family];
 		const before = f.snapshot();
-		const receipt = await w.exec(OWNER, legacy, args);
+		const receipt = await w.exec(OWNER, direct, args);
 		assert.equal(receipt.code, "session_stop_failed", JSON.stringify(receipt));
 		refused(receipt);
 		assert.equal(receipt.failedSessionId, sessionId);
@@ -362,8 +308,7 @@ for (const family of ["retire", "merge", "succession"]) {
 		const { direct, args } = removal[family];
 		const target = args.into ?? args.successor;
 		const retireTarget = { personaId: target, successor: null, reason: "Unavailable target" };
-		await w.ok(OWNER, "registry.retirePropose", retireTarget);
-		await w.ok(OWNER, "registry.retireApprove", retireTarget);
+		await w.ok(OWNER, "registry.retire", retireTarget);
 		const before = f.snapshot();
 		const receipt = await f.cmd(direct, args);
 		refused(receipt);
@@ -385,17 +330,16 @@ async function checked(f, choices) {
 	return { workId, cards };
 }
 
-for (const verb of ["proposal.answer", "work.decide", "registry.retireApprove"]) {
+for (const verb of ["proposal.answer", "work.decide"]) {
 	test(`N3 HTTP ${verb} cannot settle with caller-supplied tap fields or an invalid grant`, expected, async (t) => {
 		const f = await fixture(t);
 		const { workId, cards: [{ id }] } = await checked(f, ["continue"]);
-		const targetId = verb === "registry.retireApprove" ? await propose(f, "retire") : id;
+		const targetId = id;
 		const card = await f.card(targetId, "live");
 		const before = f.snapshot();
 		const args = {
 			proposalId: targetId, workId, revision: card.revision, cardEpoch: card.cardEpoch,
 			choice: "continue", tap: true, tapGrant: true, via: "screen",
-			...(verb === "registry.retireApprove" ? { personaId: "dev", successor: "qa" } : {}),
 		};
 		for (const token of [undefined, "not-an-issued-grant"]) {
 			const receipt = await f.cmd(verb, args, token);
@@ -539,25 +483,14 @@ for (const revise of [false, true]) {
 }
 
 for (const family of ["hire", "retire", "merge", "succession"]) {
-	test(`N5 ${family} answer is preserved and only the matching direct command links and closes it`, expected, async (t) => {
+	test(`N5 direct ${family} changes only its typed targets and not any card`, expected, async (t) => {
 		const f = await fixture(t);
-		const id = await propose(f, family);
-		const before = f.snapshot(id);
-		const displayed = await f.card(id, "live");
-		assert.equal((await f.tap(displayed, "accept")).receipt.ok, true);
-		const answered = f.proposal(id);
-		assert.equal(answered.state, "answered");
-		assert.deepEqual(f.snapshot(id), before);
 		const action = family === "hire" ? hire : removal[family];
 		const args = family === "hire" ? { ...action.args, persona: typedArtist } : action.args;
-		const commandId = `perform-${family}`;
-		const receipt = await f.cmd(action.direct, args, undefined, commandId);
+		const cards = f.w.proposals();
+		const receipt = await f.cmd(action.direct, args, undefined, `perform-${family}`);
 		assert.equal(receipt.ok, true, JSON.stringify(receipt));
-		const closed = f.proposal(id);
-		assert.equal(closed.state, "closed");
-		assert.deepEqual(closed.answers, answered.answers);
-		assert.ok(JSON.stringify({ ...closed, answers: [] }).includes(commandId) || receipt.result?.proposalId === id,
-			"the successful direct command and the answered proposal are linked");
+		assert.deepEqual(f.w.proposals(), cards);
 		if (family === "hire") {
 			assert.equal(f.persona(typedArtist.id).mission, typedArtist.mission);
 			assert.equal(f.persona(typedArtist.id).state, "active");
@@ -569,26 +502,14 @@ for (const family of ["hire", "retire", "merge", "succession"]) {
 	});
 }
 
-test("N5 two candidates on the same routed order remain independently answerable", expected, async (t) => {
+test("N5 two candidates cannot stage offers on the same routed order", expected, async (t) => {
 	const f = await fixture(t);
 	const { w } = f;
-	const workId = await order(w, { title: "Hire for the same order" });
+	const workId = await order(w, { title: "No fit for this order" });
 	await w.ok(SYSTEM, "work.route", { workId });
-	const firstId = await propose(f, "hire", workId);
-	const { proposalId: secondId } = await w.ok(HEAD, hire.propose, { persona: writer, workId });
 	const before = f.snapshot();
-	const a = await f.tap(await f.card(firstId), "accept");
-	assert.equal(a.receipt.ok, true, JSON.stringify(a.receipt));
-	const first = f.proposal(firstId);
-	const b = await f.tap(await f.card(secondId), "reject");
-	assert.equal(b.receipt.ok, true, JSON.stringify(b.receipt));
-	assert.deepEqual(f.proposal(firstId), first);
-	assert.deepEqual(f.proposal(firstId).answers.map(({ choice }) => choice), ["accept"]);
-	assert.deepEqual(f.proposal(secondId).answers.map(({ choice }) => choice), ["reject"]);
-	assert.deepEqual(f.proposal(firstId).state, "answered");
-	assert.deepEqual(f.proposal(secondId).state, "answered");
-	const after = f.snapshot();
-	assert.deepEqual({ ...after, proposals: undefined }, { ...before, proposals: undefined });
-	assert.deepEqual(after.proposals.filter(({ id }) => ![firstId, secondId].includes(id)),
-		before.proposals.filter(({ id }) => ![firstId, secondId].includes(id)));
+	for (const persona of [artist, writer]) refused(await w.exec(HEAD, hire.direct, { persona, workId }));
+	assert.deepEqual(f.snapshot(), before);
+	assert.equal(w.item(workId).assignee, null);
+	f.checkBystander();
 });

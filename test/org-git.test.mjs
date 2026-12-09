@@ -77,6 +77,31 @@ test("a git that fails or cannot start answers with a code", async (t) => {
 	assert.deepEqual(await createOrgGit({ home, spawnImpl }).init(), { ok: false, code: "git_unavailable" });
 });
 
+test("a stuck definitions git subprocess is killed and returns a coded result at the injected deadline", async (t) => {
+	const tmp = makeTmpHome("org-git-timeout-");
+	t.after(tmp.cleanup);
+	const child = new EventEmitter();
+	child.stdout = new EventEmitter();
+	let fire;
+	let killed = 0;
+	child.kill = () => { killed += 1; };
+	const git = createOrgGit({
+		home: tmp.home,
+		spawnImpl: () => child,
+		setTimer(fn, ms) {
+			assert.equal(ms, 3000);
+			fire = fn;
+			return 1;
+		},
+		clearTimer(id) { assert.equal(id, 1); },
+	});
+	const pending = git.commit("retire dev", ["registry.json"]);
+	assert.equal(typeof fire, "function", "git must arm its deadline before awaiting the process");
+	fire();
+	assert.deepEqual(await pending, { ok: false, code: "git_timeout" });
+	assert.equal(killed, 1);
+});
+
 test("rollback restores one policy key and leaves later records as they are", async (t) => {
 	const { home, git, run, put, paths } = await setup(t);
 	const read = (relative, fallback) => readJson(path.join(home, relative), fallback);

@@ -3,7 +3,6 @@ import { parseArgs } from "node:util";
 import { renderPersona } from "./charter.mjs";
 import { orgHome, orgPaths } from "./paths.mjs";
 import { DEFAULT_POLICY, loadPolicy, validatePolicy } from "./policy.mjs";
-import { decisionEffectLine, optionsOf } from "./proposals.mjs";
 import { createRegistry } from "./registry.mjs";
 
 /**
@@ -15,13 +14,11 @@ export const ORG_USAGE = [
 	"org init --chief <id>:<name> --org <id>:<name>:<headId>:<headName> [--org ...] [--model id] [--thinking level] [--confidential] [--paused]",
 	"org status | doctor | metrics | pause | resume",
 	"org hire --org o --id i --name n --role r --mission m --owns a,b [--not-owns a,b] [--thinking level] [--model id] [--runtime r] [--work workId]",
-	"org hire-propose --file persona.json [--work workId]",
-	"org approve|reject hire|retire|merge <id>",
 	"org rename <id> <name> | update <personaId> --file patch.json",
 	"org retire <id> --reason t [--successor id] | merge --from id --into id --reason t",
 	"org order show|ack <workId>",
 	"org order progress <workId> --text t [--next-check iso] | coord <workId> --need t --reason t | report <workId> --file report.json",
-	"org docket show <id> | done <id> [--note t]",
+	"org docket show <id> | done <id> [--note t] [--ask question]",
 	"org assign <workId> --to personaId [--goal goalId] | split <workId> --file children.json",
 	"org check <workId> --accept | --rework gap",
 	"org demand <workId> --to headId --defect d --want t",
@@ -37,7 +34,6 @@ export const ORG_USAGE = [
 ];
 
 const CLOSED_WORK = new Set(["done", "cancelled"]);
-const KINDS = new Set(["hire", "retire", "merge"]);
 
 class Usage extends Error {}
 
@@ -57,11 +53,6 @@ function parts(text, count, flag) {
 	const found = text.split(":");
 	if (found.length !== count || found.some((part) => part.trim() === "")) throw new Usage(`--${flag} needs ${count} parts joined by ":"`);
 	return found;
-}
-
-function kindOf(value) {
-	if (!KINDS.has(value)) throw new Usage(`${value} is not hire, retire or merge`);
-	return value;
 }
 
 /** The given flags under the names the command uses; an absent flag stays absent. */
@@ -147,34 +138,6 @@ async function doctor(c) {
 }
 
 // pos: positional count; need: flags with a value that must be given; may: optional ones; bool: switches.
-function directCommand({ verb, args }) {
-	const quote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
-	const flag = (name, value) => value == null ? "" : ` --${name} ${quote(value)}`;
-	if (verb === "registry.retire") return `inbox org retire ${quote(args.personaId)}${flag("successor", args.successor)}${flag("reason", args.reason)}`;
-	if (verb === "registry.merge") return `inbox org merge${flag("from", args.from)}${flag("into", args.into)}${flag("reason", args.reason)}`;
-	const { persona } = args;
-	return `inbox org hire${flag("org", persona.org)}${flag("id", persona.id)}${flag("name", persona.name)}${flag("role", persona.role)}${flag("mission", persona.mission ?? "")}${flag("owns", persona.owns?.join(",") ?? "")}${flag("not-owns", persona.notOwns?.join(","))}${flag("model", persona.model)}${flag("thinking", persona.thinking)}${flag("runtime", persona.runtime)}${flag("work", args.workId)}`;
-}
-
-async function settleApproval(c, choice) {
-	const [kind, id] = [kindOf(c.pos[0]), c.pos[1]];
-	const { items } = await c.get(`/api/org/proposals?family=${kind}&state=open`);
-	for (const proposal of items) {
-		const choices = optionsOf(proposal);
-		if (choices.find((option) => option.value === "reject")?.args?.id !== id) continue;
-		const option = choices.find((entry) => entry.value === choice);
-		if (!option) continue;
-		const proposalId = proposal.id;
-		const revision = proposal.revisions.at(-1).n;
-		const cardEpoch = proposal.cardEpoch ?? 0;
-		c.out(`${decisionEffectLine(proposal, option)} (rev ${revision})`);
-		const { token } = await c.confirm({ subject: { type: "proposal", id: proposalId }, choice, revision, cardEpoch });
-		return c.command("proposal.answer", { proposalId, revision, choice }, (result) =>
-			`ok ${id} ${result.state}${result.directAction ? `\n${directCommand(result.directAction)}` : ""}`, token);
-	}
-	throw new Refused({ status: 404, json: { code: "not_found" } });
-}
-
 const VERBS = {
 	init: {
 		need: ["chief", "org"],
@@ -202,22 +165,6 @@ const VERBS = {
 			if (c.opts["not-owns"] !== undefined) persona.notOwns = list(c.opts["not-owns"]);
 			return c.command("registry.hirePropose", { approve: true, persona, ...given(c.opts, { work: "workId" }) }, (result) => `ok ${result.personaId} ${result.state}`);
 		},
-	},
-	"hire-propose": {
-		need: ["file"],
-		may: ["work"],
-		async run(c) {
-			const args = { persona: await c.file(), ...given(c.opts, { work: "workId" }) };
-			return c.command("registry.hirePropose", args, okProposal);
-		},
-	},
-	approve: {
-		pos: 2,
-		run: (c) => settleApproval(c, "accept"),
-	},
-	reject: {
-		pos: 2,
-		run: (c) => settleApproval(c, "reject"),
 	},
 	rename: {
 		pos: 2,
@@ -265,8 +212,8 @@ const VERBS = {
 	"docket show": { pos: 1, run: (c) => show(c, "dockets") },
 	"docket done": {
 		pos: 1,
-		may: ["note"],
-		run: (c) => c.command("docket.done", { docketId: c.pos[0], ...given(c.opts, { note: "note" }) }, ok),
+		may: ["note", "ask"],
+		run: (c) => c.command("docket.done", { docketId: c.pos[0], ...given(c.opts, { note: "note", ask: "ask" }) }, ok),
 	},
 	assign: {
 		pos: 1,
@@ -420,18 +367,21 @@ export async function runOrg(argv, { call, out, err, env, cwd, readFile, uuid, s
 				if (res.status !== 200) throw new Refused(res);
 				return res.json;
 			},
-			async confirm(args) {
-				const res = await call("POST", "/api/org/confirm", args);
-				if (res.status !== 200 || !res.json?.token) throw new Refused(res);
-				return res.json;
-			},
-			async command(verb, args, line, confirm) {
+			async command(verb, args, line) {
 				const body = { commandId: uuid(), verb, args };
-				if (confirm) body.confirm = confirm;
 				if (session) body.sessionId = session;
 				if (opts.owner) body.owner = true;
 				const res = await call("POST", "/api/org/cmd", body);
-				if (res.status !== 200 || res.json?.ok !== true) throw new Refused(res);
+				if (res.status !== 200 || res.json?.ok !== true) {
+					const failure = new Refused(res);
+					if (res.json && ["registry.hirePropose", "registry.retire", "registry.merge"].includes(verb)) {
+						const { code, ok, ...details } = res.json;
+						failure.message = opts.json ? JSON.stringify(res.json) : [failure.message,
+							...Object.entries(details).map(([key, value]) => `${key}: ${Array.isArray(value) ? value.join(", ") : value}`),
+						].join("\n");
+					}
+					throw failure;
+				}
 				c.out(opts.json ? JSON.stringify(res.json) : await line(res.json.result));
 			},
 			async file() {
