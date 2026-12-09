@@ -72,6 +72,15 @@ const REFUSALS = {
 	bad_state: "이미 처리된 건입니다",
 	exists: "이미 만들어져 있습니다",
 	offline: "서버에 보내지 못했습니다",
+	unknown_org: "없는 팀입니다",
+	remote_persona: "원격 팀에는 채용할 수 없습니다",
+	bad_job: "맡는 일을 한 줄로 적어 주세요",
+	bad_budget: "주 예산은 0 이상이어야 합니다",
+	bad_model: "선택할 수 없는 모델입니다",
+	effort_floor: "선택할 수 없는 생각 깊이입니다",
+	home_exists: "담당자의 홈이 이미 있습니다",
+	not_fireable: "총괄과 리더는 해고할 수 없습니다",
+	busy: "남은 일과 세션을 먼저 끝내 주세요",
 };
 
 const URLS = {
@@ -90,12 +99,14 @@ const drawn = {};
 const busy = new Set();
 const refused = new Map();
 const openPeople = new Set();
+const fireReceipts = new Map();
 const openWork = new Set();
 const openGroups = new Set();
 const records = new Map();
 const hearing = new Set();
 let pendingHash = location.hash;
 let renaming = null;
+let firing = null;
 let timer = null;
 let boardShown = false;
 // The stylesheet's breakpoint for the aside beside the main column.
@@ -440,10 +451,10 @@ function goalTree(goals) {
 	return render(null);
 }
 
-function editSettings(title, key, fields, action) {
+function editSettings(title, key, fields, action, submitText = "저장") {
 	const dialog = h("dialog", { class: "sheet", "aria-label": title });
 	const status = h("p", { class: "status is-error", role: "status" });
-	const save = h("button", { type: "submit", class: "btn" }, "저장");
+	const save = h("button", { type: "submit", class: "btn" }, submitText);
 	const close = h("button", { type: "button", class: "ctl" }, "닫기");
 	const form = h("form", { class: "sheet-in" }, h("h2", null, title), ...fields.map(([label, input]) =>
 		h("label", { class: "field" }, h("span", { class: "label" }, label), input)), status,
@@ -523,6 +534,62 @@ function openModel(personaId) {
 	], (fields) => command("registry.update", { personaId, patch: { model: fields.model.value || null, thinking: fields.thinking.value } }));
 }
 
+function openHire() {
+	const { orgs, modelOptions, policy } = data.state;
+	const teams = orgs.filter(({ remote }) => !remote).map(({ id, name }) => [id, name]);
+	if (!teams.length) return;
+	const { models, thinkingLevels } = modelOptions;
+	editSettings("채용", "hire", [
+		["팀", selectOf("org", teams)],
+		["이름", h("input", { name: "name", required: true })],
+		["맡는 일", h("input", { name: "job", required: true })],
+		["모델", selectOf("model", [["", "기본 모델"], ...models.map((id) => [id, id])])],
+		["생각 깊이", selectOf("thinking", thinkingLevels.map((level) => [level, level]), "high")],
+		["주 예산 (USD)", h("input", { name: "budget", type: "number", min: "0", step: "any", required: true, value: policy.budget.seeds.role })],
+	], (fields) => command("persona.hire", {
+		org: fields.org.value, name: fields.name.value.trim(), job: fields.job.value.trim(),
+		model: fields.model.value || undefined, thinking: fields.thinking.value, budget: fields.budget.valueAsNumber,
+	}), "채용");
+}
+
+function fireControls(persona) {
+	const id = persona.id;
+	const key = `fire:${id}`;
+	const attrs = { type: "button", class: "ctl", "aria-disabled": lock(key) };
+	const status = h("p", { class: "status is-error", role: "status", "data-fire-status": id });
+	const receipt = fireReceipts.get(id);
+	if (receipt) setStatus(status, receipt.code, receipt);
+	return [
+		h("div", { class: "row-actions" }, ...(firing !== id
+			? [h("button", { ...attrs, "data-fire": id, "data-fk": key }, "해고")]
+			: [
+				h("span", null, `${persona.name} 담당자를 해고할까요?`),
+				h("button", { ...attrs, "data-fire-confirm": id, "data-fk": key }, "해고"),
+				h("button", { ...attrs, "data-fire-cancel": id }, "취소"),
+			])),
+		status,
+	];
+}
+
+async function firePersona(id) {
+	const key = `fire:${id}`;
+	if (busy.has(key) || firing !== id) return;
+	busy.add(key);
+	fireReceipts.delete(id);
+	setStatus($("peopleStatus"), null);
+	render();
+	const receipt = await command("persona.fire", { personaId: id });
+	busy.delete(key);
+	if (!receipt.ok) {
+		fireReceipts.set(id, receipt);
+		render();
+		return;
+	}
+	if (firing === id) firing = null;
+	setStatus($("peopleStatus"), null, receipt);
+	await refresh();
+}
+
 function personRow(persona) {
 	const key = `person:${persona.id}`;
 	const facts = [
@@ -559,6 +626,7 @@ function personRow(persona) {
 					? h("button", { type: "button", class: "ctl", "data-model": persona.id, "data-fk": `model:${persona.id}` }, "모델 설정")
 					: null,
 			),
+			persona.kind === "role" ? fireControls(persona) : null,
 			noteLine(key),
 		),
 	);
@@ -568,6 +636,7 @@ function drawPeople() {
 	const { orgs } = data.state;
 	const personas = data.state.personas.filter((persona) => persona.state === "active");
 	$("peopleSum").textContent = `${personas.length}명`;
+	$("hire").disabled = !orgs.some(({ remote }) => !remote);
 	const place = (persona) => (persona.kind === "head" ? 0 : 1);
 	const rowsOf = (list) => h("div", { class: "rows" }, ...list.map(personRow));
 	const groups = [rowsOf(personas.filter((persona) => persona.kind === "chief"))];
@@ -1020,6 +1089,16 @@ $("app").addEventListener("click", (event) => {
 		return;
 	}
 	if (hit("[data-retry]")) return void refresh();
+	if (hit("#hire")) return openHire();
+	const confirmFire = hit("[data-fire-confirm]");
+	if (confirmFire) return void firePersona(confirmFire.dataset.fireConfirm);
+	const fire = hit("[data-fire]");
+	const cancelFire = hit("[data-fire-cancel]");
+	if (fire || cancelFire) {
+		firing = fire?.dataset.fire ?? null;
+		if (cancelFire) fireReceipts.delete(cancelFire.dataset.fireCancel);
+		return render();
+	}
 	const setup = hit("[data-goal-setup]");
 	if (setup) return openGoalSetup(setup.dataset.goalSetup);
 	const option = hit(".opt, [data-text-answer]");

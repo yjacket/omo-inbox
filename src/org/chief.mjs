@@ -31,6 +31,8 @@ export const VERBS_BY_ACTOR = {
 	"registry.addRemote": OWNER,
 	"registry.rename": OWNER,
 	"registry.update": OWNER,
+	"persona.hire": OWNER,
+	"persona.fire": OWNER,
 	"work.draft": OWNER,
 	"work.revise": OWNER,
 	"work.confirm": OWNER,
@@ -157,7 +159,9 @@ const FACTS = {
 	},
 	route(context) {
 		const goals = context.goals.filter((goal) => goal.state === "open").map(({ id, title, period, weight }) => ({ id, title, period, weight }));
-		return { work: workFacts(context.item), personas: activePersonas(context), goals };
+		const work = workFacts(context.item);
+		if (context.registry.personas.some(({ id, state }) => id === work.requested && state === "retired")) work.requested = null;
+		return { work, personas: activePersonas(context), goals };
 	},
 	check({ item, reworkRounds }) {
 		return { work: workFacts(item), report: item.report, reworkRounds };

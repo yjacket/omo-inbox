@@ -693,5 +693,5 @@ export function createOrgRuntime({
 	}
 
 	const http = createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBody, allow, home: orgDir, now });
-	return { http, personaSession, closeSession, close, home: orgDir };
+	return { http, personaSession, firedSession: core.query.firedSession, closeSession, close, home: orgDir };
 }

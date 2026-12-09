@@ -14,6 +14,8 @@ export const ORG_USAGE = [
 	"org init --chief <id>:<name> --org <id>:<name>:<headId>:<headName> [--org ...] [--model id] [--thinking level] [--confidential] [--paused]",
 	"org status | doctor | metrics | pause | resume",
 	"org rename <id> <name> | update <personaId> --file patch.json",
+	"org hire --org <orgId> --name <name> --job <one line> [--model id] [--thinking level] [--budget USD/week]",
+	"org fire <personaId>",
 	"org order show|ack <workId>",
 	"org order progress <workId> --text t [--next-check iso] | coord <workId> --need t --reason t | report <workId> --file report.json",
 	"org docket show <id> | done <id> [--note t] [--ask question]",
@@ -36,8 +38,12 @@ const CLOSED_WORK = new Set(["done", "cancelled"]);
 class Usage extends Error {}
 
 class Refused extends Error {
-	constructor(res) {
+	constructor(res, json = false) {
 		super(res.status === 0 ? "server unreachable" : (res.json?.code ?? res.json?.error ?? `status ${res.status}`));
+		if (res.json?.code === "busy") {
+			const { workIds, sessionIds } = res.json;
+			this.message = json ? JSON.stringify(res.json) : `busy ${JSON.stringify({ workIds, sessionIds })}`;
+		}
 		this.exit = res.status === 0 ? 3 : 1;
 	}
 }
@@ -153,6 +159,20 @@ const VERBS = {
 	},
 	status: { run: status },
 	doctor: { run: doctor },
+	hire: {
+		need: ["org", "name", "job"],
+		may: ["model", "thinking", "budget"],
+		run(c) {
+			const budget = c.opts.budget === undefined ? undefined : Number(c.opts.budget);
+			if (budget !== undefined && (!Number.isFinite(budget) || budget < 0)) throw new Usage("--budget needs a non-negative USD amount");
+			const args = { ...given(c.opts, { org: "org", name: "name", job: "job", model: "model", thinking: "thinking" }), budget };
+			return c.command("persona.hire", args, (result) => `ok ${result.personaId}`);
+		},
+	},
+	fire: {
+		pos: 1,
+		run: (c) => c.command("persona.fire", { personaId: c.pos[0] }, (result) => `ok ${result.personaId}`),
+	},
 	rename: {
 		pos: 2,
 		run: (c) => c.command("registry.rename", { personaId: c.pos[0], name: c.pos[1] }, (result) => `ok ${result.personaId}`),
@@ -349,7 +369,7 @@ export async function runOrg(argv, { call, out, err, env, cwd, readFile, uuid, s
 				if (session) body.sessionId = session;
 				if (opts.owner) body.owner = true;
 				const res = await call("POST", "/api/org/cmd", body);
-				if (res.status !== 200 || res.json?.ok !== true) throw new Refused(res);
+				if (res.status !== 200 || res.json?.ok !== true) throw new Refused(res, opts.json);
 				c.out(opts.json ? JSON.stringify(res.json) : await line(res.json.result));
 				if (!opts.json) for (const warning of res.json.warnings ?? []) err(warning);
 			},
