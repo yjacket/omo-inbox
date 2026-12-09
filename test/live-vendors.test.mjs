@@ -1,0 +1,807 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { cardDictation, createVendor } from "../web/live-vendors.js";
+import { initialState, reduce } from "../web/live-core.js";
+
+const LIMITS = { idleEndMin: 5, maxSessionMin: 30, rate: 1 };
+
+function turn() {
+	return new Promise((resolve) => setImmediate(resolve));
+}
+
+function fakeClock() {
+	let now = 0;
+	let nextId = 1;
+	const timers = new Map();
+	return {
+		now: () => now,
+		setTimer(fn, ms) {
+			const id = nextId;
+			nextId += 1;
+			timers.set(id, { fn, at: now + ms });
+			return id;
+		},
+		clearTimer(id) {
+			timers.delete(id);
+		},
+		advance(ms) {
+			const until = now + ms;
+			for (;;) {
+				let due = null;
+				for (const [id, timer] of timers) {
+					if (timer.at <= until && (!due || timer.at < due.timer.at)) due = { id, timer };
+				}
+				if (!due) break;
+				timers.delete(due.id);
+				now = due.timer.at;
+				due.timer.fn();
+			}
+			now = until;
+		},
+	};
+}
+
+function fakeFetch(answers) {
+	const calls = [];
+	async function fetch(url, init) {
+		calls.push({ url, body: JSON.parse(init.body) });
+		const answer = answers[url] || { status: 404, body: { ok: false, code: "not_found" } };
+		const { status, body } = typeof answer === "function" ? answer() : answer;
+		return { ok: status < 400, status, json: async () => body };
+	}
+	return { fetch, calls };
+}
+
+function makeStream() {
+	const tracks = [{ stopped: false, stop() { this.stopped = true; } }];
+	return { tracks, getTracks: () => tracks };
+}
+
+function deps(overrides = {}) {
+	const clock = fakeClock();
+	const touched = [];
+	const base = {
+		clock,
+		touched,
+		now: clock.now,
+		setTimer: clock.setTimer,
+		clearTimer: clock.clearTimer,
+		fetch: async () => {
+			touched.push("fetch");
+			throw new Error("unexpected fetch");
+		},
+		getUserMedia: async () => {
+			touched.push("getUserMedia");
+			throw new Error("unexpected getUserMedia");
+		},
+		RTCPeerConnection: class {
+			constructor() {
+				touched.push("RTCPeerConnection");
+			}
+		},
+		WebSocket: class {
+			constructor() {
+				touched.push("WebSocket");
+			}
+		},
+		SpeechRecognition: class {
+			constructor() {
+				touched.push("SpeechRecognition");
+			}
+		},
+		AudioContext: class {
+			constructor() {
+				touched.push("AudioContext");
+			}
+		},
+		speechSynthesis: null,
+		script: [],
+	};
+	return { ...base, ...overrides };
+}
+
+function collect(vendor) {
+	const events = [];
+	vendor.on((event) => events.push(event));
+	return events;
+}
+
+class FakePeer {
+	static last = null;
+	static holdIce = false;
+
+	constructor() {
+		FakePeer.last = this;
+		this.channels = [];
+		this.tracks = [];
+		this.listeners = new Map();
+		this.iceGatheringState = "new";
+		this.closed = false;
+	}
+
+	addTrack(track) {
+		this.tracks.push(track);
+	}
+
+	createDataChannel(label) {
+		const channel = {
+			label,
+			readyState: "connecting",
+			sent: [],
+			send(data) {
+				this.sent.push(JSON.parse(data));
+			},
+			open() {
+				this.readyState = "open";
+				this.onopen();
+			},
+			receive(message) {
+				this.onmessage({ data: JSON.stringify(message) });
+			},
+		};
+		this.channels.push(channel);
+		return channel;
+	}
+
+	async createOffer() {
+		return { type: "offer", sdp: "offer-sdp" };
+	}
+
+	async setLocalDescription(description) {
+		this.localDescription = description;
+		this.iceGatheringState = "gathering";
+	}
+
+	addEventListener(type, fn) {
+		this.listeners.set(type, fn);
+		if (!FakePeer.holdIce) Promise.resolve().then(() => this.finishIce());
+	}
+
+	finishIce() {
+		this.iceGatheringState = "complete";
+		this.listeners.get("icegatheringstatechange")();
+	}
+
+	removeEventListener(type) {
+		this.listeners.delete(type);
+	}
+
+	async setRemoteDescription(description) {
+		this.remoteDescription = description;
+	}
+
+	close() {
+		this.closed = true;
+	}
+}
+
+class FakeAudio {
+	static last = null;
+
+	constructor() {
+		FakeAudio.last = this;
+		this.muted = false;
+	}
+}
+
+function openAiDeps(net) {
+	return deps({ fetch: net.fetch, getUserMedia: async () => makeStream(), RTCPeerConnection: FakePeer, Audio: FakeAudio });
+}
+
+async function startOpenAi() {
+	const net = fakeFetch({ "/api/live/session": { status: 200, body: { vendor: "openai-live", sdp: "answer-sdp", limits: LIMITS } } });
+	const microphone = [];
+	const d = deps({
+		fetch: net.fetch,
+		getUserMedia: async (constraints) => {
+			microphone.push(constraints);
+			return makeStream();
+		},
+		RTCPeerConnection: FakePeer,
+		Audio: FakeAudio,
+	});
+	const vendor = createVendor("openai-live", d);
+	const events = collect(vendor);
+	await vendor.start({ convId: "c1", instructions: "", tools: [], voice: null, limits: LIMITS });
+	const peer = FakePeer.last;
+	const channel = peer.channels[0];
+	channel.open();
+	return { vendor, events, peer, channel, net, microphone, clock: d.clock };
+}
+
+test("openai-live start opens oai-events, posts the offer with convId and kind, and applies the answer", async () => {
+	const { peer, net, microphone } = await startOpenAi();
+	assert.deepEqual(peer.channels.map((channel) => channel.label), ["oai-events"]);
+	assert.equal(microphone[0].audio.echoCancellation, true);
+	assert.equal(microphone[0].audio.noiseSuppression, true);
+	assert.equal(net.calls.length, 1);
+	assert.equal(net.calls[0].url, "/api/live/session");
+	assert.deepEqual(net.calls[0].body, { convId: "c1", vendor: "openai-live", sdp: "offer-sdp" });
+	assert.deepEqual(peer.remoteDescription, { type: "answer", sdp: "answer-sdp" });
+});
+
+test("openai-live maps a function_call to tool_call and toolResult sends two messages", async () => {
+	const { vendor, events, channel } = await startOpenAi();
+	channel.receive({
+		type: "response.event",
+		event: { type: "response.output_item.done", item: { type: "function_call", call_id: "call-1", name: "get_brief", arguments: "{}" } },
+	});
+	assert.deepEqual(events.filter((event) => event.type === "tool_call"), [{ type: "tool_call", id: "call-1", name: "get_brief", args: {} }]);
+	vendor.toolResult("call-1", { ok: true, speech: "x" });
+	assert.deepEqual(channel.sent.map((message) => message.type), ["response.item.create", "response.create"]);
+	assert.equal(channel.sent[0].item.call_id, "call-1");
+});
+
+test("openai-live sendText resolves true on an open channel and false before it opens", async () => {
+	const { vendor, channel } = await startOpenAi();
+	assert.equal(await vendor.sendText("hello", "t1"), true);
+	assert.equal(channel.sent.at(-1).type, "session.thinking.append");
+	channel.readyState = "closing";
+	assert.equal(await vendor.sendText("hello", "t2"), false);
+});
+
+test("openai-live ends itself with reason idle after idleEndMin without owner speech", async () => {
+	const { events, channel, peer, clock } = await startOpenAi();
+	clock.advance(4 * 60000);
+	channel.receive({ type: "session.input_transcript.delta", delta: "hi" });
+	clock.advance(4 * 60000);
+	assert.equal(events.some((event) => event.state === "ended"), false);
+	clock.advance(60000);
+	assert.deepEqual(events.filter((event) => event.state === "ended"), [{ type: "state", state: "ended", reason: "idle" }]);
+	assert.equal(channel.sent.at(-1).type, "session.close");
+	assert.equal(peer.closed, true);
+});
+
+test("openai-live ends itself with reason limit after maxSessionMin", async () => {
+	const { events, channel, clock } = await startOpenAi();
+	for (let minute = 0; minute < 30; minute += 4) {
+		clock.advance(4 * 60000);
+		channel.receive({ type: "session.input_transcript.delta", delta: "." });
+	}
+	assert.deepEqual(events.filter((event) => event.state === "ended"), [{ type: "state", state: "ended", reason: "limit" }]);
+});
+
+function assistantTexts(events) {
+	return events.filter((event) => event.type === "assistant_text" && event.text).map((event) => event.text);
+}
+
+test("openai-live interrupt drops the rest of the reply and lets the next reply through", async () => {
+	const { vendor, events, channel } = await startOpenAi();
+	const audio = FakeAudio.last;
+	channel.receive({ type: "session.output_transcript.delta", delta: "Hel", start_ms: 1000, end_ms: 1200 });
+	vendor.interrupt();
+	assert.equal(audio.muted, true);
+	channel.receive({ type: "session.output_transcript.delta", delta: "lo", start_ms: 1200, end_ms: 1400 });
+	channel.receive({ type: "session.input_transcript.delta", delta: "wait", start_ms: 1300, end_ms: 2000 });
+	channel.receive({ type: "session.output_transcript.delta", delta: " there", start_ms: 1400, end_ms: 1600 });
+	assert.deepEqual(assistantTexts(events), ["Hel"]);
+	assert.equal(audio.muted, true);
+	channel.receive({ type: "session.output_transcript.delta", delta: "Next", start_ms: 2500, end_ms: 2700 });
+	assert.deepEqual(assistantTexts(events), ["Hel", "Next"]);
+	assert.equal(audio.muted, false);
+});
+
+function finals(events) {
+	return events.filter((event) => event.type === "assistant_text" && event.final).length;
+}
+
+function outputDelta(delta, startMs, endMs) {
+	return { type: "session.output_transcript.delta", delta, start_ms: startMs, end_ms: endMs };
+}
+
+test("openai-live ends a reply once its audio has played and the deltas stopped, with one final and then listening", async () => {
+	const { events, channel, clock } = await startOpenAi();
+	channel.receive(outputDelta("Hello", 0, 4000));
+	clock.advance(3999);
+	assert.equal(finals(events), 0);
+	clock.advance(1);
+	assert.deepEqual(events.slice(-2), [{ type: "assistant_text", text: "", final: true }, { type: "state", state: "listening" }]);
+	channel.receive(outputDelta("Again", 4000, 4200));
+	clock.advance(1499);
+	assert.equal(finals(events), 1);
+	clock.advance(1);
+	assert.equal(finals(events), 2);
+	let state = reduce(initialState("c1"), { type: "start" }).state;
+	for (const event of events) state = reduce(state, { type: "vendor", event }).state;
+	assert.deepEqual(state.turns.map((turn) => [turn.role, turn.text, turn.final]), [["assistant", "Hello", true], ["assistant", "Again", true]]);
+	assert.equal(state.phase, "listening");
+});
+
+test("openai-live sendText after an interrupt opens the gate for the next reply", async () => {
+	const { vendor, events, channel } = await startOpenAi();
+	channel.receive(outputDelta("Old", 0, 200));
+	vendor.interrupt();
+	assert.equal(FakeAudio.last.muted, true);
+	assert.equal(await vendor.sendText("typed", "t9"), true);
+	channel.receive(outputDelta("New", 300, 500));
+	assert.deepEqual(assistantTexts(events), ["Old", "New"]);
+	assert.equal(FakeAudio.last.muted, false);
+});
+
+test("openai-live an interrupted reply ends without a final and the gate opens for the next reply", async () => {
+	const { vendor, events, channel, clock } = await startOpenAi();
+	channel.receive(outputDelta("Old", 0, 200));
+	vendor.interrupt();
+	channel.receive(outputDelta(" tail", 200, 400));
+	clock.advance(1500);
+	assert.equal(finals(events), 0);
+	assert.equal(FakeAudio.last.muted, false);
+	channel.receive(outputDelta("New", 3000, 3200));
+	assert.deepEqual(assistantTexts(events), ["Old", "New"]);
+});
+
+test("openai-live emits owner speech before the listening state", async () => {
+	const { events, channel } = await startOpenAi();
+	channel.receive(outputDelta("Talking", 0, 200));
+	channel.receive({ type: "session.input_transcript.delta", delta: "wait", start_ms: 100, end_ms: 300 });
+	const at = events.findIndex((event) => event.type === "user_text");
+	assert.deepEqual(events[at + 1], { type: "state", state: "listening" });
+});
+
+test("openai-live stop during ICE gathering creates no session", async () => {
+	const net = fakeFetch({ "/api/live/session": { status: 200, body: { vendor: "openai-live", sdp: "answer-sdp", limits: LIMITS } } });
+	FakePeer.holdIce = true;
+	try {
+		const vendor = createVendor("openai-live", openAiDeps(net));
+		const starting = vendor.start({ convId: "c7", limits: LIMITS });
+		await turn();
+		assert.equal(FakePeer.last.iceGatheringState, "gathering");
+		await vendor.stop();
+		FakePeer.last.finishIce();
+		await starting;
+		assert.equal(net.calls.length, 0);
+	} finally {
+		FakePeer.holdIce = false;
+	}
+});
+
+test("openai-live stop sends session.close and closes the peer", async () => {
+	const { vendor, events, channel, peer } = await startOpenAi();
+	await vendor.stop();
+	assert.equal(channel.sent.at(-1).type, "session.close");
+	assert.equal(peer.closed, true);
+	assert.deepEqual(events.at(-1), { type: "state", state: "ended", reason: "user" });
+});
+
+class FakeSocket {
+	static all = [];
+
+	constructor(url) {
+		this.url = url;
+		this.sent = [];
+		this.readyState = 0;
+		FakeSocket.all.push(this);
+	}
+
+	send(data) {
+		this.sent.push(JSON.parse(data));
+	}
+
+	open() {
+		this.readyState = 1;
+		this.onopen();
+	}
+
+	receive(message) {
+		this.onmessage({ data: JSON.stringify(message) });
+	}
+
+	close() {
+		this.readyState = 3;
+		if (this.onclose) this.onclose({});
+	}
+}
+
+class FakeAudioContext {
+	static last = null;
+
+	constructor() {
+		FakeAudioContext.last = this;
+		this.sampleRate = 48000;
+		this.currentTime = 0;
+		this.destination = {};
+		this.sources = [];
+		this.modules = [];
+		this.audioWorklet = { addModule: async (url) => this.modules.push(url) };
+	}
+
+	createMediaStreamSource() {
+		return { connect() {} };
+	}
+
+	createBuffer(channels, length, rate) {
+		const data = new Float32Array(length);
+		return { duration: length / rate, getChannelData: () => data };
+	}
+
+	createBufferSource() {
+		const source = { stopped: false, connect() {}, start() {}, stop() { this.stopped = true; } };
+		this.sources.push(source);
+		return source;
+	}
+
+	close() {}
+}
+
+class FakeWorkletNode {
+	constructor(context, name) {
+		this.name = name;
+		this.port = {};
+	}
+
+	disconnect() {}
+}
+
+async function startGemini() {
+	FakeSocket.all = [];
+	let n = 0;
+	const net = fakeFetch({
+		"/api/live/session": () => {
+			n += 1;
+			return { status: 200, body: { vendor: "gemini-live", token: `tok${n}`, wsUrl: "wss://example.invalid/live", setup: { setup: { model: "models/m", sessionResumption: {} } }, limits: LIMITS } };
+		},
+	});
+	const d = deps({
+		fetch: net.fetch,
+		getUserMedia: async () => makeStream(),
+		AudioContext: FakeAudioContext,
+		AudioWorkletNode: FakeWorkletNode,
+		WebSocket: FakeSocket,
+	});
+	const vendor = createVendor("gemini-live", d);
+	const events = collect(vendor);
+	await vendor.start({ convId: "c2", instructions: "", tools: [], voice: null, limits: LIMITS });
+	FakeSocket.all[0].open();
+	return { vendor, events, net, clock: d.clock };
+}
+
+test("gemini-live posts convId and kind, opens the socket with the token and sends setup first", async () => {
+	const { net } = await startGemini();
+	assert.deepEqual(net.calls[0].body, { convId: "c2", vendor: "gemini-live" });
+	const socket = FakeSocket.all[0];
+	assert.match(socket.url, /^wss:\/\/example\.invalid\/live\?access_token=tok1$/);
+	assert.deepEqual(Object.keys(socket.sent[0]), ["setup"]);
+});
+
+test("gemini-live reconnects with the stored handle after goAway", async () => {
+	const { events } = await startGemini();
+	const first = FakeSocket.all[0];
+	first.receive({ sessionResumptionUpdate: { newHandle: "h-1", resumable: true } });
+	first.receive({ goAway: { timeLeft: "5s" } });
+	await turn();
+	assert.equal(FakeSocket.all.length, 2);
+	const second = FakeSocket.all[1];
+	second.open();
+	assert.equal(second.sent[0].setup.sessionResumption.handle, "h-1");
+	assert.ok(events.some((event) => event.state === "reconnecting"));
+});
+
+test("gemini-live does not reconnect after stop", async () => {
+	const { vendor, events, net } = await startGemini();
+	await vendor.stop();
+	FakeSocket.all[0].close();
+	await turn();
+	assert.equal(FakeSocket.all.length, 1);
+	assert.equal(net.calls.length, 1);
+	assert.equal(events.some((event) => event.state === "reconnecting"), false);
+	assert.deepEqual(events.at(-1), { type: "state", state: "ended", reason: "user" });
+});
+
+test("gemini-live interrupted empties the playback queue and emits interrupted", async () => {
+	const { events } = await startGemini();
+	const socket = FakeSocket.all[0];
+	const chunk = Buffer.from(new Int16Array([1, 2, 3, 4]).buffer).toString("base64");
+	socket.receive({ serverContent: { modelTurn: { parts: [{ inlineData: { data: chunk } }, { inlineData: { data: chunk } }] } } });
+	const context = FakeAudioContext.last;
+	assert.equal(context.sources.length, 2);
+	socket.receive({ serverContent: { interrupted: true } });
+	assert.deepEqual(context.sources.map((source) => source.stopped), [true, true]);
+	assert.ok(events.some((event) => event.type === "interrupted"));
+});
+
+test("gemini-live interrupt drops the rest of the reply, asks the server to stop, and plays the next reply", async () => {
+	const { vendor, events } = await startGemini();
+	const socket = FakeSocket.all[0];
+	const context = FakeAudioContext.last;
+	const chunk = Buffer.from(new Int16Array([1, 2]).buffer).toString("base64");
+	socket.receive({ serverContent: { outputTranscription: { text: "A" }, modelTurn: { parts: [{ inlineData: { data: chunk } }] } } });
+	vendor.interrupt();
+	assert.deepEqual(socket.sent.at(-1), { clientContent: { turnComplete: false } });
+	assert.deepEqual(context.sources.map((source) => source.stopped), [true]);
+	socket.receive({ serverContent: { outputTranscription: { text: "B" }, modelTurn: { parts: [{ inlineData: { data: chunk } }] } } });
+	assert.deepEqual(assistantTexts(events), ["A"]);
+	assert.equal(context.sources.length, 1);
+	socket.receive({ serverContent: { interrupted: true } });
+	socket.receive({ serverContent: { turnComplete: true } });
+	assert.equal(events.filter((event) => event.type === "interrupted").length, 1);
+	socket.receive({ serverContent: { outputTranscription: { text: "C" }, modelTurn: { parts: [{ inlineData: { data: chunk } }] } } });
+	assert.deepEqual(assistantTexts(events), ["A", "C"]);
+	assert.deepEqual(context.sources.map((source) => source.stopped), [true, false]);
+});
+
+test("gemini-live opens the gate at the owner's next speech or typed text without a server end", async () => {
+	const chunk = Buffer.from(new Int16Array([1, 2]).buffer).toString("base64");
+	const reply = (text) => ({ serverContent: { outputTranscription: { text }, modelTurn: { parts: [{ inlineData: { data: chunk } }] } } });
+	for (const resume of ["speech", "typed"]) {
+		const { vendor, events } = await startGemini();
+		const socket = FakeSocket.all[0];
+		const context = FakeAudioContext.last;
+		socket.receive(reply("A"));
+		vendor.interrupt();
+		if (resume === "speech") socket.receive({ serverContent: { inputTranscription: { text: "wait" } } });
+		else assert.equal(await vendor.sendText("typed", "t1"), true);
+		socket.receive(reply("C"));
+		assert.deepEqual(assistantTexts(events), ["A", "C"], resume);
+		assert.deepEqual(context.sources.map((source) => source.stopped), [true, false], resume);
+	}
+});
+
+test("gemini-live toolResult sends a toolResponse and sendText a realtime text", async () => {
+	const { vendor } = await startGemini();
+	const socket = FakeSocket.all[0];
+	socket.receive({ toolCall: { functionCalls: [{ id: "f1", name: "next_item", args: {} }] } });
+	vendor.toolResult("f1", { ok: true });
+	assert.deepEqual(socket.sent.at(-1).toolResponse.functionResponses[0], { id: "f1", name: "next_item", response: { result: { ok: true } } });
+	assert.equal(await vendor.sendText("hi", "t1"), true);
+	assert.deepEqual(socket.sent.at(-1), { realtimeInput: { text: "hi" } });
+});
+
+test("gemini-live ends itself with reason idle after idleEndMin", async () => {
+	const { events, clock } = await startGemini();
+	clock.advance(5 * 60000);
+	assert.deepEqual(events.filter((event) => event.state === "ended"), [{ type: "state", state: "ended", reason: "idle" }]);
+});
+
+class FakeRecognition {
+	static last = null;
+
+	constructor() {
+		FakeRecognition.last = this;
+		this.starts = 0;
+	}
+
+	start() {
+		this.starts += 1;
+	}
+
+	abort() {
+		if (this.onend) this.onend();
+	}
+}
+
+class FakeUtterance {
+	constructor(text) {
+		this.text = text;
+	}
+}
+
+function fakeSynthesis() {
+	return {
+		speaking: false,
+		cancels: 0,
+		spoken: [],
+		getVoices: () => [{ lang: "en-US" }, { lang: "ko-KR", default: true, name: "ko" }],
+		speak(utterance) {
+			this.spoken.push(utterance);
+			this.speaking = true;
+		},
+		cancel() {
+			this.cancels += 1;
+			this.speaking = false;
+		},
+	};
+}
+
+async function startWebSpeech(answers = { "/api/live/turn": { status: 200, body: { say: "네", cards: [], draft: null } } }) {
+	const net = fakeFetch(answers);
+	const synthesis = fakeSynthesis();
+	const vendor = createVendor("webspeech", deps({ fetch: net.fetch, SpeechRecognition: FakeRecognition, speechSynthesis: synthesis, SpeechSynthesisUtterance: FakeUtterance }));
+	const events = collect(vendor);
+	await vendor.start({ convId: "c3", instructions: "", tools: [], voice: null, limits: LIMITS });
+	return { vendor, events, net, synthesis, recognition: FakeRecognition.last };
+}
+
+test("webspeech listens in Korean with interim results and restarts after end until stopped", async () => {
+	const { vendor, recognition } = await startWebSpeech();
+	assert.equal(recognition.lang, "ko-KR");
+	assert.equal(recognition.interimResults, true);
+	assert.equal(recognition.starts, 1);
+	recognition.onend();
+	assert.equal(recognition.starts, 2);
+	await vendor.stop();
+	recognition.onend();
+	assert.equal(recognition.starts, 2);
+	assert.equal(vendor.capabilities.fullDuplex, false);
+});
+
+test("webspeech emits a final result as user_text with needsSend", async () => {
+	const { events, recognition } = await startWebSpeech();
+	recognition.onresult({ resultIndex: 0, results: [Object.assign([{ transcript: "보고서 써 줘" }], { isFinal: true })] });
+	assert.deepEqual(events.filter((event) => event.type === "user_text"), [{ type: "user_text", text: "보고서 써 줘", final: true, needsSend: true }]);
+});
+
+test("webspeech sendText posts the turnId to /api/live/turn and speaks the reply in a Korean voice", async () => {
+	const { vendor, net, synthesis, events } = await startWebSpeech();
+	assert.equal(await vendor.sendText("안녕", "turn-7"), true);
+	assert.deepEqual(net.calls[0], { url: "/api/live/turn", body: { convId: "c3", turnId: "turn-7", text: "안녕" } });
+	assert.equal(synthesis.spoken.length, 1);
+	assert.equal(synthesis.spoken[0].text, "네");
+	assert.equal(synthesis.spoken[0].voice.lang, "ko-KR");
+	assert.ok(events.some((event) => event.type === "assistant_text" && event.final && event.text === "네"));
+});
+
+test("webspeech cancels speech when recognition reports speech start", async () => {
+	const { vendor, synthesis, recognition, events } = await startWebSpeech();
+	await vendor.sendText("안녕", "t1");
+	recognition.onspeechstart();
+	assert.equal(synthesis.cancels, 1);
+	assert.ok(events.some((event) => event.type === "interrupted"));
+});
+
+test("webspeech interrupt cancels the speech and emits interrupted", async () => {
+	const { vendor, synthesis, events } = await startWebSpeech();
+	vendor.interrupt();
+	assert.equal(synthesis.cancels, 1);
+	assert.deepEqual(events.filter((event) => event.type === "interrupted"), [{ type: "interrupted" }]);
+});
+
+test("webspeech sendText resolves false when the POST fails", async () => {
+	const { vendor, events } = await startWebSpeech({ "/api/live/turn": { status: 500, body: { ok: false, code: "boom" } } });
+	assert.equal(await vendor.sendText("안녕", "t1"), false);
+	assert.ok(events.some((event) => event.type === "error" && event.code === "boom"));
+});
+
+test("text start touches no microphone, recognition, peer or socket and sendText posts the turnId", async () => {
+	const net = fakeFetch({ "/api/live/turn": { status: 200, body: { say: "답", cards: [], draft: null } } });
+	const d = deps({ fetch: net.fetch });
+	const vendor = createVendor("text", d);
+	const events = collect(vendor);
+	await vendor.start({ convId: "c4", instructions: "", tools: [], voice: null, limits: LIMITS });
+	assert.deepEqual(d.touched, []);
+	assert.equal(await vendor.sendText("할 일", "turn-1"), true);
+	assert.deepEqual(net.calls, [{ url: "/api/live/turn", body: { convId: "c4", turnId: "turn-1", text: "할 일" } }]);
+	assert.deepEqual(d.touched, []);
+	assert.ok(events.some((event) => event.type === "assistant_text" && event.text === "답" && event.final));
+	vendor.interrupt();
+	assert.deepEqual(events.at(-1), { type: "interrupted" });
+});
+
+test("text sendText resolves false when the POST fails", async () => {
+	const net = fakeFetch({ "/api/live/turn": { status: 503, body: { ok: false, code: "down" } } });
+	const vendor = createVendor("text", deps({ fetch: net.fetch }));
+	await vendor.start({ convId: "c5", limits: LIMITS });
+	assert.equal(await vendor.sendText("x", "t1"), false);
+});
+
+test("fake replays its script through the injected timer and records calls on __liveFake", async () => {
+	const d = deps({
+		script: [
+			{ at: 100, event: { type: "state", state: "listening" } },
+			{ at: 500, event: { type: "user_text", text: "안녕", final: true } },
+		],
+	});
+	const vendor = createVendor("fake", d);
+	const events = collect(vendor);
+	await vendor.start({ convId: "c6", limits: LIMITS });
+	assert.equal(events.length, 0);
+	d.clock.advance(100);
+	assert.deepEqual(events, [{ type: "state", state: "listening" }]);
+	d.clock.advance(400);
+	assert.equal(events.length, 2);
+	assert.equal(await vendor.sendText("typed", "t1"), true);
+	vendor.toolResult("call-9", { ok: true });
+	assert.deepEqual(globalThis.__liveFake, { sent: [{ text: "typed", turnId: "t1" }], toolResults: [{ id: "call-9", result: { ok: true } }], interrupts: 0, stops: 0 });
+	vendor.interrupt();
+	assert.deepEqual(events.at(-1), { type: "interrupted" });
+});
+
+test("fake counts interrupt calls on __liveFake", async () => {
+	const vendor = createVendor("fake", deps());
+	await vendor.start({ convId: "c8", limits: LIMITS });
+	vendor.interrupt();
+	vendor.interrupt();
+	assert.equal(globalThis.__liveFake.interrupts, 2);
+	assert.equal(globalThis.__liveFake.stops, 0);
+});
+
+test("fake counts stop calls on __liveFake", async () => {
+	const vendor = createVendor("fake", deps());
+	await vendor.start({ convId: "c9", limits: LIMITS });
+	await vendor.stop();
+	assert.equal(globalThis.__liveFake.stops, 1);
+	await vendor.stop();
+	assert.equal(globalThis.__liveFake.stops, 2);
+	assert.equal(globalThis.__liveFake.interrupts, 0);
+});
+
+test("every kind emits interrupted on interrupt", async () => {
+	const { vendor: openai, events: openaiEvents } = await startOpenAi();
+	openai.interrupt();
+	assert.ok(openaiEvents.some((event) => event.type === "interrupted"));
+	const { vendor: gemini, events: geminiEvents } = await startGemini();
+	gemini.interrupt();
+	assert.ok(geminiEvents.some((event) => event.type === "interrupted"));
+});
+
+function dictationDom(t, Recognition) {
+	const originals = [globalThis.document, globalThis.SpeechRecognition, globalThis.webkitSpeechRecognition];
+	t.after(() => {
+		[globalThis.document, globalThis.SpeechRecognition, globalThis.webkitSpeechRecognition] = originals;
+	});
+	globalThis.SpeechRecognition = Recognition;
+	globalThis.webkitSpeechRecognition = undefined;
+	globalThis.document = { createElement: () => ({ dataset: {}, isConnected: true, getAttribute: () => null, addEventListener(type, action) { this[type] = action; } }) };
+}
+
+const cardField = () => ({ value: "", disabled: false, isConnected: true });
+const speechResult = (transcript) => ({ resultIndex: 0, results: [Object.assign([{ transcript }], { isFinal: true })] });
+
+test("re-review 12: card dictation discards late speech on permission loss or removal and releases input", (t) => {
+	const runs = [];
+	class Recognition {
+		start() { runs.push(this); }
+		abort() { this.aborted = true; }
+	}
+	dictationDom(t, Recognition);
+	let allowed = true;
+	let resumed = 0;
+	const first = cardField();
+	const button = cardDictation(first, { allowed: () => allowed, suspend: () => () => { resumed += 1; } });
+	button.click();
+	const delayed = runs[0].onresult;
+	allowed = false;
+	delayed(speechResult("do not insert"));
+	assert.equal(first.value, "");
+	assert.equal(runs[0].aborted, true);
+	assert.equal(resumed, 1);
+	allowed = true;
+	button.click();
+	runs[1].onresult(speechResult("keep this draft"));
+	assert.equal(first.value, "keep this draft");
+	const late = runs[1].onresult;
+	button.stopDictation();
+	first.isConnected = false;
+	late(speechResult("do not append"));
+	assert.equal(first.value, "keep this draft");
+	assert.equal(resumed, 2);
+	cardDictation(cardField(), { allowed: true }).click();
+	assert.equal(runs.length, 3);
+	runs[2].onend();
+});
+
+test("re-review 12: a vendor-only card can dictate without browser speech and stops with the card", (t) => {
+	dictationDom(t, undefined);
+	const input = cardField();
+	let transcript;
+	let stopped = 0;
+	const button = cardDictation(input, { allowed: false, vendorInput: () => ({ start({ text }) {
+		transcript = text;
+		return () => { stopped += 1; };
+	} }) });
+	assert.ok(button && !button.hidden);
+	button.click();
+	transcript("vendor draft");
+	assert.equal(input.value, "vendor draft");
+	button.stopDictation();
+	transcript("stale text");
+	assert.equal(input.value, "vendor draft");
+	assert.equal(stopped, 1);
+});
+
+test("OpenAI card transport exposes user transcript only, mutes output and releases its peer", async () => {
+	const net = fakeFetch({ "/api/live/session": { status: 200, body: { vendor: "openai-live", sdp: "answer-sdp", limits: LIMITS } } });
+	const vendor = createVendor("openai-live", openAiDeps(net));
+	const events = collect(vendor);
+	await vendor.start({ convId: "card-test", dictation: true });
+	const peer = FakePeer.last;
+	const channel = peer.channels[0];
+	channel.open();
+	channel.receive({ type: "session.input_transcript.delta", delta: "card text" });
+	channel.receive({ type: "session.output_transcript.delta", delta: "not the answer" });
+	channel.receive({ type: "response.event", event: { type: "response.output_item.done", item: { type: "function_call", name: "answer" } } });
+	assert.deepEqual(events.filter(({ type }) => type !== "state"), [{ type: "user_text", text: "card text", final: false }]);
+	assert.equal(FakeAudio.last.muted, true);
+	assert.equal(net.calls[0].body.dictation, true);
+	await vendor.stop();
+	assert.equal(peer.closed, true);
+});

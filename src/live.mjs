@@ -1,0 +1,724 @@
+import fs from "node:fs";
+import path from "node:path";
+import { redact } from "./redact.mjs";
+import { shapeSpeech } from "./org/digest.mjs";
+import { dueText, readback } from "./org/intake.mjs";
+import { hasNegation, tzOffsetMin } from "./org/policy.mjs";
+import { decisionEffectLine, displayOptions } from "./org/proposals.mjs";
+import { OrgError, appendJsonl, readJson, readJsonl, writeJsonIfChanged } from "./org/store.mjs";
+import { say as topicSay } from "./org/topics.mjs";
+
+/**
+ * Live voice on the server (plan todo 26): picks the voice vendor, mints its short-lived session, runs the
+ * LIVE TOOLS against the organization and inbox facades, keeps the conversation log, and answers typed turns
+ * with the keyless brain. Keys stay here: they never reach a return value, an error message or a log line.
+ */
+
+const OPENAI_SESSIONS_URL = "https://api.openai.com/v1/live/sessions";
+const GEMINI_TOKENS_URL = "https://generativelanguage.googleapis.com/v1beta/auth_tokens";
+const GEMINI_WS_URL = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
+// Responses delegation: "Start with gpt-6-luna" (developers.openai.com/api/docs/guides/live-delegation).
+const OPENAI_BACKEND_MODEL = "gpt-6-luna";
+const PAID = ["openai-live", "gemini-live"];
+const ORDER = ["openai-live", "gemini-live", "webspeech"];
+const WATCH_MS = 25 * 1000;
+const TOKEN_START_MS = 60 * 1000;
+const TOKEN_LIFE_MS = 30 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
+// A page that is still there calls watch every WATCH_MS.
+const UNSEEN_MS = 90 * 1000;
+const RESUME_TURNS = 20;
+const MAX_HOPS = 2;
+const TITLE_CHARS = 40;
+const CONV_RE = /^[A-Za-z0-9_-]{1,80}$/;
+const OWNER = { kind: "owner", personaId: null };
+
+const SPEECH = {
+	org_off: "팀이 아직 없습니다.",
+	needs_tap: "화면의 카드를 눌러 확인해 주세요.",
+	persona_session: "그 세션에는 이렇게 보낼 수 없습니다.",
+	cancelled: "초안을 취소했습니다.",
+	done: "처리했습니다.",
+	nothing: "새로 전할 것이 없습니다.",
+	failed: "처리하지 못했습니다.",
+};
+
+const BRAIN_RULES = [
+	"Answer with one JSON object and nothing else: {\"say\": string, \"tool\": null | {\"name\": string, \"args\": object}}.",
+	"`say` is what the voice assistant says to the owner in Korean. Call a tool only when the owner's words need one.",
+	"After a tool runs you get its result and answer again. The tools follow as JSON-schema function declarations.",
+].join("\n");
+
+const str = { type: "string" };
+const TOOLS = [
+	["get_brief", "The inbox brief: sessions, waiting decisions and deferred work.", {}],
+	["org_status", "The organization's state: open work and waiting decisions.", { org: str }],
+	["draft_instruction", "Draft an instruction for a persona; the result is read back to the owner.", {
+		to: str, title: str, body: str, why: str, doneWhen: { type: "array", items: str }, due: str,
+		reversible: { type: "string", enum: ["yes", "no", "unknown"] }, effectKind: str,
+	}, ["title", "body"]],
+	["revise_instruction", "Change fields of the open draft; the new revision is read back.", { draftId: str, patch: { type: "object" } }, ["draftId", "patch"]],
+	["confirm_instruction", "Tell the owner to tap the draft card; never sends anything.", { draftId: str }, ["draftId"]],
+	["cancel_instruction", "Drop the open draft.", { draftId: str }, ["draftId"]],
+	["next_item", "The next report, decision or reminder to tell the owner.", {}],
+	["answer", "Show the current decision card and name the option the owner mentioned, if any. Only a tap on an option answers it.", { proposalId: str, choice: str }, ["proposalId"]],
+	["later", "Defer a decision to a time.", { id: str, when: str }, ["id"]],
+	["topic", "Move in the topic tree.", {
+		move: { type: "string", enum: ["open", "branch", "merge", "park", "resume", "close", "promote"] },
+		id: str, parent: str, title: str, question: str, conclusion: str,
+		effect: { type: "string", enum: ["adopted", "rejected", "conditional", "info", "deferred"] }, resume: { type: "object" },
+	}, ["move"]],
+	["where_are_we", "The current topic, its open branches and what is parked.", {}],
+	["say_to_session", "Draft a message to an inbox session; only the card sends it.", { thread: str, text: str }, ["thread", "text"]],
+	["show", "Show a card on the screen.", { title: str, lines: { type: "array", items: str }, href: str }, ["title", "lines"]],
+	["proposal_signal", "Record how the owner reacted to a decision.", { proposalId: str, signal: str }, ["proposalId", "signal"]],
+];
+const TOOL_NAMES = TOOLS.map(([name]) => name);
+
+export function loadKeys({ home, env, read }) {
+	const raw = read(path.join(home, "live-keys.json"));
+	let file = {};
+	if (raw !== null) {
+		try {
+			file = JSON.parse(raw);
+		} catch {
+			throw new OrgError("bad_keys", "live-keys.json is not valid JSON");
+		}
+	}
+	return { openai: file.openai || env.OPENAI_API_KEY || null, gemini: file.gemini || env.GEMINI_API_KEY || null };
+}
+
+export function toolSchemas() {
+	return TOOLS.map(([name, description, properties, required = []]) => ({ name, description, parameters: { type: "object", properties, required } }));
+}
+
+export function vendorFor(config, keys, env, policy, usedMinutes) {
+	const allowed = policy.voice.allowed;
+	if (allowed.length === 0) return "text";
+	if (env.INBOX_LIVE_FAKE === "1") return "fake";
+	const metered = usedMinutes >= policy.voice.maxMinutesPerDay;
+	const keyOf = { "openai-live": keys.openai, "gemini-live": keys.gemini };
+	const usable = (kind) => allowed.includes(kind) && (!PAID.includes(kind) || (Boolean(keyOf[kind]) && !metered));
+	const wanted = config.live?.vendor;
+	if (wanted === "text") return "text";
+	if (wanted && usable(wanted)) return wanted;
+	return ORDER.find(usable) ?? "text";
+}
+
+function dayStart(nowMs, tz) {
+	const offset = tzOffsetMin(tz) * MINUTE_MS;
+	return Math.floor((nowMs + offset) / DAY_MS) * DAY_MS - offset;
+}
+
+function isPlain(value) {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function masked(text, key) {
+	return redact(key ? text.split(key).join("…") : text);
+}
+
+function parseReply(text) {
+	const start = text.indexOf("{");
+	const end = text.lastIndexOf("}");
+	if (start < 0 || end < start) return null;
+	try {
+		const value = JSON.parse(text.slice(start, end + 1));
+		return isPlain(value) ? value : null;
+	} catch {
+		return null;
+	}
+}
+
+const numberPattern = /[+−-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)/g;
+const numberWords = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+const numberCorrection = /^(?:make (?:it|that)|change (?:it|that) to)\s+([a-z]+)[.!]?$/i;
+const assent = /^(?:yes|yep|ok(?:ay)?|go ahead|sure|네|예|응|그래|좋아요)[.!。]*$/iu;
+const cancelTurn = /^(?:취소|그만|됐어|cancel|never mind)$/iu;
+const laterTurn = /^(?:later|나중에)[.!。]*$/iu;
+const numbersIn = (text) => String(text).match(numberPattern) ?? [];
+const unspaced = (text) => String(text).replace(/\s+/g, "");
+const isSessionMessage = (draft) => typeof draft?.to?.session === "string";
+
+export function createLive({ home, now, fetchImpl, keys, config, env, policy, org, inbox, model, speakable, voiceText, log, setTimer, clearTimer }) {
+	const liveDir = path.join(home, "data", "live");
+	const sessionsFile = path.join(liveDir, "sessions.json");
+	const watchers = new Set();
+	const watchedAt = new Map();
+	const queues = new Map();
+
+	function convDir(convId) {
+		if (typeof convId !== "string" || !CONV_RE.test(convId)) throw new OrgError("bad_conv", "bad conversation id");
+		return path.join(liveDir, convId);
+	}
+	const turnsFile = (convId) => path.join(convDir(convId), "events.jsonl");
+	const stateFile = (convId) => path.join(convDir(convId), "state.json");
+	const readTurns = (convId) => readJsonl(turnsFile(convId)).records;
+
+	function loadState(convId) {
+		const state = { vendor: null, draft: null, tools: {}, turns: {}, ...readJson(stateFile(convId), {}) };
+		if (!state.decisions) {
+			state.decisions = {};
+			for (const result of Object.values(state.tools)) {
+				if (result.card?.decision) state.decisions[result.card.decision.id] = 0;
+				if (result.closedDecision) delete state.decisions[result.closedDecision];
+			}
+		}
+		return state;
+	}
+
+	function serial(convId, task) {
+		convDir(convId);
+		const run = (queues.get(convId) ?? Promise.resolve()).then(task);
+		queues.set(convId, run.then(() => {}, () => {}));
+		return run;
+	}
+
+	const speak = (text) => shapeSpeech(String(text ?? ""), { ...policy().voice, speakable }).speech;
+	const refused = (code, text = SPEECH[code] ?? SPEECH.failed) => ({ ok: false, code, speech: speak(text) });
+
+	// A read-back is never shortened: the whole sentence, scrubbed only, or null when voice cannot carry it
+	// (longer than maxChars, or altered by the scrub).
+	function wholeSpeech(sentence) {
+		const heard = speakable(sentence, Infinity);
+		return heard.length <= policy().voice.maxChars && unspaced(heard) === unspaced(sentence) ? heard : null;
+	}
+
+	function cardSpeech(readback) {
+		return wholeSpeech(`${readback} ${SPEECH.needs_tap}`) ?? speak(SPEECH.needs_tap);
+	}
+	function readSessions() {
+		return readJson(sessionsFile, { sessions: [] }).sessions;
+	}
+
+	// Where an entry's metered time stops: its reported end, else where a pause not yet confirmed began, else its
+	// last sighting once that is old, else now. Computed on every read, so that later sightings count a gap again.
+	function endOf(entry, nowMs) {
+		const unseen = nowMs - entry.lastSeenAt > UNSEEN_MS;
+		const end = entry.endedAt ?? entry.resumedFrom ?? (unseen ? entry.lastSeenAt : nowMs);
+		return Math.min(end, entry.startedAt + entry.maxSessionMin * MINUTE_MS);
+	}
+
+	const lastOpen = (sessions, convId) => sessions.findLast((entry) => entry.convId === convId && entry.endedAt === null);
+
+	function writeSessions(sessions) {
+		const nowMs = now();
+		const from = dayStart(nowMs, policy().tz);
+		writeJsonIfChanged(sessionsFile, { sessions: sessions.filter((entry) => endOf(entry, nowMs) >= from) });
+	}
+
+	function usedMinutes(nowMs) {
+		const from = dayStart(nowMs, policy().tz);
+		const today = (entry) => Math.max(0, endOf(entry, nowMs) - Math.max(entry.startedAt, from));
+		return readSessions().reduce((sum, entry) => sum + today(entry), 0) / MINUTE_MS;
+	}
+
+	function choice() {
+		const nowMs = now();
+		const voice = policy().voice;
+		const used = usedMinutes(nowMs);
+		return {
+			vendor: vendorFor(config, keys, env, policy(), used),
+			limits: { idleEndMin: voice.idleEndMin, rate: voice.rate, maxSessionMin: Math.max(0, Math.floor(voice.maxMinutesPerDay - used)) },
+		};
+	}
+
+	function inputVendors() {
+		if (env.INBOX_LIVE_FAKE === "1" || usedMinutes(now()) >= policy().voice.maxMinutesPerDay) return [];
+		const { allowed } = policy().voice;
+		return PAID.filter((kind) => allowed.includes(kind) && Boolean(kind === "openai-live" ? keys.openai : keys.gemini));
+	}
+
+	function newEntry(convId, vendor, maxSessionMin) {
+		const nowMs = now();
+		return { convId, vendor, startedAt: nowMs, lastSeenAt: nowMs, resumedFrom: null, maxSessionMin, endedAt: null };
+	}
+
+	// One un-ended entry per conversation: a reconnect keeps it, any other start ends it where it was last seen.
+	function mint(convId, vendor, maxSessionMin) {
+		const sessions = readSessions();
+		const entry = lastOpen(sessions, convId);
+		if (entry) {
+			if (entry.vendor === vendor && now() - entry.startedAt < entry.maxSessionMin * MINUTE_MS) return;
+			entry.endedAt = entry.lastSeenAt;
+		}
+		sessions.push(newEntry(convId, vendor, maxSessionMin));
+		writeSessions(sessions);
+	}
+
+	// A start after a pause: the old stream had stopped, so it ends where it was last seen before the pause.
+	function closePaused(convId) {
+		const sessions = readSessions();
+		const entry = lastOpen(sessions, convId);
+		if (!entry || entry.resumedFrom === null) return;
+		entry.endedAt = entry.resumedFrom;
+		writeSessions(sessions);
+	}
+
+	function sessionEnded({ convId, dictation }) {
+		if (dictation === true) watchedAt.delete(convId);
+		const sessions = readSessions();
+		const entry = lastOpen(sessions, convId);
+		if (!entry) return false;
+		entry.endedAt = entry.resumedFrom ?? now();
+		writeSessions(sessions);
+		return true;
+	}
+
+	function markSeen(convId, vendor) {
+		const sessions = readSessions();
+		const entry = lastOpen(sessions, convId);
+		if (!entry) {
+			// A paid stream that is still watched is metered, also after its entry was dropped.
+			if (!PAID.includes(vendor)) return;
+			sessions.push(newEntry(convId, vendor, choice().limits.maxSessionMin));
+		} else {
+			const nowMs = now();
+			// The first sighting after a pause may be a page about to start anew: the pause counts once another follows.
+			if (entry.resumedFrom !== null) entry.resumedFrom = null;
+			else if (nowMs - entry.lastSeenAt > UNSEEN_MS) entry.resumedFrom = entry.lastSeenAt;
+			entry.lastSeenAt = nowMs;
+		}
+		writeSessions(sessions);
+	}
+
+	async function post(url, headers, body, key) {
+		let response;
+		try {
+			response = await fetchImpl(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+		} catch (error) {
+			const message = masked(String(error?.message ?? error), key);
+			log(`live vendor request failed: ${message}`);
+			throw new OrgError("vendor_unreachable", message);
+		}
+		if (!response.ok) throw new OrgError("vendor_refused", `vendor answered ${response.status}`);
+		return response.json();
+	}
+
+	async function registryOf() {
+		const state = await org.query.state();
+		return { orgs: state.orgs, personas: state.personas };
+	}
+
+	// What is said after a topic move: where the talk is now, by name.
+	function topicSpeech(args, topic) {
+		if (args.move === "branch" || args.move === "resume") return topicSay("branch", topic.current);
+		if (args.move === "park") return topicSay("parked", topic.parked.find((node) => node.id === args.id));
+		// After a merge or a close the talk is back at the topic that is current now, unless that one was closed itself.
+		if ((args.move === "merge" || args.move === "close") && topic.current.state === "open") return topicSay("back", null, topic.current);
+		return SPEECH.done;
+	}
+
+	async function topicOf() {
+		if (!org.exists()) return null;
+		try {
+			return await org.query.whereAreWe();
+		} catch (error) {
+			if (error.code === "unknown_topic") return null;
+			throw error;
+		}
+	}
+
+	async function resumeBlock(convId, state) {
+		const turns = readTurns(convId).filter((turn) => turn.final).slice(-RESUME_TURNS);
+		if (!turns.length && !state.draft) return "";
+		const lines = ["[이어지는 대화]", ...turns.map((turn) => `${turn.role}: ${turn.text}`)];
+		if (state.draft) {
+			const { id, revision, to, title, body, why, doneWhen, due, reversible, effectKind } = state.draft;
+			lines.push(`열린 초안: ${JSON.stringify({ id, revision, to, title, body, why, doneWhen, due, reversible, effectKind })}`);
+		}
+		const topic = await topicOf();
+		if (topic) lines.push(`주제: ${topic.current.title}`);
+		return lines.join("\n");
+	}
+
+	function command(convId, suffix, verb, args) {
+		const { tap, ...rest } = args;
+		return org.execute({ commandId: `live-${convId}-${suffix}`, actor: OWNER, verb, args: { ...rest, via: "voice" } });
+	}
+
+	// The server, never the model, says what a session is called.
+	async function named(to) {
+		return typeof to?.session === "string" ? { session: to.session, name: await inbox.title(to.session) } : to;
+	}
+
+	// Every command that drafts, changes or sends to an addressee goes through here: a persona's session is none.
+	async function addressed(to, convId, suffix, verb, args) {
+		if (typeof to?.session === "string" && (await org.query.actorForSession(to.session))) return { ok: false, code: "persona_session" };
+		return command(convId, suffix, verb, args);
+	}
+
+	async function drafted(state, result) {
+		if (!result.ok) return refused(result.code);
+		const draft = result.result.draft;
+		const { tz } = policy();
+		const text = readback(draft, await registryOf(), tz);
+		state.draft = { ...draft, readback: text, deadline: draft.due ? dueText(draft.due, tz) : null };
+		const heard = isSessionMessage(draft) && !draft.to.name ? null : wholeSpeech(`${text} ${SPEECH.needs_tap}`);
+		state.restate = null;
+		return heard === null ? { ...refused("needs_tap"), draft: state.draft } : { ok: true, speech: heard, draft: state.draft };
+	}
+
+	async function decisionCard(id, epoch) {
+		if (!id || !org.exists()) return null;
+		const [record] = await org.query.proposals({ id });
+		if (!record || record.state !== "open") return null;
+		const view = org.query.cardView?.(record, epoch);
+		const proposal = view ? { ...record, cardEpoch: view.cardEpoch, reportCloses: view.reportCloses } : record;
+		const revision = proposal.revisions.at(-1);
+		const cardEpoch = proposal.cardEpoch ?? 0;
+		if (epoch !== undefined && epoch !== cardEpoch) return null;
+		const terms = [...new Set([revision.text, revision.speakable].filter((line) => line?.trim() && line !== proposal.question))];
+		return {
+			title: proposal.question,
+			lines: terms.flatMap((term) => term.split("\n")),
+			href: `/org#${id}`,
+			decision: { id, revision: revision.n, cardEpoch, textEffectLine: decisionEffectLine(proposal), options: displayOptions(proposal).map(({ value, label, effectLine }) => ({ value, label, effectLine })) },
+		};
+	}
+
+	async function showDecision(state, id, choice) {
+		const card = await decisionCard(id);
+		if (!card) return refused("not_found");
+		delete state.decisions[id];
+		state.decisions[id] = card.decision.cardEpoch;
+		const named = card.decision.options.find((option) => option.value === choice);
+		const readBack = [card.title, ...card.lines, named ? `말씀하신 선택지: ${named.label}.` : ""].filter(Boolean).join(" ");
+		return { ...refused("needs_tap"), speech: cardSpeech(readBack), card };
+	}
+
+	async function plain(convId, id, verb, args, text = SPEECH.done) {
+		const result = await command(convId, id, verb, args);
+		return result.ok ? { ok: true, speech: speak(text) } : refused(result.code);
+	}
+
+	async function runTool(convId, state, { id, name, args }) {
+		if (state.tools[id]) return state.tools[id];
+		const result = await toolResult(convId, state, id, name, isPlain(args) ? args : {});
+		state.tools[id] = result;
+		return result;
+	}
+
+	async function toolResult(convId, state, id, name, args) {
+		if (!TOOL_NAMES.includes(name)) return refused("bad_tool");
+		if (name === "get_brief") {
+			const brief = await inbox.brief();
+			return { ok: true, speech: speak(brief.text), card: { title: "브리핑", lines: brief.text.split("\n") } };
+		}
+		if (name === "show") return { ok: true, speech: "", card: { title: args.title, lines: args.lines, href: args.href ?? null } };
+		if (!org.exists()) return refused("org_off");
+		switch (name) {
+			case "org_status": {
+				const status = await org.query.state();
+				const open = Object.entries(status.counts ?? {}).filter(([key]) => key !== "done" && key !== "cancelled").reduce((sum, [, count]) => sum + count, 0);
+				return { ok: true, speech: speak(`열린 일 ${open}건, 답을 기다리는 결정 ${status.openProposals ?? 0}건입니다.`) };
+			}
+			case "draft_instruction": {
+				const to = await named(args.to);
+				return drafted(state, await addressed(to, convId, id, "work.draft", { ...args, to }));
+			}
+			case "revise_instruction": {
+				const to = await named(args.patch?.to);
+				// A patch without an addressee must stay without the key: revise resolves any `to` it finds.
+				const patch = to === undefined ? args.patch : { ...args.patch, to };
+				return drafted(state, await addressed(to, convId, id, "work.revise", { draftId: args.draftId, patch }));
+			}
+			case "confirm_instruction":
+				return { ...refused("needs_tap"), ...(state.draft?.id === args.draftId ? { draft: state.draft } : {}) };
+			case "cancel_instruction": {
+				const result = await command(convId, id, "work.cancel", { draftId: args.draftId });
+				if (!result.ok) return refused(result.code);
+				if (state.draft?.id === args.draftId) state.draft = null;
+				return { ok: true, speech: speak(SPEECH.cancelled), draft: state.draft };
+			}
+			case "next_item": {
+				const [item] = await org.query.digest({ limit: 1 });
+				if (!item) return { ok: true, speech: speak(SPEECH.nothing) };
+				if (item.kind === "ask") {
+					const shown = await showDecision(state, item.id);
+					return { ...shown, item: { kind: item.kind, id: item.id } };
+				}
+				return { ok: true, speech: speak(item.speakable), card: item.card, item: { kind: item.kind, id: item.id } };
+			}
+			case "answer":
+				return showDecision(state, args.proposalId, args.choice);
+			case "later": {
+				const result = await plain(convId, id, "proposal.later", { proposalId: args.id, when: args.when });
+				if (result.ok) delete state.decisions[args.id];
+				return result.ok ? { ...result, closedDecision: args.id } : result;
+			}
+			case "topic": {
+				const result = await command(convId, id, "topic.move", args);
+				if (!result.ok) return refused(result.code);
+				const topic = await topicOf();
+				return { ok: true, speech: speak(topicSpeech(args, topic)), topic };
+			}
+			case "where_are_we": {
+				const topic = await topicOf();
+				if (!topic) return { ok: true, speech: speak(SPEECH.nothing), topic: null };
+				return { ok: true, speech: speak(`지금은 ${topic.current.title} 이야기입니다. 열린 갈래 ${topic.open.length}개, 미뤄 둔 것 ${topic.parked.length}개입니다.`), topic };
+			}
+			case "say_to_session": {
+				const to = await named({ session: args.thread });
+				return drafted(state, await addressed(to, convId, id, "work.draft", { to, title: "", body: args.text }));
+			}
+			case "proposal_signal":
+				return plain(convId, id, "proposal.signal", { proposalId: args.proposalId, signal: args.signal });
+		}
+	}
+
+	function record(convId, turn) {
+		if (typeof turn.turnId !== "string" || turn.turnId === "" || typeof turn.text !== "string") throw new OrgError("bad_turn", "a turn needs turnId and text");
+		const file = turnsFile(convId);
+		const prior = readJsonl(file).records.find((line) => line.turnId === turn.turnId);
+		if (prior) return prior.seq;
+		const line = appendJsonl(file, {
+			at: now(),
+			turnId: turn.turnId,
+			role: turn.role === "assistant" ? "assistant" : "owner",
+			via: turn.via ?? null,
+			text: turn.text,
+			final: turn.final === true,
+			interrupted: turn.interrupted === true,
+		});
+		return line.seq;
+	}
+
+	function vendorAllowed(vendor) {
+		return vendor === null || choice().vendor === vendor;
+	}
+
+	async function renumber(convId, state, turnId, said) {
+		const draft = state.draft;
+		// The read-back title often mirrors the body; repeated quantities within either field are still ambiguous.
+		const fields = [draft.title, draft.body, ...draft.doneWhen].map(numbersIn);
+		const held = new Set(fields.flat());
+		if (held.size === 1 && fields.every((numbers) => numbers.length <= 1) && said.length === 1) {
+			const swap = (value) => String(value ?? "").replace(numberPattern, () => said[0]);
+			const patch = { title: swap(draft.title), body: swap(draft.body), doneWhen: draft.doneWhen.map(swap) };
+			return runTool(convId, state, { id: `${turnId}-renumber`, name: "revise_instruction", args: { draftId: draft.id, patch } });
+		}
+		state.restate = draft.id;
+		return { ok: false, code: "restate", speech: speak("지시를 처음부터 다시 말씀해 주세요.") };
+	}
+
+	async function fallback(convId, state, turnId, text) {
+		const call = (name, args) => runTool(convId, state, { id: `${turnId}-fallback`, name, args });
+		const title = text.split("\n")[0].slice(0, TITLE_CHARS);
+		const words = text.trim();
+		if (laterTurn.test(words)) {
+			for (const [id, epoch] of Object.entries(state.decisions).reverse()) {
+				if (await decisionCard(id, epoch)) return call("later", { id });
+			}
+		}
+		if (assent.test(words)) return refused("needs_tap");
+		if (!state.draft) return call("draft_instruction", { title, body: text });
+		const draftId = state.draft.id;
+		if (cancelTurn.test(words)) return call("cancel_instruction", { draftId });
+		const revise = () => call("revise_instruction", { draftId, patch: { title, body: text } });
+		if (state.restate === draftId || hasNegation(words) || /\binstead\b/iu.test(words)) return revise();
+		const number = numberWords.indexOf(numberCorrection.exec(words)?.[1]?.toLowerCase());
+		const said = number === -1 ? numbersIn(text) : [String(number)];
+		if (said.length) {
+			if (number !== -1 || words === said[0] || /^(?:make (?:it|that)|change (?:it|that) to|응|네|예)\s/iu.test(words)) return renumber(convId, state, turnId, said);
+			return revise();
+		}
+		return refused("needs_tap");
+	}
+
+	async function brain(convId, state, turnId, text, block) {
+		const system = [voiceText(), BRAIN_RULES, JSON.stringify(toolSchemas())].join("\n\n");
+		let prompt = [block, `owner: ${text}`].filter(Boolean).join("\n\n");
+		const cards = [];
+		let last = null;
+		let closedDecision;
+		const result = (say) => ({ say, cards, ...(closedDecision ? { closedDecision } : {}) });
+		for (let hop = 0; ; hop += 1) {
+			const reply = await model.complete({ purpose: "intake", system, prompt });
+			const parsed = reply.ok ? parseReply(reply.text) : null;
+			if (!parsed) {
+				if (hop === 0) last = await fallback(convId, state, turnId, text);
+				if (last?.card) cards.push(last.card);
+				closedDecision = last?.closedDecision ?? closedDecision;
+				return result(last?.speech ?? "");
+			}
+			const wanted = isPlain(parsed.tool) && typeof parsed.tool.name === "string" ? parsed.tool : null;
+			if (!wanted || hop === MAX_HOPS) {
+				const own = typeof parsed.say === "string" && parsed.say;
+				return result(own ? speak(parsed.say) : last?.speech ?? "");
+			}
+			last = await runTool(convId, state, { id: `${turnId}-${hop}`, name: wanted.name, args: wanted.args });
+			if (last.card) cards.push(last.card);
+			closedDecision = last.closedDecision ?? closedDecision;
+			if (last.draft || last.code === "needs_tap" || last.closedDecision) return result(last.speech);
+			prompt += `\n\ntool ${wanted.name}: ${JSON.stringify(last)}`;
+		}
+	}
+
+	function choose({ convId }) {
+		return serial(convId, () => {
+			const state = loadState(convId);
+			const current = choice();
+			state.vendor = current.vendor;
+			writeJsonIfChanged(stateFile(convId), state);
+			return current;
+		});
+	}
+
+	function session({ vendor, sdp, convId, dictation }) {
+		return serial(convId, async () => {
+			const state = loadState(convId);
+			if (PAID.includes(vendor)) {
+				// No stream starts for a page that is not there to be metered.
+				if (!(now() - watchedAt.get(convId) <= UNSEEN_MS)) throw new OrgError("no_watch", "a paid session needs a live watch");
+				closePaused(convId);
+			}
+			const current = choice();
+			if (dictation === true ? !inputVendors().includes(vendor) : vendor !== current.vendor) throw new OrgError("vendor_changed", "the vendor is no longer the current choice");
+			if (vendor === "openai-live" && (typeof sdp !== "string" || sdp === "")) throw new OrgError("need_sdp", "openai-live needs an SDP offer");
+			state.vendor = vendor;
+			writeJsonIfChanged(stateFile(convId), state);
+			const { limits } = current;
+			if (!PAID.includes(vendor)) return { vendor, limits };
+			const instructions = dictation === true ? "Listen and transcribe only. Do not answer or call any tools." : [voiceText(), await resumeBlock(convId, state)].filter(Boolean).join("\n\n");
+			const live = config.live ?? {};
+			let answer;
+			if (vendor === "openai-live") {
+				const tools = dictation === true ? [] : toolSchemas().map((tool) => ({ type: "function", ...tool }));
+				const result = await post(OPENAI_SESSIONS_URL, { authorization: `Bearer ${keys.openai}` }, {
+					session: {
+						model: live.openaiModel ?? "gpt-live-1.1",
+						instructions,
+						audio: { output: { voice: live.openaiVoice ?? "noeul" } },
+						delegation: { type: "responses", responses: { model: live.openaiBackendModel ?? OPENAI_BACKEND_MODEL, instructions, tools, tool_choice: "auto" } },
+					},
+					transport: { type: "webrtc", sdp },
+				}, keys.openai);
+				answer = { vendor, sdp: result.transport.sdp, limits };
+			} else {
+				const nowMs = now();
+				const result = await post(GEMINI_TOKENS_URL, { "x-goog-api-key": keys.gemini }, {
+					uses: 1,
+					expireTime: new Date(nowMs + TOKEN_LIFE_MS).toISOString(),
+					newSessionExpireTime: new Date(nowMs + TOKEN_START_MS).toISOString(),
+				}, keys.gemini);
+				const setup = {
+					setup: {
+						model: `models/${live.geminiModel ?? "gemini-4-live"}`,
+						generationConfig: { responseModalities: ["AUDIO"] },
+						systemInstruction: { parts: [{ text: instructions }] },
+						...(dictation === true ? {} : { tools: [{ functionDeclarations: toolSchemas() }] }),
+						inputAudioTranscription: {},
+						outputAudioTranscription: {},
+						sessionResumption: {},
+						contextWindowCompression: { slidingWindow: {} },
+					},
+				};
+				answer = { vendor, token: result.name, wsUrl: GEMINI_WS_URL, setup, limits };
+			}
+			if (dictation === true && (!watchedAt.has(convId) || !inputVendors().includes(vendor))) {
+				throw new OrgError("vendor_changed", "card voice input ended during setup");
+			}
+			mint(convId, vendor, limits.maxSessionMin);
+			return answer;
+		});
+	}
+
+	function tool({ convId, id, name, args }) {
+		return serial(convId, async () => {
+			const state = loadState(convId);
+			const result = await runTool(convId, state, { id, name, args });
+			writeJsonIfChanged(stateFile(convId), state);
+			return result;
+		});
+	}
+
+	function appendTurn(turn) {
+		return serial(turn.convId, async () => {
+			const state = loadState(turn.convId);
+			const seq = record(turn.convId, turn);
+			return { seq, vendorAllowed: vendorAllowed(state.vendor) };
+		});
+	}
+
+	function turn({ convId, turnId, text }) {
+		return serial(convId, async () => {
+			const state = loadState(convId);
+			if (state.turns[turnId]) return state.turns[turnId];
+			const block = await resumeBlock(convId, state);
+			record(convId, { turnId, role: "owner", via: "text", text, final: true });
+			const answer = { ...await brain(convId, state, turnId, text, block), draft: state.draft };
+			state.turns[turnId] = answer;
+			writeJsonIfChanged(stateFile(convId), state);
+			return answer;
+		});
+	}
+
+	function watch({ convId, vendor, dictation, ready }) {
+		convDir(convId);
+		const card = dictation === true;
+		if (card && !inputVendors().includes(vendor)) return Promise.resolve({ vendorAllowed: false });
+		watchedAt.set(convId, now());
+		if (!card || ready !== true) markSeen(convId, vendor);
+		if (card && ready === true) return Promise.resolve({ vendorAllowed: true });
+		if (!card && !vendorAllowed(vendor)) return Promise.resolve({ vendorAllowed: false });
+		return new Promise((resolve) => {
+			const entry = { vendor, card, settle: null };
+			const timer = setTimer(() => {
+				watchers.delete(entry);
+				resolve({ vendorAllowed: true });
+			}, WATCH_MS);
+			entry.settle = (value) => {
+				clearTimer(timer);
+				watchers.delete(entry);
+				resolve(value);
+			};
+			watchers.add(entry);
+		});
+	}
+
+	function policyChanged() {
+		const current = choice().vendor;
+		for (const entry of [...watchers]) {
+			if (entry.card ? !inputVendors().includes(entry.vendor) : entry.vendor !== current) entry.settle({ vendorAllowed: false });
+		}
+	}
+
+	// A server that stops answers every held watch at once, so none keeps its connection open.
+	function close() {
+		for (const entry of [...watchers]) entry.settle({ vendorAllowed: entry.card ? inputVendors().includes(entry.vendor) : vendorAllowed(entry.vendor) });
+	}
+
+	/** A draft confirmed or cancelled outside the conversation is no longer the open draft of any conversation. */
+	function draftClosed(draftId) {
+		let convIds;
+		try {
+			convIds = fs.readdirSync(liveDir).filter((name) => CONV_RE.test(name));
+		} catch (error) {
+			if (error.code === "ENOENT") return Promise.resolve();
+			throw error;
+		}
+		return Promise.all(
+			convIds.map((convId) =>
+				serial(convId, () => {
+					const state = loadState(convId);
+					if (state.draft?.id !== draftId) return;
+					state.draft = null;
+					writeJsonIfChanged(stateFile(convId), state);
+				}),
+			),
+		);
+	}
+
+	async function conversation(convId) {
+		const state = loadState(convId);
+		// The conversation remembers IDs it showed; the stored proposal supplies today's view.
+		const shown = new Set(Object.values(state.tools).map(({ card }) => card?.decision?.id).filter(Boolean));
+		for (const id of Object.keys(state.decisions)) shown.add(id);
+		const decisions = (await Promise.all([...shown].map((id) => decisionCard(id)))).filter(Boolean);
+		return { turns: readTurns(convId), draft: state.draft, topic: await topicOf(), decisions, decision: decisions.at(-1) ?? null };
+	}
+
+	return { choose, inputVendors, session, sessionEnded, tool, appendTurn, turn, watch, policyChanged, draftClosed, conversation, close };
+}

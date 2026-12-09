@@ -1,0 +1,699 @@
+<!doctype html>
+<html lang="ko">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+	<meta name="color-scheme" content="light dark">
+	<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f3f4f6">
+	<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111214">
+	<meta name="description" content="팀과 담당자, 내 결정, 맡긴 일을 보는 곳">
+	<meta name="robots" content="noindex">
+	<link rel="icon" href="data:,">
+	<title>팀</title>
+	<style>
+		/*
+		 * 팀 (web/org.html, web/org.js). Tokens are web/inbox.html's `:root` and its dark overrides, copied by name
+		 * and value (DESIGN.md tables), with `--accent-rgb` and `--tap` from web/thread.html. The names under
+		 * "this page" are new: the section heading step, the wide measure with its aside for the two-column
+		 * layout, and the sizes of the meter, the switch and the sheet (scrim and shadow as in web/report.css).
+		 * State is text first and colour only accompanies it; depth is borders only; radius: controls 8px,
+		 * rows 10px, chips pill; spacing on the 4px base.
+		 */
+		:root {
+			color-scheme: light dark;
+			--bg: #f3f4f6;
+			--surface: #fcfcfd;
+			--ink: #15171b;
+			--ink-2: #5b6069;
+			--ink-3: #6b707b;
+			--ink-rgb: 21 23 27;
+			--accent: #b4530a;
+			--accent-rgb: 180 83 10;
+			--accent-ink: #fff7ee;
+			--ok: #1b6e3f;
+			--ok-rgb: 27 110 63;
+			--danger: #b42318;
+			--danger-rgb: 180 35 24;
+			--line: rgb(var(--ink-rgb) / 0.10);
+			--line-soft: rgb(var(--ink-rgb) / 0.06);
+			--wash-1: rgb(var(--ink-rgb) / 0.04);
+			--wash-2: rgb(var(--ink-rgb) / 0.08);
+			--font: "Pretendard Variable", Pretendard, "Apple SD Gothic Neo", "Malgun Gothic", "Segoe UI", system-ui, sans-serif;
+			--mono: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+			--fs-title: 1.375rem;
+			--fs-row: 0.9375rem;
+			--fs-body: 0.875rem;
+			--fs-cap: 0.8125rem;
+			--fs-micro: 0.75rem;
+			--s1: 4px;
+			--s2: 8px;
+			--s3: 12px;
+			--s4: 16px;
+			--s5: 20px;
+			--s6: 24px;
+			--s8: 32px;
+			--s10: 40px;
+			--r-xs: 4px;
+			--r-ctl: 8px;
+			--r-row: 10px;
+			--r-pill: 999px;
+			--t-micro: 120ms ease-out;
+			--measure: 920px;
+			--dot: 8px;
+			--tap: 44px;
+			/* this page */
+			--fs-head: 1.125rem;
+			--fs-input: 1rem;
+			--measure-wide: 1180px;
+			--aside: 380px;
+			--panel: 560px;
+			--chip-h: 20px;
+			--facts-label: 4.5rem;
+			--meter-w: 64px;
+			--meter-h: 6px;
+			--switch-w: 44px;
+			--switch-h: 26px;
+			--knob: 20px;
+			--chevron: 7px;
+			--opt-min: 15rem;
+			--sk-delay: 400ms;
+			--scrim: rgb(0 0 0 / 0.25);
+			--shadow-sheet: 0 10px 30px rgb(0 0 0 / 0.25);
+		}
+		@media (prefers-color-scheme: dark) {
+			:root {
+				--bg: #111214;
+				--surface: #191b1f;
+				--ink: #ecedef;
+				--ink-2: #a2a7b1;
+				--ink-3: #8a8f99;
+				--ink-rgb: 236 237 239;
+				--accent: #f0a35c;
+				--accent-rgb: 240 163 92;
+				--accent-ink: #1d1206;
+				--ok: #6cc48f;
+				--ok-rgb: 108 196 143;
+				--danger: #f08a80;
+				--danger-rgb: 240 138 128;
+			}
+		}
+
+		*, *::before, *::after { box-sizing: border-box; }
+		[hidden] { display: none !important; }
+		html { background: var(--bg); -webkit-text-size-adjust: 100%; scrollbar-color: rgb(var(--ink-rgb) / 0.3) transparent; }
+		body {
+			margin: 0;
+			font: 400 var(--fs-body) / 1.5 var(--font);
+			color: var(--ink);
+			-webkit-font-smoothing: antialiased;
+		}
+		::selection { background: rgb(var(--accent-rgb) / 0.22); color: var(--ink); }
+		button, input, select, textarea { font: inherit; }
+		h1, h2, h3, h4, dt, .label { word-break: keep-all; }
+		h1, h2, h3 { text-wrap: balance; }
+		.vh { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+		.page { max-width: var(--measure); margin: 0 auto; padding: var(--s6) var(--s4) var(--s10); }
+
+		/* header: ‹ Inbox, 팀, 대화 */
+		.top { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); margin-bottom: var(--s5); }
+		.heads { display: flex; align-items: center; gap: var(--s3); min-width: 0; }
+		.tools { display: flex; align-items: center; gap: var(--s2); flex: none; margin-left: auto; }
+		h1 { margin: 0; font-size: var(--fs-title); font-weight: 700; letter-spacing: -0.01em; line-height: 1.2; }
+		.back {
+			flex: none;
+			display: inline-flex;
+			align-items: center;
+			min-width: var(--tap);
+			min-height: var(--tap);
+			/* the padding gives the label its tap target; the equal negative margin keeps the text at the page edge */
+			margin-inline: calc(var(--s2) * -1);
+			padding-inline: var(--s2);
+			font-size: var(--fs-cap);
+			color: var(--ink-2);
+			text-decoration: none;
+			white-space: nowrap;
+			transition: color var(--t-micro);
+		}
+		.back:hover { color: var(--ink); }
+		.back:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: var(--r-xs); }
+
+		/* controls: quiet .ctl, the committing .btn; a control whose command runs is aria-disabled, so it keeps the focus */
+		.ctl {
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			flex: none;
+			min-width: var(--tap);
+			min-height: var(--tap);
+			padding: 0 var(--s4);
+			font-size: var(--fs-cap);
+			font-weight: 600;
+			color: var(--ink-2);
+			background: var(--surface);
+			border: 1px solid var(--line);
+			border-radius: var(--r-ctl);
+			white-space: nowrap;
+			text-decoration: none;
+			cursor: pointer;
+			transition: background-color var(--t-micro), color var(--t-micro);
+		}
+		.ctl:hover:not([aria-disabled="true"]) { background-color: var(--wash-1); color: var(--ink); }
+		.ctl:active:not([aria-disabled="true"]) { background-color: var(--wash-2); }
+		.ctl[aria-disabled="true"] { color: var(--ink-3); background: transparent; cursor: default; }
+		.ctl:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+		.btn {
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			flex: none;
+			min-width: calc(var(--tap) * 2);
+			min-height: var(--tap);
+			padding: 0 var(--s5);
+			font-size: var(--fs-cap);
+			font-weight: 700;
+			color: var(--accent-ink);
+			background: var(--accent);
+			border: 1px solid transparent;
+			border-radius: var(--r-ctl);
+			white-space: nowrap;
+			cursor: pointer;
+			transition: filter var(--t-micro);
+		}
+		.btn:hover:not([aria-disabled="true"]) { filter: brightness(1.06); }
+		/* while its command runs the button keeps its box and its label, in the quiet ink: dimmed by opacity the label would fall under 3:1 */
+		.btn[aria-disabled="true"] { color: var(--ink-3); background: var(--surface); border-color: var(--line); cursor: default; }
+		.btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+
+		/* notice: a read that failed, with its retry */
+		.notice {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: center;
+			gap: var(--s2) var(--s3);
+			margin-bottom: var(--s3);
+			padding: var(--s2) var(--s3);
+			border-radius: var(--r-ctl);
+			background: rgb(var(--danger-rgb) / 0.10);
+			color: var(--danger);
+			font-size: var(--fs-cap);
+		}
+		/* the retry sits on the surface: on a second danger wash its text would fall under 4.5:1 */
+		.notice button {
+			min-height: var(--tap);
+			padding: 0 var(--s3);
+			font-weight: 600;
+			color: var(--danger);
+			background: var(--surface);
+			border: 1px solid var(--line);
+			border-radius: var(--r-ctl);
+			cursor: pointer;
+			transition: background-color var(--t-micro);
+		}
+		.notice button:hover { background: var(--bg); }
+		.notice button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+		/* 멈춤: above everything while the organization is paused */
+		.paused {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: center;
+			gap: var(--s2) var(--s3);
+			margin-bottom: var(--s4);
+			padding: var(--s2) var(--s2) var(--s2) var(--s4);
+			border-radius: var(--r-row);
+			background: var(--wash-2);
+		}
+		.paused strong { margin-right: auto; font-size: var(--fs-row); font-weight: 700; }
+
+		/* section links */
+		.jump {
+			display: flex;
+			flex-wrap: wrap;
+			gap: var(--s1);
+			margin-bottom: var(--s6);
+			padding: var(--s1);
+			background: var(--surface);
+			border: 1px solid var(--line);
+			border-radius: var(--r-row);
+		}
+		.jump a {
+			flex: 1 1 auto;
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			gap: var(--s1);
+			min-height: var(--tap);
+			padding: 0 var(--s3);
+			border-radius: var(--r-ctl);
+			font-size: var(--fs-cap);
+			font-weight: 600;
+			color: var(--ink-2);
+			text-decoration: none;
+			white-space: nowrap;
+			transition: background-color var(--t-micro), color var(--t-micro);
+		}
+		.jump a:hover { background: var(--wash-1); color: var(--ink); }
+		.jump a:active { background: var(--wash-2); }
+		.jump a:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+		.count {
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			min-width: var(--chip-h);
+			height: var(--chip-h);
+			padding: 0 var(--s1);
+			border-radius: var(--r-pill);
+			background: var(--accent);
+			color: var(--accent-ink);
+			font-size: var(--fs-micro);
+			font-weight: 700;
+			font-variant-numeric: tabular-nums;
+		}
+
+		/* sections: one column on a phone, an aside beside the main column when wide. 팀, 담당자 and 설정 come from
+		 * the read that shows the board at all, so its placeholder and its notice above the board are theirs too.
+		 * On one column 내 결정 stands first in .cols while a decision waits (placeDecide in org.js), so the order
+		 * on screen is the order of the document in both layouts. */
+		.cols, .col { display: grid; gap: var(--s8); min-width: 0; align-content: start; }
+		.sec { min-width: 0; scroll-margin-top: var(--s4); }
+		.sec-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s1) var(--s3); margin: 0 var(--s1) var(--s3); }
+		h2 { margin: 0; font-size: var(--fs-head); font-weight: 700; letter-spacing: -0.01em; line-height: 1.3; }
+		.sum { font-size: var(--fs-cap); color: var(--ink-2); font-variant-numeric: tabular-nums; }
+		.sec-body { display: grid; gap: var(--s4); min-width: 0; }
+		.group { min-width: 0; }
+		.group-head { display: flex; align-items: baseline; gap: var(--s2); margin: 0 var(--s1) var(--s2); min-width: 0; }
+		h3 { margin: 0; font-size: var(--fs-body); font-weight: 700; line-height: 1.4; overflow-wrap: anywhere; }
+		h4 { margin: 0; font-size: var(--fs-cap); font-weight: 700; color: var(--ink-2); }
+
+		/* rows: the Inbox list surface */
+		.rows { margin: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-row); overflow: hidden; }
+		.row {
+			display: grid;
+			grid-template-columns: minmax(0, 1fr) auto;
+			column-gap: var(--s3);
+			row-gap: var(--s1);
+			padding: var(--s3) var(--s4);
+			scroll-margin-top: var(--s4);
+		}
+		.row + .row { border-top: 1px solid var(--line-soft); }
+		.row > * { grid-column: 1 / -1; min-width: 0; }
+		.row > .row-head { grid-column: 1; }
+		.row > .side { grid-column: 2; grid-row: 1; }
+		.row-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); }
+		.title { margin: 0; font-size: var(--fs-row); font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+		.side {
+			align-self: start;
+			display: flex;
+			align-items: center;
+			gap: var(--s2);
+			margin: 0;
+			/* the title's first line box, so the smaller text sits on the same line */
+			min-height: calc(var(--fs-row) * 1.35);
+			font-size: var(--fs-cap);
+			font-variant-numeric: tabular-nums;
+			color: var(--ink-3);
+			white-space: nowrap;
+		}
+		.side.on { color: var(--ink); font-weight: 600; }
+		.meta { margin: 0; font-size: var(--fs-cap); color: var(--ink-2); overflow-wrap: anywhere; }
+		.text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+		.id { font-family: var(--mono); font-size: var(--fs-micro); color: var(--ink-2); overflow-wrap: anywhere; }
+		.none { color: var(--ink-3); }
+		.dot { flex: none; width: var(--dot); height: var(--dot); border-radius: 50%; background: var(--accent); }
+		.row-actions { display: flex; flex-wrap: wrap; gap: var(--s2); margin-top: var(--s1); }
+		.status { margin: 0; font-size: var(--fs-cap); color: var(--ink-2); overflow-wrap: anywhere; }
+		.status:empty { display: none; }
+		.status.is-error { color: var(--danger); }
+		.plain { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s1); }
+
+		.chip {
+			display: inline-flex;
+			align-items: center;
+			height: var(--chip-h);
+			padding: 0 var(--s2);
+			border-radius: var(--r-pill);
+			font-size: var(--fs-micro);
+			font-weight: 600;
+			line-height: 1;
+			white-space: nowrap;
+		}
+		.chip-needs { background: var(--accent); color: var(--accent-ink); }
+		.chip-working { background: var(--wash-2); color: var(--ink-2); }
+		.chip-ended { color: var(--ink-3); border: 1px solid var(--line); }
+		.chip-ok, .rec { background: rgb(var(--ok-rgb) / 0.14); color: var(--ok); }
+		.chip-blocked { background: rgb(var(--danger-rgb) / 0.14); color: var(--danger); }
+
+		.goal-tree { margin: 0; padding-inline-start: var(--s4); }
+		.org-goals { margin-top: var(--s3); }
+		.goal-tree li + li, .goal-tree .goal-tree { margin-top: var(--s1); }
+
+		/* 팀: one block each, label and value pairs */
+		.block { display: grid; gap: var(--s3); padding: var(--s3) var(--s4); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-row); }
+		.facts { display: grid; gap: var(--s2); margin: 0; }
+		.facts > div { display: grid; grid-template-columns: var(--facts-label) minmax(0, 1fr); column-gap: var(--s3); align-items: baseline; }
+		.facts dt { font-size: var(--fs-cap); color: var(--ink-2); }
+		.facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+		.budget { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); font-size: var(--fs-cap); color: var(--ink-2); font-variant-numeric: tabular-nums; }
+		/* the bar is the share of the cap that is used; its colour and the word after the figures are the level */
+		.bar { flex: none; width: var(--meter-w); height: var(--meter-h); border-radius: var(--r-pill); background: var(--wash-2); overflow: hidden; }
+		/* anything used shows, however small its share */
+		.bar i { display: block; min-width: var(--s1); height: 100%; border-radius: inherit; background: var(--ok); }
+		.level { font-weight: 600; color: var(--ok); }
+		.budget[data-level="warn"] .bar i { background: var(--accent); }
+		.budget[data-level="warn"] .level { color: var(--accent); }
+		.budget[data-level="stop"] .bar i { background: var(--danger); }
+		.budget[data-level="stop"] .level { color: var(--danger); }
+
+		/* 내 결정, 채용·통폐합 제안: one button per option, the recommended one first */
+		.opts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(var(--opt-min), 100%), 1fr)); gap: var(--s2); margin-top: var(--s1); }
+		.opt {
+			display: grid;
+			gap: calc(var(--s1) / 2);
+			width: 100%;
+			min-height: var(--tap);
+			padding: var(--s2) var(--s3);
+			text-align: left;
+			color: var(--ink);
+			background: transparent;
+			border: 1px solid var(--line);
+			border-radius: var(--r-ctl);
+			cursor: pointer;
+			transition: background-color var(--t-micro);
+		}
+		.opt:hover:not([aria-disabled="true"]) { background-color: var(--wash-1); }
+		.opt:active:not([aria-disabled="true"]) { background-color: var(--wash-2); }
+		.opt[aria-disabled="true"] { color: var(--ink-3); cursor: default; }
+		.opt:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+		.opt-label { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); font-weight: 600; overflow-wrap: anywhere; }
+		.why { font-size: var(--fs-cap); color: var(--ink-2); overflow-wrap: anywhere; }
+		.opt[aria-disabled="true"] .why { color: inherit; }
+
+		/* 담당자, 일: a row opens (its actions, its record); closed groups fold */
+		details > summary { list-style: none; cursor: pointer; }
+		details > summary::-webkit-details-marker { display: none; }
+		details > summary::before {
+			content: "";
+			flex: none;
+			width: var(--chevron);
+			height: var(--chevron);
+			border-right: 1px solid var(--ink-2);
+			border-bottom: 1px solid var(--ink-2);
+			transform: rotate(-45deg);
+			transition: transform var(--t-micro);
+		}
+		details[open] > summary::before { transform: rotate(45deg); }
+		details > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: var(--r-xs); }
+		details.group > summary { align-items: center; min-height: var(--tap); margin-bottom: 0; }
+		details.group[open] > summary { margin-bottom: var(--s2); }
+		details.row { display: block; padding: 0; }
+		details.row > summary {
+			display: grid;
+			grid-template-columns: auto minmax(0, 1fr) auto;
+			column-gap: var(--s3);
+			row-gap: var(--s1);
+			min-height: var(--tap);
+			padding: var(--s3) var(--s4);
+			transition: background-color var(--t-micro);
+		}
+		details.row > summary:hover { background: var(--wash-1); }
+		details.row > summary::before { margin-top: calc((var(--fs-row) * 1.35 - var(--chevron)) / 2); }
+		details.row > summary > * { grid-column: 2 / -1; min-width: 0; }
+		details.row > summary > .title, details.row > summary > .row-head { grid-column: 2; }
+		details.row > summary > .side { grid-column: 3; grid-row: 1; }
+		.detail { display: grid; gap: var(--s3); padding: 0 var(--s4) var(--s4) calc(var(--s4) + var(--chevron) + var(--s3)); }
+		.detail section { display: grid; gap: var(--s1); min-width: 0; }
+		.events { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s1); font-size: var(--fs-cap); }
+		.events li { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: var(--s3); }
+		.events time { color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+		/* 개선: a measure and its value */
+		.kv { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s3); }
+		.kv dt { min-width: 0; overflow-wrap: anywhere; }
+		.kv dd { flex: none; margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+		/* forms: 팀 만들기, 채용, 이름 바꾸기 */
+		.panel { display: grid; gap: var(--s4); padding: var(--s4); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-row); }
+		/* the one panel of a page with nothing else on it stands in the middle of the column */
+		.start { max-width: var(--panel); margin-inline: auto; }
+		.field { display: grid; gap: var(--s1); min-width: 0; }
+		.label { font-size: var(--fs-cap); font-weight: 600; color: var(--ink-2); }
+		input:not([type="checkbox"]), select, textarea {
+			width: 100%;
+			min-height: var(--tap);
+			padding: 0 var(--s3);
+			/* 1rem: below that iOS zooms the page when the field takes focus */
+			font-size: var(--fs-input);
+			color: var(--ink);
+			background: var(--bg);
+			/* the edge is what says where a field is: the ink that stands 3:1 off the surface, as the switch's track does */
+			border: 1px solid var(--ink-3);
+			border-radius: var(--r-ctl);
+			caret-color: var(--accent);
+		}
+		textarea { padding: var(--s2) var(--s3); line-height: 1.4; resize: vertical; }
+		input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+		::placeholder { color: var(--ink-3); opacity: 1; }
+		.actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--s2); }
+		.orgs-field, .org-rows { display: grid; gap: var(--s2); }
+		.org-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) var(--tap); gap: var(--s2); align-items: center; }
+		.org-row .ctl { padding: 0; }
+		/* one organization cannot be taken out, so its row keeps the full width */
+		.org-rows[data-single] .org-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+		.org-rows[data-single] .ctl { display: none; }
+		.add { justify-self: start; }
+
+
+		/* a row with its control at the end: the switches (회사 자료 PC, 음성 업체) and 멈추기 */
+		.ctl-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); min-height: var(--tap); }
+		.rows > .ctl-row { padding: var(--s2) var(--s4); }
+		label.ctl-row { cursor: pointer; }
+		.switch-label { display: grid; gap: calc(var(--s1) / 2); min-width: 0; }
+		.switch { flex: none; display: inline-flex; align-items: center; gap: var(--s2); font-size: var(--fs-cap); color: var(--ink-2); }
+		.switch:has(input:checked) .switch-off, .switch:not(:has(input:checked)) .switch-on { display: none; }
+		input[role="switch"] {
+			appearance: none;
+			-webkit-appearance: none;
+			position: relative;
+			flex: none;
+			width: var(--switch-w);
+			height: var(--switch-h);
+			margin: 0;
+			border-radius: var(--r-pill);
+			background: var(--ink-3);
+			cursor: pointer;
+			transition: background-color var(--t-micro);
+		}
+		input[role="switch"]::before {
+			content: "";
+			position: absolute;
+			top: calc((var(--switch-h) - var(--knob)) / 2);
+			left: calc((var(--switch-h) - var(--knob)) / 2);
+			width: var(--knob);
+			height: var(--knob);
+			border-radius: 50%;
+			background: var(--surface);
+			transition: transform var(--t-micro);
+		}
+		input[role="switch"]:checked { background: var(--ok); }
+		input[role="switch"]:checked::before { transform: translateX(calc(var(--switch-w) - var(--switch-h))); }
+		/* while its command runs the switch keeps its colours: dimmed, its track would fall under 3:1 */
+		input[role="switch"][aria-disabled="true"] { cursor: default; }
+		input[role="switch"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+		/* sheet: a bottom sheet on a phone, a centred panel from 720px (the composer dialog of DESIGN.md) */
+		.sheet {
+			position: fixed;
+			inset: auto 0 0 0;
+			width: 100%;
+			max-width: none;
+			max-height: calc(100dvh - var(--s6));
+			margin: 0;
+			padding: 0;
+			border: 0;
+			border-radius: var(--r-row) var(--r-row) 0 0;
+			background: var(--surface);
+			color: var(--ink);
+			box-shadow: var(--shadow-sheet);
+			overscroll-behavior: contain;
+		}
+		.sheet::backdrop { background: var(--scrim); }
+		.sheet-in { display: grid; gap: var(--s3); padding: var(--s4) var(--s4) max(var(--s4), env(safe-area-inset-bottom)); }
+		.sheet h2 { font-size: var(--fs-row); line-height: 1.35; overflow-wrap: anywhere; }
+		.sheet h2:focus-visible { outline: 0; }
+		.sheet-lines { display: grid; gap: var(--s2); color: var(--ink-2); }
+		.sheet-lines:empty { display: none; }
+		.sheet-lines p { margin: 0; overflow-wrap: anywhere; }
+		/* the button that is the tap, then 닫기: the order and widths of the live page's sheet */
+		.sheet-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: var(--s2); }
+		.sheet-row .btn { min-width: 0; padding-block: var(--s2); white-space: normal; }
+
+		/* empty, loading */
+		.empty {
+			margin: 0;
+			padding: var(--s6) var(--s4);
+			text-align: center;
+			color: var(--ink-2);
+			background: var(--surface);
+			border: 1px dashed var(--line);
+			border-radius: var(--r-row);
+		}
+		.sk {
+			display: grid;
+			gap: var(--s2);
+			padding: var(--s3) var(--s4);
+			background: var(--surface);
+			border: 1px solid var(--line);
+			border-radius: var(--r-row);
+			/* a read that answers at once never shows its placeholder */
+			animation: sk-in 1ms linear var(--sk-delay) both;
+		}
+		.sk i { height: var(--s3); border-radius: var(--r-xs); background: var(--wash-2); }
+		.sk i:first-child { width: 46%; }
+		.sk i:last-child { width: 28%; }
+		@keyframes sk-in { from { opacity: 0; } to { opacity: 1; } }
+
+		@media (min-width: 720px) {
+			.page { padding: var(--s8) var(--s6) var(--s10); }
+			.sheet {
+				inset: 0;
+				width: min(var(--panel), calc(100vw - var(--s4) * 2));
+				height: fit-content;
+				max-height: calc(100dvh - var(--s8) * 2);
+				margin: auto;
+				border-radius: var(--r-row);
+			}
+			.sheet-in { padding: var(--s5); }
+		}
+		@media (min-width: 1024px) {
+			.page { max-width: var(--measure-wide); }
+			.cols { grid-template-columns: var(--aside) minmax(0, 1fr); }
+		}
+		@media (max-width: 360px) {
+			.ctl { padding: 0 var(--s2); }
+		}
+		@media (prefers-reduced-motion: reduce) {
+			*, *::before, *::after { transition: none !important; }
+		}
+	</style>
+</head>
+<body>
+	<div class="page">
+		<header class="top">
+			<div class="heads">
+				<a class="back" href="/">‹ Inbox</a>
+				<h1>팀</h1>
+			</div>
+			<nav class="tools" aria-label="도구">
+				<a class="ctl" href="/live">대화</a>
+			</nav>
+		</header>
+		<main id="app" aria-busy="true">
+			<div class="notice" id="stateError" role="status" hidden>
+				<span>불러오지 못했습니다</span>
+				<button type="button" data-retry>다시 시도</button>
+			</div>
+			<div class="sk" id="stateWait" aria-hidden="true"><i></i><i></i></div>
+
+			<form class="panel start" id="startForm" novalidate hidden>
+				<h2>팀 만들기</h2>
+				<label class="field">
+					<span class="label">총괄 이름</span>
+					<input type="text" name="chief" autocomplete="off">
+				</label>
+				<div class="orgs-field" role="group" aria-label="팀">
+					<div class="org-rows" id="orgRows">
+						<div class="org-row" aria-hidden="true"><span class="label">팀 이름</span><span class="label">리더 이름</span></div>
+					</div>
+					<button type="button" class="ctl add" id="addOrg">팀 추가</button>
+				</div>
+				<label class="ctl-row">
+					<span class="switch-label">
+						<span class="title">회사 자료 PC</span>
+						<span class="meta">음성 업체를 모두 끈 채로 시작합니다</span>
+					</span>
+					<span class="switch"><span class="switch-off">꺼짐</span><span class="switch-on">켜짐</span><input type="checkbox" role="switch" name="confidential"></span>
+				</label>
+				<p class="status is-error" id="startStatus" role="status"></p>
+				<div class="actions"><button type="submit" class="btn" id="startSubmit">만들기</button></div>
+			</form>
+
+			<div id="board" hidden>
+				<div class="paused" id="paused" role="status" hidden>
+					<strong>멈춤</strong>
+					<span class="status is-error" id="resumeStatus"></span>
+					<button type="button" class="btn" id="resume">재개</button>
+				</div>
+				<nav class="jump" aria-label="섹션">
+					<a href="#orgs">팀</a>
+					<a href="#people">담당자</a>
+					<a href="#decide">내 결정<span class="count" id="decideCount" hidden></span></a>
+					<a href="#work">일</a>
+					<a href="#calendar">일정</a>
+					<a href="#settings">설정</a>
+				</nav>
+				<div class="cols" id="cols">
+					<div class="col">
+						<section class="sec" id="orgs" aria-labelledby="orgsTitle">
+							<div class="sec-head"><h2 id="orgsTitle">팀</h2><span class="sum" id="orgsSum"></span></div>
+							<div class="sec-body" id="orgsBody"></div>
+						</section>
+						<section class="sec" id="people" aria-labelledby="peopleTitle">
+							<div class="sec-head"><h2 id="peopleTitle">담당자</h2><span class="sum" id="peopleSum"></span></div>
+							<div class="sec-body" id="peopleBody"></div>
+						</section>
+					</div>
+					<div class="col" id="main">
+						<section class="sec" id="decide" aria-labelledby="decideTitle">
+							<div class="sec-head"><h2 id="decideTitle">내 결정</h2><span class="sum" id="decideSum"></span></div>
+							<div class="notice" id="decideError" role="status" hidden><span>불러오지 못했습니다</span><button type="button" data-retry>다시 시도</button></div>
+							<div class="sec-body" id="decideBody" aria-busy="true"><div class="sk" aria-hidden="true"><i></i><i></i></div></div>
+						</section>
+						<section class="sec" id="work" aria-labelledby="workTitle">
+							<div class="sec-head"><h2 id="workTitle">일</h2><span class="sum" id="workSum"></span></div>
+							<div class="notice" id="workError" role="status" hidden><span>불러오지 못했습니다</span><button type="button" data-retry>다시 시도</button></div>
+							<div class="sec-body" id="workBody" aria-busy="true"><div class="sk" aria-hidden="true"><i></i><i></i></div></div>
+						</section>
+						<section class="sec" id="calendar" aria-labelledby="calendarTitle">
+							<div class="sec-head"><h2 id="calendarTitle">일정</h2><span class="sum" id="calendarSum"></span></div>
+							<div class="notice" id="calendarError" role="status" hidden><span>불러오지 못했습니다</span><button type="button" data-retry>다시 시도</button></div>
+							<div class="sec-body" id="calendarBody" aria-busy="true"><div class="sk" aria-hidden="true"><i></i><i></i></div></div>
+						</section>
+						<section class="sec" id="settings" aria-labelledby="settingsTitle">
+							<div class="sec-head"><h2 id="settingsTitle">설정</h2></div>
+							<div class="sec-body" id="settingsBody"></div>
+						</section>
+					</div>
+				</div>
+			</div>
+		</main>
+	</div>
+
+	<dialog class="sheet" id="confirmSheet" aria-labelledby="confirmTitle" aria-describedby="confirmLines">
+		<div class="sheet-in">
+			<h2 id="confirmTitle" tabindex="-1"></h2>
+			<div class="sheet-lines" id="confirmLines"></div>
+			<p class="status is-error" id="confirmStatus" role="status"></p>
+			<div class="sheet-row">
+				<button type="button" class="btn" id="confirmOk"></button>
+				<button type="button" class="ctl" id="confirmClose">닫기</button>
+			</div>
+		</div>
+	</dialog>
+	<dialog class="sheet" id="renameSheet" aria-labelledby="renameTitle">
+		<form class="sheet-in" id="renameForm" novalidate>
+			<h2 id="renameTitle">이름 바꾸기</h2>
+			<label class="field">
+				<span class="label">이름</span>
+				<input type="text" name="name" autocomplete="off">
+			</label>
+			<p class="status is-error" id="renameStatus" role="status"></p>
+			<div class="sheet-row">
+				<button type="submit" class="btn" id="renameSubmit">저장</button>
+				<button type="button" class="ctl" id="renameClose">닫기</button>
+			</div>
+		</form>
+	</dialog>
+	<noscript><p class="empty">이 페이지는 JavaScript가 필요합니다.</p></noscript>
+	<script type="module" src="/web/org.js"></script>
+</body>
+</html>

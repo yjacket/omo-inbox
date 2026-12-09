@@ -1,0 +1,697 @@
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { buildBrief, speakable } from "./brief.mjs";
+import { createLive, loadKeys } from "./live.mjs";
+import { noticeItemInput, validateNotice } from "./notices.mjs";
+import { createOrgGit } from "./org-git.mjs";
+import { createOrgLauncher } from "./org-launch.mjs";
+import { createOrgModel } from "./org-model.mjs";
+import { renderVoice } from "./org/charter.mjs";
+import { createKernel } from "./org/kernel.mjs";
+import { orgHome, orgPaths } from "./org/paths.mjs";
+import { ORG_PRODUCER } from "./policy.mjs";
+import { loadPolicy } from "./org/policy.mjs";
+import { decisionEffectLine, displayOptions } from "./org/proposals.mjs";
+import { personaModelOptions } from "./org/registry.mjs";
+import { OrgError, readJson, readJsonl, writeJsonIfChanged } from "./org/store.mjs";
+
+/**
+ * The organization and live routes of the inbox server (plan todo 27), and the runtime behind them: the kernel with
+ * its launcher, git, model seam and inbox adapters, the live module, the confirm tokens and the tick timer.
+ */
+
+// The installed server never runs on fakes: these reach the new modules only from a home other than the default one.
+export const QA_HOOKS = ["INBOX_ORG_LAUNCH_SINK", "INBOX_ORG_TAB_SINK", "INBOX_ORG_MODEL_SINK", "INBOX_LIVE_FAKE"];
+
+const TICK_MS = 60 * 1000;
+const TOKEN_MS = 2 * 60 * 1000;
+const FAILED_TICKS = 3;
+const OWNER = { kind: "owner", personaId: null };
+const NOTICES = "_notices";
+const GEMINI_ORIGIN = "wss://generativelanguage.googleapis.com";
+const LIVE_POSTS = new Set(["vendor", "session", "tool", "turns", "turn", "watch", "end"]);
+const STATUS = { forbidden: 403, unknown_actor: 403, not_found: 404, no_org: 404, vendor_unreachable: 502, vendor_refused: 502 };
+
+const liveCsp = (csp) => `${csp.replace("connect-src 'self'", `connect-src 'self' ${GEMINI_ORIGIN}`)}; media-src 'self' blob:`;
+const PAGES = { live: { file: "live.html", csp: liveCsp }, org: { file: "org.html", csp: liveCsp } };
+// A screen confirms a draft or a proposal at the revision its card showed; a policy change has no revision.
+const REVISED = new Set(["draft", "proposal"]);
+const CONFIRMABLE = new Set([...REVISED, "policy"]);
+
+function isPlain(value) {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function statusOf(code) {
+	return STATUS[code] ?? (code.startsWith("bad_") ? 400 : 409);
+}
+
+// The engine writes the files the usage reader reads while it runs: one it cannot read is skipped, never fatal.
+function listDir(dir) {
+	try {
+		return fs.readdirSync(dir);
+	} catch {
+		return [];
+	}
+}
+
+// A name from a task record is used only when it cannot lead out of its folder.
+function plainName(value) {
+	return typeof value === "string" && value !== "" && value !== "." && value !== ".." && path.basename(value) === value;
+}
+
+function readText(file) {
+	try {
+		return fs.readFileSync(file, "utf8");
+	} catch (error) {
+		if (error.code === "ENOENT") return null;
+		throw error;
+	}
+}
+
+export function moduleEnv(env, home, homedir = os.homedir) {
+	// path.relative compares the way the platform does: case-insensitively on Windows.
+	if (path.relative(path.resolve(home), path.resolve(homedir(), ".omo-inbox")) !== "") return env;
+	const out = { ...env };
+	for (const key of QA_HOOKS) delete out[key];
+	return out;
+}
+
+export function agentDirOf(env, homedir = os.homedir) {
+	return env.OMO_CODING_AGENT_DIR || env.PI_CODING_AGENT_DIR || env.SENPI_CODING_AGENT_DIR || path.join(homedir(), ".omo", "agent");
+}
+
+// --- session usage, read the way omo-health's tasks.mjs finds sessions and their task children -----------------
+
+/** omo-task's project folder name: `<basename>-<sha256(realpath)[0..12]>`. */
+function projectStoreName(cwd) {
+	const resolved = path.resolve(cwd);
+	let real = resolved;
+	try {
+		real = fs.realpathSync.native(resolved);
+	} catch {
+		real = resolved;
+	}
+	return `${path.basename(real).replace(/[^\p{L}\p{N}._-]/gu, "_") || "root"}-${crypto.createHash("sha256").update(real).digest("hex").slice(0, 12)}`;
+}
+
+/** omo-task's own rule: anything but a plain (dot-less) folder is a record, or a folder holding one. */
+function hasRecordEntries(dir) {
+	let entries;
+	try {
+		entries = fs.readdirSync(dir, { withFileTypes: true });
+	} catch (error) {
+		return error.code !== "ENOENT" && error.code !== "ENOTDIR";
+	}
+	return entries.some((entry) => !(entry.isDirectory() && !entry.name.includes(".")) || hasRecordEntries(path.join(dir, entry.name)));
+}
+
+function taskStore(cwd, agentDir) {
+	const local = path.join(path.resolve(cwd), ".omo", "senpi-task");
+	let stat;
+	try {
+		stat = fs.statSync(local, { throwIfNoEntry: false });
+	} catch {
+		stat = undefined;
+	}
+	if (stat && (!stat.isDirectory() || hasRecordEntries(local))) return local;
+	return path.join(agentDir, "projects", projectStoreName(cwd), "senpi-task");
+}
+
+// A line still being written is not an entry yet; a file that cannot be read has none.
+function readEntries(file) {
+	let text;
+	try {
+		text = fs.readFileSync(file, "utf8");
+	} catch {
+		return [];
+	}
+	return text.split("\n").filter(Boolean).flatMap((line) => {
+		try {
+			return [JSON.parse(line)];
+		} catch {
+			return [];
+		}
+	});
+}
+
+// A record still being written is no task yet.
+function readTask(file) {
+	try {
+		const task = JSON.parse(fs.readFileSync(file, "utf8"));
+		return isPlain(task) && plainName(task.task_id) && (task.child_session_id == null || plainName(task.child_session_id)) ? task : null;
+	} catch {
+		return null;
+	}
+}
+
+function sessionFile(agentDir, sessionId) {
+	const root = path.join(agentDir, "sessions");
+	for (const folder of listDir(root)) {
+		const name = listDir(path.join(root, folder)).find((entry) => entry.endsWith(`_${sessionId}.jsonl`));
+		if (name) return path.join(root, folder, name);
+	}
+	return null;
+}
+
+/** The file named for the child session, else the folder's only transcript. */
+function childFile(store, taskId, childSessionId) {
+	const dir = path.join(store, "children", taskId, "sessions", taskId);
+	const names = listDir(dir).filter((name) => name.endsWith(".jsonl"));
+	if (childSessionId && childSessionId !== taskId) {
+		const exact = names.find((name) => name.endsWith(`_${childSessionId}.jsonl`));
+		return exact ? path.join(dir, exact) : null;
+	}
+	return names.length === 1 ? path.join(dir, names[0]) : null;
+}
+
+function addUsage(total, entries, fromMs, toMs) {
+	for (const entry of entries) {
+		const usage = entry?.message?.role === "assistant" ? entry.message.usage : null;
+		if (!isPlain(usage)) continue;
+		if (entry.timestamp !== undefined) {
+			const at = typeof entry.timestamp === "number" ? entry.timestamp : Date.parse(entry.timestamp);
+			if (!(at >= fromMs && at <= toMs)) continue;
+		}
+		total.usd += Number(usage.cost?.total) || 0;
+		total.tokens += Number(usage.totalTokens) || 0;
+	}
+}
+
+export function createUsageReader(agentDir) {
+	return (sessionId, fromMs, toMs) => {
+		const file = sessionFile(agentDir, sessionId);
+		if (!file) return null;
+		const entries = readEntries(file);
+		const total = { usd: 0, tokens: 0 };
+		addUsage(total, entries, fromMs, toMs);
+		const cwd = entries.find((entry) => entry.type === "session")?.cwd;
+		if (typeof cwd !== "string") return total;
+		const store = taskStore(cwd, agentDir);
+		const tasks = listDir(path.join(store, "tasks"))
+			.filter((name) => name.endsWith(".json"))
+			.map((name) => readTask(path.join(store, "tasks", name)))
+			.filter(Boolean);
+		const parents = new Set([sessionId]);
+		const counted = new Set();
+		for (let grew = true; grew; ) {
+			grew = false;
+			for (const task of tasks) {
+				if (counted.has(task.task_id) || !parents.has(task.parent_session_id)) continue;
+				counted.add(task.task_id);
+				grew = true;
+				parents.add(task.child_session_id ?? task.task_id);
+				const child = childFile(store, task.task_id, task.child_session_id);
+				if (child) addUsage(total, readEntries(child), fromMs, toMs);
+			}
+		}
+		return total;
+	};
+}
+
+// --- memory reflection usage: the engine's own runs for a persona, outside its sessions --------------------------
+
+// Only real folders and files are walked, so a link never leads out of the runs folder.
+function transcriptsBelow(dir) {
+	let entries;
+	try {
+		entries = fs.readdirSync(dir, { withFileTypes: true });
+	} catch {
+		return [];
+	}
+	return entries.flatMap((entry) => {
+		const full = path.join(dir, entry.name);
+		if (entry.isDirectory()) return transcriptsBelow(full);
+		return entry.isFile() && entry.name.endsWith(".jsonl") ? [full] : [];
+	});
+}
+
+export function createMemoryUsageReader(memoryRoot) {
+	return (memoryId, fromMs, toMs) => {
+		if (!plainName(memoryId)) return null;
+		const runs = path.join(memoryRoot, "agents", memoryId, "runtime", "reflection", "runs");
+		try {
+			if (!fs.lstatSync(runs).isDirectory()) return null;
+		} catch {
+			return null;
+		}
+		const total = { usd: 0, tokens: 0 };
+		for (const file of transcriptsBelow(runs)) addUsage(total, readEntries(file), fromMs, toMs);
+		return total;
+	};
+}
+
+// --- routes -----------------------------------------------------------------------------------------------
+
+export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBody, allow, home, now }) {
+	const P = orgPaths(home);
+	const tokens = new Map();
+
+	async function answer(res, run) {
+		try {
+			const { status = 200, body } = await run();
+			sendJson(res, status, body);
+		} catch (error) {
+			if (!(error instanceof OrgError)) throw error;
+			sendJson(res, statusOf(error.code), { ok: false, code: error.code });
+		}
+	}
+
+	const forbidden = (res) => sendJson(res, 403, { error: "forbidden" });
+	const missing = { status: 404, body: { ok: false, code: "not_found" } };
+
+	/** A session reads a record only when it was launched for it, or for a docket about that work item. */
+	function belongs(sessionId, { workId, docketId }) {
+		const launched = readJsonl(P.sessions).records.filter((entry) => entry.sessionId === sessionId);
+		if (docketId) return launched.some((entry) => entry.docketId === docketId);
+		return launched.some((entry) => entry.workId === workId || (entry.docketId && readJson(P.docketFile(entry.docketId), null)?.workId === workId));
+	}
+
+	async function getApi(parts, query) {
+		if (parts[2] === "live") return { body: await live.conversation(parts[4]) };
+		const [, , , what, id] = parts;
+		if (what === "state" && parts.length === 4) {
+			if (!kernel.exists()) return { body: { exists: false } };
+			const state = await kernel.query.state();
+			const modelOptions = personaModelOptions(state.policy);
+			return { body: { exists: true, ...state, modelOptions, inputVendors: live.inputVendors?.() ?? [] } };
+		}
+		if (!kernel.exists()) return { status: 404, body: { ok: false, code: "no_org" } };
+		const q = (key) => query.get(key) ?? undefined;
+		const filter = (keys) => Object.fromEntries(keys.filter((key) => query.has(key)).map((key) => [key, query.get(key)]));
+		if (parts.length === 5 && (what === "work" || what === "dockets")) {
+			const session = query.get("session");
+			const record = what === "work" ? { workId: id } : { docketId: id };
+			if (session !== null && !belongs(session, record)) return { status: 403, body: { ok: false, code: "forbidden" } };
+			const found = what === "work" ? kernel.query.workItem(id) : await kernel.query.docket(id);
+			return found ? { body: found } : missing;
+		}
+		if (parts.length !== 4) return missing;
+		switch (what) {
+			case "work":
+				return { body: { items: kernel.query.work(filter(["state", "org", "assignee"])) } };
+			case "topics":
+				return { body: kernel.query.topics() };
+			case "digest": {
+				const limit = Number.parseInt(q("limit") ?? "", 10);
+				return { body: { items: kernel.query.digest(Number.isInteger(limit) ? { limit } : {}) } };
+			}
+			case "proposals":
+				return { body: { items: kernel.query.proposals(filter(["state", "org", "workId", "family"])).map((record) => {
+					const view = kernel.query.cardView?.(record);
+					const proposal = view ? { ...record, cardEpoch: view.cardEpoch, reportCloses: view.reportCloses } : record;
+					return { ...proposal, cardEpoch: proposal.cardEpoch ?? 0, textEffectLine: decisionEffectLine(proposal), options: displayOptions(proposal) };
+				}) } };
+			case "calendar":
+				return { body: kernel.query.calendar({ from: q("from"), to: q("to") }) };
+			case "export":
+				return { body: kernel.query.export(q("org")) };
+			case "metrics": {
+				const from = Number(q("from"));
+				const to = Number(q("to"));
+				return { body: kernel.query.metrics({ from: Number.isFinite(from) ? from : undefined, to: Number.isFinite(to) ? to : undefined }) };
+			}
+			case "cycles":
+				return { body: { items: kernel.query.cycles() } };
+			default:
+				return missing;
+		}
+	}
+
+	async function handleGet(res, parts, query, access) {
+		const page = parts.length === 2 && Object.hasOwn(PAGES, parts[1]) ? PAGES[parts[1]] : null;
+		const api = parts[1] === "api" && (parts[2] === "org" || (parts[2] === "live" && parts[3] === "conversation" && parts.length === 5));
+		if (!page && !api) return false;
+		if (!allow(access, "read")) return forbidden(res);
+		if (page) return sendPage(res, path.join(webDir, page.file), page.csp);
+		return answer(res, () => getApi(parts, query));
+	}
+
+	function prune() {
+		const at = now();
+		for (const [token, grant] of tokens) if (grant.expiresAt <= at) tokens.delete(token);
+	}
+
+	/** What a tap on the screen confirms for this command. */
+	function claimOf(verb, args) {
+		if (verb === "work.confirm") return { type: "draft", id: args.draftId, choice: "confirm" };
+		if (verb === "proposal.answer") return { type: "proposal", id: args.proposalId, revision: args.revision, choice: args.choice ?? null, text: args.text ?? null };
+		if (verb === "policy.set") return { type: "policy", id: args.key, revision: null, choice: JSON.stringify(args.value) };
+		return null;
+	}
+
+	/** The one-time grant this command redeems, removed from the store when it matches. */
+	function redeem(token, verb, args) {
+		prune();
+		const grant = typeof token === "string" ? tokens.get(token) : undefined;
+		const claim = grant ? claimOf(verb, args) : null;
+		if (!claim || grant.type !== claim.type || grant.id !== claim.id || grant.choice !== claim.choice || grant.text !== (claim.text ?? null)) return null;
+		if (claim.revision !== undefined && grant.revision !== claim.revision) return null;
+		tokens.delete(token);
+		return grant;
+	}
+
+	function actorFor(body, access) {
+		if (access !== "local" || body.sessionId == null) return OWNER;
+		const actor = kernel.query.actorForSession(body.sessionId);
+		if (actor) return actor;
+		return body.owner === true ? OWNER : null;
+	}
+
+	async function command(body, access) {
+		const actor = actorFor(body, access);
+		if (!actor) return { status: 403, body: { ok: false, code: "unknown_actor" } };
+		let { tap, cardEpoch, alias, tapGrant, reportEpoch, precondition, ...args } = isPlain(body.args) ? body.args : {};
+		let verb = body.verb;
+		if (actor.kind === "owner" && verb === "work.decide") {
+			const { proposalId, workId, revision, rework } = args;
+			const [record] = kernel.query.proposals({ id: proposalId });
+			if (record?.family !== "ask" || record.workId !== workId || (rework !== undefined && typeof rework !== "boolean")) {
+				return { status: 409, body: { ok: false, code: "needs_tap" } };
+			}
+			args = { proposalId, revision, choice: rework === true ? "continue" : "finish" };
+			verb = "proposal.answer";
+		}
+		const grant = actor.kind === "owner" ? redeem(body.confirm, verb, args) : null;
+		if (actor.kind === "owner" && verb === "proposal.answer" && !grant) return { status: 409, body: { ok: false, code: "needs_tap" } };
+		if (!grant && args.via === "screen" && verb !== "proposal.answer") delete args.via;
+		// The kernel checks the granted revision again when the command runs, after anything queued before it.
+		if (grant) Object.assign(args, { tap: true, via: "screen" }, REVISED.has(grant.type) ? { revision: grant.revision } : {});
+		if (grant?.type === "proposal") Object.assign(args, {
+			cardEpoch: grant.cardEpoch, precondition: grant.precondition, tapGrant: true,
+		});
+		const result = await kernel.execute({ commandId: body.commandId, actor, verb, args });
+		// A conversation whose open draft was settled here must not take the next words as an answer to it.
+		const settledDraft = result.ok && (verb === "work.confirm" || verb === "work.cancel") && result.result?.draftId;
+		if (settledDraft) await live.draftClosed(settledDraft);
+		return { status: result.ok ? 200 : statusOf(result.code), body: result };
+	}
+
+	function confirmToken(body) {
+		const { subject, revision = null, choice, text = null } = body;
+		const proposal = subject?.type === "proposal";
+		const answer = typeof choice === "string" || (proposal && choice === null && typeof text === "string" && text.trim() !== "");
+		const shape = isPlain(subject) && CONFIRMABLE.has(subject.type) && typeof subject.id === "string" && answer && (text === null || (proposal && typeof text === "string"));
+		if (!shape || (REVISED.has(subject.type) ? !Number.isInteger(revision) : revision !== null)) {
+			return { status: 400, body: { ok: false, code: "bad_confirm" } };
+		}
+		let cardEpoch;
+		let precondition;
+		if (proposal) {
+			const [record] = kernel.query.proposals({ id: subject.id });
+			if (!record || record.state !== "open") return { status: 409, body: { ok: false, code: "bad_state" } };
+			cardEpoch = record.cardEpoch ?? 0;
+			if (revision !== record.revisions.at(-1)?.n) {
+				return { status: 409, body: { ok: false, code: "stale_revision" } };
+			}
+			const current = kernel.query.cardView?.(record);
+			if (current && !Number.isInteger(body.cardEpoch)) {
+				return { status: 409, body: { ok: false, code: "stale_card", message: "the displayed cardEpoch is required" } };
+			}
+			if (current) {
+				const view = kernel.query.cardView(record, body.cardEpoch);
+				if (!view) return { status: 409, body: { ok: false, code: "stale_card", message: `decision target proposal ${record.id} card is outdated; show it again` } };
+				const fingerprint = view.fingerprints.find(([value]) => value === choice)?.[1];
+				if (fingerprint) precondition = { fingerprint, reportCloses: view.reportCloses };
+			} else if (body.cardEpoch !== undefined && body.cardEpoch !== cardEpoch) {
+				return { status: 409, body: { ok: false, code: "stale_revision" } };
+			}
+		}
+		prune();
+		const token = crypto.randomBytes(18).toString("base64url");
+		const expiresAt = now() + TOKEN_MS;
+		tokens.set(token, { type: subject.type, id: subject.id, revision, choice, text, cardEpoch, precondition, expiresAt });
+		return { body: { token, expiresAt } };
+	}
+
+	async function handlePost(res, req, parts, access) {
+		const orgRoute = parts[1] === "api" && parts[2] === "org" && parts.length === 4 && (parts[3] === "cmd" || parts[3] === "confirm");
+		const liveRoute = parts[1] === "api" && parts[2] === "live" && parts.length === 4 && LIVE_POSTS.has(parts[3]);
+		if (!orgRoute && !liveRoute) return false;
+		if (!allow(access, "feedback")) return forbidden(res);
+		const body = await readBody(req);
+		if (parts[3] === "confirm" || (liveRoute && parts[3] === "end")) {
+			if (body.sessionId !== undefined || body.session !== undefined) return forbidden(res);
+			// The end of a voice session is the live module's own record, with or without an organization.
+			if (parts[3] === "end") return answer(res, () => ({ body: { ok: true, ended: live.sessionEnded({ convId: body.convId, dictation: body.dictation === true }) } }));
+			return answer(res, () => confirmToken(body));
+		}
+		if (parts[3] === "cmd") return answer(res, () => command(body, access));
+		const run = {
+			vendor: () => live.choose(body),
+			session: () => live.session(body),
+			tool: () => live.tool(body),
+			turns: () => live.appendTurn(body),
+			turn: () => live.turn(body),
+			watch: () => live.watch(body),
+		}[parts[3]];
+		return answer(res, async () => ({ body: await run() }));
+	}
+
+	return { handleGet, handlePost };
+}
+
+// --- the runtime the server wires ---------------------------------------------------------------------------
+
+export function createOrgRuntime({
+	home,
+	env,
+	fetchImpl,
+	now,
+	setTimer,
+	clearTimer,
+	scheduler,
+	threads,
+	store,
+	addItem,
+	sendToSession,
+	isLive,
+	cli,
+	config,
+	webDir,
+	sendJson,
+	sendPage,
+	readBody,
+	allow,
+	log,
+	homedir = os.homedir,
+}) {
+	const orgDir = orgHome(env, homedir, home);
+	const P = orgPaths(orgDir);
+	const hooksEnv = moduleEnv(env, home, homedir);
+	const memoryRoot = env.INBOX_ORG_MEMORY_ROOT || path.join(homedir(), ".omo", "memory");
+	const launcher = createOrgLauncher({ env: hooksEnv, home, orgHome: orgDir, setTimer, clearTimer, log, now });
+	const policy = () => loadPolicy(readJson(P.policy, {}));
+	const model = createOrgModel({ env: hooksEnv, spawnImpl: spawn, tmpDir: os.tmpdir(), setTimer, clearTimer, now, maxCallsPerHour: () => policy().model.maxCallsPerHour, log });
+
+	async function notify(notice) {
+		const fields = { v: 1, producer: ORG_PRODUCER, dedupeKey: notice.key, title: notice.title, body: notice.body, urgency: notice.urgency, url: notice.href };
+		const checked = validateNotice(Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined && value !== null)));
+		if (!checked.ok) {
+			log(`notice ${notice.key} refused: ${checked.errors.join("; ")}`);
+			return;
+		}
+		addItem(NOTICES, noticeItemInput(checked.notice, now()));
+	}
+
+	async function closeSession(sessionId) {
+		let view;
+		try {
+			view = threads.getThread(sessionId);
+		} catch (error) {
+			if (error.code === "not_found") return false;
+			throw error;
+		}
+		const newest = view.items.filter((item) => item.status === "open").at(-1);
+		if (!newest) return false;
+		threads.writeControl(sessionId, { itemId: newest.itemId, action: "close" });
+		return true;
+	}
+
+	async function readFeedback(sinceMs) {
+		return store.list({ status: "all" }).flatMap((summary) =>
+			store
+				.get(summary.id)
+				.events.filter((event) => event.type === "feedback" && Date.parse(event.at) > sinceMs)
+				.map((event) => ({ at: Date.parse(event.at), source: "review", proposalId: summary.id, verdict: event.verdict, text: event.comment })),
+		);
+	}
+
+	const core = createKernel({
+		home: orgDir,
+		now,
+		launcher,
+		model,
+		notify,
+		speakable,
+		readUsage: createUsageReader(agentDirOf(env, homedir)),
+		readMemoryUsage: createMemoryUsageReader(memoryRoot),
+		memoryExists: (memoryId) => fs.existsSync(path.join(memoryRoot, "agents", memoryId, "repo")),
+		isRunning: async (sessionId) => (await launcher.isRunning(sessionId)) || isLive(sessionId),
+		closeSession,
+		stopSession: (sessionId) => launcher.stopProven(sessionId, { detailed: true }),
+		readFeedback,
+		fetch: fetchImpl,
+		git: createOrgGit({ home: orgDir, setTimer, clearTimer }),
+		log,
+		cli,
+	});
+
+	// One tick at a time: a request during a tick runs one more right after it.
+	let ticking = false;
+	let again = false;
+	let failures = 0;
+	let closed = false;
+	let inFlight = Promise.resolve();
+	const arm = (atMs) => {
+		if (!closed) scheduler.schedule("org:tick", atMs, runTick);
+	};
+
+	function pause() {
+		fs.writeFileSync(P.paused, "");
+		return notify({ key: "org:paused", urgency: "now", title: "팀이 멈췄습니다", body: "팀 점검이 세 번 연속 실패해 멈췄습니다. 로그를 확인한 뒤 다시 시작해 주세요." });
+	}
+
+	function runTick() {
+		if (ticking) {
+			again = true;
+			return;
+		}
+		ticking = true;
+		inFlight = core
+			.tick()
+			.then(
+				() => {
+					failures = 0;
+				},
+				(error) => {
+					failures += 1;
+					log(`tick failed (${failures} in a row): ${error && error.stack ? error.stack : error}`);
+					if (failures === FAILED_TICKS) return pause();
+				},
+			)
+			.catch((error) => log(`pausing after failed ticks failed: ${error && error.stack ? error.stack : error}`))
+			.finally(() => {
+				ticking = false;
+				const next = again;
+				again = false;
+				arm(next ? now() : now() + TICK_MS);
+			});
+	}
+
+	function poke() {
+		if (ticking) again = true;
+		else arm(now());
+	}
+
+	/**
+	 * The one place a confirmed session message is delivered, whichever way it was confirmed. The record is written
+	 * before the send, so a replay or a crash in between never sends it twice; a failed send is reported, not retried.
+	 */
+	const deliveredFile = (draftId) => path.join(home, "data", "org-delivered", `${draftId}.json`);
+	async function deliver(draftId, { session, text }) {
+		const file = deliveredFile(draftId);
+		const known = readJson(file, null);
+		if (known) return known.delivered;
+		writeJsonIfChanged(file, { draftId, session, delivered: false });
+		try {
+			await sendToSession(session, text);
+		} catch (error) {
+			log(`message of ${draftId} to ${session} not delivered: ${error && error.code ? error.code : error}`);
+			return false;
+		}
+		writeJsonIfChanged(file, { draftId, session, delivered: true });
+		return true;
+	}
+
+	let live = null;
+	const kernel = {
+		exists: core.exists,
+		query: core.query,
+		tick: core.tick,
+		async init(args) {
+			const result = await core.init(args);
+			if (result.ok) poke();
+			return result;
+		},
+		async execute(command) {
+			const result = await core.execute(command);
+			if (!result.ok) return result;
+			poke();
+			if (command.verb === "policy.set") live.policyChanged();
+			const message = command.verb === "work.confirm" ? result.result?.message : undefined;
+			if (!message) return result;
+			return { ...result, result: { ...result.result, delivered: await deliver(result.result.draftId, message) } };
+		},
+	};
+
+	let keys = { openai: null, gemini: null };
+	try {
+		keys = loadKeys({ home, env, read: readText });
+	} catch (error) {
+		if (!(error instanceof OrgError)) throw error;
+		log(`live keys not loaded: ${error.code}`);
+	}
+
+	live = createLive({
+		home,
+		now,
+		fetchImpl,
+		keys,
+		config,
+		env: hooksEnv,
+		policy,
+		org: kernel,
+		inbox: {
+			brief: async () => buildBrief({ facts: threads.briefFacts(), boards: store.waitingOnOwner(), now: new Date(now()) }),
+			async title(session) {
+				try {
+					const { thread } = threads.getThread(session);
+					return thread.titleSource ? thread.title : null;
+				} catch (error) {
+					if (error.code === "not_found") return null;
+					throw error;
+				}
+			},
+		},
+		model,
+		speakable,
+		voiceText: () => readText(P.voice) ?? renderVoice(),
+		log,
+		setTimer,
+		clearTimer,
+	});
+
+	if (core.exists()) arm(now() + TICK_MS);
+
+	/**
+	 * A persona's session is never pushed to the phone; an org home that cannot be read must not stop the inbox's own
+	 * pushes, so a failed lookup answers false and is logged once until a lookup works again.
+	 */
+	let lookupFailed = false;
+	function personaSession(sessionId) {
+		try {
+			const found = core.query.actorForSession(sessionId) !== null;
+			lookupFailed = false;
+			return found;
+		} catch (error) {
+			if (!lookupFailed) log(`persona lookup of ${sessionId} failed: ${error && error.stack ? error.stack : error}`);
+			lookupFailed = true;
+			return false;
+		}
+	}
+
+	/** No tick is armed after this, also not by one in flight; resolves once that tick has finished. */
+	function close() {
+		closed = true;
+		scheduler.cancel("org:tick");
+		live.close();
+		return inFlight;
+	}
+
+	const http = createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBody, allow, home: orgDir, now });
+	return { http, personaSession, closeSession, close, home: orgDir };
+}

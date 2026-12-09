@@ -1,0 +1,506 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { initialState, reduce } from "../web/live-core.js";
+
+function types(effects) {
+	return effects.map((effect) => effect.type);
+}
+
+function only(effects, type) {
+	return effects.filter((effect) => effect.type === type);
+}
+
+function started(convId = "conv-1") {
+	return reduce(initialState(convId), { type: "start" }).state;
+}
+
+function listening(convId = "conv-1") {
+	return reduce(started(convId), { type: "vendor", event: { type: "state", state: "listening" } }).state;
+}
+
+function speakPartial(state, text) {
+	return reduce(state, { type: "vendor", event: { type: "assistant_text", text, final: false } }).state;
+}
+
+test("start enters connecting and acquires the wake lock", () => {
+	const { state, effects } = reduce(initialState("conv-1"), { type: "start" });
+	assert.equal(state.phase, "connecting");
+	assert.deepEqual(types(effects), ["wake_acquire"]);
+	assert.equal(state.wake, true);
+});
+
+test("a final user_text adds one owner turn and one post_turn", () => {
+	const { state, effects } = reduce(started(), {
+		type: "vendor",
+		event: { type: "user_text", text: "make a plan", final: true },
+	});
+	assert.equal(state.turns.length, 1);
+	const turn = state.turns[0];
+	assert.equal(turn.role, "owner");
+	assert.equal(turn.via, "speech");
+	assert.equal(turn.text, "make a plan");
+	assert.equal(turn.final, true);
+	assert.equal(only(effects, "post_turn").length, 1);
+	assert.equal(state.outbox.length, 1);
+	assert.equal(state.outbox[0].handled, true);
+	assert.equal(state.outbox[0].stored, false);
+});
+
+test("two user_text deltas stay interim and finalize at a tick 1500 ms after the last one", () => {
+	let state = reduce(started(), { type: "tick", nowMs: 1000 }).state;
+	state = reduce(state, { type: "vendor", event: { type: "user_text", text: "first ", final: false } }).state;
+	assert.equal(state.interim.sinceMs, 1000);
+	assert.equal(state.turns.length, 0);
+
+	state = reduce(state, { type: "tick", nowMs: 2000 }).state;
+	state = reduce(state, { type: "vendor", event: { type: "user_text", text: "second", final: false } }).state;
+	assert.equal(state.interim.text, "first second");
+	assert.equal(state.interim.sinceMs, 2000);
+
+	const early = reduce(state, { type: "tick", nowMs: 3499 });
+	assert.equal(early.state.turns.length, 0);
+	assert.equal(only(early.effects, "post_turn").length, 0);
+
+	const late = reduce(early.state, { type: "tick", nowMs: 3500 });
+	assert.equal(late.state.turns.length, 1);
+	assert.equal(late.state.turns[0].role, "owner");
+	assert.equal(late.state.turns[0].text, "first second");
+	assert.equal(late.state.interim, null);
+	const posts = only(late.effects, "post_turn");
+	assert.equal(posts.length, 1);
+	assert.equal(posts[0].turn.text, "first second");
+});
+
+test("a final user_text appends its text to the open interim and closes it", () => {
+	let state = reduce(started(), { type: "vendor", event: { type: "user_text", text: "hello ", final: false } }).state;
+	const closed = reduce(state, { type: "vendor", event: { type: "user_text", text: "world", final: true } });
+	assert.equal(closed.state.turns.length, 1);
+	assert.equal(closed.state.turns[0].text, "hello world");
+	assert.equal(closed.state.interim, null);
+
+	state = reduce(started(), { type: "vendor", event: { type: "user_text", text: "only interim", final: false } }).state;
+	const empty = reduce(state, { type: "vendor", event: { type: "user_text", text: "", final: true } });
+	assert.equal(empty.state.turns.length, 1);
+	assert.equal(empty.state.turns[0].text, "only interim");
+});
+
+test("user_text during speaking barges in: speak_stop and an interrupted assistant turn", () => {
+	let state = started();
+	state = speakPartial(state, "Here is what I found");
+	const { state: next, effects } = reduce(state, {
+		type: "vendor",
+		event: { type: "user_text", text: "wait", final: true },
+	});
+	assert.ok(types(effects).includes("speak_stop"));
+	const assistant = next.turns.find((turn) => turn.role === "assistant");
+	assert.equal(assistant.interrupted, true);
+	assert.equal(next.turns.filter((turn) => turn.role === "owner").length, 1);
+});
+
+test("typed text during speaking appends a verbatim keyboard turn and one send_text", () => {
+	let state = started();
+	state = speakPartial(state, "assistant words");
+	const { state: next, effects } = reduce(state, { type: "typed", text: "Stop, do this instead", turnId: "turn-k" });
+	const owner = next.turns.find((turn) => turn.role === "owner");
+	assert.equal(owner.text, "Stop, do this instead");
+	assert.equal(owner.via, "keyboard");
+	assert.equal(owner.turnId, "turn-k");
+	const sends = only(effects, "send_text");
+	assert.equal(sends.length, 1);
+	assert.equal(sends[0].turnId, "turn-k");
+	assert.equal(sends[0].text, "Stop, do this instead");
+});
+
+test("an owner text while a reply without a final is open and the phase is listening closes that reply first", () => {
+	let state = speakPartial(listening(), "partial reply");
+	state = reduce(state, { type: "vendor", event: { type: "state", state: "listening" } }).state;
+	const { state: next, effects } = reduce(state, { type: "typed", text: "next thing", turnId: "turn-c1" });
+	assert.deepEqual(next.turns.map((turn) => [turn.role, turn.final, turn.interrupted]), [["assistant", true, false], ["owner", true, false]]);
+	assert.equal(types(effects).includes("speak_stop"), false);
+	const after = speakPartial(next, "new reply");
+	assert.equal(after.turns.length, 3);
+	assert.equal(after.turns[2].role, "assistant");
+	assert.equal(after.turns[2].text, "new reply");
+});
+
+test("the same owner text while the phase is speaking marks the open reply interrupted", () => {
+	const state = speakPartial(listening(), "partial reply");
+	const { state: next, effects } = reduce(state, { type: "typed", text: "next thing", turnId: "turn-c2" });
+	assert.deepEqual(next.turns.map((turn) => [turn.role, turn.interrupted]), [["assistant", true], ["owner", false]]);
+	assert.ok(types(effects).includes("speak_stop"));
+	assert.equal(speakPartial(next, "new reply").turns.length, 3);
+});
+
+test("an assistant_text while an interim is open closes the owner turn first", () => {
+	let state = reduce(started(), { type: "vendor", event: { type: "user_text", text: "unfinished idea", final: false } }).state;
+	const { state: next, effects } = reduce(state, {
+		type: "vendor",
+		event: { type: "assistant_text", text: "reply", final: false },
+	});
+	assert.equal(next.turns.length, 2);
+	assert.equal(next.turns[0].role, "owner");
+	assert.equal(next.turns[0].text, "unfinished idea");
+	assert.equal(next.turns[0].final, true);
+	assert.equal(next.turns[1].role, "assistant");
+	assert.equal(next.interim, null);
+	const posts = only(effects, "post_turn");
+	assert.equal(posts.length, 1);
+	assert.equal(posts[0].turn.role, "owner");
+});
+
+test("a tool_call while an interim is open closes the owner turn first", () => {
+	let state = reduce(started(), { type: "vendor", event: { type: "user_text", text: "half said", final: false } }).state;
+	const { state: next, effects } = reduce(state, {
+		type: "vendor",
+		event: { type: "tool_call", id: "call-0", name: "get_brief", args: {} },
+	});
+	assert.equal(next.turns.length, 1);
+	assert.equal(next.turns[0].role, "owner");
+	assert.equal(next.turns[0].text, "half said");
+	assert.equal(only(effects, "post_turn").length, 1);
+	assert.equal(only(effects, "call_tool").length, 1);
+});
+
+test("a typed turn during reconnect waits for a sendable vendor state, then sends once", () => {
+	const typed = reduce(started(), { type: "typed", text: "queued while connecting", turnId: "turn-q" });
+	assert.equal(typed.state.phase, "connecting");
+	assert.equal(only(typed.effects, "send_text").length, 0);
+	assert.equal(only(typed.effects, "post_turn").length, 1);
+	assert.equal(typed.state.outbox.length, 1);
+	assert.equal(typed.state.outbox[0].handled, false);
+
+	const connecting = reduce(typed.state, { type: "vendor", event: { type: "state", state: "connecting" } });
+	assert.equal(only(connecting.effects, "send_text").length, 0);
+
+	const live = reduce(connecting.state, { type: "vendor", event: { type: "state", state: "listening" } });
+	const sends = only(live.effects, "send_text");
+	assert.equal(sends.length, 1);
+	assert.equal(sends[0].turnId, "turn-q");
+
+	const again = reduce(live.state, { type: "vendor", event: { type: "state", state: "listening" } });
+	assert.equal(only(again.effects, "send_text").length, 0);
+});
+
+test("a failed send_result makes the turn sent again at the next change into a sendable state", () => {
+	let state = listening();
+	const typed = reduce(state, { type: "typed", text: "retry me", turnId: "turn-r" });
+	assert.equal(only(typed.effects, "send_text").length, 1);
+
+	const failed = reduce(typed.state, { type: "send_result", turnId: "turn-r", ok: false });
+	assert.equal(only(failed.effects, "send_text").length, 0);
+	assert.equal(only(failed.effects, "persist_outbox").length, 0);
+	assert.equal(failed.state.outbox.length, 1);
+
+	const thinking = reduce(failed.state, { type: "vendor", event: { type: "state", state: "thinking" } });
+	const sends = only(thinking.effects, "send_text");
+	assert.equal(sends.length, 1);
+	assert.equal(sends[0].turnId, "turn-r");
+
+	const next = reduce(thinking.state, { type: "vendor", event: { type: "state", state: "speaking" } });
+	assert.equal(only(next.effects, "send_text").length, 0);
+});
+
+test("network back reconnects with the same convId, keeps the turns and sends nothing on its own", () => {
+	let state = started();
+	state = reduce(state, { type: "vendor", event: { type: "user_text", text: "kept", final: true } }).state;
+	state = reduce(state, { type: "network", state: "lost" }).state;
+	const { state: next, effects } = reduce(state, { type: "network", state: "back" });
+	const reconnects = only(effects, "reconnect");
+	assert.equal(reconnects.length, 1);
+	assert.equal(reconnects[0].convId, "conv-1");
+	assert.equal(next.convId, "conv-1");
+	assert.equal(next.turns.length, 1);
+	assert.equal(next.turns[0].text, "kept");
+	assert.equal(only(effects, "send_text").length, 0);
+
+	const listeningAgain = reduce(next, { type: "vendor", event: { type: "state", state: "listening" } });
+	assert.equal(only(listeningAgain.effects, "send_text").length, 0);
+});
+
+test("stop releases the wake lock", () => {
+	const { state, effects } = reduce(started(), { type: "stop" });
+	assert.deepEqual(types(effects), ["wake_release"]);
+	assert.equal(state.wake, false);
+	assert.equal(state.phase, "ended");
+});
+
+test("visibility visible acquires and hidden releases the wake lock, and an unknown state does nothing", () => {
+	const visible = reduce(started(), { type: "visibility", state: "visible" });
+	assert.ok(types(visible.effects).includes("wake_acquire"));
+	const hidden = reduce(visible.state, { type: "visibility", state: "hidden" });
+	assert.ok(types(hidden.effects).includes("wake_release"));
+	assert.equal(hidden.state.wake, false);
+	const unknown = reduce(started(), { type: "visibility" });
+	assert.deepEqual(types(unknown.effects), []);
+});
+
+test("no alternative input shapes: bare vendor payloads, visible and status fallbacks do nothing", () => {
+	const bare = reduce(started(), { type: "vendor", text: "bare", final: true });
+	assert.deepEqual(types(bare.effects), []);
+	assert.equal(bare.state.turns.length, 0);
+	const nested = reduce(started(), { type: "vendor", vendor: { type: "user_text", text: "wrong slot", final: true } });
+	assert.deepEqual(types(nested.effects), []);
+	assert.equal(nested.state.turns.length, 0);
+	const network = reduce(started(), { type: "network", status: "back" });
+	assert.deepEqual(types(network.effects), []);
+	const visible = reduce(started(), { type: "visibility", state: "visible" }).state;
+	const fallback = reduce(visible, { type: "visibility", visible: false });
+	assert.deepEqual(types(fallback.effects), []);
+	assert.equal(fallback.state.wake, true);
+});
+
+test("an interrupted reply that was speaking a proposal emits heard with a ratio below 1", () => {
+	let state = listening();
+	state = reduce(state, {
+		type: "tool_result",
+		id: "call-p",
+		result: { ok: true, speech: "The proposal is ready to accept.", item: { kind: "proposal", id: "p-1" } },
+	}).state;
+	state = speakPartial(state, "The proposal is ");
+	const { effects } = reduce(state, {
+		type: "vendor",
+		event: { type: "user_text", text: "stop", final: true },
+	});
+	const heard = only(effects, "heard");
+	assert.equal(heard.length, 1);
+	assert.deepEqual(heard[0].item, { kind: "proposal", id: "p-1" });
+	assert.ok(heard[0].ratio > 0);
+	assert.ok(heard[0].ratio < 1);
+});
+
+test("a reply that spoke a reminder to its end emits heard ratio 1; a cut one is lower", () => {
+	const words = "Take a break.";
+	let state = listening();
+	state = reduce(state, {
+		type: "tool_result",
+		id: "call-r",
+		result: { ok: true, speech: words, item: { kind: "reminder", id: "r-1" } },
+	}).state;
+	state = speakPartial(state, words);
+	const full = reduce(state, { type: "vendor", event: { type: "assistant_text", text: "", final: true } });
+	const heardFull = only(full.effects, "heard");
+	assert.equal(heardFull.length, 1);
+	assert.equal(heardFull[0].item.kind, "reminder");
+	assert.equal(heardFull[0].item.id, "r-1");
+	assert.equal(heardFull[0].ratio, 1);
+
+	let cutState = listening();
+	cutState = reduce(cutState, {
+		type: "tool_result",
+		id: "call-r2",
+		result: { ok: true, speech: "Take a long break now", item: { kind: "reminder", id: "r-2" } },
+	}).state;
+	cutState = speakPartial(cutState, "Take");
+	const cut = reduce(cutState, { type: "vendor", event: { type: "interrupted" } });
+	const heardCut = only(cut.effects, "heard");
+	assert.equal(heardCut.length, 1);
+	assert.ok(heardCut[0].ratio < 1);
+});
+
+test("a turn whose post failed is emitted again after network back, once, with the same turnId", () => {
+	let state = started();
+	state = reduce(state, {
+		type: "vendor",
+		event: { type: "user_text", text: "post me", final: true },
+	}).state;
+	const turnId = state.outbox[0].turn.turnId;
+	const failed = reduce(state, { type: "post_result", turnId, ok: false });
+	assert.equal(failed.state.outbox.length, 1);
+	assert.equal(only(failed.effects, "post_turn").length, 0);
+
+	state = reduce(failed.state, { type: "network", state: "lost" }).state;
+	const back = reduce(state, { type: "network", state: "back" });
+	const posts = only(back.effects, "post_turn");
+	assert.equal(posts.length, 1);
+	assert.equal(posts[0].turn.turnId, turnId);
+	assert.ok(types(back.effects).indexOf("post_turn") < types(back.effects).indexOf("reconnect"));
+});
+
+test("a state restored with a stored outbox emits those turns first", () => {
+	const outbox = [
+		{
+			turn: { turnId: "turn-restored", role: "owner", via: "keyboard", text: "typed before reload", final: true, interrupted: false },
+			stored: false,
+			handled: false,
+		},
+	];
+	const restored = initialState("conv-r", { outbox });
+	assert.equal(restored.turns.length, 1);
+	const { state, effects } = reduce(restored, { type: "start" });
+	const names = types(effects);
+	assert.equal(names[0], "post_turn");
+	assert.equal(effects[0].turn.turnId, "turn-restored");
+	assert.ok(names.indexOf("post_turn") < names.indexOf("wake_acquire"));
+	assert.equal(state.convId, "conv-r");
+});
+
+test("a state restored with a turn that was never answered posts it again with the same turnId", () => {
+	const outbox = [
+		{
+			turn: { turnId: "turn-never", role: "owner", via: "speech", text: "unanswered", final: true, interrupted: false },
+			stored: false,
+			handled: true,
+		},
+	];
+	const restored = initialState("conv-n", { outbox });
+	const { state, effects } = reduce(restored, { type: "network", state: "back" });
+	const posts = only(effects, "post_turn");
+	assert.equal(posts.length, 1);
+	assert.equal(posts[0].turn.turnId, "turn-never");
+	assert.equal(state.outbox.length, 1);
+});
+
+test("a vendor ended with idle or limit emits no reconnect, and the next typed text restarts it", () => {
+	for (const reason of ["idle", "limit"]) {
+		const state = reduce(started(), { type: "vendor", event: { type: "state", state: "ended", reason } });
+		assert.equal(state.state.phase, "idle");
+		assert.equal(only(state.effects, "reconnect").length, 0);
+		assert.equal(state.state.convId, "conv-1");
+
+		const typed = reduce(state.state, { type: "typed", text: "start again", turnId: "turn-f" });
+		const reconnects = only(typed.effects, "reconnect");
+		assert.equal(reconnects.length, 1);
+		assert.equal(reconnects[0].convId, "conv-1");
+		assert.equal(only(typed.effects, "send_text").length, 0);
+		assert.equal(typed.state.convId, "conv-1");
+
+		const live = reduce(typed.state, { type: "vendor", event: { type: "state", state: "listening" } });
+		assert.equal(only(live.effects, "send_text").length, 1);
+		assert.equal(only(live.effects, "send_text")[0].turnId, "turn-f");
+	}
+});
+
+test("a turn is in the outbox and persisted in the same step as its post_turn, before any post_result", () => {
+	const { state, effects } = reduce(started(), {
+		type: "vendor",
+		event: { type: "user_text", text: "persist me", final: true },
+	});
+	const names = types(effects);
+	assert.ok(names.includes("persist_outbox"));
+	assert.ok(names.includes("post_turn"));
+	assert.ok(names.indexOf("persist_outbox") < names.indexOf("post_turn"));
+	assert.equal(state.outbox.length, 1);
+	const turnId = state.outbox[0].turn.turnId;
+	assert.equal(only(effects, "post_result").length, 0);
+
+	const stored = reduce(state, { type: "post_result", turnId, seq: 7, ok: true });
+	assert.equal(stored.state.outbox.length, 0);
+	assert.equal(stored.state.turns[0].seq, 7);
+	assert.ok(types(stored.effects).includes("persist_outbox"));
+});
+
+test("a typed turn whose send failed and post succeeded stays out and gets only send_text once after resume", () => {
+	let state = listening();
+	state = reduce(state, { type: "typed", text: "send me", turnId: "turn-h" }).state;
+	const posted = reduce(state, { type: "post_result", turnId: "turn-h", seq: 3, ok: true });
+	assert.equal(posted.state.outbox.length, 1);
+	assert.equal(posted.state.outbox[0].stored, true);
+	assert.equal(posted.state.outbox[0].handled, false);
+
+	const unsent = reduce(posted.state, { type: "send_result", turnId: "turn-h", ok: false });
+	assert.equal(unsent.state.outbox.length, 1);
+	assert.equal(unsent.state.outbox[0].handled, false);
+
+	state = reduce(unsent.state, { type: "network", state: "lost" }).state;
+	const back = reduce(state, { type: "network", state: "back" });
+	assert.equal(only(back.effects, "post_turn").length, 0);
+	assert.equal(only(back.effects, "send_text").length, 0);
+
+	const running = reduce(back.state, { type: "vendor", event: { type: "state", state: "listening" } });
+	const sends = only(running.effects, "send_text");
+	assert.equal(sends.length, 1);
+	assert.equal(sends[0].turnId, "turn-h");
+	assert.equal(running.state.outbox.length, 1);
+
+	const done = reduce(running.state, { type: "send_result", turnId: "turn-h", ok: true });
+	assert.equal(done.state.outbox.length, 0);
+	assert.ok(types(done.effects).includes("persist_outbox"));
+});
+
+test("a final user_text carrying needsSend sends while listening and stays out until its send_result succeeds", () => {
+	const sent = reduce(listening(), {
+		type: "vendor",
+		event: { type: "user_text", text: "deliver this", final: true, needsSend: true },
+	});
+	const sends = only(sent.effects, "send_text");
+	assert.equal(sends.length, 1);
+	const turnId = sent.state.outbox[0].turn.turnId;
+	assert.equal(sends[0].turnId, turnId);
+	assert.equal(sent.state.outbox.length, 1);
+	assert.equal(sent.state.outbox[0].handled, false);
+
+	const posted = reduce(sent.state, { type: "post_result", turnId, seq: 9, ok: true });
+	assert.equal(posted.state.outbox.length, 1);
+
+	const handled = reduce(posted.state, { type: "send_result", turnId, ok: true });
+	assert.equal(handled.state.outbox.length, 0);
+});
+
+test("a tool call and its result emit call_tool and tool_reply", () => {
+	const call = reduce(started(), {
+		type: "vendor",
+		event: { type: "tool_call", id: "call-1", name: "get_brief", args: {} },
+	});
+	assert.equal(only(call.effects, "call_tool").length, 1);
+	assert.equal(call.state.pendingTools.length, 1);
+	const reply = reduce(call.state, { type: "tool_result", id: "call-1", result: { ok: true } });
+	assert.deepEqual(only(reply.effects, "tool_reply")[0], { type: "tool_reply", id: "call-1", result: { ok: true } });
+	assert.equal(reply.state.pendingTools.length, 0);
+});
+
+test("a tool_result sets the draft, clears it with null, shows a card, sets the topic and starts the heard count", () => {
+	const applied = reduce(started(), {
+		type: "tool_result",
+		id: "call-2",
+		result: {
+			ok: true,
+			speech: "Hello there",
+			draft: { id: "d-1", title: "Draft" },
+			card: { title: "Card" },
+			topic: { id: "t-1" },
+			item: { kind: "report", id: "d-9" },
+		},
+	});
+	assert.equal(applied.state.draft.id, "d-1");
+	assert.equal(applied.state.cards.length, 1);
+	assert.equal(applied.state.topic.id, "t-1");
+	assert.equal(applied.state.speech.item.length, 11);
+	const shown = only(applied.effects, "show_card");
+	assert.equal(shown.length, 1);
+	assert.equal(shown[0].card.title, "Card");
+
+	const cleared = reduce(applied.state, { type: "tool_result", id: "call-3", result: { ok: true, speech: "", draft: null } });
+	assert.equal(cleared.state.draft, null);
+
+	const typedOnly = reduce(started(), { type: "typed", text: "typed turn", turnId: "turn-d" });
+	assert.equal(typedOnly.state.draft, null);
+});
+
+test("the show tool's card comes from its result, once; the topic tool no longer sets the topic", () => {
+	const shown = reduce(started(), {
+		type: "vendor",
+		event: { type: "tool_call", id: "call-4", name: "show", args: { title: "Status", lines: ["ok"] } },
+	});
+	assert.equal(only(shown.effects, "show_card").length, 0);
+	assert.equal(shown.state.cards.length, 0);
+	const result = reduce(shown.state, { type: "tool_result", id: "call-4", result: { ok: true, speech: "", card: { title: "Status", lines: ["ok"], href: null } } });
+	const cards = only(result.effects, "show_card");
+	assert.equal(cards.length, 1);
+	assert.equal(cards[0].card.title, "Status");
+	assert.equal(result.state.cards.length, 1);
+
+	const topic = reduce(started(), {
+		type: "vendor",
+		event: { type: "tool_call", id: "call-5", name: "topic", args: { move: "open", title: "T" } },
+	});
+	assert.equal(topic.state.topic, null);
+});
+
+test("a vendor never sends tool_result, so the vendor handler ignores one", () => {
+	const { state, effects } = reduce(started(), {
+		type: "vendor",
+		event: { type: "tool_result", id: "call-6", result: { ok: true } },
+	});
+	assert.deepEqual(types(effects), []);
+	assert.equal(state.pendingTools.length, 0);
+});

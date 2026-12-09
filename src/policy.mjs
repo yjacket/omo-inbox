@@ -10,6 +10,7 @@ export const HOLD_QUESTION_MS = 15_000;
 export const HOLD_TURN_MS = 30_000;
 export const HOLD_BOARD_MS = 0;
 export const CACHE_LEAD_MINUTES = 5;
+export const ORG_PRODUCER = "omo-org";
 export const SUMMARY_WAIT_MS = 30_000;
 export const MAX_PAYLOAD_BYTES = 3000;
 export const MAX_TITLE = 40;
@@ -171,6 +172,12 @@ function fitPayload(payload, limit = MAX_PAYLOAD_BYTES) {
 	return out;
 }
 
+/** An organization notice names its own page, under /org or /live; null for every other item. */
+function orgNoticePage(item) {
+	const notice = item?.kind === "notice" ? item.raw?.notice : null;
+	return notice?.producer === ORG_PRODUCER && /^\/(org|live)(?=[/?#]|$)/.test(notice.url ?? "") ? notice.url : null;
+}
+
 /**
  * The JSON the phone receives (C9): title, body, url, tag, renotify, itemId, actions and rec.
  * Session text in the title and the body is redacted and clipped; the result is at most
@@ -192,7 +199,7 @@ export function buildPushPayload(item, thread, summary = null, options = {}) {
 	const payload = {
 		title: clip(kind === "cache" ? `${CACHE_TITLE} 캐시가 ${minutesLeft}분 뒤 식습니다` : `${TITLE_PREFIX}${redact(threadTitle)}`, MAX_TITLE),
 		body: clip(redact(bodyText), MAX_BODY),
-		url: `/s/${encodeURIComponent(sid)}#${itemId ?? ""}`,
+		url: orgNoticePage(item) ?? `/s/${encodeURIComponent(sid)}#${itemId ?? ""}`,
 		tag: `s-${sid}`,
 		renotify: true,
 		itemId,

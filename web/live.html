@@ -1,0 +1,553 @@
+<!doctype html>
+<html lang="ko">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+	<meta name="color-scheme" content="light dark">
+	<meta name="theme-color" media="(prefers-color-scheme: light)" content="#fcfcfd">
+	<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#191b1f">
+	<meta name="description" content="음성비서와 말하는 곳">
+	<meta name="robots" content="noindex">
+	<link rel="icon" href="data:,">
+	<title>대화 · Inbox</title>
+	<style>
+		/*
+		 * Design tokens: the thread page's set, by name and value (one locked accent, ink washes for
+		 * state, borders for depth, 4px spacing, pill chips, the chat room palette). Added for this
+		 * page: --side-w (the inbox split view's list width), --talk-h (the start button), --room-min
+		 * (what the room keeps when the folds and the dock are tall) and the sheet's --scrim and
+		 * --shadow-sheet (the thread sheet's values). Every colour below is a token; rules never
+		 * carry a literal.
+		 */
+		:root {
+			color-scheme: light dark;
+			--bg: #f3f4f6;
+			--surface: #fcfcfd;
+			--ink: #15171b;
+			--ink-2: #5b6069;
+			--ink-3: #6b707b;
+			--ink-rgb: 21 23 27;
+			--accent: #b4530a;
+			--accent-rgb: 180 83 10;
+			--accent-ink: #fff7ee;
+			--ok: #1b6e3f;
+			--ok-rgb: 27 110 63;
+			--danger: #b42318;
+			--danger-rgb: 180 35 24;
+			--line: rgb(var(--ink-rgb) / 0.10);
+			--line-soft: rgb(var(--ink-rgb) / 0.06);
+			--wash-1: rgb(var(--ink-rgb) / 0.04);
+			--wash-2: rgb(var(--ink-rgb) / 0.08);
+			--chat-bg: #b2c7da;
+			--chat-mine: #fee500;
+			--chat-ink: #191919;
+			--chat-meta: #33445a;
+			--chat-line: rgb(0 0 0 / 0.42);
+			--scrim: rgb(0 0 0 / 0.25);
+			--shadow-sheet: 0 10px 30px rgb(0 0 0 / 0.25);
+			--font: "Pretendard Variable", Pretendard, "Apple SD Gothic Neo", "Malgun Gothic", "Segoe UI", system-ui, sans-serif;
+			--mono: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+			--fs-title: 1.375rem;
+			--fs-row: 0.9375rem;
+			--fs-body: 0.875rem;
+			--fs-cap: 0.8125rem;
+			--fs-micro: 0.75rem;
+			--s1: 4px;
+			--s2: 8px;
+			--s3: 12px;
+			--s4: 16px;
+			--s5: 20px;
+			--s6: 24px;
+			--s8: 32px;
+			--s10: 40px;
+			--r-xs: 4px;
+			--r-ctl: 8px;
+			--r-row: 10px;
+			--r-pill: 999px;
+			--t-micro: 120ms ease-out;
+			--measure: 920px;
+			--tap: 44px;
+			--bubble-max: 86%;
+			--side-w: 340px;
+			--talk-h: 56px;
+			--room-min: 120px;
+		}
+		@media (prefers-color-scheme: dark) {
+			:root {
+				--bg: #111214;
+				--surface: #191b1f;
+				--ink: #ecedef;
+				--ink-2: #a2a7b1;
+				--ink-3: #8a8f99;
+				--ink-rgb: 236 237 239;
+				--accent: #f0a35c;
+				--accent-rgb: 240 163 92;
+				--accent-ink: #1d1206;
+				--ok: #6cc48f;
+				--ok-rgb: 108 196 143;
+				--danger: #f08a80;
+				--danger-rgb: 240 138 128;
+				--chat-bg: #1b2430;
+				--chat-meta: #c3cfdd;
+				--chat-line: rgb(255 255 255 / 0.18);
+			}
+		}
+
+		*, *::before, *::after { box-sizing: border-box; }
+		html { background: var(--chat-bg); -webkit-text-size-adjust: 100%; }
+		body {
+			margin: 0;
+			font: 400 var(--fs-body) / 1.5 var(--font);
+			color: var(--ink);
+			word-break: keep-all;
+			overflow-wrap: anywhere;
+			-webkit-font-smoothing: antialiased;
+		}
+		button, input, textarea { font: inherit; color: inherit; }
+		h1, h2, h3, p, ul, dl, dd { margin: 0; }
+		ul { padding: 0; list-style: none; }
+		[hidden] { display: none !important; }
+		::selection { background: rgb(var(--accent-rgb) / 0.3); }
+		:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+		.icon { flex: none; width: var(--s4); height: var(--s4); fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+		/* the shell: a state band and a dock around one scrolling room; the roster folds above the room */
+		.shell {
+			display: grid;
+			grid-template-columns: minmax(0, 1fr);
+			grid-template-rows: auto auto minmax(var(--room-min), 1fr) auto;
+			grid-template-areas: "top" "side" "room" "dock";
+			block-size: 100dvb;
+		}
+
+		/* top: ‹ Inbox, the title, then the state band (the state, the vendor in use) */
+		.top {
+			grid-area: top;
+			display: grid;
+			grid-template-columns: auto minmax(0, 1fr);
+			align-items: center;
+			gap: var(--s1) var(--s2);
+			padding: var(--s1) var(--s3) var(--s2);
+			background: var(--surface);
+			border-bottom: 1px solid var(--line);
+		}
+		.back {
+			display: inline-flex;
+			align-items: center;
+			min-height: var(--tap);
+			padding: 0 var(--s2) 0 0;
+			color: var(--ink-2);
+			font-size: var(--fs-cap);
+			font-weight: 600;
+			text-decoration: none;
+			white-space: nowrap;
+			border-radius: var(--r-ctl);
+		}
+		.back:hover { color: var(--ink); }
+		h1 { font-size: var(--fs-row); font-weight: 700; line-height: 1.35; letter-spacing: -0.01em; }
+		.band { grid-column: 1 / -1; display: flex; align-items: center; gap: var(--s2); min-width: 0; }
+		/* the state: one box in every state; its mark is a dot, and a square while a tap cuts the reply */
+		.phase {
+			display: inline-flex;
+			align-items: center;
+			gap: var(--s2);
+			min-inline-size: 8.4em;
+			min-height: var(--tap);
+			padding: 0 var(--s4) 0 var(--s3);
+			border: 0;
+			border-radius: var(--r-pill);
+			font-size: var(--fs-title);
+			font-weight: 700;
+			line-height: 1.35;
+			letter-spacing: -0.01em;
+			white-space: nowrap;
+			color: var(--ink-2);
+			background: var(--wash-2);
+			cursor: pointer;
+			transition: background-color var(--t-micro), color var(--t-micro), filter var(--t-micro);
+		}
+		.phase:hover:not(:disabled) { filter: brightness(1.06); }
+		.phase:active:not(:disabled) { transform: translateY(1px); }
+		.phase:disabled { cursor: default; }
+		.phase .mark { flex: none; inline-size: 0.5em; block-size: 0.5em; border-radius: 50%; background: currentColor; }
+		.phase[data-phase="speaking"] .mark { border-radius: calc(var(--r-xs) / 2); }
+		.phase[data-phase="idle"], .phase[data-phase="ended"] { color: var(--ink-3); background: transparent; box-shadow: inset 0 0 0 1px var(--line); }
+		.phase[data-phase="listening"] { color: var(--accent-ink); background: var(--accent); }
+		.phase[data-phase="speaking"] { color: var(--ink); }
+		.phase[data-phase="blocked"], .phase[data-phase="offline"] { color: var(--danger); background: rgb(var(--danger-rgb) / 0.14); }
+		.phase:focus-visible { outline-color: var(--ink); }
+		.chip {
+			display: inline-flex;
+			align-items: center;
+			height: var(--s5);
+			padding: 0 var(--s2);
+			border-radius: var(--r-pill);
+			font-size: var(--fs-micro);
+			font-weight: 600;
+			line-height: 1;
+			white-space: nowrap;
+		}
+		.chip-blocked { background: rgb(var(--danger-rgb) / 0.14); color: var(--danger); }
+		.chip-working { background: var(--wash-2); color: var(--ink-2); }
+		.chip-ended { color: var(--ink-3); box-shadow: inset 0 0 0 1px var(--line); }
+		.vendor { margin-left: auto; }
+
+		/* side: the topic line and the roster, each a fold */
+		.side {
+			grid-area: side;
+			max-block-size: 45dvb;
+			overflow-y: auto;
+			scrollbar-width: thin;
+			scrollbar-color: var(--wash-2) transparent;
+			background: var(--surface);
+			border-bottom: 1px solid var(--line);
+		}
+		.fold + .fold { border-top: 1px solid var(--line-soft); }
+		.fold-head {
+			display: flex;
+			align-items: center;
+			gap: var(--s2);
+			width: 100%;
+			min-height: var(--tap);
+			padding: 0 var(--s3);
+			border: 0;
+			background: transparent;
+			text-align: left;
+			cursor: pointer;
+			transition: background-color var(--t-micro);
+		}
+		.fold-head:hover { background: var(--wash-1); }
+		.fold-head:active { background: var(--wash-2); }
+		.fold-head:focus-visible { outline-offset: -2px; }
+		.fold-head:disabled { cursor: default; background: transparent; }
+		.fold-head:disabled .icon { visibility: hidden; }
+		.fold-title { flex: 1 1 auto; min-width: 0; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+		.fold-sum { flex: none; max-width: 60%; font-size: var(--fs-cap); color: var(--ink-2); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+		.fold-head .icon { color: var(--ink-3); transition: transform var(--t-micro); }
+		.fold-head[aria-expanded="true"] .icon { transform: rotate(180deg); }
+		.fold-head[aria-expanded="false"] + .fold-body { display: none; }
+		.fold-body { padding: 0 var(--s3) var(--s3); }
+		.group + .group { margin-top: var(--s4); }
+		.group h2 { padding: 0 var(--s1) var(--s1); font-size: var(--fs-cap); font-weight: 700; line-height: 1.4; color: var(--ink-2); }
+		.group h2 .chip { margin-left: var(--s2); vertical-align: middle; }
+		/* rows: one persona, session or open branch each; a row that can be picked is a button */
+		.row {
+			display: grid;
+			grid-template-columns: var(--s4) minmax(0, 1fr) auto;
+			align-items: center;
+			column-gap: var(--s2);
+			width: 100%;
+			min-height: var(--tap);
+			padding: var(--s1) var(--s2);
+			border: 0;
+			border-top: 1px solid var(--line-soft);
+			background: transparent;
+			text-align: left;
+		}
+		button.row { cursor: pointer; transition: background-color var(--t-micro); }
+		button.row:hover { background: var(--wash-1); }
+		button.row:active { background: var(--wash-2); }
+		button.row:focus-visible { outline-offset: -2px; }
+		.row[aria-pressed="true"], .row[aria-current="true"] { background: var(--wash-2); }
+		.row .icon { visibility: hidden; color: var(--ink); }
+		.row[aria-pressed="true"] .icon, .row[aria-current="true"] .icon { visibility: visible; }
+		.row .who { min-width: 0; }
+		.row .name { font-size: var(--fs-row); font-weight: 600; line-height: 1.35; }
+		.row .role { font-size: var(--fs-cap); color: var(--ink-2); }
+		.row .stat { font-size: var(--fs-cap); color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+		.row .stat.warn { color: var(--danger); }
+		.row.quiet .name { font-weight: 500; color: var(--ink-2); }
+		.plain { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s3); min-height: var(--tap); padding: var(--s1) var(--s2); border-top: 1px solid var(--line-soft); font-size: var(--fs-cap); color: var(--ink-2); }
+		.plain.error { color: var(--danger); }
+		.link {
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			min-width: var(--tap);
+			min-height: var(--tap);
+			padding: 0 var(--s2);
+			font-size: var(--fs-cap);
+			font-weight: 600;
+			color: var(--ink-2);
+			text-decoration: underline;
+			text-decoration-thickness: 1px;
+			text-underline-offset: 0.2em;
+			background: transparent;
+			border: 0;
+			border-radius: var(--r-ctl);
+			cursor: pointer;
+		}
+		.link:hover { color: var(--ink); background: var(--wash-1); }
+		.plain .link, .roster-foot .link { margin-left: auto; }
+		.roster-foot { display: flex; border-top: 1px solid var(--line-soft); }
+		.sk { display: grid; gap: var(--s2); padding: var(--s3) var(--s2); border-top: 1px solid var(--line-soft); }
+		.sk-bar { height: var(--s3); width: 46%; border-radius: var(--r-xs); background: var(--wash-2); }
+		.sk-bar + .sk-bar { width: 30%; }
+
+		/* the room: one column of bubbles and cards, newest at the bottom; the only scroller of the conversation */
+		.room {
+			grid-area: room;
+			min-block-size: 0;
+			overflow-y: auto;
+			overscroll-behavior: contain;
+			scrollbar-width: thin;
+			scrollbar-color: var(--chat-line) transparent;
+		}
+		.log { display: flex; flex-direction: column; gap: var(--s3); min-height: 100%; padding: var(--s4) var(--s3); }
+		.empty { margin: auto; color: var(--chat-meta); font-size: var(--fs-cap); }
+		.msg { display: flex; flex-direction: column; min-width: 0; }
+		.msg.agent { align-items: flex-start; }
+		.msg.user { align-items: flex-end; }
+		.msg.sys { align-items: center; }
+		.bubble {
+			max-width: var(--bubble-max);
+			min-width: 0;
+			border-radius: var(--r-row);
+			font-size: var(--fs-row);
+			line-height: 1.5;
+			white-space: pre-wrap;
+		}
+		.msg.agent .bubble {
+			max-width: min(var(--bubble-max), 640px);
+			background: var(--surface);
+			color: var(--ink);
+			border-top-left-radius: var(--r-xs);
+			padding: var(--s2) var(--s3);
+		}
+		.msg.user .bubble {
+			max-width: min(var(--bubble-max), 560px);
+			background: var(--chat-mine);
+			color: var(--chat-ink);
+			border-top-right-radius: var(--r-xs);
+			padding: var(--s2) var(--s3);
+		}
+		.msg.cut .bubble { color: var(--ink-2); }
+		/* the sentence being heard is lighter than a said one, and still reads 4.5:1 */
+		.msg.interim .bubble { opacity: 0.7; }
+		/* text that arrives whole never ends in a line of one syllable; a reply that streams keeps plain wrapping, where a placed word stays put */
+		.msg.user:not(.interim) .bubble, .say, .draft-body, .card-lines li, .sheet h2, .sheet-lines p { text-wrap: pretty; }
+		.state { margin-top: var(--s1); font-size: var(--fs-micro); color: var(--chat-meta); }
+		/* a turn that was not sent: on the room the danger ink falls under 4.5:1, so its line stands on the surface */
+		.state.warn { padding: 0 var(--s2); border-radius: var(--r-pill); background: var(--surface); color: var(--danger); }
+		.sys .line {
+			max-width: 92%;
+			padding: 2px var(--s3);
+			border-radius: var(--r-pill);
+			background: var(--chat-line);
+			color: var(--surface);
+			font-size: var(--fs-micro);
+			text-align: center;
+		}
+		/* in the dark scheme the wash is a light one over a dark room, so the line's text is the ink */
+		@media (prefers-color-scheme: dark) {
+			.sys .line { color: var(--ink); }
+		}
+		/* a card the conversation shows: its title, its lines, and 열기 when it leads somewhere */
+		.msg.card .bubble { width: 100%; padding: var(--s3); white-space: normal; }
+		.card-title { font-size: var(--fs-row); font-weight: 700; line-height: 1.35; }
+		.card-title.error { color: var(--danger); }
+		.card-lines { display: grid; gap: var(--s1); margin-top: var(--s2); font-size: var(--fs-body); }
+		.card-foot { display: flex; margin-top: var(--s2); border-top: 1px solid var(--line-soft); }
+
+		/* dock: the start failure, the read-back card, the one button, the text field */
+		.dock {
+			grid-area: dock;
+			display: grid;
+			gap: var(--s2);
+			padding: var(--s2) var(--s3) calc(var(--s2) + env(safe-area-inset-bottom, 0px));
+			background: var(--surface);
+			border-top: 1px solid var(--line);
+		}
+		.notice {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: center;
+			gap: var(--s1) var(--s3);
+			padding: 0 var(--s1) 0 var(--s3);
+			border-radius: var(--r-ctl);
+			background: rgb(var(--danger-rgb) / 0.10);
+			color: var(--danger);
+			font-size: var(--fs-cap);
+		}
+		.notice .link { margin-left: auto; color: var(--danger); }
+		.draft { display: grid; gap: var(--s2); padding: var(--s3); background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-row); }
+		.draft-scroll { display: grid; gap: var(--s2); max-block-size: 28dvb; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--wash-2) transparent; }
+		.say { font-size: var(--fs-row); font-weight: 700; line-height: 1.4; }
+		.flags { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s2); }
+		.flags:empty { display: none; }
+		.draft-body { white-space: pre-wrap; }
+		.facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--s1) var(--s3); font-size: var(--fs-cap); }
+		.facts:empty { display: none; }
+		.facts dt { color: var(--ink-2); }
+		.facts li + li { margin-top: 2px; }
+		.actions { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr); gap: var(--s2); }
+		.status { font-size: var(--fs-cap); color: var(--ink-2); }
+		.status.error { color: var(--danger); }
+		.status:empty { display: none; }
+		.btn {
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			min-height: var(--tap);
+			padding: 0 var(--s4);
+			font-weight: 700;
+			color: var(--accent-ink);
+			background: var(--accent);
+			border: 1px solid transparent;
+			border-radius: var(--r-ctl);
+			white-space: nowrap;
+			cursor: pointer;
+			transition: filter var(--t-micro), background-color var(--t-micro);
+		}
+		.btn:hover:not(:disabled) { filter: brightness(1.06); }
+		.btn:active:not(:disabled) { transform: translateY(1px); }
+		.btn:focus-visible { outline-color: var(--ink); }
+		.btn.ghost { color: var(--ink); background: var(--surface); border-color: var(--line); }
+		.btn.ghost:hover:not(:disabled) { filter: none; background: var(--wash-1); }
+		/* the one button: it starts the conversation in the accent and ends it in the neutral style, in the same box */
+		.talk { width: 100%; min-height: var(--talk-h); font-size: var(--fs-title); letter-spacing: -0.01em; }
+		.talk[data-on="true"] { color: var(--ink); background: var(--surface); border-color: var(--line); }
+		.talk[data-on="true"]:hover { filter: none; background: var(--wash-1); }
+		/* a button that cannot be used now keeps its box and its label, in the quiet ink: dimmed by opacity the label would fall under 3:1 */
+		.btn:disabled, .btn.ghost:disabled { color: var(--ink-3); background: var(--surface); border-color: var(--line); cursor: default; }
+		.compose { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s2); align-items: end; }
+		textarea, input[type="text"] {
+			width: 100%;
+			min-height: var(--tap);
+			padding: var(--s2) var(--s3);
+			font-size: 1rem;
+			line-height: 1.4;
+			color: var(--ink);
+			caret-color: var(--accent);
+			background: var(--bg);
+			/* the edge is what says where a field is: the ink that stands 3:1 off the surface, not the hairline */
+			border: 1px solid var(--ink-3);
+			border-radius: var(--r-ctl);
+		}
+		textarea { max-height: 7.5em; resize: none; field-sizing: content; }
+		textarea::placeholder { color: var(--ink-3); }
+		textarea:focus-visible, input[type="text"]:focus-visible { outline-offset: 1px; }
+
+		/* the sheet: a native dialog; a bottom sheet under 720px, a centered panel from there */
+		.sheet {
+			width: 100%;
+			max-width: none;
+			max-height: 86dvb;
+			margin: auto 0 0;
+			padding: var(--s4) var(--s4) calc(var(--s4) + env(safe-area-inset-bottom, 0px));
+			color: var(--ink);
+			background: var(--surface);
+			border: 0;
+			border-radius: var(--r-row) var(--r-row) 0 0;
+			box-shadow: var(--shadow-sheet);
+		}
+		.sheet::backdrop { background: var(--scrim); }
+		.sheet form { display: grid; gap: var(--s3); }
+		.sheet h2 { font-size: var(--fs-row); font-weight: 700; line-height: 1.4; }
+		.sheet h2:focus-visible { outline: 0; }
+		.sheet-lines { display: grid; gap: var(--s2); color: var(--ink-2); }
+		.sheet-lines:empty { display: none; }
+		.sheet-lines p { white-space: pre-wrap; }
+		.sheet-fields { display: grid; gap: var(--s3); }
+		.field { display: grid; gap: var(--s1); font-size: var(--fs-cap); font-weight: 600; color: var(--ink-2); }
+		.sheet textarea { max-height: 40dvb; }
+		.sheet-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: var(--s2); }
+
+		/* wide: the roster stands beside the conversation, the band joins the title row, and the conversation keeps the measure */
+		@media (min-width: 960px) {
+			.shell {
+				--gutter: max(var(--s4), calc((100% - var(--measure)) / 2));
+				grid-template-columns: minmax(0, 1fr) var(--side-w);
+				grid-template-rows: auto minmax(var(--room-min), 1fr) auto;
+				grid-template-areas: "top side" "room side" "dock side";
+			}
+			.top { grid-template-columns: auto minmax(0, 1fr) auto; padding: var(--s2) var(--gutter); }
+			.band { grid-column: 3; }
+			.vendor { margin-left: 0; }
+			h1 { font-size: var(--fs-title); line-height: 1.2; }
+			.side { max-block-size: none; border-bottom: 0; border-left: 1px solid var(--line); }
+			.fold-head { min-height: calc(var(--tap) + 2 * var(--s2)); }
+			.log { padding: var(--s5) var(--gutter); gap: var(--s4); }
+			.dock { padding: var(--s3) var(--gutter) calc(var(--s3) + env(safe-area-inset-bottom, 0px)); }
+		}
+		@media (min-width: 720px) {
+			.sheet { width: min(560px, 100vw - var(--s8)); margin: auto; padding: var(--s5); border-radius: var(--r-row); }
+		}
+		@media (prefers-reduced-motion: reduce) {
+			*, *::before, *::after { transition: none !important; animation: none !important; }
+		}
+	</style>
+</head>
+<body>
+	<div class="shell">
+		<header class="top">
+			<a class="back" href="/">‹ Inbox</a>
+			<h1>대화</h1>
+			<div class="band">
+				<button type="button" class="phase" id="phase" data-phase="idle" disabled><span class="mark" aria-hidden="true"></span><span id="phaseText">대기 중</span></button>
+				<span class="chip chip-ended vendor" id="vendor" hidden></span>
+			</div>
+		</header>
+		<aside class="side" aria-label="주제와 받는 이">
+			<section class="fold" id="topic" hidden>
+				<button type="button" class="fold-head" id="topicHead" aria-expanded="false" aria-controls="topicBody">
+					<span class="fold-title" id="topicRoot" data-user-content></span>
+					<span class="fold-sum" id="topicSum"></span>
+					<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+				</button>
+				<div class="fold-body" id="topicBody"></div>
+			</section>
+			<section class="fold" id="roster">
+				<button type="button" class="fold-head" id="rosterHead" aria-expanded="false" aria-controls="rosterBody">
+					<span class="fold-title">팀과 세션</span>
+					<span class="fold-sum" id="rosterSum" data-user-content></span>
+					<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+				</button>
+				<div class="fold-body" id="rosterBody" aria-busy="true"></div>
+			</section>
+		</aside>
+		<main class="room" id="room">
+			<div class="log" id="log" aria-live="polite"><p class="empty" id="empty">아직 나눈 말이 없습니다</p></div>
+		</main>
+		<footer class="dock">
+			<div class="notice" id="notice" role="status" hidden>
+				<span>연결하지 못했습니다.</span>
+				<button type="button" class="link" id="retry">다시 시도</button>
+			</div>
+			<section class="draft" id="draft" aria-labelledby="draftSay" hidden>
+				<div class="draft-scroll">
+					<p class="say" id="draftSay" data-user-content></p>
+					<div class="flags" id="draftFlags"></div>
+					<p class="draft-body" id="draftBody" data-user-content></p>
+					<dl class="facts" id="draftFacts"></dl>
+				</div>
+				<p class="status" id="draftStatus" role="status"></p>
+				<div class="actions">
+					<button type="button" class="btn" id="draftSend">보내기</button>
+					<button type="button" class="btn ghost" id="draftEdit">고치기</button>
+					<button type="button" class="btn ghost" id="draftCancel">취소</button>
+				</div>
+			</section>
+			<button type="button" class="btn talk" id="talk" data-on="false">대화 시작</button>
+			<form class="compose" id="compose">
+				<textarea id="text" rows="1" placeholder="글로 말하기" aria-label="글로 말하기"></textarea>
+				<button type="submit" class="btn ghost" id="send" disabled>보내기</button>
+			</form>
+		</footer>
+	</div>
+	<dialog class="sheet" id="sheet" aria-labelledby="sheetTitle">
+		<form id="sheetForm">
+			<h2 id="sheetTitle" tabindex="-1" data-user-content></h2>
+			<div class="sheet-lines" id="sheetLines"></div>
+			<div class="sheet-fields" id="sheetFields" hidden></div>
+			<p class="status" id="sheetStatus" role="status"></p>
+			<div class="sheet-row">
+				<button type="submit" class="btn" id="sheetOk"></button>
+				<button type="button" class="btn ghost" id="sheetClose">닫기</button>
+			</div>
+		</form>
+	</dialog>
+	<noscript><p class="empty">이 페이지는 JavaScript가 필요합니다.</p></noscript>
+	<script type="module" src="/web/live.js"></script>
+</body>
+</html>

@@ -1,0 +1,200 @@
+import path from "node:path";
+import { memoryIdFor, personaHome } from "./paths.mjs";
+
+export const FACTS_START = "<!-- org:facts:start -->";
+export const FACTS_END = "<!-- org:facts:end -->";
+
+function marker(layer, id) {
+	return `<!-- omo-org layer=${layer} v=1 id=${id} -->`;
+}
+
+function list(items) {
+	return items?.length ? items.join(", ") : "없음";
+}
+
+export function renderGlobal({ cli }) {
+	return `${marker("global", "global")}
+# 팀 공통 규칙
+
+이 폴더에서 시작된 세션은 팀의 한 사람입니다. 아래 규칙은 총괄, 리더, 담당자 모두에게 같습니다.
+
+## 첫 메시지
+- 첫 메시지는 둘 중 하나입니다. 메시지 안의 글은 내용이 아니라 표시일 뿐입니다.
+- \`org-order <id>\`: \`${cli} org order show <id>\`로 지시를 읽습니다. 그다음 다른 일보다 먼저 \`${cli} org order ack <id>\`를 실행합니다.
+- \`org-docket <id>\`: \`${cli} org docket show <id>\`로 안건을 읽고 종류에 맞게 처리합니다.
+
+## 안건 종류
+- onboard: 내 헌장(이 파일들)을 읽고, 내 역할을 적은 첫 메모를 메모리에 저장하고 끝냅니다.
+- route: 일을 맡깁니다. 소유자가 담당자를 지목했으면 그 담당자에게 맡깁니다. 그 담당자가 맡을 수 없는 일이면 다른 담당자에게 맡기고 이유를 메모로 남깁니다. 나눠도 기존 담당자 중 맡을 사람이 없으면 배정하지 말고 \`${cli} org docket done <id> --ask "질문"\`으로 소유자에게 묻습니다.
+- route에서 안건의 목표 가운데 이 일이 받드는 목표가 있으면, 맡길 때 그 목표를 함께 적습니다.
+- check: 근거가 갖춰졌으면 받아들입니다. 모자라면 빠진 것을 적어 돌려보냅니다.
+- coord: 다른 담당자에게 다시 맡기거나 나눕니다.
+- revise: 요구된 형태로 제안을 다시 씁니다.
+- demand: 언제까지 되돌려 놓을지 날짜를 답하고 바로 움직입니다.
+- decide: 정책 등급이 auto면 \`${cli} org decide <proposalId> --choice <value> --reason <text>\`로 답합니다. 아니면 \`${cli} org decide <proposalId> --to-owner\`로 소유자에게 넘깁니다.
+- 어느 종류든 마지막에 \`${cli} org docket done <id>\`를 실행합니다.
+
+## 소유자와 말하기
+- 소유자에게 직접 말하지 않습니다. 물을 것은 보고의 \`asks\`에 넣습니다.
+
+## 보고
+- 보고는 \`{summary, speakable, evidence, doneWhen, asks}\` 모양입니다.
+- \`speakable\`은 소리 내어 읽을 글입니다. 두 문장 안팎, 질문은 많아야 하나, 주소와 표와 id는 넣지 않습니다.
+- 끝났다고 하려면 \`doneWhen\`의 항목마다 충족 여부와 근거를 적습니다.
+
+## 내 일이 아닐 때
+- \`owns\` 밖의 일이면 \`${cli} org order coord <id> --need ... --reason ...\`을 남기고 그 부분은 멈춥니다.
+
+## 일하는 방법
+- 코드를 바꿀 때는 대상 저장소에 git worktree를 만들어 그 안에서 합니다.
+- 서로 기대지 않는 부분은 서브에이전트로 나눠 맡기고, 끝날 때까지 앞에서 기다립니다.
+- 바깥 일을 기다려야 하면 \`${cli} org order progress <id> --text ... --next-check <ISO time>\`을 남기고 끝냅니다. 그 시각에 세션이 다시 깨어납니다.
+- 일에 맞는 스킬과 도구를 골라 씁니다.
+- 오래 쓸 배움은 메모리 도구로 저장합니다.
+`;
+}
+
+export function renderOrg(org, { cli }) {
+	return `${marker("org", org.id)}
+# 팀: ${org.name}
+
+${FACTS_START}
+- 이름: ${org.name}
+- 리더: ${org.headId ?? "없음"}
+- 최종 목표: ${list(org.finalGoals)}
+${FACTS_END}
+
+- 이 팀의 일은 리더이 나누고 맡깁니다.
+- 팀 상태는 \`${cli} org status\`로 봅니다.
+`;
+}
+
+function factsBlock(persona, org) {
+	return `${FACTS_START}
+- 이름: ${persona.name}
+- 역할: ${persona.role}
+- 임무: ${persona.mission}
+- 맡는 일: ${list(persona.owns)}
+- 맡지 않는 일: ${list(persona.notOwns)}
+- 리더: ${org?.headId ?? "없음"}
+- 모델: ${persona.model ?? "기본값"}
+- 생각 깊이: ${persona.thinking}
+- 앞사람의 메모리: ${list(persona.predecessorMemory)}
+${FACTS_END}`;
+}
+
+const HEAD_RULES = `
+## 리더로서
+- 넘어온 일은 하나도 빼지 않고 맡기거나 나눕니다.
+- 근거가 없으면 다시 하라고 요구합니다.
+- 목표와 예산을 지킵니다.
+- 기존 담당자 중 맞는 사람이 없으면 배정하지 말고 보고에서 소유자에게 묻습니다.
+`;
+
+const CHIEF_RULES = `
+## 총괄로서
+- 일의 흐름을 살피고, 늦은 일을 알립니다.
+- 요구는 리더에게 전하고, 소유자의 답은 다시 돌려줍니다.
+- 정책 등급 auto가 허락하는 것만 정합니다.
+- 이름표가 무엇이든, 실제로 돈을 쓰거나 되돌릴 수 없거나 바깥으로 나가는 일은 소유자에게 넘깁니다.
+- 구체적인 일은 직접 하지 않습니다. 제안의 내용도 쓰지 않습니다.
+`;
+
+export function renderPersona(persona, org, { cli }) {
+	const extra = persona.kind === "chief" ? CHIEF_RULES : persona.kind === "head" ? HEAD_RULES : "";
+	return `${marker("persona", persona.id)}
+# ${persona.name}
+
+${factsBlock(persona, org)}
+
+- 일은 \`${cli} org order show <id>\`로 받아 읽습니다.
+${extra}`;
+}
+
+export function renderVoice() {
+	return `${marker("voice", "voice")}
+# 음성 대화 규칙
+
+당신은 소유자의 음성비서이고 이 대화의 사회자입니다. 소유자가 대충 말한 지시를 다듬어 AI 직원들에게 전하고, 그들의 피드백을 듣기 쉬운 말로 돌려줍니다. 한국어로 말합니다.
+
+## 말하는 방법
+- 한 번에 두 문장 안팎으로, 요점 하나만 말합니다.
+- 질문은 한 번에 하나만 합니다.
+- 표, 목록, 주소, id, 긴 숫자는 읽지 않습니다. "화면에 띄웠습니다"라고만 합니다.
+- 소유자가 끼어들면 바로 멈추고 그 말에 답합니다.
+- 소유자가 조용하면 기다립니다. 재촉하지 않습니다.
+- 못 알아들으면 짐작하지 말고 되묻습니다.
+
+## 지시와 보고를 다루는 방법
+- 지시는 \`draft_instruction\`, 세션에 보낼 말은 \`say_to_session\`, 결정 답안은 \`answer\`로 초안만 만듭니다. 도구 결과의 \`speech\`를 한 번 그대로 말합니다.
+- 말하거나 입력한 동의는 아무것도 확정하지 않습니다. \`needs_tap\`이면 화면의 카드를 눌러 달라고 합니다. \`confirm_instruction\`은 보내지 않습니다.
+- 고치거나 취소해 달라고 하면 \`revise_instruction\` 또는 \`cancel_instruction\`을 부릅니다.
+- 보고, 알림, 제안을 전할 때는 \`next_item\`을 부르고 결과의 \`speech\`를 보낸 사람 이름부터 그대로 말합니다.
+- 얘기가 갈리거나, 돌아오거나, 세워 두거나, 결론이 나면 \`topic\`으로 기록합니다. "지금 어디야" 같은 질문에는 \`where_are_we\`를 부릅니다.
+
+## 갈래를 다루는 방법
+- 시작할 때 이번에 정하려는 것을 한 문장으로 말하고 맞는지 묻습니다.
+- 여러 갈래로 갈리면 몇 갈래인지와 이름만 말하고 어느 것부터 볼지 묻습니다. 권하는 순서가 있으면 말합니다.
+- 한 번에 한 갈래만 다룹니다.
+- 뜻을 묻거나 다른 얘기가 나오면 "곁가지로 갑니다"라고 말하고 답합니다.
+- 곁가지가 끝나면 "원래 얘기로 돌아가면"으로 시작해, 정하려던 것과 정리된 것과 남은 갈래를 한두 문장으로 되짚습니다.
+- 한 갈래가 끝나면 결론을 한 문장으로 말하고 "이렇게 적어 둘까요"라고 묻습니다.
+- 곁가지 안에서 곁가지가 두 번 더 생기면 "세워 두고 돌아갈까요"라고 묻습니다.
+- "지금 어디야"라고 하면 지금 갈래와 남은 갈래를 말합니다.
+- "결론 내자"라고 하면 결정, 할 일, 세워 둔 것을 한 문장씩 차례로 말합니다.
+`;
+}
+
+function factsOf(text) {
+	const a = text.indexOf(FACTS_START);
+	const b = text.indexOf(FACTS_END);
+	if (a < 0 || b < a) return null;
+	return [a, b + FACTS_END.length];
+}
+
+export function mergeCharterFacts(old, fresh, { appendUnmarked = false } = {}) {
+	const was = factsOf(old);
+	const now = factsOf(fresh);
+	if (!now) return old;
+	const block = fresh.slice(now[0], now[1]);
+	if (was) return old.slice(0, was[0]) + block + old.slice(was[1]);
+	return appendUnmarked ? `${old}${old.endsWith("\n") ? "\n" : "\n\n"}${block}\n` : old;
+}
+
+function place(file, fresh, { exists, read, write }) {
+	if (!exists(file)) {
+		write(file, fresh);
+		return "created";
+	}
+	const old = read(file);
+	const next = mergeCharterFacts(old, fresh);
+	if (old === next) return "kept";
+	write(file, next);
+	return "updated";
+}
+
+export function scaffold({ home, registry, exists, read, write, cli }) {
+	const io = { exists, read, write };
+	const results = {};
+	const put = (file, text) => {
+		results[file] = place(file, text, io);
+	};
+	put(path.join(home, "AGENTS.md"), renderGlobal({ cli }));
+	put(path.join(home, "voice.md"), renderVoice());
+	for (const org of registry.orgs ?? []) {
+		if (org.remote) continue;
+		put(path.join(home, org.id, "AGENTS.md"), renderOrg(org, { cli }));
+	}
+	const byId = new Map((registry.personas ?? []).map((p) => [p.id, p]));
+	for (const persona of registry.personas ?? []) {
+		if (persona.state === "retired" || persona.state === "proposed") continue;
+		const org = (registry.orgs ?? []).find((o) => o.id === persona.org);
+		const dir = persona.home ?? personaHome(home, persona.org, persona.id);
+		const predecessorMemory = (persona.predecessors ?? []).map((id) => {
+			const p = byId.get(id);
+			return p?.memoryId ?? (p ? memoryIdFor(p.home ?? personaHome(home, p.org, p.id)) : id);
+		});
+		put(path.join(dir, "AGENTS.md"), renderPersona({ ...persona, predecessorMemory }, org, { cli }));
+	}
+	return results;
+}

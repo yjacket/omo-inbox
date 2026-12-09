@@ -135,6 +135,30 @@ Overrides for tests and sandboxes: `INBOX_USER_HOME` (user home, default `os.hom
 | `takeover` | `<step>: <result>` lines (see Modes) | 0 switched; 1 skipped or failed |
 | `handback` | `<step>: <result>` lines | 0 switched; 1 skipped or failed |
 | `install [--from-package] [--no-tailscale] [--no-autostart]`, `uninstall`, `doctor` | `<step>: <result>` lines | 0 ok; 1 any failed |
+| `org init --chief <id>:<name> --org <id>:<name>:<headId>:<headName> [--org ...] [--model <id>] [--thinking <level>] [--confidential] [--paused]` | `ok` and the org home path | 0; 1 refused (code on stderr); 2 usage error |
+| `org status [--json]` | one line per organization and persona: id, state, open work, and budget as used/cap in USD with the level (`ok`, `warn`, `stop`) | 0; 1; 2 |
+| `org rename <id> <name>` | `ok <id>` | 0; 1; 2 |
+| `org order show <workId>`, `org order ack <workId>` | the order as JSON (also without `--json`), or `ok` | 0; 1; 2 |
+| `org order progress <workId> --text <text> [--next-check <ISO time>]`, `org order coord <workId> --need --reason`, `org order report <workId> --file <report.json>` | `ok <workId> <state>` | 0; 1; 2 |
+| `org docket show <id>`, `org docket done <id> [--note <text>] [--ask <question>]` | the docket as JSON (also without `--json`), or `ok`; the note is stored as the docket's result; a head can use `--ask` on an unassigned route to ask the owner | 0; 1; 2 |
+| `org assign <workId> --to <personaId> [--goal <goalId>]`, `org split <workId> --file <children.json>` (the file holds the children array), `org check <workId> --accept` or `--rework <gap>` | `ok <workId> <state>` | 0; 1; 2 |
+| `org demand <id> --to <headId> --defect --want` | `ok` | 0; 1; 2 |
+| `org decide <proposalId> --choice <value> --reason <text>` or `--to-owner` | `ok` (the chief secretary's proxy answer is `proposal.answer`; `--to-owner` is `proposal.escalate`) | 0; 1; 2 |
+| `org propose-revise <proposalId> --form --file` (the file holds wording: `{question?, text?, speakable?}`; an attempt to change options or targets returns `bad_revision`) | `ok <proposalId> <n>` | 0; 1; 2 |
+| `org goal set --org --file`, `org goal rm --org <org> <goalId>` | `ok`, or `ok <proposalId>` when a head asked | 0; 1; 2 |
+| `org budget set <orgOrPersonaId> <usd>` | `ok` | 0; 1; 2 |
+| `org calendar put --file`, `org calendar rm <id>`, `org calendar sync --org <id>` | `ok` (`sync` pulls that remote organization's export now) | 0; 1; 2 |
+| `org export --org <id>` | the export JSON | 0; 1; 2 |
+| `org metrics [--json]` | one line per metric | 0; 1 |
+| `org improve run`, `org improve show`, `org improve rollback` | `ok <cycle>`, or the last cycle | 0; 1; 2 |
+| `org add-remote --id <id> --name <name> --base <scheme://host:port>` | `ok <id>` | 0; 1; 2 |
+| `org update <personaId> --file <patch.json>` | `ok <personaId> <rev>` | 0; 1; 2 |
+| `org open <workId>` | `ok <via>` (`work.open` reopens that order's session in a terminal tab) | 0; 1; 2 |
+| `org signal <proposalId> <kind>` | `ok` | 0; 1; 2 |
+| `org pause`, `org resume` | `ok paused` or `ok running` | 0; 1 |
+| `org doctor` | `ok` or `fail` lines: registry validates, every persona home has AGENTS.md starting with the marker, the org home is a git repository, policy validates, each persona's durable memory exists (`first run pending` when not) | 0; 1 any failed |
+
+`inbox org` sends one command to `POST /api/org/cmd` or reads a GET route, and exits 3 when the server can't be reached. The CLI sends its session id (the `sessionOf` rule above) and the server maps it through the work item or docket to the acting persona. `--owner` marks an owner command; a session id that maps to nobody without `--owner` is refused with code `unknown_actor`; a call with no session id at all is the owner.
 
 Exit 8 prints `open proposal exists: <id> <url> - use: inbox revise <id> <boardDir>, or inbox submit --new` on stderr.
 
@@ -176,7 +200,7 @@ See `skill/example/` for a working board.
 ## Inbox pages
 ### Threads list (`/`)
 
-The header has `Inbox`, the `알림 받기` button, a **Review** button and `🙋 N` (threads in 내 차례, hidden ones not counted). The Review button carries a round badge with the number of Reviews waiting on you (`reviews.mine`, report Reviews included); there's no badge at 0, and it refreshes with the 5 s list poll. One row per thread: title, product and branch, status (chip `🙋 내 차례`, or `⛔ 막힘` when the newest item is blocked and `🔔 알림` for a notice, plus a gray `세션 꺼짐` chip when the session is off), the newest item's headline and time, unread count and a 🔥 badge while the prompt cache is warm. Threads that need you come first (oldest waiting first), then working, then ended (newest first). The section of threads that need you is titled `내 차례`. Hidden threads appear only in a last group `숨긴 대화 N`, folded by default; `펼치기` / `접기` toggles it and the open state is kept per browser in `localStorage` key `inbox.hiddenOpen`. A 내 차례 row with a next verdict gets a gray chip right after the status chip: `할 일 없음` (done), `실행 대기` (plan) or `마무리 남음` (ship). An ended row whose session quit with a plan or ship verdict gets the same chip. Ask, blocked and stalled rows get none.
+The header has `Inbox`, the `알림 받기` button, a **Review** button, `🙋 N` (threads in 내 차례, hidden ones not counted), and the links 대화 (`/live`) and 팀 (`/org`). The Review button carries a round badge with the number of Reviews waiting on you (`reviews.mine`, report Reviews included); there's no badge at 0, and it refreshes with the 5 s list poll. One row per thread: title, product and branch, status (chip `🙋 내 차례`, or `⛔ 막힘` when the newest item is blocked and `🔔 알림` for a notice, plus a gray `세션 꺼짐` chip when the session is off), the newest item's headline and time, unread count and a 🔥 badge while the prompt cache is warm. Threads that need you come first (oldest waiting first), then working, then ended (newest first). The section of threads that need you is titled `내 차례`. Hidden threads appear only in a last group `숨긴 대화 N`, folded by default; `펼치기` / `접기` toggles it and the open state is kept per browser in `localStorage` key `inbox.hiddenOpen`. A 내 차례 row with a next verdict gets a gray chip right after the status chip: `할 일 없음` (done), `실행 대기` (plan) or `마무리 남음` (ship). An ended row whose session quit with a plan or ship verdict gets the same chip. Ask, blocked and stalled rows get none.
 
 Above the sections sits the brief card `브리핑` (see Brief): each part's line, then its items. An item is a link: a session to its thread, a Review to `/p/<id>`, a question or permission to its message, a deferred item to its thread. A deferred item also has `완료`, which closes it. `접기` / `펼치기` folds the card to the part lines; the state is kept per browser in `localStorage` key `inbox.briefOpen` (open by default). The card refreshes with the 5 s list poll.
 
@@ -251,6 +275,16 @@ The Review list lives at `/boards` (title and heading `Review`, tab title `(N) R
 - Delivery. One report at a time. Network errors, 5xx and rate limits are retried with backoff. A create whose answer got lost waits, then searches for the marker before creating again, so a report never makes two issues. Hard failures stop with a fixed reason: `GitHub 인증을 확인해야 합니다`, `GitHub 토큰이 없습니다`, `저장소에 쓸 권한이 없습니다`, `저장소를 찾을 수 없습니다`, `저장소의 Issues가 꺼져 있습니다`, `GitHub가 내용을 받지 않았습니다`, `그림 파일이 이미 다르게 올라가 있습니다`, and `GitHub에 연결하지 못했습니다` once retries run out.
 - Processing kickoff. `처리 맡기기` gives the new session `inbox-report <owner>/<repo>#<n>` as its first message.
 - Env overrides for tests and QA: `INBOX_GITHUB_API` (default `https://api.github.com`), `INBOX_GITHUB_TIMEOUT_MS` (per request, default 20000), `INBOX_REPORT_RETRY_MS` (backoff base, default 5000), `INBOX_REPORT_RECONCILE_MS` (wait before searching for a lost create, default 60000).
+
+### Live (`/live`)
+
+One page for talking with the voice assistant. A single tap on the big button starts the conversation; after that it keeps listening, so you just talk. Speaking while it answers cuts the answer off (barge-in). A text box under the button sends typed text into the same conversation; typed text with no vendor running starts the `text` vendor. Above it sit the state chip (대기 중, 연결 중, 듣는 중, 생각 중, 말하는 중, 대화 중, 마이크 막힘, 오프라인, plus the vendor in use), the topic line, and the cards the conversation shows: the draft panel with the full read-back, body and buttons, decision cards, and `show` cards. The open topics on the topic line are buttons; a tap returns to that topic (`topic.move` with move `resume`). A decision answer drafted in conversation gets its own confirmation card. A message to a session that wasn't delivered shows a card `보내지 못했습니다 · <세션>`. The roster lists an inbox session only when it doesn't belong to a persona (`state.personaSessions`).
+
+`주머니 잠금` covers the page so a phone in a pocket can't tap anything; a long press of 1.5 s unlocks it (`?hold=<ms>` can only shorten the hold, for QA). The page resumes the conversation named by `?c=<convId>`, else the last one of this browser. See Live voice.
+
+### Organization (`/org`)
+
+The organization board starts with a form for the chief, the organizations and their heads, and a confidentiality switch. After setup it shows each head, budget and quarterly, monthly and weekly goals as a tree. When no such goals exist for an organization, use `설정` to add them. The persona list shows budgets and lets the owner change the model and thinking level. The board also shows open decisions (first on phones), open work, the calendar with conflicts, voice settings, and pause/resume.
 
 ## Brief
 The brief answers three things in a few short lines, written to be read on the phone or heard: where each session stands, what waits on your decision, and what was put off. `inbox brief`, `GET /api/brief` and the card on `/` show the same text.
@@ -328,6 +362,29 @@ Proposals:
 
 `config.json`: `{ "v": 1, "port": 4387, "publicBase": "https://<machine>.<tailnet>.ts.net:4388" | null, "pcTailnetIps": [...], "owner": "<tailscale login>" | null, "baseline443": {...}, "mode": "trial" | "primary", "summary": { "enabled": true, "models": [...] }, "cacheLeadMinutes": 5, "progress": { "modelLines": true }, "episode": { "stallMinutes": 60 }, "reports": { "repo": "yjacket/omo-inbox", "label": "inbox-report", "assetsBranch": "inbox-report-assets", "folder": null } }`. `server.json` is written only by the server: `{ "v", "name", "port", "pid", "started", "version" }`. Install doesn't write it. `next.closeTab` (default true) lets a close also close the Orca tab; `false` leaves the tab open.
 
+Live conversations: `<home>/data/live/<convId>/events.jsonl`, one line per turn, tool call and state change, so a reloaded page resumes the same conversation.
+
+The organization lives in its own home (see Organization, Org home):
+```
+<org home>/                  a private local git repository
+  registry.json  policy.json  voice.md  AGENTS.md          (AGENTS.md: layer 1, every persona)
+  office/chief/AGENTS.md                                   the chief secretary's home
+  <org>/AGENTS.md  <org>/goals.json                        layer 2 and the goals
+  <org>/<personaId>/AGENTS.md                              layer 3: the persona home and session cwd
+  calendar.json
+  ledger/work/<id>.json  ledger/events-<YYYY-MM>.jsonl  ledger/commands-<YYYY-MM>.jsonl
+  drafts/<id>.json  dockets/<id>.json  proposals/<id>.json
+  reminders/<key>.json     {key, at, org, from, speakable, card}
+  sessions.jsonl           {sessionId, personaId, workId|docketId, at}
+  topics/events.jsonl  telemetry/<YYYY-MM>.jsonl  imports/<org>.json
+  improve/state.json  improve/cycles/<n>.json
+  paused                   present = no tick
+  .gitignore
+```
+Git tracks only the definition files (`registry.json`, `policy.json`, `voice.md`, every `AGENTS.md`, `goals.json`, `improve/`); `.gitignore` lists the record paths, and every commit names its paths.
+
+`config.json` key `live` holds the voice page settings: `vendor`, `openaiModel` (default `gpt-live-1.1`), `openaiVoice` (default `noeul`), `openaiBackendModel` and `geminiModel` (default `gemini-4-live`); keys of voice vendors never go into `config.json`.
+
 ## HTTP API
 Server on `127.0.0.1:4387`. All POSTs need `content-type: application/json` and `x-inbox: 1` (else 403). Body limit 30 MiB (else 413); `/api/reports*` instead reads at most 12 MiB, enforced while reading before JSON parsing. `/api/*` responses are `cache-control: no-store`; revision files are `public, max-age=31536000, immutable`.
 
@@ -388,6 +445,28 @@ Server on `127.0.0.1:4387`. All POSTs need `content-type: application/json` and 
 | GET | `/api/threads/<sid>?since=` | read | `{thread, items: [item + status + summary + answers], events}`; progress items come without `raw.text` |
 | GET | `/api/threads/<sid>/episodes/<key>` | read | `{request, lines: [{id, at, text, headline}], final: {id, at, text} \| null}` in order; a last line equal to the final is not repeated |
 | GET | `/api/items/<itemId>` | read | the item with its status and delivered deliveryIds |
+| GET | `/live`, `/org` | read | live page, organization page |
+| GET | `/api/org/state` | read | `{exists, paused, policy, orgs, personas, personaSessions, counts, openProposals, oldestWaitMs, waiting}`: each organization with `goals`, `usedUsd` and `budgetLevel`, each persona with `usedUsd`, `budgetLevel`, `running` and `memoryReady` |
+| GET | `/api/org/work` | read | `{items}` in the server's rank order; `?state=`, `?org=`, `?assignee=` filter |
+| GET | `/api/org/work/<id>` | read | one work item; with `?session=<sid>` only for that record's session, else 403 |
+| GET | `/api/org/dockets/<id>` | read | the docket; `?session=<sid>` as above |
+| GET | `/api/org/topics` | read | the topic tree |
+| GET | `/api/org/digest` | read | `{items}`, the digest; `?limit=` |
+| GET | `/api/org/proposals` | read | `{items}`; `?state=`, `?org=`, `?workId=`, `?family=` filter |
+| GET | `/api/org/calendar` | read | `{items, conflicts}`; `?from=`, `?to=` |
+| GET | `/api/org/export` | read | busy slots and counts for the other PC (titles only when `export.titles` is true) |
+| GET | `/api/org/metrics` | read | metrics; `?from=`, `?to=` in epoch ms |
+| GET | `/api/org/cycles` | read | `{items}`, the improvement cycles |
+| GET | `/api/live/conversation/<id>` | feedback | the conversation's events, for resume |
+| POST | `/api/org/cmd` | feedback | `{commandId, sessionId?, owner?, verb, args, confirm?}` -> `{ok: true, result}` or `{ok: false, code, message}`. A confirmed message to a session is sent by the server, once, and its result carries `delivered` |
+| POST | `/api/org/confirm` | feedback | `{subject: {type, id}, revision, choice}` -> `{token, expiresAt}`; refused with a session id |
+| POST | `/api/live/vendor` | feedback | `{convId}` -> `{vendor, limits}` (the choice only; no vendor is contacted) |
+| POST | `/api/live/session` | feedback | `{convId, vendor, sdp?}`: openai-live gets the answer SDP, gemini-live gets `token`, `wsUrl` and `setup`; a vendor that isn't the current choice is refused with `vendor_changed`, and a paid vendor is refused with `no_watch` unless `/api/live/watch` was called for the conversation within the last 90 s |
+| POST | `/api/live/tool` | feedback | `{convId, id, name, args}` -> the tool result |
+| POST | `/api/live/turns` | feedback | `{convId, turnId, role, via, text, final}` -> `{seq, vendorAllowed}` |
+| POST | `/api/live/turn` | feedback | `{convId, turnId, text}` -> the answer; a repeated `turnId` gets the stored answer and runs nothing twice |
+| POST | `/api/live/watch` | feedback | `{convId, vendor}` -> `{vendorAllowed}`, held open until the allow list changes, else answered after 25 s. The page opens it before `/api/live/session` and keeps one open while a vendor runs; the server measures a paid session's minutes by these calls |
+| POST | `/api/live/end` | feedback | `{convId}` -> `{ok, ended}`: ends the metering of that conversation's voice session, with or without an organization |
 
 Items and their views carry `next` (the contract shape, or null). 내 차례 rows and ended rows with an actionable closed final carry `next: {state, label}` or null. The thread view adds `handoff` (`{to, via, status, slug, at}` or null) and `actions` (the provider actions). `/api/here` takes `watch=<n>`, the session's live count of standing monitors.
 
@@ -428,6 +507,8 @@ Each request is classified as `local`, `pc`, `tailnet` or `reject`:
 So a phone on your tailnet can read and send feedback, but can't submit, post items, close as a session, or launch programs on the PC, except `POST /api/threads/<sid>/reopen`, which resumes only that thread's stored session.
 
 Report routes keep that ALLOW map unchanged: reading is `read`, create and retry are `feedback`, and handoff is `reopen`. For forwarded tailnet report requests the server additionally requires a configured non-null owner; local and known-PC requests keep their current classes. Browser mutations require an `Origin` header equal to the request's validated local origin or the configured `publicBase` origin. A missing `Origin` is allowed only for the local non-browser CLI and tests; `Origin: null`, foreign origins and Funnel are rejected. A handoff takes nothing from the request but the report id: the server picks the folder and the message.
+
+Organization and live routes. While `config.owner` isn't set, every `/live`, `/org`, `/api/org/*` and `/api/live/*` route is served to the local class only (pc and tailnet are refused). With an owner, GET is `read`, `/api/live/*` is `feedback`, and `POST /api/org/cmd` is `feedback` with the actor resolved by the server: a non-local request is the owner; a local request whose `sessionId` belongs to a work item or docket is that persona; a local request with an unmapped `sessionId` and without `owner: true` is refused with `unknown_actor`; a local request without `sessionId` is the owner. Actor kind `system` is never accepted over HTTP. `POST /api/org/confirm` is `feedback` and is refused when the request carries a session id. A command gets `tap: true` only from an unused, unexpired (2 minutes) confirm token bound to the same subject, revision and choice; a `tap` field in a request body is dropped.
 
 ## Session wake and capture
 ### Capture
@@ -554,7 +635,7 @@ Pushes follow the item kind and policy. A push is held for the hold time and can
 | notice fyi | no | - | - |
 | cache reminder | yes | `config.json` `cacheLeadMinutes` (default 5) before the cache cools | open |
 
-- Title `🙋 <thread title>`; body the headline plus the ask, redacted, up to 120 characters. Tapping opens `/s/<sid>#<itemId>`. Notifications of one thread replace each other (`tag: s-<sid>`).
+- Title `🙋 <thread title>`; body the headline plus the ask, redacted, up to 120 characters. Tapping opens `/s/<sid>#<itemId>`; a notice from the organization opens the page it names under `/org` or `/live` instead. Notifications of one thread replace each other (`tag: s-<sid>`).
 - Cache reminder: `🔥 캐시가 <n>분 뒤 식습니다`, once per item and warm-until time, only while the thread has no active goal and the item is still open.
 - After a server restart the schedule is rebuilt from open items; overdue holds fire at once for items under 60 minutes old.
 - Episodes: lines never push. Only the final pushes, with the usual 30 s hold, so one request gives one push.
@@ -643,6 +724,122 @@ pi.events.on("inbox:action", (event) => {
 });
 ```
 
+## Live voice
+`/live` is a voice conversation with the voice assistant, built for a phone in hand or in a pocket. The voice assistant is a role of its own: it tidies the owner's spoken instruction, passes it on, and reads results back in a form that's easy to hear.
+
+- One tap starts it. From then on the talk is continuous: no button per sentence. Speaking over an answer stops it (barge-in) when the vendor supports it.
+- Typed text goes into the same conversation, and with no allowed voice vendor the page is a typed conversation.
+- Instructions and session messages are drafted in conversation. The exact draft appears on a card immediately and only its `보내기` button confirms it. You can revise or cancel it in conversation. A spoken or typed “yes” never confirms anything; the live `confirm_instruction` tool returns `needs_tap`.
+- With keyless fallback, only a whole-turn `취소`, `그만`, `됐어`, `cancel`, or `never mind` cancels a draft. A turn containing a negation or “instead” is a correction, not a cancellation.
+- In `/live`, `next_item` and `answer` show the decision itself. Both `/live` and `/org` show the current wording and the original options. A revision changes only the question, text, spoken wording or form. The options (unique non-blank values, labels and arguments), subject and work ID are fixed at creation. The general opener refuses `supersedes`. When speech input is available, `음성으로 답변` dictates into the card’s reply field. Review the text and tap Answer or a listed option to send it. Dictation never sends it. It can use browser speech or an allowed voice vendor; closing or answering the card ends dictation.
+- Every owner answer on either screen needs a one-time grant for the proposal, displayed revision and exact option value or non-blank answer text. Registry decisions and decisions with effects require the displayed `cardEpoch` when requesting a grant; the server does not substitute the current epoch. Naming an option or entering text without tapping does not answer. After a server restart, resume restores all open decisions the conversation showed, at the current revisions read from stored proposals.
+- Effect-bearing decisions check the displayed fingerprint before publishing changes. A stale revision, changed target, or unmet precondition refuses settlement without changing records. Owner HTTP proposal and report settlement (including `proposal.answer`, `work.decide`, and settlement aliases) is refused without a valid grant.
+- Organization structure changes are not part of this version.
+- The topic list shows open, parked and closed topics, so "where are we" has an answer. The status strip shows the state and the vendor. Cards show what is said: reports, decisions, `show` cards.
+- The assistant reads the draft back once and asks you to tap its card. The read-back and card preserve signed and decimal quantities, completion conditions, and the deadline's date and local time, including the offset when it differs from the policy time zone. When the read-back is longer than `policy.voice.maxChars` or speech cleanup would change its meaning (for example a URL, `#`, `*`, a path or a long hash), the exact draft stays on the card and speech points you to it. Session-message read-backs include the session title when it can be spoken. A confirmed message is delivered by the server once.
+- A topic move is answered with where the talk is now, by name.
+- Answers are short: at most 2 sentences, 1 question and 280 characters per turn (`policy.voice`). A paid voice session (openai-live, gemini-live) ends after 5 idle minutes, and paid voice stops for the day after 120 minutes. The server measures those minutes through the page's `/api/live/watch` calls; a session that runs past midnight counts in both days.
+
+Vendors: `openai-live`, `gemini-live`, `webspeech` (the browser's keyless recognition), `text` (typed only) and `fake` (tests). Keys come from `<home>/live-keys.json` or the env vars `OPENAI_API_KEY` and `GEMINI_API_KEY`. The vendor is `config.json` `live.vendor` when it's usable, else the first usable one of `openai-live`, `gemini-live`, `webspeech`: a vendor is usable when it's on `policy.voice.allowed`, and a paid one also needs its key and minutes left today. With an empty allow list it's `text`. The server hands the page a short-lived session, never the key. Nothing starts paid usage without a key the owner placed. `config.json` key `live` holds the page settings (`vendor`, `openaiModel`, `openaiVoice`, `openaiBackendModel`, `geminiModel`).
+
+A vendor is contacted, and the microphone opened, only when it is on `policy.voice.allowed` (default `["webspeech", "openai-live", "gemini-live"]`). A change to that list is a public effect, so it needs a tap, and only `policy.set` of the key `voice.allowed` itself makes it: a write of another key that would change the effective list (`voice` as a whole) is refused with `protected_leaf` and changes nothing. The same holds for `export.titles` and for the two decision lists `decision.tap` and `decision.owner`, so the floor of what needs a tap can't be lowered by voice. A home created with `inbox org init --confidential` starts with an empty list: no voice vendor is allowed until the owner turns one on, and `/live` stays a typed conversation.
+
+Keep-awake: while a conversation runs the page holds a screen wake lock. Resume: every turn is stored on the server, so a reload or a dropped connection continues the same conversation. Before it asks `/api/live/session` the page starts its `/api/live/watch` loop, and it ends every vendor run, a failed start included, with `POST /api/live/end {convId}`. Pocket guard: `주머니 잠금` blocks stray taps until a long press unlocks it.
+
+## Organization
+An organization of agent personas that takes the owner's instructions and does the work. Everything stays inert until `<org home>/registry.json` exists: `/org` shows a start panel and `/live` still works over the inbox data (brief, sessions).
+
+### Org home
+`OMO_ORG_HOME`; else `~/.omo-org` when the inbox home is its default (`~/.omo-inbox`); else `<inbox home>/org`, so a server on a temp inbox home never touches the real org home. It's a private local git repository (see Data layout). `inbox org init` creates it. Ids: organization and persona `^[a-z][a-z0-9-]{1,30}$`; work `w-YYMMDD-xxxxxx`; topic `t-`, proposal `p-`, draft `d-`, docket `k-`. A `paused` file stops the tick: no launch, no sweep, no notice; the owner's commands still work and a persona's are refused with `paused`.
+
+`policy.json` defaults (`DEFAULT_POLICY`; a missing key takes its default):
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `v` | 1 | file format version |
+| `nudge.minGapMin` | 45 | minutes between two nudges of one decision (at least 5) |
+| `nudge.maxPerDay` | 6 | pushes a day |
+| `nudge.vetoMin` | 60 | the window of a chief-only default-veto form, in minutes |
+| `nudge.laterMin` | 180 | minutes a "later" parks a decision |
+| `nudge.parkedDays` | 2 | days before a parked topic without a time comes back |
+| `voice.maxSentences` | 2 | sentences per turn |
+| `voice.maxQuestions` | 1 | questions per turn |
+| `voice.maxChars` | 280 | characters per turn; a longer read-back needs the screen |
+| `voice.rate` | 1 | speech rate |
+| `voice.idleEndMin` | 5 | idle minutes before a paid voice session ends |
+| `voice.maxMinutesPerDay` | 120 | paid voice minutes a day |
+| `audit.sweepMin` | 15 | minutes between sweeps |
+| `audit.ackTimeoutMin` | 10 | minutes a delivered order or a launched docket may go without an answer before it's resumed |
+| `audit.staleHours` | 24 | hours without progress before a demand |
+| `audit.reworkRounds` | 3 | rework rounds before a rework proposal |
+| `dispatch.maxRunning` | 3 | sessions running at once |
+| `improve.stableAfter` | 3 | cycles without rollback before the loop goes weekly |
+| `improve.exploreEvery` | 4 | every Nth cycle may explore |
+| `improve.minEvents` | 20 | telemetry events a cycle needs |
+| `export.pullMin` | 30 | minutes between pulls of a remote export |
+| `budget.usdPerMTok` | 2 | USD per million tokens when a session reports no cost |
+| `budget.seeds.org` | 100 | weekly USD of a new organization |
+| `budget.seeds.head` | 15 | weekly USD of a new head |
+| `budget.seeds.role` | 25 | weekly USD of a new role persona |
+| `budget.seeds.chief` | 10 | weekly USD of the chief secretary |
+| `model.maxCallsPerHour` | 120 | model calls an hour |
+
+### Personas
+A persona has a stable `id` (its directory) and an editable `name`, a kind (`chief`, `head` or `role`), a role, a mission, what it owns and doesn't own, a model, a thinking level (`high`, `xhigh` or `max`; anything lower is refused), a runtime (`tab` or `headless`, default headless), a weekly budget. Its home `<org home>/<org>/<id>` is the session cwd, and its memory id is `<dirname>-<first 8 hex of sha256 of the absolute home>`, so a rename never loses memory. Three AGENTS.md layers apply: every persona, its organization, itself. Names on the banned list are refused. The owner can change the model and thinking level in `/org`. Changes apply to the next launch and do not affect running sessions. Model and thinking choices not in the list are refused.
+
+### Work orders
+An instruction becomes a draft, is read back, and turns into a work item when the owner taps `보내기` on its card. States: intake, ready, routed, assigned, active, check, decide, done; plus coord, hold and cancelled (cancel is the owner's only). A launched session gets only the fixed message `org-order <workId>` or `org-docket <docketId>` and pulls the content through the CLI. A persona's session is stopped only when the server started it itself or the process's command line shows the session id. Each item names its goal, why, when it's done, its due time and whether it can be undone. Every change is a command: the same `commandId` replays the first result, and a stale `rev` is refused with `stale`.
+
+### Coordination
+An assignee that needs another persona's work sends `order coord`; the head gets a coord docket and assigns the part, and the new order launches in that persona's home. A head can split an item in parts that together cover it; the parent goes to check when every child is done.
+
+### Heads
+A head routes, assigns, splits and checks the work of its own organization only. It sets goals through a proposal and divides its organization's budget among its personas within the organization's cap. If no existing persona fits an order, it leaves the order unassigned and asks the owner in its report. An item sent back more than 3 times (`audit.reworkRounds`) is held and opens a rework proposal.
+
+### Chief secretary
+The chief secretary doesn't speak in `/live`; the owner talks with the voice assistant there. Its reminders, relayed demands and after-reports reach the owner through the items the voice assistant hands over and through notices. The chief secretary answers decisions in the owner's place only when the decision is class auto: reversible, inside an active goal and inside the budget. It tells the owner afterwards in one reminder. Spending beyond budget, irreversible or destructive effects, public or external sends, and goal or budget changes stay with the owner (`policy.decision.owner`). Spending, irreversible and public effects also need a tap on screen (`policy.decision.tap`), on every channel; without one the command returns `needs_tap` and changes nothing.
+
+### Proposals and nudges
+| Choice | Immediate result and allowed changes | Preconditions and recovery |
+| --- | --- | --- |
+| Report `finish`, `continue` | A final card explicitly displayed as closing records the answer and completes the work or returns it to its assignee, respectively. Finishing can join the parent when every child is done; continuation leaves launch to dispatch. Other cards only record the answer. | The grant identifies the displayed round and closing authority. A stale closing card refuses if another sibling is pending; reread it. A cached record-only card never becomes a closing card. |
+| Report `answer-only`, text answer | Record the answer without moving the work. If nothing is pending and no closing disposition was applied, open exactly one `finish`/`continue` card. | Answer the displayed report round. A parked sibling still counts as pending. Tap the new closing card to move the work. |
+| Goal `accept`, `reject` | Accept creates, updates, or removes the displayed canonical goal; Reject records the answer only. | A create card requires the ID still to be unused. An update or remove card requires the original goal to be present and unchanged. Unsupported fields and types are refused. Refresh and re-propose after a refusal. |
+| Budget `raise`, `wait` | Raise sets the named weekly cap to the exact displayed USD amount; Wait leaves it unchanged. Dispatch separately reevaluates budget holds. | A valid local budget target and amount are required. Reopen the current offer if the displayed grant is stale. |
+| Rework `again`, `reroute`, `cancel` | Resume the named held work with the same assignee, resume and reassign it as displayed, or cancel it, respectively. Launch is separate. | The work and hold must still match the displayed target. If handed over since display, use a fresh card. |
+| Stuck `again`, `stop`, `cancel` | Retry resets the named failures and stages one eligible docket, not a launch. Stop records a durable kind/subject barrier. Cancel closes the named work. | The named failures must still support the option; Retry also requires eligibility under current dispatch rules. A changed subject requires a fresh decision. |
+| Calendar conflict `keep`, `drop` | Keep records the answer and leaves the calendar alone; Drop removes only the named slot. | A missing or changed slot refuses Drop, including different content under the same ID; refresh the calendar. |
+
+An effect-bearing card settles only if the records and fields the selected option depended on are unchanged since it was shown. Otherwise the server returns `stale_card` and names the changed record, without changing the card or business records. Show a fresh card to answer again if the operation is still eligible.
+
+The result of a direct command is confirmed by its response, not by a board refresh. The definitions git subprocesses have a deadline; a failed or timed-out audit commit is logged and successful commands return `warnings: ["git_commit_failed"]` in HTTP and both CLI formats.
+
+An escalated report must be settled through the owner’s granted card, not through a chief disposition command.
+
+The card identity is derived from its dependencies. After a server restart, an already displayed card can receive a new grant only if all those dependencies are unchanged; otherwise the server refuses it as stale. Grants issued before the restart cannot be reused.
+
+For a decision with listed options, only an exact option value answers it; free text is an optional note, never the choice. A text-only answer is valid only without listed options. A recommended option (`rec: true`) never answers a decision asked of the owner.
+
+A decision the owner hasn't answered comes back, each time in a different form chosen from the guessed reason for the silence (too long, unclear, missing info, bad time, low priority, disagreement). Limits: at least 45 minutes apart per decision, at most 6 pushes a day, none between 23:00 and 08:00 local. An open decision is never dropped. The sweep (every 15 minutes) sends the owner at most one notification, and a subject's first notice goes before any re-nudge. A decision heard by voice gets its next nudge time from the same rule as a pushed one. An expired owner card is only nudged, never settled; the chief secretary answers only the decisions left to it. A direct approval or rejection (`inbox org approve`, `inbox org reject`) also closes the open approval proposal of the same subject. An answer names one of the decision's options or, without a choice, carries non-blank text; anything else is refused with `bad_choice` and changes nothing.
+
+### Topics
+The conversation keeps a topic tree: open, branch, merge, park, resume, close and promote. A closed topic records its conclusion and its effect (adopted, rejected, conditional, info, deferred); a parked one records when or on what condition it resumes. Returning to an open branch is a `resume`; the current topic follows the last move; a promoted topic leaves its old parent.
+
+### Budgets
+Cost is read in USD from each session's usage and from the engine's memory reflection runs for that persona, with tokens as the fallback. Weekly seeds by default (USD-equivalent): organization 100, role persona 25, head 15, chief secretary 10. A persona or organization created without a budget gets the seed of its kind. At 80% the head is told; at 100% no new launch of any kind starts for that persona and one budget proposal opens. Raising the cap resumes held work.
+
+### Goals and calendar
+Each organization has final goals and goals in `<org>/goals.json`; work is ranked by the goal it serves. One calendar holds every organization's items and flags overlaps as a conflict proposal; a slot without a title is named by its organization.
+
+### Telemetry
+`telemetry/<YYYY-MM>.jsonl` records ids and enums only, never the owner's text: one event per command, plus metric events such as `intake.confirmed`, `proposal.answered` and `budget.level`. `inbox org metrics` and `/api/org/metrics` read it.
+
+### Improvement loop
+The loop reads telemetry and changes one definition file per cycle as a commit in the org home, which can be rolled back. It runs daily until 3 cycles in a row pass without rollback, then weekly; every 4th cycle may be exploratory; it needs at least 20 events. A cheap model gathers, a top model decides. Authority gates, privacy, budget ceilings, the model floor and role separation are outside the loop: it may never change `decision`, `export`, `confidential` or `voice.allowed`.
+
+### Two PCs
+Each PC runs its own install and org home. An organization on the other PC is added with `inbox org add-remote`; this PC pulls its `GET /api/org/export` every 30 minutes: busy slots and counts only, with titles off by default (`export.titles: false`, switched on the exporting PC). Company text never leaves its PC.
+
 ## Tailnet
 - Port 4388 only: `tailscale serve --bg --https=4388 http://127.0.0.1:4387`.
 - Never Funnel. Funnel requests are rejected by the server too.
@@ -666,6 +863,10 @@ Browser QA for next actions: `bun qa/next-qa.mjs` (port 4402), the same way. `bu
 Browser QA for reports: `bun qa/report-pick-qa.mjs` (port 4403), `bun qa/report-send-qa.mjs` (4404) and `bun qa/report-look-qa.mjs` (4405), the same way. They point `INBOX_GITHUB_API` at a fake GitHub and never call the real GitHub API.
 
 Every push in tests and QA goes to an `INBOX_PUSH_SINK` file, and every reopen to an `INBOX_REOPEN_SINK` file (except `reopen-launch-qa`). QA never uses ports 4387 or 4388.
+
+Browser QA for the Inbox pages: `bun qa/inbox-qa.mjs` (port 4394), the same way.
+
+Browser QA for live voice and the organization: `bun qa/live-qa.mjs` (port 4406), `bun qa/org-qa.mjs` (ports 4407 and 4409) and `bun qa/org-engine-qa.mjs` (port 4408 plus a fake provider on an ephemeral port). They use the `fake` voice vendor, temp inbox and org homes, and never call a paid API.
 
 ## Development
 - Work in a git worktree on a branch and open a PR against `main`. Direct pushes, force pushes and branch deletion on `main` are blocked; a PR merges only when its `test` check passes (`.github/workflows/test.yml`, windows-latest, `npm test`).
@@ -694,3 +895,13 @@ Every push in tests and QA goes to an `INBOX_PUSH_SINK` file, and every reopen t
 - Android can't capture the screen in a browser; `사진 추가` is the way to attach a real screenshot.
 - A public repo gets no uploaded photo, and the leak check knows only the texts the page marks as user content; text inside an uploaded photo is checked only for paths, ids, addresses and emails.
 - GitHub shows the inline picture only to viewers with access to the repo.
+- The web can't keep the microphone after the screen is really off.
+- Chrome on Android has no continuous keyless recognition.
+- A real voice vendor needs the owner's key.
+- Keyless recognition sends audio to the browser vendor's speech service, and the Gemini free tier may use content to improve products.
+- A company PC uses its own keys.
+- A session already running when its budget is reached finishes that run.
+- Model calls of the intake brain and the improvement loop are limited by `model.maxCallsPerHour` (120) and aren't counted in the budgets.
+- The daily nudge cap is counted per PC.
+- A persona's boundary is kept by its charter, not by a sandbox.
+- `/live` can't be opened while the server is unreachable; what was typed before is kept in the browser and sent when the page is opened again.
