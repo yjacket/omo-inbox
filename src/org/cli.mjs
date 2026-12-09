@@ -383,6 +383,7 @@ export async function runOrg(argv, { call, out, err, env, cwd, readFile, uuid, s
 					throw failure;
 				}
 				c.out(opts.json ? JSON.stringify(res.json) : await line(res.json.result));
+				if (!opts.json) for (const warning of res.json.warnings ?? []) err(warning);
 			},
 			async file() {
 				try {

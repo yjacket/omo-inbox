@@ -85,8 +85,11 @@ async function fixture(t) {
 		assert.ok(token, `shown choice ${choice} can receive a grant`);
 		return { token, receipt: await answer(c, choice, token, text) };
 	};
-	const bystander = await order(w, { title: "Bystander running in QA" });
-	const bystanderSession = await activate(w, bystander, { assignee: "qa" });
+	await w.ok(OWNER, "registry.hirePropose", { approve: true, persona: { id: "bystander", org: "vlay", name: "Bystander", role: "role" } });
+	const bystander = await order(w, { title: "Unrelated work" });
+	const bystanderSession = await activate(w, bystander, { assignee: "bystander" });
+	// Routing is finished; only the unrelated assignee's session stays live.
+	for (const docket of w.dockets().filter(({ kind, workId }) => kind === "route" && workId === bystander)) w.running.delete(docket.sessionId);
 	const sessions = () => jsonLines(path.join(w.home, "sessions.jsonl"));
 	const snapshot = (excludeProposal) => ({
 		registry: w.registry(), work: w.items(), dockets: w.dockets(),
@@ -197,6 +200,7 @@ for (const family of ["retire", "merge", "succession"]) {
 		const f = await fixture(t);
 		const { w } = f;
 		const { workId, sessionId } = family === "succession" ? {} : await targetWork(w);
+		if (workId) await w.ok(OWNER, "work.cancel", { workId });
 		const cards = w.proposals();
 		const receipt = await w.exec(OWNER, direct, typedArgs);
 		assert.equal(receipt.ok, true, JSON.stringify(receipt));
@@ -211,7 +215,8 @@ for (const family of ["retire", "merge", "succession"]) {
 			assert.equal(byId(w.registry().orgs, "vlay").headId, target);
 			assert.equal(f.persona(target).kind, "head");
 		} else {
-			assert.equal(w.item(workId).assignee, target);
+			assert.equal(w.item(workId).assignee, "dev");
+			assert.equal(w.item(workId).state, "cancelled");
 			assert.deepEqual(w.stops, [sessionId]);
 			assert.ok(!w.running.has(sessionId));
 		}
@@ -222,6 +227,7 @@ for (const family of ["retire", "merge", "succession"]) {
 		const f = await fixture(t);
 		const { w } = f;
 		const { workId, sessionId } = family === "succession" ? {} : await targetWork(w);
+		if (workId) await w.ok(OWNER, "work.cancel", { workId });
 		const before = w.proposals();
 		const receipt = await f.cmd(direct, typedArgs);
 		assert.equal(receipt.ok, true, JSON.stringify(receipt));
@@ -235,7 +241,8 @@ for (const family of ["retire", "merge", "succession"]) {
 			assert.equal(byId(w.registry().orgs, "vlay").headId, target);
 			assert.equal(f.persona(target).kind, "head");
 		} else {
-			assert.equal(w.item(workId).assignee, target);
+			assert.equal(w.item(workId).assignee, "dev");
+			assert.equal(w.item(workId).state, "cancelled");
 			assert.ok(!w.running.has(sessionId));
 		}
 		f.checkBystander();
@@ -268,7 +275,7 @@ for (const family of ["retire", "merge"]) {
 		let sessionId;
 		w.launcher.launch = (spec) => spec.runtime === "tab" && spec.message.startsWith("org-order") ? launch.launch(spec) : fake.launch(spec);
 		w.launcher.isRunning = (id) => id === sessionId ? launch.isRunning(id) : fake.isRunning(id);
-		w.stopThrough = (id) => launch.stopProven(id);
+		w.launcher.sessionEvidence = (id) => id === sessionId ? launch.sessionEvidence(id) : fake.sessionEvidence(id);
 		await w.ok(OWNER, "registry.update", { personaId: "dev", patch: { runtime: "tab" } });
 		const target = await targetWork(w);
 		sessionId = target.sessionId;
@@ -278,8 +285,6 @@ for (const family of ["retire", "merge"]) {
 		assert.equal(f.sessions().filter((entry) => entry.sessionId === sessionId).length, 2);
 		const [first, second] = prefixes;
 		assert.notEqual(first, second);
-		const missing = path.basename(first).slice(sessionId.length + 1);
-		const ended = path.basename(second).slice(sessionId.length + 1);
 		alive.add(301);
 		fs.writeFileSync(`${first}.start.json`, JSON.stringify({ pid: 301 }));
 		fs.writeFileSync(`${second}.start.json`, JSON.stringify({ pid: 302 }));
@@ -288,13 +293,11 @@ for (const family of ["retire", "merge"]) {
 		const { direct, args } = removal[family];
 		const before = f.snapshot();
 		const receipt = await w.exec(OWNER, direct, args);
-		assert.equal(receipt.code, "session_stop_failed", JSON.stringify(receipt));
+		assert.equal(receipt.code, "busy", JSON.stringify(receipt));
 		refused(receipt);
-		assert.equal(receipt.failedSessionId, sessionId);
-		const diagnostic = JSON.stringify(receipt);
-		assert.ok(diagnostic.includes(missing), "receipt identifies the attempt without an exit receipt");
-		assert.ok(!diagnostic.includes(ended), "receipt does not name the proven attempt as missing");
-		assert.ok(!receipt.stoppedSessionIds?.includes(sessionId));
+		assert.deepEqual(receipt.sessionIds, [sessionId]);
+		assert.deepEqual(receipt.workIds, [target.workId]);
+		assert.deepEqual(w.stops, []);
 		assert.equal(fs.existsSync(`${first}.exit.json`), false);
 		assert.deepEqual(f.snapshot(), before);
 		f.checkBystander();

@@ -505,7 +505,7 @@ test("an item of a persona's session is push-suppressed and sends neither its pu
 	assert.ok(pushes.every((line) => !JSON.stringify(line).includes(persona.id) && !JSON.stringify(line).includes("sid-persona")));
 });
 
-test("HTTP direct retirement of a sink session needs proof but does not wait for an exit timer", async (t) => {
+test("HTTP direct retirement of a sink session requires closed work and proof without waiting for an exit timer", async (t) => {
 	const ctx = await withOrg(t);
 	await initOrg(ctx);
 	await ok(ctx, "registry.hirePropose", { approve: true, persona: { ...DEV, id: "next", name: "후임" } });
@@ -537,16 +537,22 @@ test("HTTP direct retirement of a sink session needs proof but does not wait for
 	fs.unlinkSync(exitFile);
 	const failed = await retire();
 	assert.equal(failed.status, 409);
-	assert.equal(failed.body.code, "session_stop_failed");
-	assert.equal(failed.body.failedSessionId, sessionId);
-	assert.deepEqual(failed.body.missingAttemptIds, [attempt]);
+	assert.equal(failed.body.code, "busy");
+	assert.deepEqual(failed.body.sessionIds, [sessionId]);
+	assert.deepEqual(failed.body.workIds, [workId]);
 	assert.equal((await getJson(ctx, `/api/org/work/${workId}`)).body.assignee, DEV.id);
 
+	await ok(ctx, "work.cancel", { workId });
+	const waitingForProof = await retire();
+	assert.deepEqual(waitingForProof.body.sessionIds, [sessionId]);
+	assert.deepEqual(waitingForProof.body.workIds, []);
 	fs.writeFileSync(exitFile, receipt);
 	const done = await retire();
 	assert.equal(done.status, 200);
 	assert.deepEqual(done.body, { ok: true, result: { personaId: DEV.id, state: "retired" } });
-	assert.equal((await getJson(ctx, `/api/org/work/${workId}`)).body.assignee, "next");
+	const closed = (await getJson(ctx, `/api/org/work/${workId}`)).body;
+	assert.equal(closed.assignee, DEV.id);
+	assert.equal(closed.state, "cancelled");
 	assert.deepEqual(stopTimers, [], "the HTTP reply needed no launcher deadline, with or without a sink receipt");
 });
 

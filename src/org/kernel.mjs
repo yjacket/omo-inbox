@@ -170,6 +170,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	const abs = (key) => path.join(home, key);
 	let lastSeq = null;
 	let chain = Promise.resolve();
+	const isDirectStructure = (verb) => ["registry.hirePropose", "registry.retire", "registry.merge"].includes(verb);
+	const publicationRefusal = (error) => ({ ok: false, code: "publication_failed", message: error.message });
 
 	/** Commands and ticks run one at a time; the caller still gets every rejection. */
 	function serial(task) {
@@ -208,7 +210,6 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 
 	function hasPendingStop(sessionId) {
 		const pending = pausedForStop.get(sessionId);
-		if (pending === null) return true;
 		if (!pending) return false;
 		const proposal = proposalOf(pending);
 		if (proposal && isUnanswered(proposal)) return true;
@@ -458,14 +459,15 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 
 	function ledgerEntry(commandId, at) {
 		let found = null;
+		let result = null;
 		for (const month of [monthBefore(at), monthOf(at)]) {
 			for (const line of readJsonl(P.commandsFile(month)).records) {
 				if (line.commandId !== commandId) continue;
-				if (line.result !== undefined) return line;
+				if (line.result !== undefined) result = line;
 				found = line;
 			}
 		}
-		return found;
+		return result ?? found;
 	}
 
 	function createTx(command, at) {
@@ -592,7 +594,21 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (paths.size === 0) return;
 			const done = await git.commit(effect.message, [...paths]);
 			if (!done.ok) log(`org kernel: commit "${effect.message}" failed: ${done.code}`);
+			return done;
 		}
+	}
+
+	async function runAudit(effects, result) {
+		let failed = false;
+		for (const effect of effects) {
+			try {
+				if ((await runEffect(effect))?.ok === false) failed = true;
+			} catch (error) {
+				failed = true;
+				log(`org kernel: audit "${effect.message}" failed: ${error.message}`);
+			}
+		}
+		return failed ? { ...result, warnings: ["git_commit_failed"] } : result;
 	}
 
 	function receipt(command, at, result) {
@@ -630,6 +646,12 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (launched.via) result = { ...result, result: { ...result.result, via: launched.via } };
 		}
 		applyIntent(command.commandId, intent);
+		if (intent.idleStructure) {
+			result = await runAudit(intent.effects, result);
+			receipt(command, at, result);
+			recordTelemetry(command, at, intent.meta, result, intent.telemetry);
+			return result;
+		}
 		// From here the command has taken effect: a failing effect or follow-up is logged, the rest still run
 		// and the receipt keeps the stored result.
 		for (const effect of intent.effects) {
@@ -690,6 +712,9 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			try {
 				await settle(command, line.intent, line.at);
 			} catch (error) {
+				// An idle structure intent is safe to finish forward. Do not unblock
+				// other writers if the remaining writes are still inaccessible.
+				if (line.intent.idleStructure) throw error;
 				// settle() throws only from its launch or from applying the intent, so this command never took effect.
 				const code = error instanceof OrgError ? error.code : "recover_failed";
 				log(`org kernel: ${line.verb} (${line.commandId}) could not be finished: ${error.message}`);
@@ -698,9 +723,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		}
 	}
 
-	// The direct transaction publishes reversibly before asking the launcher to do anything irreversible.
-	// Keep old bytes in sibling files so rollback never depends on rewriting the failed destination.
-	function publishRegistry(tx, result) {
+	// Hire retains its all-or-nothing home/docket publication.
+	function publishHire(tx, result) {
 		const beforeSeq = lastSeq;
 		const dirs = [];
 		const staged = [];
@@ -783,13 +807,13 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		if (known) return settle(command, known.intent, known.at);
 		const at = now();
 		const tx = createTx(command, at);
-		const direct = ["registry.hirePropose", "registry.retire", "registry.merge"].includes(command.verb);
+		const direct = isDirectStructure(command.verb);
 		let outcome;
 		const applied = [];
 		try {
 			outcome = await perform(tx);
-			if (command.verb === "proposal.answer" || tx.atomicRegistry) {
-				// Answers and direct registry commands stage their cascades before publishing anything.
+			if (command.verb === "proposal.answer") {
+				// Answers stage their cascades before publishing anything.
 				while (tx.then.length) {
 					const next = tx.then.shift();
 					const child = { ...tx, command: next };
@@ -801,25 +825,29 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			}
 		} catch (error) {
 			if (!(error instanceof OrgError)) {
-				if (direct) return { ok: false, code: "publication_failed", message: error.message };
+				if (direct) return publicationRefusal(error);
 				throw error;
 			}
 			const result = { ok: false, code: error.code, message: error.message };
+			if (error.code === "busy") Object.assign(result, { sessionIds: error.sessionIds, workIds: error.workIds });
 			if (direct || DAMAGE.has(error.code)) return result;
 			receipt(command, at, result);
 			recordTelemetry(command, at, tx.meta, result, []);
 			return result;
 		}
 		const result = { ok: true, result: outcome };
-		let cleanup;
-		if (tx.atomicRegistry) {
+		if (tx.atomicHire) {
 			try {
-				cleanup = publishRegistry(tx, result);
+				publishHire(tx, result)(false);
+				const audited = await runAudit(tx.effects, result);
+				if (audited !== result) receipt(command, at, audited);
+				recordTelemetry(command, at, tx.meta, audited, tx.telemetry);
+				return audited;
 			} catch (error) {
-				return { ok: false, code: "publication_failed", message: error.message };
+				return publicationRefusal(error);
 			}
 		}
-		if (command.verb === "proposal.answer" || tx.atomicRegistry) {
+		if (command.verb === "proposal.answer") {
 			const stoppedSessionIds = [];
 			const stoppedAttemptIds = [];
 			const failedSessionIds = [];
@@ -841,9 +869,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				stoppedSessionIds.push(effect.sessionId);
 			}
 			if (failedSessionIds.length) {
-				cleanup?.(true);
-				// Do not relaunch an already stopped session while a direct stop is being retried.
-				for (const { sessionId } of stops) pausedForStop.set(sessionId, command.verb === "proposal.answer" ? command.args.proposalId : null);
+				// Do not relaunch an already stopped session while the answer is being retried.
+				for (const { sessionId } of stops) pausedForStop.set(sessionId, command.args.proposalId);
 				return { ok: false, code: "session_stop_failed", stoppedSessionIds, failedSessionId: failedSessionIds[0],
 					...(failedSessionIds.length > 1 ? { failedSessionIds } : {}),
 					...(missingAttemptIds.length ? { missingAttemptIds } : {}),
@@ -851,18 +878,6 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			}
 			for (const { sessionId } of stops) pausedForStop.delete(sessionId);
 			tx.effects = tx.effects.filter(({ kind }) => kind !== "stop");
-		}
-		if (cleanup) {
-			cleanup(false);
-			for (const effect of tx.effects) {
-				try {
-					await runEffect(effect);
-				} catch (error) {
-					log(`org kernel: direct command effect ${effect.kind} failed: ${error.message}`);
-				}
-			}
-			recordTelemetry(command, at, tx.meta, result, tx.telemetry);
-			return result;
 		}
 		const intent = {
 			...tx.stored(),
@@ -877,6 +892,17 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			session: tx.session,
 			result,
 		};
+		if (tx.idleStructure) {
+			intent.idleStructure = true;
+			// Publish the registry last, after the related dockets and charters.
+			intent.writes.sort(([a], [b]) => Number(a === rel(P.registry)) - Number(b === rel(P.registry)));
+			try {
+				appendJsonl(P.commandsFile(monthOf(at)), { commandId: command.commandId, at, verb: command.verb, actor: command.actor, intent });
+				return await settle(command, intent, at);
+			} catch (error) {
+				return publicationRefusal(error);
+			}
+		}
 		// The intent line comes first: a crash after it is finished by recover(), never run again.
 		appendJsonl(P.commandsFile(monthOf(at)), { commandId: command.commandId, at, verb: command.verb, actor: command.actor, intent });
 		return settle(command, intent, at);
@@ -1239,20 +1265,26 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		ctx.tx.answerCheck?.newRecords.add(rel(P.docketFile(docket.id)));
 	}
 
-	function retireEffects(ctx, retiredId, successor) {
-		const seen = new Set();
-		for (const session of sessionList()) {
-			if (session.personaId !== retiredId || seen.has(session.sessionId)) continue;
-			seen.add(session.sessionId);
-			ctx.tx.effects.push({ kind: "stop", sessionId: session.sessionId });
+	async function requireIdle(...personas) {
+		const involved = new Set(personas.filter(Boolean));
+		const workIds = allItems().filter(({ assignee, state }) => involved.has(assignee) && !CLOSED_WORK.has(state)).map(({ id }) => id);
+		const sessions = new Set(sessionList().filter(({ personaId }) => involved.has(personaId)).map(({ sessionId }) => sessionId));
+		const sessionIds = [];
+		for (const id of sessions) {
+			const proof = launcher.sessionEvidence?.(id);
+			if (!proof?.attempts?.length || proof.attempts.some(({ terminal }) => terminal !== true) ||
+				await (isRunning ?? launcher.isRunning)(id)) sessionIds.push(id);
 		}
+		if (sessionIds.length || workIds.length) {
+			throw Object.assign(new OrgError("busy", "finish the assigned work and let all sessions exit before changing structure"),
+				{ sessionIds: sessionIds.sort(), workIds: workIds.sort() });
+		}
+	}
+
+	function closeRetiredDockets(ctx, retiredId) {
 		for (const docket of allDockets()) {
 			if (docket.personaId !== retiredId || !["queued", "launched"].includes(docket.state)) continue;
 			ctx.tx.put(P.docketFile(docket.id), { ...docket, state: "done", result: "persona_retired" });
-		}
-		for (const item of allItems()) {
-			if (item.assignee !== retiredId || CLOSED_WORK.has(item.state)) continue;
-			ctx.tx.cascade(`reassign-${item.id}`, SYSTEM, "work.reassign", { workId: item.id, assignee: successor });
 		}
 	}
 
@@ -1412,8 +1444,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		});
 	}
 
-	function directRetire(ctx, merge) {
-		ctx.tx.atomicRegistry = true;
+	async function directRetire(ctx, merge) {
+		ctx.tx.idleStructure = true;
 		const { args } = ctx;
 		const registry = registryOf(ctx);
 		const sourceId = merge ? args.from : args.personaId;
@@ -1425,7 +1457,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		else registry.retirePropose(sourceId, { successor, reason: args.reason });
 		if (source?.kind === "chief") fail("one_chief", "the chief cannot be removed");
 		const persona = merge ? registry.mergeApprove(args) : registry.retireApprove(sourceId, successor);
-		retireEffects(ctx, persona.id, successor);
+		await requireIdle(persona.id, successor);
+		closeRetiredDockets(ctx, persona.id);
 		stageCharters(ctx, merge ? `merge ${sourceId} into ${successor}` : `retire ${sourceId}`);
 		return { personaId: persona.id, state: persona.state };
 	}
@@ -1438,7 +1471,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		},
 		"registry.hirePropose"(ctx) {
 			const { args } = ctx;
-			ctx.tx.atomicRegistry = true;
+			ctx.tx.atomicHire = true;
 			const registry = registryOf(ctx);
 			if (args.workId !== undefined && (!ctx.item || ctx.item.org !== args.persona?.org || ctx.item.state !== "routed")) {
 				fail("bad_state", "work is not waiting for assignment");
@@ -2186,8 +2219,13 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		execute: (command) =>
 			serial(async () => {
 				if (command?.verb === "registry.init" && command.actor?.kind === "owner") return init(command.args);
-				await recover();
-				return run(command);
+				try {
+					await recover();
+					return await run(command);
+				} catch (error) {
+					if (isDirectStructure(command?.verb)) return publicationRefusal(error);
+					throw error;
+				}
 			}),
 		query,
 		tick: () =>

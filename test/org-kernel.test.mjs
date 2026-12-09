@@ -293,7 +293,7 @@ test("policy.set of a containing key that changes a tapped leaf is refused, also
 	assert.equal(fs.readFileSync(file, "utf8"), kept);
 });
 
-test("a retired persona's open item goes to its successor, and its session keeps the old persona", async (t) => {
+test("retirement preserves closed work and its historical session actor", async (t) => {
 	const w = await setup();
 	t.after(w.cleanup);
 	const workId = await order(w);
@@ -301,11 +301,15 @@ test("a retired persona's open item goes to its successor, and its session keeps
 	const directAction = { verb: "registry.retire", args: { personaId: "dev", successor: "qa", reason: "역할 정리" } };
 	assert.deepEqual(w.stops, []);
 	assert.equal(w.item(workId).assignee, "dev");
+	assert.equal((await w.exec(OWNER, directAction.verb, directAction.args)).code, "busy");
+	await w.ok(OWNER, "work.cancel", { workId });
+	const closed = w.item(workId);
 	await w.ok(OWNER, directAction.verb, directAction.args);
+	assert.deepEqual(w.item(workId), closed);
 	assert.deepEqual(w.stops, [sessionId]);
 	const item = w.item(workId);
-	assert.equal(item.assignee, "qa");
-	assert.equal(item.state, "assigned");
+	assert.equal(item.assignee, "dev");
+	assert.equal(item.state, "cancelled");
 	assert.deepEqual(w.kernel.query.actorForSession(sessionId), DEV);
 	assert.equal((await w.exec(DEV, "work.progress", { workId })).code, "forbidden");
 });
@@ -934,7 +938,7 @@ test("round 3 N2: a session launched before a crash and ended during it is not l
 	assert.equal(jsonLines(path.join(w.home, "sessions.jsonl")).filter((line) => line.sessionId === launched.sessionId).length, 1);
 });
 
-test("gate 8: failed direct retirement leaves records unchanged and blocks dispatch until stop can retry", async (t) => {
+test("gate 8: busy direct retirement leaves records unchanged and retries only after work ends", async (t) => {
 	const w = await setup();
 	t.after(w.cleanup);
 	const workId = await order(w);
@@ -945,26 +949,20 @@ test("gate 8: failed direct retirement leaves records unchanged and blocks dispa
 	const sessionId = w.item(workId).sessionId;
 	const otherId = await order(w, { title: "Another task" });
 	const otherSession = await activate(w, otherId);
-	w.stopFails.add(otherSession);
-	const business = [w.registry(), w.item(workId), w.item(otherId)];
-	const directAction = { verb: "registry.retire", args: { personaId: "dev", successor: "qa", reason: "역할 정리" } };
-	assert.deepEqual([w.registry(), w.item(workId), w.item(otherId)], business);
-	assert.deepEqual(w.stops, []);
-	const before = [...business, w.proposals()];
-	const failed = await w.exec(OWNER, directAction.verb, directAction.args);
-	assert.deepEqual([failed.ok, failed.code, failed.stoppedSessionIds, failed.failedSessionId], [false, "session_stop_failed", [sessionId], otherSession]);
-	assert.deepEqual([w.registry(), w.item(workId), w.item(otherId), w.proposals()], before);
-	assert.equal(w.running.has(sessionId), false);
-	assert.equal(w.running.has(otherSession), true);
-	w.clock += 11 * MIN;
-	await w.tick();
-	assert.equal(w.running.has(sessionId), false);
-	assert.equal(w.launches.filter((launch) => launch.sessionId === sessionId).length, 1);
-	assert.equal(w.item(workId).assignee, "dev");
-	w.stopFails.delete(otherSession);
-	assert.equal((await w.exec(OWNER, directAction.verb, directAction.args)).ok, true);
-	assert.equal(w.item(workId).assignee, "qa");
-	assert.equal(w.item(otherId).assignee, "qa");
+
+	const retire = () => w.exec(OWNER, "registry.retire", { personaId: "dev", successor: "qa" });
+	const state = () => [w.registry(), w.items(), w.proposals(), [...w.running], [...w.stops]];
+	const before = state();
+	const blocked = await retire();
+	assert.equal(blocked.code, "busy");
+	assert.deepEqual(blocked.sessionIds, [sessionId, otherSession].sort());
+	assert.deepEqual(blocked.workIds, [workId, otherId].sort());
+	assert.deepEqual(state(), before);
+	await w.ok(OWNER, "work.cancel", { workId });
+	await w.ok(OWNER, "work.cancel", { workId: otherId });
+	const closed = w.items();
+	assert.equal((await retire()).ok, true);
+	assert.deepEqual(w.items(), closed);
 	assert.deepEqual(w.stops, [sessionId, otherSession]);
 });
 

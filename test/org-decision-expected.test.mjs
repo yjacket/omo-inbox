@@ -195,27 +195,30 @@ test("retirement refuses an unproven tab exit even when heartbeat disappears", e
 		},
 	});
 	const fakeLaunch = w.launcher.launch;
+	w.launcher.sessionEvidence = launcher.sessionEvidence;
 	w.launcher.launch = (spec) => spec.runtime === "tab" && spec.message.startsWith("org-order") ? launcher.launch(spec) : fakeLaunch(spec);
 	await w.ok(OWNER, "registry.update", { personaId: "dev", patch: { runtime: "tab" } });
 	const workId = await active(w, "Tab work");
 	const sid = w.item(workId).sessionId;
 	assert.ok(spawned.some(({ cmd, args }) => cmd === wt && args.includes(sid)));
 
+	await w.ok(OWNER, "work.cancel", { workId });
 	w.running.add(sid);
-	w.stopFails.add(sid);
 	assert.deepEqual(w.stops, []);
 	const args = { personaId: "dev", successor: "qa" };
 	const before = await f.snapshot();
-	assert.equal((await f.direct("registry.retire", args)).code, "session_stop_failed");
+	assert.equal((await f.direct("registry.retire", args)).code, "busy");
 	assert.deepEqual(await f.snapshot(), before);
 	w.running.delete(sid);
 	const receipt = await f.direct("registry.retire", args);
+	assert.deepEqual(receipt.sessionIds, [sid]);
+	assert.deepEqual(receipt.workIds, []);
 	assert.deepEqual({ ok: receipt.ok, code: receipt.code, stopped: w.stops, closed: w.closes },
-		{ ok: false, code: "session_stop_failed", stopped: [], closed: [] });
+		{ ok: false, code: "busy", stopped: [], closed: [] });
 	assert.deepEqual(await f.snapshot(), before);
 });
 
-test("partial stop reports the proven exit and keeps the same direct retirement retryable", expected, async (t) => {
+test("busy retirement reports only the remaining session and can retry after work ends", expected, async (t) => {
 	const f = await fixture(t);
 	const { w } = f;
 	const a = await active(w, "First task");
@@ -224,18 +227,20 @@ test("partial stop reports the proven exit and keeps the same direct retirement 
 
 	assert.deepEqual(w.stops, []);
 	const retire = () => f.direct("registry.retire", { personaId: "dev", successor: "qa" }, "direct-retirement");
-	w.stopFails.add(failed);
+	w.running.delete(first);
 	const untouched = await f.snapshot({ work: [a, b], personas: ["dev", "qa"] });
 	const before = await f.snapshot();
-	assert.deepEqual(await retire(), {
-		ok: false, code: "session_stop_failed", failedSessionId: failed, stoppedSessionIds: [first],
-	});
+	const refused = await retire();
+	assert.equal(refused.code, "busy");
+	assert.deepEqual(refused.sessionIds, [failed]);
+	assert.deepEqual(refused.workIds, [a, b].sort());
 	assert.deepEqual(await f.snapshot(), before);
 	assert.deepEqual([w.running.has(first), w.running.has(failed)], [false, true]);
-	w.stopFails.delete(failed);
+	await w.ok(OWNER, "work.cancel", { workId: a });
+	await w.ok(OWNER, "work.cancel", { workId: b });
 	assert.equal((await retire()).ok, true);
-	assert.deepEqual(w.stops, [first, failed]);
-	assert.deepEqual([w.item(a).assignee, w.item(b).assignee], ["qa", "qa"]);
+	assert.deepEqual(w.stops, [failed]);
+	assert.deepEqual([w.item(a).assignee, w.item(b).assignee], ["dev", "dev"]);
 	assert.equal(f.persona("dev").state, "retired");
 	assert.deepEqual(await f.snapshot({ work: [a, b], personas: ["dev", "qa"] }), untouched);
 });
@@ -473,6 +478,7 @@ test("retirement closes obsolete queued and resuming dockets and never plans the
 	const workId = await order(w, { title: "Queued for retiring persona" });
 	await w.ok(SYSTEM, "work.route", { workId });
 	await w.ok(HEAD, "work.assign", { workId, assignee: "dev" });
+	await w.ok(OWNER, "work.cancel", { workId });
 	const ids = ["k-261207-queued", "k-261207-resume"];
 	for (const [i, id] of ids.entries()) {
 		await w.ok(SYSTEM, "docket.create", { docket: {
@@ -485,7 +491,8 @@ test("retirement closes obsolete queued and resuming dockets and never plans the
 	const before = await f.snapshot(except);
 	assert.equal((await f.direct("registry.retire", { personaId: "dev", successor: "qa" })).ok, true);
 	assert.equal(f.persona("dev").state, "retired");
-	assert.equal(w.item(workId).assignee, "qa");
+	assert.equal(w.item(workId).assignee, "dev");
+	assert.equal(w.item(workId).state, "cancelled");
 	assert.deepEqual(f.plan().filter(({ docketId }) => ids.includes(docketId)), []);
 	assert.ok(w.dockets().filter(({ id }) => ids.includes(id)).every(({ state }) => !["queued", "launched"].includes(state)));
 	assert.deepEqual(await f.snapshot(except), before);
@@ -748,7 +755,12 @@ test.describe("pre-gate class: target removed or retired after display", () => {
 	test("fingerprint ask/report: depends on the report assignee's authority", async (t) => {
 		const f = await fixture(t);
 		const { cards: [card] } = await checked(f.w, ["finish"]);
-		await staleDependency(f, card.id, "finish", () => retire(f, HEAD.personaId, "dev"), "dev");
+		await staleDependency(f, card.id, "finish", () => {
+			// Model an external identity change without retiring an active assignee.
+			const registry = f.w.registry();
+			registry.personas.find(({ id }) => id === "dev").memoryId = "replacement-memory";
+			fs.writeFileSync(path.join(f.w.home, "registry.json"), JSON.stringify(registry));
+		}, "dev");
 	});
 
 	test("fingerprint hire: candidate identity in the displayed hire changed", async (t) => {
@@ -789,6 +801,7 @@ test.describe("pre-gate class: target removed or retired after display", () => {
 	test("fingerprint rework: the receiving persona changed from role to head", async (t) => {
 		const f = await fixture(t);
 		const workId = await active(f.w, "Held for rerouting");
+		for (const launch of f.w.launches.filter(({ cwd }) => cwd === f.w.homeOf(HEAD.personaId))) f.w.running.delete(launch.sessionId);
 		await f.w.ok(SYSTEM, "work.hold", { workId, reason: "rework" });
 		const id = await f.open("rework", [opt("reroute", { workId, assignee: "qa" })], { workId });
 		await staleDependency(f, id, "reroute", () => retire(f, HEAD.personaId, "qa"), "qa");

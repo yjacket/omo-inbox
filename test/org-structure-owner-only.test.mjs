@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { createLive } from "../src/live.mjs";
+import { createOrgGit } from "../src/org-git.mjs";
 import { createOrgHttp } from "../src/org-http.mjs";
 import { runOrg } from "../src/org/cli.mjs";
+import { createKernel } from "../src/org/kernel.mjs";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import { CHIEF, DEV, HEAD, OWNER, SYSTEM, activate, order, report, setup } from "./helpers/org-world.mjs";
 
 const expected = {};
+const s3prime = {};
 const effect = { kind: "plain", reversible: "yes", withinGoal: false, withinBudget: true };
 const artist = {
 	id: "artist", org: "vlay", name: "Typed Artist", role: "design", mission: "Draw exactly this brief.",
@@ -25,7 +29,6 @@ const families = Object.keys(operations);
 const structural = ({ family }) => families.includes(family);
 const opt = (value, args = null) => ({ value, label: value, args });
 const workFile = (w, id) => path.join(w.home, "ledger", "work", `${id}.json`);
-const docketFile = (w, id) => path.join(w.home, "dockets", `${id}.json`);
 const charterFile = (w, id) => path.join(w.homeOf(id), "AGENTS.md");
 const row = (w, id) => w.registry().personas.find((p) => p.id === id);
 const convId = "owner-only";
@@ -97,8 +100,13 @@ async function fixture(t) {
 		return { exit, out, err };
 	}
 	return {
-		w, home, cmd, cli, get, show, grant, answer,
+		w, home, call, cmd, cli, get, show, grant, answer,
 		restart() { live.close(); w.restart(); start(); },
+		auditWith(git) {
+			live.close();
+			w.kernel = createKernel({ home: w.home, now: () => w.clock, launcher: w.launcher, git, log: (line) => w.logs.push(line) });
+			start();
+		},
 	};
 }
 
@@ -268,46 +276,20 @@ function failPublication(t, matches, code) {
 	return { hit: () => hit, restore: () => mocks.forEach((mock) => mock.mock.restore()) };
 }
 
-const removalSteps = ["registry", "first work", "second work", "docket", "successor charter"];
-for (const family of families) {
-	const steps = family === "hire" ? ["home directory", "persona charter", "registry", "onboarding"]
-		: family === "succession" ? [...removalSteps, "org charter", "remaining role charter"] : removalSteps;
-	for (const [i, step] of steps.entries()) {
+{
+	const family = "hire";
+	for (const [i, step] of ["home directory", "persona charter", "registry", "onboarding"].entries()) {
 		const code = i % 2 === 0 ? "EACCES" : "EPERM";
 		test(`S3 ${family} rolls back ${code} publishing ${step}`, expected, async (t) => {
 			const f = await fixture(t);
 			const { w } = f;
 			const { verb, args } = operations[family];
-			let first;
-			let second;
-			let docketId;
-			if (family === "hire") {
-				first = await order(w);
-				await w.ok(SYSTEM, "work.route", { workId: first });
-			} else {
-				const source = args.from ?? args.personaId;
-				const target = await assigned(w, source, "First impacted active order");
-				first = target.workId;
-				assert.ok(w.running.has(target.sessionId));
-				second = await order(w, { title: "Second impacted assigned order" });
-				await w.ok(SYSTEM, "work.route", { workId: second });
-				await w.ok(HEAD, "work.assign", { workId: second, assignee: source });
-				docketId = "k-261207-own001";
-				await w.ok(SYSTEM, "docket.create", { docket: {
-					id: docketId, kind: "check", org: "vlay", state: "queued", subject: { type: "work", id: first },
-					personaId: source, workId: first, facts: {},
-				} });
-			}
+			const first = await order(w);
+			await w.ok(SYSTEM, "work.route", { workId: first });
 			const destinations = {
 				registry: path.join(w.home, "registry.json"),
 				"home directory": w.homeOf(artist.id),
 				"persona charter": charterFile(w, artist.id),
-				"first work": first && workFile(w, first),
-				"second work": second && workFile(w, second),
-				docket: docketId && docketFile(w, docketId),
-				"successor charter": charterFile(w, "qa"),
-				"org charter": path.join(w.home, "vlay", "AGENTS.md"),
-				"remaining role charter": charterFile(w, "dev"),
 			};
 			const before = snapshot(w);
 			const oldDockets = new Set(w.dockets().map(({ id }) => `${id}.json`));
@@ -318,7 +300,7 @@ for (const family of families) {
 			let result;
 			let thrown;
 			try {
-				result = await f.cmd(verb, family === "hire" ? { ...args, workId: first } : args);
+				result = await f.cmd(verb, { ...args, workId: first });
 			} catch (error) {
 				thrown = error;
 			} finally {
@@ -391,47 +373,325 @@ for (const family of families) {
 	});
 }
 
-async function stopFailure(t, family) {
-	const f = await fixture(t);
-	const source = operations[family].args.from ?? operations[family].args.personaId;
-	const failed = await assigned(f.w, source, "Missing one launch attempt receipt");
-	f.w.running.delete(failed.sessionId); // A missing heartbeat still does not prove exit.
-	const stopped = await assigned(f.w, source, "All launch attempts already have exit receipts");
-	const details = {
-		ok: false, code: "session_stop_failed", failedSessionId: failed.sessionId,
-		missingAttemptIds: ["attempt-without-exit"], stoppedAttemptIds: ["attempt-with-exit", "other-attempt-with-exit"],
-		stoppedSessionIds: [stopped.sessionId],
-	};
-	f.w.stopThrough = (id) => {
-		if (id === failed.sessionId) return { ok: false, missingAttemptIds: details.missingAttemptIds, stoppedAttemptIds: details.stoppedAttemptIds.slice(0, 1) };
-		assert.equal(id, stopped.sessionId);
-		f.w.running.delete(id);
-		return { ok: true, stoppedAttemptIds: details.stoppedAttemptIds.slice(1) };
-	};
-	return { ...f, details };
+const removals = families.filter((family) => family !== "hire");
+
+async function assignedWithoutLaunch(w, assignee) {
+	const workId = await order(w);
+	await w.ok(SYSTEM, "work.route", { workId });
+	await w.ok(HEAD, "work.assign", { workId, assignee });
+	assert.equal(w.item(workId).sessionId, null);
+	return workId;
 }
 
-for (const family of ["retire", "merge", "succession"]) {
+function noSessionEffects(w) {
+	const before = [w.launchCalls, w.stops.length, w.closes.length];
+	let stops = 0;
+	w.stopThrough = () => { stops += 1; return true; };
+	return () => assert.deepEqual([w.launchCalls, w.stops.length, w.closes.length, stops], [...before, 0]);
+}
+
+function busy(result, { sessionIds = [], workIds = [] }) {
+	refused(result);
+	assert.equal(result.code, "busy");
+	assert.deepEqual([...result.sessionIds].sort(), [...sessionIds].sort());
+	assert.deepEqual([...result.workIds].sort(), [...workIds].sort());
+}
+
+function sessionAttempts(w, sessionId, attempts) {
+	w.launcher.sessionEvidence = (id) => {
+		const seen = id === sessionId ? attempts : [{ attempt: "other-ended", terminal: true }];
+		return { ...seen.at(-1), attempts: seen };
+	};
+}
+
+for (const family of removals) {
+	const { verb, args, cli } = operations[family];
+	const source = args.from ?? args.personaId;
+	const successor = args.into ?? args.successor;
+
+	for (const assignee of [source, successor]) {
+		test(`S3' ${family} refuses unfinished ${assignee === source ? "source" : "target"} work without a session`, s3prime, async (t) => {
+			const f = await fixture(t);
+			const workId = await assignedWithoutLaunch(f.w, assignee);
+			const before = snapshot(f.w);
+			const checkEffects = noSessionEffects(f.w);
+			busy(await f.cmd(verb, args), { workIds: [workId] });
+			assert.deepEqual(snapshot(f.w), before);
+			checkEffects();
+		});
+	}
+
+	for (const hasHeartbeat of [true, false]) {
+		test(`S3' ${family} refuses ${hasHeartbeat ? "a live session" : "an earlier unproven attempt despite a later exit receipt"} after work ends`, s3prime, async (t) => {
+			const f = await fixture(t);
+			const { w } = f;
+			const { workId, sessionId } = await assigned(w, source, "Closed work with session evidence");
+			await w.ok(OWNER, "work.cancel", { workId });
+			assert.equal(w.item(workId).state, "cancelled");
+			const attempts = [{ attempt: "first-without-exit", terminal: false }];
+			if (hasHeartbeat) w.running.add(sessionId);
+			else attempts.push({ attempt: "later-with-exit", terminal: true });
+			sessionAttempts(w, sessionId, attempts);
+			const before = snapshot(w);
+			const checkEffects = noSessionEffects(w);
+			busy(await f.cmd(verb, args), { sessionIds: [sessionId] });
+			assert.deepEqual(snapshot(w), before);
+			checkEffects();
+		});
+	}
+
+	test(`S3' ${family} accepts closed work and proven ended sessions without moving them`, s3prime, async (t) => {
+		const f = await fixture(t);
+		const { w } = f;
+		const { workId, sessionId } = await assigned(w, source, "Closed work with proven exit");
+		await w.ok(OWNER, "work.cancel", { workId });
+		sessionAttempts(w, sessionId, [{ attempt: "exited", terminal: true }]);
+		const work = w.items();
+		const sessionLog = bytes(path.join(w.home, "sessions.jsonl"));
+		const checkEffects = noSessionEffects(w);
+		assert.equal((await f.cmd(verb, args)).ok, true);
+		assert.equal(row(w, source).state, "retired");
+		assert.deepEqual(w.items(), work);
+		assert.deepEqual(bytes(path.join(w.home, "sessions.jsonl")), sessionLog);
+		checkEffects();
+	});
+
 	for (const json of [false, true]) {
-		test(`S4 ${family} CLI ${json ? "--json" : "text"} reports the HTTP stop failure details`, expected, async (t) => {
-			const f = await stopFailure(t, family);
-			const { verb, args, cli } = operations[family];
+		test(`S4 ${family} CLI ${json ? "--json" : "text"} reports the HTTP busy details`, s3prime, async (t) => {
+			const f = await fixture(t);
+			const { workId, sessionId } = await assigned(f.w, source, "Busy with an active order");
+			sessionAttempts(f.w, sessionId, [{ attempt: "active", terminal: false }]);
+			const before = snapshot(f.w);
+			const checkEffects = noSessionEffects(f.w);
 			const http = await f.cmd(verb, args);
-			for (const [key, value] of Object.entries(f.details)) assert.deepEqual(http[key], value, `HTTP ${key}`);
+			busy(http, { sessionIds: [sessionId], workIds: [workId] });
 			const result = await f.cli(json ? [...cli, "--json"] : cli);
 			assert.equal(result.exit, 1);
 			const lines = [...result.out, ...result.err];
 			if (json) {
 				assert.equal(lines.length, 1, "one JSON refusal record");
-				const parsed = JSON.parse(lines[0]);
-				for (const key of Object.keys(f.details)) assert.deepEqual(parsed[key], http[key], `CLI ${key}`);
+				assert.deepEqual(JSON.parse(lines[0]), http);
 			} else {
-				for (const detail of [http.code, http.failedSessionId, ...http.missingAttemptIds, ...http.stoppedAttemptIds, ...http.stoppedSessionIds]) {
+				for (const detail of [http.code, ...http.sessionIds, ...http.workIds]) {
 					assert.ok(lines.join("\n").includes(detail), `CLI text includes ${detail}`);
 				}
 			}
+			assert.deepEqual(snapshot(f.w), before);
+			checkEffects();
 		});
 	}
+}
+
+function auditFault(w, fault) {
+	let deadline;
+	let attempts = 0;
+	const git = createOrgGit({
+		home: w.home,
+		setTimer(fn) { deadline = fn; return fn; },
+		clearTimer() {},
+		spawnImpl(_cmd, args) {
+			const child = new EventEmitter();
+			child.stdout = new EventEmitter();
+			child.kill = () => true;
+			queueMicrotask(() => {
+				if (!args.includes("commit")) return child.emit("close", args.includes("diff") ? 1 : 0);
+				attempts += 1;
+				if (fault === "timeout") deadline();
+				else child.emit("error", Object.assign(new Error("audit commit denied"), { code: "EACCES" }));
+			});
+			return child;
+		},
+	});
+	return { git, attempts: () => attempts };
+}
+
+for (const family of families) {
+	for (const fault of ["denied", "timeout"]) {
+		test(`S3' ${family} succeeds with a visible HTTP and CLI audit warning when commit is ${fault}`, s3prime, async (t) => {
+			const { verb, args, cli } = operations[family];
+			const id = args.from ?? args.personaId ?? artist.id;
+			const argv = cli ?? ["hire", "--org", artist.org, "--id", artist.id, "--name", artist.name,
+				"--role", artist.role, "--mission", artist.mission, "--owns", "sketches"];
+			const diagnostics = [];
+			for (const channel of ["HTTP", "CLI JSON", "CLI text"]) {
+				const f = await fixture(t);
+				const audit = auditFault(f.w, fault);
+				f.auditWith(audit.git);
+				let output;
+				if (channel === "HTTP") {
+					const res = await f.call("POST", "/api/org/cmd", { commandId: "audit-fault", verb, args });
+					assert.equal(res.status, 200);
+					assert.equal(res.json.ok, true);
+					output = res.json.warnings;
+				} else {
+					const json = channel === "CLI JSON";
+					const res = await f.cli(json ? [...argv, "--json"] : argv);
+					assert.equal(res.exit, 0);
+					if (json) {
+						const body = JSON.parse(res.out[0]);
+						assert.equal(body.ok, true);
+						output = body.warnings;
+					} else output = [...res.out, ...res.err].join("\n");
+				}
+				assert.equal(audit.attempts(), 1, `${channel} reached the actual commit step`);
+				assert.equal(row(f.w, id).state, family === "hire" ? "active" : "retired");
+				diagnostics.push(output);
+			}
+			const [http, json, text] = diagnostics;
+			assert.ok(http?.includes("git_commit_failed"), "HTTP success must include the audit warning");
+			assert.deepEqual(json, http);
+			assert.match(text, /git_commit_failed/);
+		});
+	}
+}
+
+test("S3' a busy retirement never exposes or replays success while exit is unproven", s3prime, async (t) => {
+	const f = await fixture(t);
+	const { w } = f;
+	const { verb, args } = operations.retire;
+	const { workId, sessionId } = await assigned(w, "dev", "Running order during a direct request");
+	sessionAttempts(w, sessionId, [{ attempt: "still-running", terminal: false }]);
+	const before = snapshot(w);
+	const command = { commandId: "observe-retirement", verb, args };
+	let entered;
+	let release;
+	const called = new Promise((resolve) => { entered = resolve; });
+	const held = new Promise((resolve) => { release = resolve; });
+	w.stopThrough = () => { entered(true); return held; };
+	const pending = f.call("POST", "/api/org/cmd", command);
+	let observed;
+	let replay;
+	let calledStop;
+	try {
+		calledStop = await Promise.race([called, pending.then(() => false)]);
+		observed = { state: (await f.get("org/state")).personas.find(({ id }) => id === "dev").state, assignee: w.item(workId).assignee };
+		replay = await w.make().execute({ ...command, actor: OWNER });
+	} finally {
+		release({ ok: false, missingAttemptIds: ["still-running"] });
+	}
+	const receipt = (await pending).json;
+	assert.deepEqual(observed, { state: "active", assignee: "dev" }, "readers must never see tentative retirement");
+	assert.notEqual(replay.ok, true, "fresh kernel must never replay an unproved retirement as success");
+	assert.equal(calledStop, false, "busy checks do not call the stop seam");
+	busy(receipt, { sessionIds: [sessionId], workIds: [workId] });
+	busy(replay, { sessionIds: [sessionId], workIds: [workId] });
+	assert.deepEqual(snapshot(w), before);
+});
+
+async function closedOrder(w, source) {
+	const workId = await assignedWithoutLaunch(w, source);
+	await w.ok(OWNER, "work.cancel", { workId });
+	assert.equal(w.item(workId).state, "cancelled");
+	return workId;
+}
+
+async function recoverConsistently(f, source, workBefore) {
+	f.restart();
+	refused(await f.w.exec(OWNER, "test.recoveryProbe", {})); // Serializes behind journal recovery.
+	const retired = new Set(f.w.registry().personas.filter(({ state }) => state === "retired").map(({ id }) => id));
+	assert.ok(!f.w.items().some((item) => !["done", "cancelled"].includes(item.state) && retired.has(item.assignee)));
+	assert.deepEqual(f.w.items(), workBefore, "recovery must not move work to execute a structure command");
+	const p = row(f.w, source);
+	if (p.state === "retired") {
+		assert.deepEqual(p.successors, ["qa"]);
+		assert.ok(row(f.w, "qa").predecessors.includes(source));
+	}
+	return p.state;
+}
+
+function ioFault(t, method, predicate) {
+	const original = fs[method];
+	let hits = 0;
+	const mock = t.mock.method(fs, method, (...args) => {
+		if (!hits && predicate(...args)) {
+			hits += 1;
+			throw Object.assign(new Error(`injected EACCES: ${method}`), { code: "EACCES" });
+		}
+		return original(...args);
+	});
+	return { hits: () => hits, restore: () => mock.mock.restore() };
+}
+
+for (const family of removals) {
+	for (const target of ["registry", "successor charter"]) {
+		test(`S3' idle ${family} refuses a ${target} write failure and recovers consistently`, s3prime, async (t) => {
+			const f = await fixture(t);
+			const { w } = f;
+			const { verb, args } = operations[family];
+			const source = args.from ?? args.personaId;
+			await closedOrder(w, source);
+			const work = w.items();
+			const checkEffects = noSessionEffects(w);
+			const file = target === "registry" ? path.join(w.home, "registry.json") : charterFile(w, "qa");
+			const fault = failPublication(t, (dest, method) => dest === file && method !== "mkdirSync", "EACCES");
+			let receipt;
+			try {
+				receipt = await f.cmd(verb, args);
+			} finally {
+				fault.restore();
+			}
+			assert.ok(fault.hit());
+			refused(receipt);
+			await recoverConsistently(f, source, work);
+			checkEffects();
+		});
+	}
+}
+
+for (const phase of ["cleanup", "rollback"]) {
+	test(`S3' retirement ${phase} I/O fault is contained and the journal recovers consistently`, s3prime, async (t) => {
+		const f = await fixture(t);
+		const { w } = f;
+		const { verb, args } = operations.retire;
+		await closedOrder(w, "dev");
+		const work = w.items();
+		const before = snapshot(w);
+		const checkEffects = noSessionEffects(w);
+		const registry = path.join(w.home, "registry.json");
+		const journal = path.join(w.home, "ledger", "commands-2026-12.jsonl");
+		let primary = false;
+		let secondary = false;
+		const rename = fs.renameSync;
+		const faults = phase === "cleanup"
+			? ["rmSync", "unlinkSync"].map((method) => ioFault(t, method, (file) => {
+				if (secondary || path.relative(w.home, String(file)).startsWith("..") || !String(file).endsWith(".bak")) return false;
+				secondary = true;
+				return true;
+			}))
+			: [ioFault(t, "appendFileSync", (file) => {
+				if (!primary && file === journal) { primary = true; return true; }
+				return false;
+			}), { restore: () => renameMock.mock.restore() }];
+		const renameMock = phase === "rollback" ? t.mock.method(fs, "renameSync", (src, dst) => {
+			if ((!primary && dst === journal) || (primary && !secondary && dst === registry && String(src).endsWith(".bak"))) {
+				if (primary) secondary = true;
+				else primary = true;
+				throw Object.assign(new Error("injected EACCES: renameSync"), { code: "EACCES" });
+			}
+			return rename(src, dst);
+		}) : null;
+		let receipt;
+		let exception;
+		try {
+			receipt = await f.cmd(verb, args);
+		} catch (error) {
+			exception = error;
+		} finally {
+			for (const fault of faults) fault.restore();
+		}
+		const state = await recoverConsistently(f, "dev", work);
+		assert.equal(exception, undefined, "I/O failure must not escape the command as an exception");
+		if (phase === "rollback") assert.equal(primary, true, "force the failed publication that formerly needed rollback");
+		// A forward-only journal need not create or remove legacy backup files.
+		if (primary || secondary) {
+			refused(receipt);
+			if (state === "active") assert.deepEqual(snapshot(w), before);
+		} else {
+			assert.equal(receipt.ok, true);
+			assert.equal(state, "retired");
+		}
+		checkEffects();
+	});
 }
 
 async function shownReport(f, choice) {

@@ -138,6 +138,10 @@ export function world({ fetchImpl, model } = {}) {
 			}
 			return spec.runtime === "tab" ? { via: "wt", pid: null } : { via: "headless", pid: 1 };
 		},
+		sessionEvidence(sessionId) {
+			if (!w.launches.some((launch) => launch.sessionId === sessionId)) return null;
+			return { attempts: [{ terminal: !w.running.has(sessionId) }] };
+		},
 		async isRunning(sessionId) {
 			w.runningChecks += 1;
 			return w.running.has(sessionId);
@@ -307,7 +311,7 @@ export async function activate(w, workId, { assignee = "dev", goalId } = {}) {
 	await w.ok(HEAD, "work.assign", goalId ? { workId, assignee, goalId } : { workId, assignee });
 	await finishDockets(w, "route", workId);
 	await w.tick();
-	await w.ok(ACTORS[assignee], "work.ack", { workId });
+	await w.ok(ACTORS[assignee] ?? { kind: "role", personaId: assignee }, "work.ack", { workId });
 	return w.item(workId).sessionId;
 }
 

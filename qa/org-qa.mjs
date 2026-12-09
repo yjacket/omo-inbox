@@ -604,6 +604,8 @@ try {
 	// ===== S7: a retirement with a successor and a merge ==============================================
 	console.log("\n== S7 retire and merge");
 	const leaving = await work("하람", "role-3", "head-2", "견적서 보내기");
+	await ok(main, "work.cancel", { workId: leaving.workId });
+	const closedOrder = await item(leaving.workId);
 	const memoryBefore = registryNow().personas.find((persona) => persona.id === "role-3").memoryId;
 	await open(PHONE);
 	await boardDrawn();
@@ -618,12 +620,11 @@ try {
 	await click("#directSubmit");
 	await until(async () => (await posts(mark)).find((entry) => entry.body.verb === "registry.retire" && entry.answer), "the direct retirement response");
 	await until(async () => (await personaById("role-3")).state === "retired", "role-3 retired");
-	await until(async () => (await item(leaving.workId)).assignee === "role-4", "the open item reassigned");
 	const direct = (await posts(mark)).filter((entry) => ["registry.retire", "proposal.answer"].includes(entry.body.verb));
 	check("S7: retirement submits only the direct command with the typed successor", direct.length === 1 && direct[0].status === 200 && direct[0].body.verb === "registry.retire" && direct[0].body.args.successor === "role-4", fmt(direct));
 	const retired = registryNow().personas.find((persona) => persona.id === "role-3");
 	check("S7: the retired persona keeps its memory id", retired.memoryId === memoryBefore && fmt(retired.successors) === fmt(["role-4"]), fmt({ before: memoryBefore, after: retired.memoryId, successors: retired.successors }));
-	check("S7: the retired persona's open work item now names the successor as assignee", (await item(leaving.workId)).assignee === "role-4");
+	check("S7: retirement leaves the cancelled order with its original assignee", closedOrder.state === "cancelled" && closedOrder.assignee === "role-3" && fmt(await item(leaving.workId)) === fmt(closedOrder));
 	const agents = fs.readFileSync(path.join(orgDir, "org-2", "role-4", "AGENTS.md"), "utf8");
 	const facts = agents.slice(agents.indexOf(FACTS_START), agents.indexOf(FACTS_END));
 	check("S7: the successor's AGENTS.md facts block names the retired persona's memory folder", agents.includes(FACTS_START) && facts.includes(memoryBefore), facts.split("\n").find((line) => line.includes("메모리")) ?? "no memory line");

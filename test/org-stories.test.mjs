@@ -219,7 +219,7 @@ test("story 5 refused: the held order stays held when the owner records a hire r
 	assert.deepEqual([w.registry(), w.item(workId), w.proposals()], before);
 });
 
-test("story 6: retiring the assignee stops its session and the successor gets a new order launch", async (t) => {
+test("story 6: retirement preserves finished work and a new order can launch for the successor", async (t) => {
 	const w = await story();
 	t.after(w.cleanup);
 	const workId = await order(w);
@@ -228,17 +228,22 @@ test("story 6: retiring the assignee stops its session and the successor gets a 
 	const directAction = { verb: "registry.retire", args: { personaId: "dev", successor: "qa", reason: "역할 정리" } };
 	assert.equal(w.item(workId).assignee, "dev");
 	assert.deepEqual(w.stops, []);
+	assert.equal((await w.exec(OWNER, directAction.verb, directAction.args)).code, "busy");
+	await w.ok(OWNER, "work.cancel", { workId });
 	await w.ok(OWNER, directAction.verb, directAction.args);
 	assert.equal(w.registry().personas.find((persona) => persona.id === "dev").state, "retired");
 	assert.deepEqual(w.stops, [sessionId]);
 	const item = w.item(workId);
-	assert.equal(item.state, "assigned");
-	assert.equal(item.assignee, "qa");
+	assert.equal(item.state, "cancelled");
+	assert.equal(item.assignee, "dev");
+	const newWorkId = await order(w, { to: "검수자", title: "A new order for the successor" });
+	await w.ok(SYSTEM, "work.route", { workId: newWorkId });
+	await w.ok(HEAD, "work.assign", { workId: newWorkId, assignee: "qa" });
 	const before = w.launches.length;
 	await w.tick();
 	const launched = w.newLaunches(before);
 	assert.equal(launched.length, 1);
-	assert.equal(launched[0].message, `org-order ${workId}`);
+	assert.equal(launched[0].message, `org-order ${newWorkId}`);
 	assert.equal(launched[0].cwd, w.homeOf("qa"));
 	assert.notEqual(launched[0].sessionId, sessionId);
 });
