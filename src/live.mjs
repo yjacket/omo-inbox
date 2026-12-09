@@ -224,6 +224,12 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		};
 	}
 
+	function inputVendors() {
+		if (env.INBOX_LIVE_FAKE === "1" || usedMinutes(now()) >= policy().voice.maxMinutesPerDay) return [];
+		const { allowed } = policy().voice;
+		return PAID.filter((kind) => allowed.includes(kind) && Boolean(kind === "openai-live" ? keys.openai : keys.gemini));
+	}
+
 	function newEntry(convId, vendor, maxSessionMin) {
 		const nowMs = now();
 		return { convId, vendor, startedAt: nowMs, lastSeenAt: nowMs, resumedFrom: null, maxSessionMin, endedAt: null };
@@ -250,7 +256,8 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		writeSessions(sessions);
 	}
 
-	function sessionEnded({ convId }) {
+	function sessionEnded({ convId, dictation }) {
+		if (dictation === true) watchedAt.delete(convId);
 		const sessions = readSessions();
 		const entry = lastOpen(sessions, convId);
 		if (!entry) return false;
@@ -559,7 +566,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		});
 	}
 
-	function session({ vendor, sdp, convId }) {
+	function session({ vendor, sdp, convId, dictation }) {
 		return serial(convId, async () => {
 			const state = loadState(convId);
 			if (PAID.includes(vendor)) {
@@ -568,17 +575,17 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 				closePaused(convId);
 			}
 			const current = choice();
-			if (vendor !== current.vendor) throw new OrgError("vendor_changed", "the vendor is no longer the current choice");
+			if (dictation === true ? !inputVendors().includes(vendor) : vendor !== current.vendor) throw new OrgError("vendor_changed", "the vendor is no longer the current choice");
 			if (vendor === "openai-live" && (typeof sdp !== "string" || sdp === "")) throw new OrgError("need_sdp", "openai-live needs an SDP offer");
 			state.vendor = vendor;
 			writeJsonIfChanged(stateFile(convId), state);
 			const { limits } = current;
 			if (!PAID.includes(vendor)) return { vendor, limits };
-			const instructions = [voiceText(), await resumeBlock(convId, state)].filter(Boolean).join("\n\n");
+			const instructions = dictation === true ? "Listen and transcribe only. Do not answer or call any tools." : [voiceText(), await resumeBlock(convId, state)].filter(Boolean).join("\n\n");
 			const live = config.live ?? {};
 			let answer;
 			if (vendor === "openai-live") {
-				const tools = toolSchemas().map((tool) => ({ type: "function", ...tool }));
+				const tools = dictation === true ? [] : toolSchemas().map((tool) => ({ type: "function", ...tool }));
 				const result = await post(OPENAI_SESSIONS_URL, { authorization: `Bearer ${keys.openai}` }, {
 					session: {
 						model: live.openaiModel ?? "gpt-live-1.1",
@@ -601,7 +608,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 						model: `models/${live.geminiModel ?? "gemini-4-live"}`,
 						generationConfig: { responseModalities: ["AUDIO"] },
 						systemInstruction: { parts: [{ text: instructions }] },
-						tools: [{ functionDeclarations: toolSchemas() }],
+						...(dictation === true ? {} : { tools: [{ functionDeclarations: toolSchemas() }] }),
 						inputAudioTranscription: {},
 						outputAudioTranscription: {},
 						sessionResumption: {},
@@ -609,6 +616,9 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 					},
 				};
 				answer = { vendor, token: result.name, wsUrl: GEMINI_WS_URL, setup, limits };
+			}
+			if (dictation === true && (!watchedAt.has(convId) || !inputVendors().includes(vendor))) {
+				throw new OrgError("vendor_changed", "card voice input ended during setup");
 			}
 			mint(convId, vendor, limits.maxSessionMin);
 			return answer;
@@ -645,13 +655,16 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		});
 	}
 
-	function watch({ convId, vendor }) {
+	function watch({ convId, vendor, dictation, ready }) {
 		convDir(convId);
+		const card = dictation === true;
+		if (card && !inputVendors().includes(vendor)) return Promise.resolve({ vendorAllowed: false });
 		watchedAt.set(convId, now());
-		markSeen(convId, vendor);
-		if (!vendorAllowed(vendor)) return Promise.resolve({ vendorAllowed: false });
+		if (!card || ready !== true) markSeen(convId, vendor);
+		if (card && ready === true) return Promise.resolve({ vendorAllowed: true });
+		if (!card && !vendorAllowed(vendor)) return Promise.resolve({ vendorAllowed: false });
 		return new Promise((resolve) => {
-			const entry = { vendor, settle: null };
+			const entry = { vendor, card, settle: null };
 			const timer = setTimer(() => {
 				watchers.delete(entry);
 				resolve({ vendorAllowed: true });
@@ -667,12 +680,14 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 
 	function policyChanged() {
 		const current = choice().vendor;
-		for (const entry of [...watchers]) if (entry.vendor !== current) entry.settle({ vendorAllowed: false });
+		for (const entry of [...watchers]) {
+			if (entry.card ? !inputVendors().includes(entry.vendor) : entry.vendor !== current) entry.settle({ vendorAllowed: false });
+		}
 	}
 
 	// A server that stops answers every held watch at once, so none keeps its connection open.
 	function close() {
-		for (const entry of [...watchers]) entry.settle({ vendorAllowed: vendorAllowed(entry.vendor) });
+		for (const entry of [...watchers]) entry.settle({ vendorAllowed: entry.card ? inputVendors().includes(entry.vendor) : vendorAllowed(entry.vendor) });
 	}
 
 	/** A draft confirmed or cancelled outside the conversation is no longer the open draft of any conversation. */
@@ -705,5 +720,5 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return { turns: readTurns(convId), draft: state.draft, topic: await topicOf(), decisions, decision: decisions.at(-1) ?? null };
 	}
 
-	return { choose, session, sessionEnded, tool, appendTurn, turn, watch, policyChanged, draftClosed, conversation, close };
+	return { choose, inputVendors, session, sessionEnded, tool, appendTurn, turn, watch, policyChanged, draftClosed, conversation, close };
 }

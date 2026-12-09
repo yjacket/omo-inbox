@@ -7,6 +7,35 @@ import { createOrgHttp } from "../src/org-http.mjs";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import { ACTORS, BIZ_HEAD, CHIEF, CLI, DEV, GOAL, HEAD, MIN, OWNER, START, SYSTEM, activate, ask, finishDockets, jsonDir, jsonLines, mtimes, order, report, setup, world } from "./helpers/org-world.mjs";
 
+test("re-review 12: an escalated recommended report remains open and only reminds", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { workId, auto, owned } = await mixedRound(w);
+	await w.ok(OWNER, "proposal.answer", { proposalId: owned.id, choice: "finish", via: "screen" });
+	await w.ok(HEAD, "proposal.revise", { proposalId: auto.id, form: "default-veto" });
+	await w.ok(SYSTEM, "proposal.shown", { proposalId: auto.id, at: w.clock, via: "push", form: "default-veto" });
+	await w.ok(CHIEF, "proposal.escalate", { proposalId: auto.id });
+	w.clock += 61 * MIN;
+	await w.tick();
+	const card = w.proposals().find(({ id }) => id === auto.id);
+	assert.deepEqual([card.state, card.answers.length, w.item(workId).state], ["open", 0, "decide"]);
+	assert.ok(w.noticesFor(`proposal:${auto.id}`).length || w.reminders().some(({ key }) => key === `proposal-${auto.id}`));
+	assert.equal((await w.exec(SYSTEM, "proposal.answer", { proposalId: auto.id, choice: "finish", via: "default" })).ok, false);
+	await w.ok(OWNER, "proposal.answer", { proposalId: auto.id, choice: "finish", via: "screen" });
+	assert.equal(w.item(workId).state, "done");
+});
+
+test("re-review 12: owner registry update rejects an unlisted model atomically", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const before = w.registry();
+	for (const [patch, code] of [[{ model: "anthropic-subscription/claude-sonett-5", thinking: "xhigh" }, "bad_model"], [{ thinking: "very-high", mission: "not saved" }, "effort_floor"]]) {
+		assert.equal((await w.exec(OWNER, "registry.update", { personaId: "dev", patch })).code, code);
+		assert.deepEqual(w.registry(), before);
+	}
+	assert.equal((await w.exec(OWNER, "policy.set", { key: "improve.models.gather", value: "not an array" })).code, "bad_models");
+});
+
 test("an owner model change leaves the running launch alone and applies to the next one", async (t) => {
 	const w = await setup();
 	t.after(w.cleanup);
@@ -16,7 +45,7 @@ test("an owner model change leaves the running launch alone and applies to the n
 	await w.tick();
 	const first = w.launches.find(({ message }) => message === `org-order ${firstId}`);
 	assert.equal(first.thinking, "high");
-	const args = { personaId: "dev", patch: { model: "fake/later", thinking: "xhigh" } };
+	const args = { personaId: "dev", patch: { model: "anthropic-subscription/claude-sonnet-5", thinking: "xhigh" } };
 	assert.equal((await w.exec(HEAD, "registry.update", args)).code, "forbidden");
 	const launches = w.launches.length;
 	await w.ok(OWNER, "registry.update", args);
@@ -29,7 +58,7 @@ test("an owner model change leaves the running launch alone and applies to the n
 	await w.ok(OWNER, "work.cancel", { workId: firstId });
 	await w.tick();
 	const next = w.launches.find(({ message }) => message === `org-order ${nextId}`);
-	assert.deepEqual([next.model, next.thinking], ["fake/later", "xhigh"]);
+	assert.deepEqual([next.model, next.thinking], ["anthropic-subscription/claude-sonnet-5", "xhigh"]);
 });
 
 /** A queued onboard docket for the persona, as the planner would make one. */

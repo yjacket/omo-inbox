@@ -164,7 +164,7 @@ function shownTimes(proposal) {
 }
 
 function formAllowed(proposal, form) {
-	return form !== "default-veto" || (proposal.class === "auto" && defaultChoice(proposal) !== null);
+	return form !== "default-veto" || (proposal.asked === "chief" && proposal.class === "auto" && defaultChoice(proposal) !== null);
 }
 
 function defaultChoice(proposal) {
@@ -308,7 +308,8 @@ export function isDue(proposal, { nowMs, nextNudgeAt, pushesToday, maxPerDay }) 
 export function markShown(proposal, { at, via, nextAt, form }) {
 	const revision = latestRevision(proposal);
 	if (!revision) fail("bad_state", `${proposal.id} has no revision to show`);
-	const shownForm = form ?? revision.form;
+	const requested = form ?? revision.form;
+	const shownForm = proposal.asked === "owner" && requested === "default-veto" ? "full" : requested;
 	if (!formAllowed(proposal, shownForm)) fail("bad_form", `${shownForm} is not available for this proposal`);
 	const entry = { at, via, form: shownForm };
 	const revisions = (proposal.revisions ?? []).map((item, index) =>
@@ -339,6 +340,7 @@ function validAnswer(proposal, choice, text) {
 
 export function answer(proposal, { choice, text, via, tap }, { now, policy }) {
 	if (!isUnanswered(proposal)) return { ok: false, code: "bad_state" };
+	if (proposal.asked === "owner" && via === "keyboard") return { ok: false, code: "needs_tap" };
 	const proxy = via === "proxy";
 	if (!proxy && via !== "default" && proposal.state !== "open") return { ok: false, code: "bad_state" };
 	if (!proxy && via !== "default" && via !== "keyboard" && via !== "screen") return { ok: false, code: "needs_tap" };
@@ -382,7 +384,7 @@ export function escalate(proposal) {
 }
 
 export function expireDefault(proposal, { nowMs, vetoMin }) {
-	if (proposal.state !== "open" || proposal.class !== "auto") return proposal;
+	if (proposal.state !== "open" || proposal.asked !== "chief" || proposal.class !== "auto") return proposal;
 	const revision = latestRevision(proposal);
 	if (!revision || revision.form !== "default-veto") return proposal;
 	const shown = (revision.shown ?? [])[revision.shown.length - 1];

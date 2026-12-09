@@ -169,53 +169,109 @@ export function createKoreanRecognition(Recognition, { continuous, interimResult
 
 let dictating = null;
 
-export function cardDictation(input, { allowed, lookup = () => input, key = input, suspend = () => null } = {}) {
+export function cardDictation(input, { allowed, suspend = () => null, vendorInput = () => null } = {}) {
 	const Recognition = globalThis.SpeechRecognition || globalThis.webkitSpeechRecognition;
-	if (!Recognition) return null;
 	const enabled = typeof allowed === "function" ? allowed : () => allowed;
 	const button = document.createElement("button");
+	const browserAllowed = () => Boolean(Recognition && enabled());
 	button.type = "button";
-	button.hidden = !enabled();
 	button.className = "ctl";
 	button.dataset.dictate = "";
 	button.textContent = "음성으로 답변";
+	button.stopDictation = () => {
+		if (dictating?.button === button) dictating.finish();
+	};
+	button.refreshDictation = () => {
+		if (dictating?.button === button && !dictating.valid()) dictating.finish();
+		button.hidden = input.disabled || (!browserAllowed() && !vendorInput());
+	};
+	button.refreshDictation();
 	button.addEventListener("click", () => {
-		if (!enabled() || input.disabled || button.getAttribute("aria-disabled") === "true") return;
-		if (dictating?.key === key) {
-			dictating.recognition.stop();
-			return;
-		}
-		if (dictating) return;
-		const recognition = createKoreanRecognition(Recognition, { continuous: true, interimResults: false });
+		if (dictating?.button === button) return button.stopDictation();
+		if (dictating || input.disabled || !input.isConnected) return;
+		const browser = browserAllowed();
+		const source = browser ? null : vendorInput();
+		if (!browser && !source) return;
+		const valid = () => input.isConnected && !input.disabled && (browser ? browserAllowed() : vendorInput()?.kind === source.kind && !!vendorInput());
+		let stop = null;
 		const resume = suspend();
-		const finish = () => {
-			if (dictating?.recognition !== recognition) return;
+		const active = { button, valid, finish() {
+			if (dictating !== active) return;
 			dictating = null;
 			button.textContent = "음성으로 답변";
-			resume?.();
+			try { stop?.(); } finally { resume?.(); }
+		} };
+		let appending = false;
+		const text = (value, { delta = false } = {}) => {
+			if (dictating !== active) return;
+			if (!valid()) return active.finish();
+			if (delta && appending) input.value += value;
+			else if (value.trim()) input.value = [input.value.trim(), value.trimStart()].filter(Boolean).join(" ");
+			appending = delta;
 		};
-		recognition.onend = finish;
-		recognition.onerror = finish;
-		recognition.onresult = (event) => {
-			if (dictating?.recognition !== recognition) return;
-			const field = lookup();
-			if (!field?.isConnected || field.disabled) return;
-			const parts = [];
-			for (let i = event.resultIndex; i < event.results.length; i += 1) {
-				if (event.results[i].isFinal) parts.push(event.results[i][0].transcript.trim());
-			}
-			const text = parts.filter(Boolean).join(" ");
-			if (text) field.value = [field.value.trim(), text].filter(Boolean).join(" ");
-		};
-		dictating = { key, recognition };
+		dictating = active;
 		button.textContent = "음성 입력 끝내기";
 		try {
-			recognition.start();
+			if (browser) {
+				const recognition = createKoreanRecognition(Recognition, { continuous: true, interimResults: false });
+				stop = () => recognition.abort?.();
+				recognition.onend = recognition.onerror = active.finish;
+				recognition.onresult = (event) => {
+					for (let i = event.resultIndex; i < event.results.length; i += 1) {
+						if (event.results[i].isFinal) text(event.results[i][0].transcript);
+					}
+				};
+				recognition.start();
+			} else {
+				stop = source.start({ text, end: active.finish });
+				if (dictating !== active) stop?.();
+			}
 		} catch {
-			finish();
+			active.finish();
 		}
 	});
 	return button;
+}
+
+export function cardVendorInput(kinds = []) {
+	const kind = globalThis.navigator?.mediaDevices?.getUserMedia && kinds.find((id) => id === "openai-live"
+		? globalThis.RTCPeerConnection && globalThis.Audio
+		: id === "gemini-live" && globalThis.WebSocket && globalThis.AudioContext && globalThis.AudioWorkletNode);
+	if (!kind) return null;
+	return { kind, start({ text, end }) {
+		const convId = `card-${globalThis.crypto.randomUUID()}`;
+		const controller = new AbortController();
+		const post = (url, init) => fetch(url, { ...init, signal: controller.signal, headers: { ...init.headers, "x-inbox": "1" } });
+		const vendor = createVendor(kind, {
+			fetch: post, now: Date.now, setTimer: setTimeout, clearTimer: clearTimeout,
+			getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
+			RTCPeerConnection: globalThis.RTCPeerConnection, Audio: globalThis.Audio,
+			WebSocket: globalThis.WebSocket, AudioContext: globalThis.AudioContext, AudioWorkletNode: globalThis.AudioWorkletNode,
+		});
+		const unsubscribe = vendor.on((event) => {
+			if (event.type === "user_text") text(event.text, { delta: true });
+			if (event.type === "error" || event.state === "ended") end();
+		});
+		const claim = { convId, vendor: kind, dictation: true };
+		void (async () => {
+			if (!(await postJson(post, "/api/live/watch", { ...claim, ready: true })).vendorAllowed || controller.signal.aborted) return end();
+			await vendor.start({ convId, dictation: true });
+			while (!controller.signal.aborted) {
+				if (!(await postJson(post, "/api/live/watch", claim)).vendorAllowed) return end();
+			}
+		})().catch(end);
+		return () => {
+			unsubscribe();
+			controller.abort();
+			void vendor.stop();
+			void postJson((url, init) => fetch(url, { ...init, keepalive: true, headers: { ...init.headers, "x-inbox": "1" } }),
+				"/api/live/end", { convId, dictation: true }).catch(() => {});
+		};
+	} };
+}
+
+export function stopCardDictation(root) {
+	for (const button of root.querySelectorAll("[data-dictate]")) button.stopDictation();
 }
 
 function webSpeech(deps, out) {
@@ -321,6 +377,7 @@ function openAiLive(deps, out) {
 	let audio = null;
 	let guard = null;
 	let done = false;
+	let dictation = false;
 	let gate = null;
 	let anchorMs = null;
 	let replyTimer = null;
@@ -371,8 +428,9 @@ function openAiLive(deps, out) {
 				end(undefined, undefined, false);
 				continue;
 			}
+			if (dictation && event.type !== "user_text" && event.type !== "error") continue;
 			if (event.type === "user_text") {
-				guard.heard();
+				guard?.heard();
 				if (gate) gate.ownerEndMs = raw.end_ms;
 				out.emit(event);
 				out.emit(LISTENING);
@@ -405,14 +463,16 @@ function openAiLive(deps, out) {
 	return {
 		suspendInput: () => pauseTracks(stream),
 		capabilities: { fullDuplex: true, bargeIn: true },
-		async start({ convId }) {
+		async start({ convId, dictation: card = false }) {
+			dictation = card;
 			out.emit(CONNECTING);
 			try {
 				stream = await deps.getUserMedia(MICROPHONE);
 				if (done) return release(false);
 				pc = new deps.RTCPeerConnection();
 				audio = new deps.Audio();
-				audio.autoplay = true;
+				audio.autoplay = !dictation;
+				audio.muted = dictation;
 				pc.ontrack = (event) => {
 					audio.srcObject = event.streams[0];
 				};
@@ -426,7 +486,7 @@ function openAiLive(deps, out) {
 				await pc.setLocalDescription(await pc.createOffer());
 				await iceGathered(pc);
 				if (done) return release(false);
-				const answer = await postJson(deps.fetch, "/api/live/session", { convId, vendor: "openai-live", sdp: pc.localDescription.sdp });
+				const answer = await postJson(deps.fetch, "/api/live/session", { convId, vendor: "openai-live", sdp: pc.localDescription.sdp, ...(dictation ? { dictation } : {}) });
 				if (done) return release(false);
 				await pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
 				guard = sessionLimits(deps, answer.limits, end);
@@ -467,6 +527,7 @@ function geminiLive(deps, out) {
 	let guard = null;
 	let handle = null;
 	let done = false;
+	let dictation = false;
 	let gated = false;
 	let playing = [];
 	let playAt = 0;
@@ -515,8 +576,9 @@ function geminiLive(deps, out) {
 				flush();
 				if (!gated) out.emit(event);
 			} else {
+				if (dictation && event.type !== "user_text") continue;
 				if (event.type === "user_text") {
-					guard.heard();
+					guard?.heard();
 					gated = false;
 				}
 				if (gated && (event.type === "audio" || event.type === "assistant_text")) continue;
@@ -533,7 +595,7 @@ function geminiLive(deps, out) {
 	}
 
 	async function open() {
-		const answer = await postJson(deps.fetch, "/api/live/session", { convId, vendor: "gemini-live" });
+		const answer = await postJson(deps.fetch, "/api/live/session", { convId, vendor: "gemini-live", ...(dictation ? { dictation } : {}) });
 		if (done) return answer;
 		const frame = structuredClone(answer.setup);
 		if (handle) frame.setup.sessionResumption = { ...frame.setup.sessionResumption, handle };
@@ -585,6 +647,7 @@ function geminiLive(deps, out) {
 		capabilities: { fullDuplex: true, bargeIn: true },
 		async start(options) {
 			convId = options.convId;
+			dictation = options.dictation === true;
 			out.emit(CONNECTING);
 			try {
 				stream = await deps.getUserMedia(MICROPHONE);

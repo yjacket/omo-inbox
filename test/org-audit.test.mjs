@@ -251,20 +251,20 @@ test("a conflict proposal is shown again as timing or medium and never gets a re
 	assert.deepEqual(forms, ["timing", "medium", "timing"]);
 });
 
-test("a default-veto showing is not nudged again and its next nudge waits out the veto window", () => {
-	const base = shownProposal({ auto: true });
+test("a legacy owner veto waits for its scheduled nudge, then only reminds", () => {
+	const base = { ...shownProposal({ auto: true }), asked: "chief" };
 	const veto = restate(base, { form: "default-veto", text: "t", speakable: "s" }, { kind: "head" });
-	const first = run({ proposals: [veto] });
-	assert.equal(first.commands[0].args.nextAt, NOW + DEFAULT_POLICY.nudge.vetoMin * MIN);
-	const seen = { ...applyShown(veto, first), nextAt: NOW };
-	for (const nowMs of [NOW + GAP, NOW + DEFAULT_POLICY.nudge.vetoMin * MIN - 1]) {
-		const result = run({ proposals: [seen], nowMs, last: first.last });
-		assert.deepEqual([result.commands, result.notices, result.reminders, result.dockets], [[], [], [], []]);
-	}
+	const nextAt = NOW + DEFAULT_POLICY.nudge.vetoMin * MIN;
+	const seen = { ...markShown(veto, { at: NOW, via: "push", nextAt }), asked: "owner" };
+	const early = run({ proposals: [seen], nowMs: nextAt - 1 });
+	assert.deepEqual([early.commands, early.notices, early.reminders, early.dockets], [[], [], [], []]);
+	const due = run({ proposals: [seen], nowMs: nextAt });
+	assert.deepEqual(verbs(due), ["proposal.shown"]);
+	assert.equal(due.reminders[0].key, `proposal-${seen.id}`);
 });
 
 test("a default-veto proposal whose veto window passed is answered with its default by the system", () => {
-	const veto = restate(shownProposal({ auto: true }), { form: "default-veto", text: "t", speakable: "s" }, { kind: "head" });
+	const veto = restate({ ...shownProposal({ auto: true }), asked: "chief" }, { form: "default-veto", text: "t", speakable: "s" }, { kind: "head" });
 	const seen = markShown(veto, { at: NOW, via: "push", nextAt: NOW + GAP });
 	for (const nowMs of [NOW + DEFAULT_POLICY.nudge.vetoMin * MIN, NOW + 3 * HOUR]) {
 		const result = run({ proposals: [seen], nowMs });
@@ -278,7 +278,7 @@ test("a default-veto proposal whose veto window passed is answered with its defa
 });
 
 test("the default answer the sweep emits settles the proposal, so it is not emitted again", () => {
-	const veto = restate(shownProposal({ auto: true }), { form: "default-veto", text: "t", speakable: "s" }, { kind: "head" });
+	const veto = restate({ ...shownProposal({ auto: true }), asked: "chief" }, { form: "default-veto", text: "t", speakable: "s" }, { kind: "head" });
 	const seen = markShown(veto, { at: NOW, via: "push", nextAt: NOW + GAP });
 	const nowMs = NOW + DEFAULT_POLICY.nudge.vetoMin * MIN;
 	const first = run({ proposals: [seen], nowMs });
@@ -289,13 +289,13 @@ test("the default answer the sweep emits settles the proposal, so it is not emit
 });
 
 test("a shown legacy veto without a default returns to the nudge path", () => {
-	const valid = restate(shownProposal({ auto: true, signal: "asked_evidence" }), { form: "default-veto", text: "t", speakable: "s" }, { kind: "head" });
+	const valid = restate({ ...shownProposal({ auto: true, signal: "asked_evidence" }), asked: "chief" }, { form: "default-veto", text: "t", speakable: "s" }, { kind: "head" });
 	const shown = markShown(valid, { at: NOW, via: "push", nextAt: NOW + GAP });
-	const legacy = { ...shown, options: [], revisions: shown.revisions.map(({ options, ...revision }) => revision) };
+	const legacy = { ...shown, asked: "owner", options: [], revisions: shown.revisions.map(({ options, ...revision }) => revision) };
 	const result = run({ proposals: [legacy], nowMs: NOW + 2 * HOUR });
 	assert.equal(only(result, "proposal.answer").length, 0);
-	assert.equal(result.dockets[0].subject.id, legacy.id);
-	assert.notEqual(result.dockets[0].facts.form, "default-veto");
+	assert.equal(result.reminders[0].key, `proposal-${legacy.id}`);
+	assert.equal(only(result, "proposal.shown")[0].args.form, "medium");
 });
 
 test("a done item without heardAt is noticed once per report and starts with the sender's name", () => {

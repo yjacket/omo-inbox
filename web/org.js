@@ -1,4 +1,4 @@
-import { cardDictation } from "./live-vendors.js";
+import { cardDictation, cardVendorInput, stopCardDictation } from "./live-vendors.js";
 
 /*
  * 팀 (web/org.html). Reads the organization routes and draws eight sections. Every action is one owner
@@ -512,9 +512,13 @@ function openModel(personaId) {
 	const persona = data.state.personas.find((entry) => entry.id === personaId && entry.state === "active");
 	if (!persona) return;
 	const { models, thinkingLevels } = data.state.modelOptions;
-	const choices = [...new Set([...models, persona.model].filter(Boolean))];
+	const model = selectOf("model", [["", "기본 모델"], ...models.map((id) => [id, id])], persona.model ?? "");
+	if (persona.model && !models.includes(persona.model)) {
+		model.prepend(h("option", { value: persona.model, disabled: true }, `${persona.model} (사용할 수 없음)`));
+		model.value = persona.model;
+	}
 	editSettings(`${persona.name} 모델 설정`, `model:${persona.id}`, [
-		["모델", selectOf("model", [["", "기본 모델"], ...choices.map((model) => [model, model])], persona.model ?? "")],
+		["모델", model],
 		["사고 수준", selectOf("thinking", thinkingLevels.map((level) => [level, level]), persona.thinking)],
 	], (fields) => command("registry.update", { personaId, patch: { model: fields.model.value || null, thinking: fields.thinking.value } }));
 }
@@ -596,14 +600,9 @@ function proposalCard(proposal, waitedMs) {
 	const locked = lock(key) || proposal.state !== "open";
 	const input = h("textarea", { "data-decision-text": true, "data-fk": `text:${proposal.id}`, rows: "2", disabled: locked,
 		"aria-label": options.length ? "답변 메모" : "답변", placeholder: options.length ? "답변 메모 (선택)" : "답변" });
-	const dictate = locked || !data.state.policy.voice.allowed.includes("webspeech") ? null : cardDictation(input, {
-		allowed: true,
-		key: JSON.stringify([proposal.id, revision.n, proposal.cardEpoch]),
-		lookup: () => {
-			const card = $(proposal.id);
-			return card?.dataset.revision === String(revision.n) && card.dataset.cardEpoch === String(proposal.cardEpoch ?? 0)
-				? card.querySelector("[data-decision-text]") : null;
-		},
+	const dictate = locked ? null : cardDictation(input, {
+		allowed: () => data.state.policy.voice.allowed.includes("webspeech"),
+		vendorInput: () => cardVendorInput(data.state.inputVendors),
 	});
 	return h(
 		"article",
@@ -850,11 +849,15 @@ const SECTIONS = [
 function paint(id, nodes) {
 	const body = $(`${id}Body`);
 	const html = nodes.map((node) => node.outerHTML).join("");
-	if (drawn[id] === html) return;
+	if (drawn[id] === html) {
+		for (const button of body.querySelectorAll("[data-dictate]")) button.refreshDictation();
+		return;
+	}
 	drawn[id] = html;
 	const focused = body.contains(document.activeElement) ? document.activeElement.closest("[data-fk]") : null;
 	body.setAttribute("aria-busy", "false");
 	const replies = id === "decide" ? new Map([...body.querySelectorAll(".decision")].map((card) => [card.id, card])) : null;
+	if (id === "decide") stopCardDictation(body);
 	body.replaceChildren(...nodes);
 	for (const card of body.querySelectorAll(".decision")) {
 		const previous = replies?.get(card.id);
@@ -1024,6 +1027,7 @@ $("app").addEventListener("click", (event) => {
 		const card = option.closest("[data-id]");
 		const text = card.querySelector("[data-decision-text]");
 		if (option.matches("[data-text-answer]") && !text.value.trim()) return text.focus();
+		stopCardDictation(card);
 		return void answer(card.dataset.id, Number(card.dataset.revision), Number(card.dataset.cardEpoch), option.dataset.choice ?? null, text?.value);
 	}
 	const model = hit("[data-model]");
@@ -1078,6 +1082,8 @@ for (const [form, status] of [["startForm", "startStatus"], ["renameForm", "rena
 }
 
 // --- start ----------------------------------------------------------------------------------------------
+
+window.addEventListener("pagehide", () => stopCardDictation($("decideBody")));
 
 function startTimer() {
 	stopTimer();

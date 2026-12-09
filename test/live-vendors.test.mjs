@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createVendor } from "../web/live-vendors.js";
+import { cardDictation, createVendor } from "../web/live-vendors.js";
 import { initialState, reduce } from "../web/live-core.js";
 
 const LIMITS = { idleEndMin: 5, maxSessionMin: 30, rate: 1 };
@@ -721,4 +721,87 @@ test("every kind emits interrupted on interrupt", async () => {
 	const { vendor: gemini, events: geminiEvents } = await startGemini();
 	gemini.interrupt();
 	assert.ok(geminiEvents.some((event) => event.type === "interrupted"));
+});
+
+function dictationDom(t, Recognition) {
+	const originals = [globalThis.document, globalThis.SpeechRecognition, globalThis.webkitSpeechRecognition];
+	t.after(() => {
+		[globalThis.document, globalThis.SpeechRecognition, globalThis.webkitSpeechRecognition] = originals;
+	});
+	globalThis.SpeechRecognition = Recognition;
+	globalThis.webkitSpeechRecognition = undefined;
+	globalThis.document = { createElement: () => ({ dataset: {}, isConnected: true, getAttribute: () => null, addEventListener(type, action) { this[type] = action; } }) };
+}
+
+const cardField = () => ({ value: "", disabled: false, isConnected: true });
+const speechResult = (transcript) => ({ resultIndex: 0, results: [Object.assign([{ transcript }], { isFinal: true })] });
+
+test("re-review 12: card dictation discards late speech on permission loss or removal and releases input", (t) => {
+	const runs = [];
+	class Recognition {
+		start() { runs.push(this); }
+		abort() { this.aborted = true; }
+	}
+	dictationDom(t, Recognition);
+	let allowed = true;
+	let resumed = 0;
+	const first = cardField();
+	const button = cardDictation(first, { allowed: () => allowed, suspend: () => () => { resumed += 1; } });
+	button.click();
+	const delayed = runs[0].onresult;
+	allowed = false;
+	delayed(speechResult("do not insert"));
+	assert.equal(first.value, "");
+	assert.equal(runs[0].aborted, true);
+	assert.equal(resumed, 1);
+	allowed = true;
+	button.click();
+	runs[1].onresult(speechResult("keep this draft"));
+	assert.equal(first.value, "keep this draft");
+	const late = runs[1].onresult;
+	button.stopDictation();
+	first.isConnected = false;
+	late(speechResult("do not append"));
+	assert.equal(first.value, "keep this draft");
+	assert.equal(resumed, 2);
+	cardDictation(cardField(), { allowed: true }).click();
+	assert.equal(runs.length, 3);
+	runs[2].onend();
+});
+
+test("re-review 12: a vendor-only card can dictate without browser speech and stops with the card", (t) => {
+	dictationDom(t, undefined);
+	const input = cardField();
+	let transcript;
+	let stopped = 0;
+	const button = cardDictation(input, { allowed: false, vendorInput: () => ({ start({ text }) {
+		transcript = text;
+		return () => { stopped += 1; };
+	} }) });
+	assert.ok(button && !button.hidden);
+	button.click();
+	transcript("vendor draft");
+	assert.equal(input.value, "vendor draft");
+	button.stopDictation();
+	transcript("stale text");
+	assert.equal(input.value, "vendor draft");
+	assert.equal(stopped, 1);
+});
+
+test("OpenAI card transport exposes user transcript only, mutes output and releases its peer", async () => {
+	const net = fakeFetch({ "/api/live/session": { status: 200, body: { vendor: "openai-live", sdp: "answer-sdp", limits: LIMITS } } });
+	const vendor = createVendor("openai-live", openAiDeps(net));
+	const events = collect(vendor);
+	await vendor.start({ convId: "card-test", dictation: true });
+	const peer = FakePeer.last;
+	const channel = peer.channels[0];
+	channel.open();
+	channel.receive({ type: "session.input_transcript.delta", delta: "card text" });
+	channel.receive({ type: "session.output_transcript.delta", delta: "not the answer" });
+	channel.receive({ type: "response.event", event: { type: "response.output_item.done", item: { type: "function_call", name: "answer" } } });
+	assert.deepEqual(events.filter(({ type }) => type !== "state"), [{ type: "user_text", text: "card text", final: false }]);
+	assert.equal(FakeAudio.last.muted, true);
+	assert.equal(net.calls[0].body.dictation, true);
+	await vendor.stop();
+	assert.equal(peer.closed, true);
 });

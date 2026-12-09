@@ -78,6 +78,13 @@ export function validatePolicy(policy) {
 	const errors = [];
 	const gap = policy?.nudge?.minGapMin;
 	if (!Number.isFinite(gap) || gap < 5) errors.push({ code: "min_gap", path: "nudge.minGapMin" });
+	const models = policy?.improve?.models;
+	for (const key of ["gather", "decide"]) {
+		const list = models?.[key];
+		if (!Array.isArray(list) || list.some((id) => typeof id !== "string" || id.trim() === "" || id !== id.trim())) {
+			errors.push({ code: "bad_models", path: `improve.models.${key}` });
+		}
+	}
 	const seeds = policy?.budget?.seeds;
 	if (seeds !== undefined) {
 		if (!isPlain(seeds)) errors.push({ code: "bad_seed", path: "budget.seeds" });

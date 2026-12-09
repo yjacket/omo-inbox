@@ -5,7 +5,7 @@
  * page: its id and its outbox are kept in the browser, its turns on the server.
  */
 import { initialState, reduce } from "./live-core.js";
-import { cardDictation, createVendor } from "./live-vendors.js";
+import { cardDictation, cardVendorInput, createVendor, stopCardDictation } from "./live-vendors.js";
 
 const POST_HEADERS = { "content-type": "application/json", "x-inbox": "1" };
 const WIDE = "(min-width: 960px)";
@@ -947,7 +947,11 @@ function removeDecision(id) {
 	const index = log.findIndex((entry) => entry.card?.decision?.id === id);
 	if (index === -1) return;
 	const [entry] = log.splice(index, 1);
-	nodes.get(entry)?.remove();
+	const node = nodes.get(entry);
+	if (node) {
+		stopCardDictation(node);
+		node.remove();
+	}
 	nodes.delete(entry);
 }
 
@@ -958,6 +962,7 @@ function decisionButtons({ id, revision, cardEpoch, textEffectLine, options }) {
 		"aria-label": options.length ? "답변 메모" : "답변", placeholder: options.length ? "답변 메모 (선택)" : "답변" });
 	const dictate = cardDictation(input, {
 		allowed: () => org.data?.policy?.voice?.allowed?.includes("webspeech"),
+		vendorInput: () => cardVendorInput(org.data?.inputVendors),
 		suspend: () => vendor?.suspendInput?.(),
 	});
 	const choices = options.length ? options : [{ value: null, label: "답변 보내기", effectLine: textEffectLine }];
@@ -969,8 +974,10 @@ function decisionButtons({ id, revision, cardEpoch, textEffectLine, options }) {
 				input.focus();
 				return;
 			}
+			dictate.stopDictation();
 			for (const entry of buttons) entry.disabled = true;
-			if (input) input.disabled = true;
+			input.disabled = true;
+			dictate.refreshDictation();
 			status.textContent = SENDING_TEXT;
 			try {
 				const result = await tapCommand({ type: "proposal", id }, revision, value, "proposal.answer", { proposalId: id, revision, choice: value, text, via: "screen" }, cardEpoch);
@@ -984,7 +991,8 @@ function decisionButtons({ id, revision, cardEpoch, textEffectLine, options }) {
 			}
 			status.textContent = FAILED_TEXT;
 			for (const entry of buttons) entry.disabled = false;
-			if (input) input.disabled = false;
+			input.disabled = false;
+			dictate.refreshDictation();
 		});
 		return button;
 	});
@@ -1163,7 +1171,7 @@ function renderLog() {
 		}
 		if (entry.kind === "turn") updateTurn(node, turns.get(entry.id));
 		const dictate = node.querySelector("[data-dictate]");
-		if (dictate) dictate.hidden = !org.data?.policy?.voice?.allowed?.includes("webspeech");
+		dictate?.refreshDictation();
 	}
 	const hearing = state.interim ? state.interim.text : "";
 	if (hearing) {
@@ -1369,7 +1377,10 @@ document.addEventListener("visibilitychange", () => {
 	if (organized && !restoring) void refreshTopic();
 });
 // A page that is left, kept for the back button or not, holds no microphone; coming back to it starts again.
-window.addEventListener("pagehide", dropVendor);
+window.addEventListener("pagehide", () => {
+	stopCardDictation(els.log);
+	dropVendor();
+});
 window.addEventListener("pageshow", (event) => {
 	if (event.persisted && conversationOn()) resumeVendor();
 });

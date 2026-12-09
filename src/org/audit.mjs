@@ -99,7 +99,8 @@ export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, c
 		});
 		if (!due) return;
 		const guess = guessSilence(observations(proposal));
-		let form = nextForm(proposal, guess);
+		// The first reminder after a legacy veto showing must actually reach the owner.
+		let form = revision.shown.at(-1)?.form === "default-veto" ? "medium" : nextForm(proposal, guess);
 		if (REWRITTEN_FORMS.has(form)) {
 			if (proposal.family !== "conflict") {
 				docket("revise", {
@@ -129,7 +130,7 @@ export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, c
 	};
 
 	for (const proposal of proposals) {
-		const expired = expireDefault(proposal, { nowMs, vetoMin });
+		const expired = proposal.asked === "chief" ? expireDefault(proposal, { nowMs, vetoMin }) : proposal;
 		if (expired !== proposal) {
 			command("proposal.answer", { proposalId: proposal.id, choice: expired.answers.at(-1).choice, via: "default" });
 			continue;

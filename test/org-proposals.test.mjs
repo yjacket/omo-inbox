@@ -209,7 +209,7 @@ test("an answer with no listed choice and no text decides nothing on any channel
 	for (const via of ["screen", "keyboard"]) {
 		for (const input of [{}, { text: "   " }, { text: "내일 다시" }, { choice: "nope" }, { choice: "" }]) {
 			const out = answer(p, { ...input, via, tap: true }, { now: NOW, policy: DEFAULT_POLICY });
-			assert.deepEqual([out.ok, out.code], [false, "bad_choice"], `${via} ${JSON.stringify(input)}`);
+			assert.deepEqual([out.ok, out.code], [false, via === "screen" ? "bad_choice" : "needs_tap"], `${via} ${JSON.stringify(input)}`);
 		}
 	}
 	const openText = proposal(OWNER_EFFECT, { options: [] });
@@ -288,7 +288,7 @@ test("an owner cannot answer from an implicit channel", () => {
 		const result = answer(proposal(), { choice: "raise", via }, DEPS);
 		assert.deepEqual(result, { ok: false, code: "needs_tap" });
 	}
-	assert.equal(answer(proposal(), { choice: "raise", via: "keyboard" }, DEPS).ok, true);
+	assert.deepEqual(answer(proposal(), { choice: "raise", via: "keyboard" }, DEPS), { ok: false, code: "needs_tap" });
 });
 
 test("a proxy answer is accepted at once only on an auto proposal that the chief was asked", () => {

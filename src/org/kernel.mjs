@@ -15,7 +15,7 @@ import { cancel as cancelDraft, confirm as confirmDraft, createDraft, revise as 
 import { isId, orgPaths } from "./paths.mjs";
 import { loadPolicy, needsTap, policyChangeEffect, policyFor, tappedChanges, tzOffsetMin, validatePolicy, validatePolicyChange } from "./policy.mjs";
 import { addRevision, addSignal, answer, answeredOption, escalate, isStructureDecision, isUnanswered, later, markShown, openProposal, optionsOf, reopenDue, REPORT_CHOICES, validateDecision, validateOptions } from "./proposals.mjs";
-import { createRegistry } from "./registry.mjs";
+import { createRegistry, personaModelOptions } from "./registry.mjs";
 import { conflicts, importSlots, nextNudgeAt, putItem, removeItem } from "./schedule.mjs";
 import { OrgError, appendJsonl, makeId, readJson, readJsonl, writeJsonIfChanged, writeTextIfChanged } from "./store.mjs";
 import { createTelemetry, metrics } from "./telemetry.mjs";
@@ -868,7 +868,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			asked: ctx.proposal?.asked,
 			family: verb === "proposal.open" ? args.family : ctx.proposal?.family,
 			approve: args.approve === true,
-			defaultExpiry: args.via === "default",
+			defaultExpiry: args.via === "default" && ctx.proposal?.asked === "chief",
 			personaBudget: Boolean(target) && target.org === ctx.org,
 			withinOrgBudget,
 		};
@@ -903,7 +903,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				return true;
 			},
 		};
-		return createRegistry({ home, now: () => ctx.at, store, seeds: ctx.policy.budget.seeds });
+		return createRegistry({ home, now: () => ctx.at, store, seeds: ctx.policy.budget.seeds, modelOptions: personaModelOptions(ctx.policy) });
 	}
 
 	function applyItem(ctx, item, verb, args, actor = ctx.actor, extra = {}) {
@@ -1473,7 +1473,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			const form = ctx.args.form ?? proposal.revisions.at(-1).form;
 			// A showing that names no next time (the live page's) gets the one the sweep gives its own showings.
 			const { minGapMin, vetoMin, quiet } = ctx.policy.nudge;
-			const gap = form === "default-veto" ? Math.max(minGapMin, vetoMin) : minGapMin;
+			const gap = form === "default-veto" && proposal.asked === "chief" ? Math.max(minGapMin, vetoMin) : minGapMin;
 			const nextAt = ctx.args.nextAt ?? nextNudgeAt({ nowMs: at, lastNudgeAt: at, minGapMin: gap, quiet, tzOffsetMin: tzOffsetMin(ctx.policy.tz) });
 			return markShown(proposal, { at, via: ctx.args.via, nextAt, form });
 		}),

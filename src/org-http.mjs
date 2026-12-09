@@ -8,14 +8,14 @@ import { createLive, loadKeys } from "./live.mjs";
 import { noticeItemInput, validateNotice } from "./notices.mjs";
 import { createOrgGit } from "./org-git.mjs";
 import { createOrgLauncher } from "./org-launch.mjs";
-import { createOrgModel, DEFAULT_FAST } from "./org-model.mjs";
+import { createOrgModel } from "./org-model.mjs";
 import { renderVoice } from "./org/charter.mjs";
 import { createKernel } from "./org/kernel.mjs";
 import { orgHome, orgPaths } from "./org/paths.mjs";
 import { ORG_PRODUCER } from "./policy.mjs";
 import { loadPolicy } from "./org/policy.mjs";
 import { decisionEffectLine, displayOptions } from "./org/proposals.mjs";
-import { THINKING_LEVELS } from "./org/registry.mjs";
+import { personaModelOptions } from "./org/registry.mjs";
 import { OrgError, readJson, readJsonl, writeJsonIfChanged } from "./org/store.mjs";
 
 /**
@@ -36,7 +36,7 @@ const LIVE_POSTS = new Set(["vendor", "session", "tool", "turns", "turn", "watch
 const STATUS = { forbidden: 403, unknown_actor: 403, not_found: 404, no_org: 404, vendor_unreachable: 502, vendor_refused: 502 };
 
 const liveCsp = (csp) => `${csp.replace("connect-src 'self'", `connect-src 'self' ${GEMINI_ORIGIN}`)}; media-src 'self' blob:`;
-const PAGES = { live: { file: "live.html", csp: liveCsp }, org: { file: "org.html" } };
+const PAGES = { live: { file: "live.html", csp: liveCsp }, org: { file: "org.html", csp: liveCsp } };
 // A screen confirms a draft or a proposal at the revision its card showed; a policy change has no revision.
 const REVISED = new Set(["draft", "proposal"]);
 const CONFIRMABLE = new Set([...REVISED, "policy"]);
@@ -276,9 +276,8 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 		if (what === "state" && parts.length === 4) {
 			if (!kernel.exists()) return { body: { exists: false } };
 			const state = await kernel.query.state();
-			const { gather, decide } = state.policy.improve.models;
-			const modelOptions = { models: [...new Set([...DEFAULT_FAST, ...gather, ...decide])], thinkingLevels: THINKING_LEVELS };
-			return { body: { exists: true, ...state, modelOptions } };
+			const modelOptions = personaModelOptions(state.policy);
+			return { body: { exists: true, ...state, modelOptions, inputVendors: live.inputVendors?.() ?? [] } };
 		}
 		if (!kernel.exists()) return { status: 404, body: { ok: false, code: "no_org" } };
 		const q = (key) => query.get(key) ?? undefined;
@@ -437,7 +436,7 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 		if (parts[3] === "confirm" || (liveRoute && parts[3] === "end")) {
 			if (body.sessionId !== undefined || body.session !== undefined) return forbidden(res);
 			// The end of a voice session is the live module's own record, with or without an organization.
-			if (parts[3] === "end") return answer(res, () => ({ body: { ok: true, ended: live.sessionEnded({ convId: body.convId }) } }));
+			if (parts[3] === "end") return answer(res, () => ({ body: { ok: true, ended: live.sessionEnded({ convId: body.convId, dictation: body.dictation === true }) } }));
 			return answer(res, () => confirmToken(body));
 		}
 		if (parts[3] === "cmd") return answer(res, () => command(body, access));

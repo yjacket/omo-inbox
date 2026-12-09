@@ -11,6 +11,27 @@ import { OrgError } from "../src/org/store.mjs";
 import { initialState, reduce } from "../web/live-core.js";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 
+test("a card voice session uses an allowed vendor without conversation tools or context", async (t) => {
+	const ctx = setup({ keys: { openai: OPENAI_KEY, gemini: GEMINI_KEY }, voice: { allowed: ["openai-live", "gemini-live"] } });
+	t.after(ctx.cleanup);
+	assert.deepEqual(ctx.live.inputVendors(), ["openai-live", "gemini-live"]);
+	for (const vendor of ctx.live.inputVendors()) {
+		const claim = { convId: `card-${vendor}`, vendor, dictation: true };
+		assert.deepEqual(await ctx.live.watch({ ...claim, ready: true }), { vendorAllowed: true });
+		const session = await ctx.live.session({ ...claim, sdp: "v=0 offer" });
+		if (vendor === "openai-live") {
+			const sessionConfig = ctx.fetches.at(-1).body.session;
+			assert.deepEqual(sessionConfig.delegation.responses.tools, []);
+			assert.match(sessionConfig.instructions, /transcribe only/);
+		} else {
+			assert.equal(Object.hasOwn(session.setup.setup, "tools"), false);
+			assert.deepEqual(session.setup.setup.inputAudioTranscription, {});
+		}
+		assert.equal(ctx.live.sessionEnded(claim), true);
+		assert.deepEqual((await ctx.live.conversation(claim.convId)).turns, []);
+	}
+});
+
 const LIVE_TOOLS = ["get_brief", "org_status", "draft_instruction", "revise_instruction", "confirm_instruction", "cancel_instruction", "next_item", "answer", "later", "topic", "where_are_we", "say_to_session", "show", "proposal_signal"];
 const START = Date.UTC(2026, 11, 8, 1, 0, 0);
 const MINUTE = 60 * 1000;

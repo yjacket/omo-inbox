@@ -234,17 +234,17 @@ test("a POST without x-inbox is refused", async (t) => {
 	assert.equal(fs.existsSync(path.join(ctx.orgDir, "registry.json")), false);
 });
 
-test("/live carries the live CSP; / and /org keep the existing one", async (t) => {
+test("only /live and /org carry voice vendor CSP", async (t) => {
 	const ctx = await withOrg(t);
-	const live = await fetch(`${ctx.base}/live`);
-	assert.equal(live.status, 200);
-	assert.match(live.headers.get("content-security-policy"), /connect-src 'self' wss:\/\/generativelanguage\.googleapis\.com/);
-	assert.match(live.headers.get("content-security-policy"), /media-src 'self' blob:/);
-	for (const page of ["/", "/org"]) {
+	for (const page of ["/live", "/org"]) {
 		const res = await fetch(ctx.base + page);
 		assert.equal(res.status, 200);
-		assert.doesNotMatch(res.headers.get("content-security-policy"), /generativelanguage/);
+		assert.ok(res.headers.get("content-security-policy").includes("connect-src 'self' wss://generativelanguage.googleapis.com"));
+		assert.match(res.headers.get("content-security-policy"), /media-src 'self' blob:/);
 	}
+	const inbox = await fetch(ctx.base + "/");
+	assert.equal(inbox.status, 200);
+	assert.doesNotMatch(inbox.headers.get("content-security-policy"), /generativelanguage/);
 });
 
 test("after a draft, read-back and confirm the org:tick is due at once and firing it once appends a launch line", async (t) => {

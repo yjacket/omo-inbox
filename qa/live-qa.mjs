@@ -234,7 +234,7 @@ const HOOKS = `(() => {
 		const ask = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
 		navigator.mediaDevices.getUserMedia = (constraints) => { media.getUserMedia += 1; return ask(constraints); };
 	}
-	const Recognition = counted("SpeechRecognition", class { start() { window.__dictation = this; } stop() { this.onend?.(); } });
+	const Recognition = counted("SpeechRecognition", class { start() { window.__dictation = this; } stop() { this.onend?.(); } abort() { this.aborted = true; this.onend?.(); } });
 	window.SpeechRecognition = Recognition;
 	window.webkitSpeechRecognition = Recognition;
 	window.RTCPeerConnection = counted("RTCPeerConnection", window.RTCPeerConnection);
@@ -691,9 +691,10 @@ async function s13() {
 	check("F: the decision has dictation instead of Later", await ev("!!document.querySelector('#log [data-dictate]') && !document.querySelector('#log [data-later]')"));
 	const dictate = field.replace("[data-decision-text]", "[data-dictate]");
 	await tap(dictate);
-	await ev(`(() => { const result = [{ transcript: ${fmt(exact)} }]; result.isFinal = true; const r = window.__dictation; r.onresult({ resultIndex: 0, results: [result] }); r.onend(); })()`);
+	await ev(`(() => { const result = [{ transcript: ${fmt(exact)} }]; result.isFinal = true; const r = window.__dictation; r.onresult({ resultIndex: 0, results: [result] }); })()`);
 	check("F: dictated text is editable and has not answered the decision", await ev(`document.querySelector(${fmt(field)}).value`) === exact && (await proposalOf(textDecision.id)).state === "open");
 	await tap(textButton);
+	check("F: answering the card aborts its active microphone", await ev("window.__dictation.aborted === true"));
 	const answeredText = await until(async () => (await proposalOf(textDecision.id)).answers[0], "exact text answer committed");
 	check("S13 optionless decision commits exact text only on its button", answeredText.text === exact && answeredText.choice === null && answeredText.via === "screen", fmt(answeredText));
 	await tap(selector);

@@ -1,9 +1,17 @@
 import path from "node:path";
+import { DEFAULT_FAST } from "../org-model.mjs";
+import { DEFAULT_POLICY } from "./policy.mjs";
 import { ID_RE, memoryIdFor, personaHome } from "./paths.mjs";
 import { OrgError, readJson, writeJsonIfChanged } from "./store.mjs";
 
 export const DEFAULT_BANNED_NAMES = ["페퍼", "pepper"];
 export const THINKING_LEVELS = ["high", "xhigh", "max"];
+export function personaModelOptions(policy = DEFAULT_POLICY) {
+	const { gather, decide } = policy.improve?.models ?? {};
+	const valid = (list) => Array.isArray(list) ? list.filter((id) => typeof id === "string" && id.trim() !== "" && id === id.trim()) : [];
+	return { models: [...new Set([...DEFAULT_FAST, ...valid(gather), ...valid(decide)])], thinkingLevels: THINKING_LEVELS };
+}
+
 export const RUNTIMES = ["tab", "headless"];
 export const PERSONA_STATES = ["proposed", "active", "draining", "retired"];
 const UPDATE_FIELDS = new Set(["mission", "owns", "notOwns", "model", "thinking", "runtime", "budget"]);
@@ -61,7 +69,7 @@ function checkBase(base) {
 	return `${url.protocol}//${url.host}`;
 }
 
-export function createRegistry({ home, now = Date.now, store, seeds } = {}) {
+export function createRegistry({ home, now = Date.now, store, seeds, modelOptions = personaModelOptions() } = {}) {
 	if (!home) throw new Error("createRegistry: home is required");
 	if (!isPlainObject(seeds)) throw new Error("createRegistry: seeds are required");
 	for (const kind of ["org", ...PERSONA_KINDS]) {
@@ -342,7 +350,7 @@ export function createRegistry({ home, now = Date.now, store, seeds } = {}) {
 		if (patch.budget !== undefined) checkBudget(patch.budget);
 		if (patch.owns !== undefined && !Array.isArray(patch.owns)) fail("bad_owns", "owns: must be an array");
 		if (patch.notOwns !== undefined && !Array.isArray(patch.notOwns)) fail("bad_owns", "notOwns: must be an array");
-		if (patch.model !== undefined && patch.model !== null && typeof patch.model !== "string") fail("bad_model", "model: must be a string or null");
+		if (patch.model !== undefined && patch.model !== null && !modelOptions.models.includes(patch.model)) fail("bad_model", "model: must be an available model or null");
 		if (patch.mission !== undefined && typeof patch.mission !== "string") fail("bad_mission", "mission: must be a string");
 		for (const [key, value] of Object.entries(patch)) {
 			persona[key] = key === "budget" ? { ...value } : Array.isArray(value) ? [...value] : value;
