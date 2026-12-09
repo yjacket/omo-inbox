@@ -1,3 +1,4 @@
+import { seedPersona } from "./helpers/org-persona.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -15,7 +16,7 @@ const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin",
 const START = Date.UTC(2026, 11, 7, 1, 0);
 const MIN = 60000;
 const INIT = ["init", "--chief", "chief:총괄", "--org", "vlay:브이레이:vlay-head:조직장"];
-const hire = (id, name) => ["hire", "--org", "vlay", "--id", id, "--name", name, "--role", "developer", "--mission", "코드를 고칩니다", "--owns", "code,docs"];
+const seedDev = (ctx, patch) => seedPersona(ctx.orgDir, { id: "dev", org: "vlay", name: "개발자", role: "developer", mission: "코드를 고칩니다", owns: ["code", "docs"], ...patch });
 const PLAIN = { kind: "plain", reversible: "yes", withinGoal: true, withinBudget: true };
 
 function fakeTimers(clock) {
@@ -175,7 +176,7 @@ function addSession(ctx, sessionId, personaId, workId) {
 	fs.appendFileSync(path.join(ctx.orgDir, "sessions.jsonl"), `${JSON.stringify({ at: ctx.clock.at, sessionId, personaId, workId })}\n`);
 }
 
-test("org init and status list the organization; a hire is active and doctor reports its first run pending", async (t) => {
+test("org init and status list the organization; doctor reports its first run pending", async (t) => {
 	const ctx = await setup(t);
 	await refused(ctx, ["status"], "no_org");
 	assert.equal(await good(ctx, INIT), `ok ${ctx.orgDir}`);
@@ -183,7 +184,7 @@ test("org init and status list the organization; a hire is active and doctor rep
 	assert.deepEqual(state.orgs.map((entry) => [entry.id, entry.headId]), [["vlay", "vlay-head"]]);
 	assert.deepEqual(state.personas.map((persona) => [persona.id, persona.kind]), [["chief", "chief"], ["vlay-head", "head"]]);
 
-	assert.equal(await good(ctx, hire("dev", "개발자")), "ok dev active");
+	seedDev(ctx);
 	const rows = (await good(ctx, ["status"])).split("\n").map((line) => line.split("\t")[0]);
 	assert.deepEqual(rows, ["vlay", "chief", "vlay-head", "dev"]);
 	const doctor = JSON.parse(await good(ctx, ["doctor", "--json"]));
@@ -200,7 +201,7 @@ test("org init and status list the organization; a hire is active and doctor rep
 test("an order runs through the CLI under the sessions the organization launched", async (t) => {
 	const ctx = await setup(t);
 	await good(ctx, INIT);
-	await good(ctx, hire("dev", "개발자"));
+	seedDev(ctx);
 	remember(ctx);
 	const workId = await order(ctx);
 
@@ -242,7 +243,7 @@ test("an order runs through the CLI under the sessions the organization launched
 test("the head's, the chief's and a role's verbs reach their commands", async (t) => {
 	const ctx = await setup(t);
 	await good(ctx, INIT);
-	await good(ctx, hire("dev", "개발자"));
+	seedDev(ctx);
 	const workId = await order(ctx, ["a", "b"]);
 	await tick(ctx);
 	for (const [sessionId, personaId] of [["sid-head", "vlay-head"], ["sid-chief", "chief"], ["sid-dev", "dev"]]) addSession(ctx, sessionId, personaId, workId);
@@ -279,7 +280,7 @@ test("the owner's verbs reach their commands and routes", async (t) => {
 	const state = () => read(ctx, "/api/org/state");
 	const persona = async (id) => (await state()).personas.find((entry) => entry.id === id);
 	assert.deepEqual([(await state()).paused, (await persona("chief")).thinking], [true, "xhigh"]);
-	await good(ctx, [...hire("dev", "개발자"), "--not-owns", "billing", "--runtime", "tab"]);
+	seedDev(ctx, { notOwns: ["billing"], runtime: "tab" });
 	assert.deepEqual([(await persona("dev")).owns, (await persona("dev")).notOwns, (await persona("dev")).runtime], [["code", "docs"], ["billing"], "tab"]);
 
 	assert.equal(await good(ctx, ["rename", "dev", "새 이름"]), "ok dev");
@@ -287,9 +288,11 @@ test("the owner's verbs reach their commands and routes", async (t) => {
 	assert.equal(await good(ctx, ["budget", "set", "dev", "3"]), "ok");
 	assert.deepEqual([(await persona("dev")).name, (await persona("dev")).mission, (await persona("dev")).budget.usd], ["새 이름", "문서", 3]);
 
-	assert.equal(await good(ctx, ["hire", "--org", "vlay", "--id", "writer", "--name", "writer", "--role", "writer", "--mission", "글", "--owns", "docs"]), "ok writer active");
-	assert.equal(await good(ctx, ["merge", "--from", "writer", "--into", "dev", "--reason", "겹침"]), "ok writer retired");
-	assert.equal(await good(ctx, ["retire", "dev", "--reason", "끝"]), "ok dev retired");
+	for (const verb of ["hire", "retire", "merge", "handover", "succession"]) {
+		const result = await org(ctx, [verb]);
+		assert.equal(result.code, 2);
+		assert.ok(result.err.includes(`unknown verb ${verb}`));
+	}
 
 	const goal = file(ctx, "goal.json", { id: "g1", period: "week", title: "출시", weight: 3 });
 	const goals = () => JSON.parse(fs.readFileSync(path.join(ctx.orgDir, "vlay", "goals.json"), "utf8")).map((entry) => entry.id);

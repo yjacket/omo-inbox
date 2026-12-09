@@ -281,7 +281,7 @@ export function addRevision(proposal, wording, actor) {
 	}
 	if (!isUnanswered(proposal)) fail("bad_state");
 	if (Object.keys(wording).some((key) => !["proposalId", "question", "form", "text", "speakable"].includes(key))) {
-		fail("bad_revision", "a revision can change only wording; only the retirement and merge re-proposal commands can replace a card");
+		fail("bad_revision", "a revision can change only wording");
 	}
 	const revision = latestRevision(proposal);
 	const { form = revision?.form, text = revision?.text ?? "", speakable = revision?.speakable ?? "", question = proposal.question } = wording;

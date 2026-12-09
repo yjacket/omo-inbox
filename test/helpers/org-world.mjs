@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { createKernel } from "../../src/org/kernel.mjs";
+import { seedPersona } from "./org-persona.mjs";
 import { makeTmpHome } from "./tmp-home.mjs";
 
 /** A kernel over a temp org home with a fake launcher, model, notify, git, fetch and clock. */
@@ -288,8 +289,8 @@ export async function setup(options = {}) {
 	if (options.biz) orgs.push({ id: "biz", name: "사업", head: { id: "biz-head", name: "사업장" } });
 	const made = await w.kernel.init({ chief: { id: "chief", name: "총괄" }, orgs, paused: options.paused });
 	assert.equal(made.ok, true, made.code);
-	await w.ok(OWNER, "registry.hirePropose", { approve: true, persona: { id: "dev", org: "vlay", name: "개발자", role: "developer", mission: "코드를 고칩니다", owns: ["code"] } });
-	await w.ok(OWNER, "registry.hirePropose", { approve: true, persona: { id: "qa", org: "vlay", name: "검수자", role: "qa", mission: "검수합니다", owns: ["test"] } });
+	seedPersona(w.home, { id: "dev", org: "vlay", name: "개발자", role: "developer", mission: "코드를 고칩니다", owns: ["code"] });
+	seedPersona(w.home, { id: "qa", org: "vlay", name: "검수자", role: "qa", mission: "검수합니다", owns: ["test"] });
 	return w;
 }
 

@@ -29,10 +29,7 @@ const HOLD = { owner: always, head: ownOrg, chief: always, system: always };
 export const VERBS_BY_ACTOR = {
 	"registry.init": OWNER,
 	"registry.addRemote": OWNER,
-	"registry.retire": OWNER,
-	"registry.merge": OWNER,
 	"registry.rename": OWNER,
-	"registry.hirePropose": OWNER,
 	"registry.update": OWNER,
 	"work.draft": OWNER,
 	"work.revise": OWNER,
@@ -152,12 +149,10 @@ function activePersonas({ docket, registry, usage, running }) {
 
 const FACTS = {
 	onboard({ docket, registry }) {
-		const { id, org, kind, name, role, mission, owns, notOwns, budget, predecessors, successors } =
+		const { id, org, kind, name, role, mission, owns, notOwns, budget } =
 			registry.personas.find((persona) => persona.id === docket.personaId);
-		// A merge or a retirement may link personas of two organizations.
-		const here = (ids) => ids.filter((other) => registry.personas.some((persona) => persona.id === other && persona.org === org));
 		return {
-			persona: { id, org, kind, name, role, mission, owns, notOwns, budget, predecessors: here(predecessors), successors: here(successors) },
+			persona: { id, org, kind, name, role, mission, owns, notOwns, budget },
 		};
 	},
 	route(context) {

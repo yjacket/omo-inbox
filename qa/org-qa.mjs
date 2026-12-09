@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { seedPersona } from "../test/helpers/org-persona.mjs";
 /*
  * Browser QA for the organization page (plan todo 35): bun qa/org-qa.mjs [screens dir]
  *
@@ -14,7 +15,6 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 
 const APP = path.resolve(import.meta.dir, "..");
 const SCREENS = process.argv[2] ? path.resolve(process.argv[2]) : null;
@@ -24,7 +24,7 @@ const PHONE = { width: 390, height: 844, deviceScaleFactor: 2, mobile: true };
 const DESK = { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false };
 const SIZES = [PHONE, DESK];
 const POST = { "content-type": "application/json", "x-inbox": "1" };
-const SECTION_TITLES = ["조직", "담당자", "내 결정", "일", "일정", "조직 구조 변경", "개선", "설정"];
+const SECTION_TITLES = ["팀", "담당자", "내 결정", "일", "일정", "설정"];
 const HOUR = 3600000;
 // JSON for code run in the page and for messages: the characters that could end a script or a line in it are escaped.
 const UNSAFE = { "<": "\\u003C", ">": "\\u003E", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\0": "\\0", "\u2028": "\\u2028", "\u2029": "\\u2029" };
@@ -32,8 +32,6 @@ const fmt = (value) => String(JSON.stringify(value)).replace(/[<>\b\f\n\r\t\0\u2
 const at = (hours) => new Date(Date.now() + hours * HOUR).toISOString();
 
 // The rejected example name lives only in the registry's list.
-const { DEFAULT_BANNED_NAMES } = await import(pathToFileURL(path.join(APP, "src", "org", "registry.mjs")).href);
-const { FACTS_START, FACTS_END } = await import(pathToFileURL(path.join(APP, "src", "org", "charter.mjs")).href);
 
 const checks = [];
 function check(name, ok, detail) {
@@ -66,6 +64,7 @@ const jsonLines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8")
 
 // Runs in the page before its own script: records the requests it makes and every error it logs.
 const INJECT = `(() => {
+	window.SpeechRecognition = class { start() { window.__dictation = this; } stop() { this.onend?.(); } };
 	window.__requests = [];
 	window.__errors = [];
 	const error = console.error.bind(console);
@@ -352,7 +351,7 @@ try {
 		await open(next);
 		await boardDrawn();
 		const titles = await ev("[...document.querySelectorAll('#board .sec > .sec-head h2')].map((node) => node.textContent)");
-		check(`S1 ${next.width}: the eight sections appear`, fmt(titles) === fmt(SECTION_TITLES), fmt(titles));
+		check(`S1 ${next.width}: the six sections appear`, fmt(titles) === fmt(SECTION_TITLES), fmt(titles));
 		await shot("s1");
 	}
 
@@ -361,41 +360,22 @@ try {
 	await ok(main, "policy.set", { key: "nudge.maxPerDay", value: 1000 });
 	for (const id of ["chief", "head-1", "head-2"]) memoryFor(id);
 
-	// ===== S2: a banned name is refused ===============================================================
-	console.log("\n== S2 banned name");
+	// Empty teams can set a goal; the removed structural controls never render.
 	await open(PHONE);
 	await boardDrawn();
-	const before = (await get("/api/org/state")).personas.length;
-	await click("#hire > summary");
-	await setValue("#hireForm [name=name]", DEFAULT_BANNED_NAMES[0]);
-	await setValue("#hireForm [name=role]", "프론트엔드");
-	await click("#hireSubmit");
-	await waitFor("document.getElementById('hireStatus').dataset.code !== undefined", "the hire refusal");
-	const refusedHire = (await posts()).findLast((entry) => entry.body.verb === "registry.hirePropose");
-	const shownCode = await ev("document.getElementById('hireStatus').dataset.code");
-	const statusText = await ev("document.getElementById('hireStatus').textContent");
-	check("S2: a hire with a banned name shows the refusal in place and adds nobody", refusedHire?.answer?.code === "banned_name" && shownCode === "banned_name" && statusText !== "" && (await get("/api/org/state")).personas.length === before, fmt({ status: refusedHire?.status, code: refusedHire?.answer?.code, shownCode }));
-	// The picture holds a name that is taken, so the banned one is in no picture.
-	await setValue("#hireForm [name=name]", "지호");
-	await click("#hireSubmit");
-	await waitFor("document.getElementById('hireStatus').dataset.code === 'duplicate_name'", "the duplicate refusal");
-	for (const next of SIZES) {
-		await resize(next);
-		await shot("s2");
-	}
-	await resize(PHONE);
-
-	// ===== S3: a hire through the 채용 form ===========================================================
-	console.log("\n== S3 hire");
-	await setValue("#hireForm [name=name]", "민서");
-	await setValue("#hireForm [name=role]", "프론트엔드");
-	await setValue("#hireForm [name=mission]", "화면을 만들고 고칩니다");
-	const hireMark = (await posts()).length;
-	await click("#hireSubmit");
-	const hired = await until(async () => (await posts(hireMark)).find((entry) => entry.body.verb === "registry.hirePropose" && entry.answer), "the direct hire response");
-	const minseo = hired.body.args.persona.id;
-	check("S3: the 채용 form posts a direct hire that is accepted", hired.status === 200 && hired.body.args.approve === true && hired.body.args.persona.org === "org-1", fmt(hired.body.args));
-	await waitFor("[...document.querySelectorAll('#peopleBody .person .title')].some((node) => node.textContent === '민서')", "the hired persona");
+	check("A: the heading says 팀 2개", await ev("document.querySelector('#orgsTitle').textContent === '팀' && document.querySelector('#orgsSum').textContent === '2개'"));
+	check("A: roster uses 총괄 and 리더", await ev("/총괄/.test(document.querySelector('#peopleBody').textContent) && /리더/.test(document.querySelector('#peopleBody').textContent)"));
+	check("D: structure actions and persona status badges do not render", await ev("!document.querySelector('#hire, #changes, [data-retire], [data-links]') && !/채용|퇴임|승계|활동 중|내보냄/.test(document.querySelector('#board').textContent)"));
+	await click('[data-goal-setup="org-1"]');
+	check("B: setup opens the selected team's form", await ev("document.querySelector('dialog[open] h2').textContent === '제품 목표 설정'"));
+	await setValue('dialog[open] [name=title]', '분기 출시');
+	await click('dialog[open] [type=submit]');
+	await waitFor("document.querySelector('[data-org=org-1] [data-goal]') !== null", "new quarterly goal");
+	check("B: saving targets only the selected team", (await get("/api/org/state")).orgs.find(({ id }) => id === "org-1").goals.some(({ title }) => title === "분기 출시"));
+	const minseo = "role-1";
+	seedPersona(orgDir, { id: minseo, org: "org-1", name: "민서", role: "프론트엔드" });
+	await open(PHONE);
+	await boardDrawn();
 	const personRow = (id) => ev(`(() => { const row = document.querySelector('#peopleBody [data-id="${id}"]'); if (!row) return null; return { name: row.querySelector('.title').textContent, role: row.querySelector('[data-role]')?.textContent ?? null, effort: row.querySelector('.meta').textContent, first: row.querySelector('[data-first-run]') !== null, links: row.querySelector('[data-links]')?.textContent ?? null, state: row.dataset.state }; })()`);
 	const fresh = await personRow(minseo);
 	check("S3: the row shows the name, the role, the effort and 첫 가동 대기 while its memory folder does not exist", fresh.name === "민서" && fresh.role === "프론트엔드" && fresh.effort.endsWith("기본 모델 · high") && fresh.first && (await personaById(minseo)).memoryReady === false, fmt(fresh));
@@ -418,7 +398,7 @@ try {
 		["role-7", "org-2", "보라", "운영"],
 	];
 	for (const [id, org, name, role] of team) {
-		await ok(main, "registry.hirePropose", { approve: true, persona: { id, org, name, role, mission: `${role}을 맡습니다`, owns: [role] } });
+		seedPersona(orgDir, { id, org, name, role, mission: `${role}을 맡습니다`, owns: [role] });
 		memoryFor(id);
 	}
 
@@ -504,8 +484,12 @@ try {
 	await open(PHONE);
 	await boardDrawn();
 	const textCard = `#decideBody [data-id="${textProposal.id}"]`;
-	const text = "  Tuesday 15:30  ";
-	await ev(`(document.querySelector(${fmt(`${textCard} [data-decision-text]`)}).value = ${fmt(text)}, true)`);
+	const text = "Tuesday 15:30";
+	check("F: board cards have dictation and no Later", await exists(`${textCard} [data-dictate]`) && !(await exists(`${textCard} [data-later]`)));
+	const dictationMark = (await posts()).length;
+	await click(`${textCard} [data-dictate]`);
+	await ev(`(() => { const result = [{ transcript: ${fmt(text)} }]; result.isFinal = true; const r = window.__dictation; r.onresult({ resultIndex: 0, results: [result] }); r.onend(); })()`);
+	check("F: board dictation fills the field without posting", await ev(`document.querySelector(${fmt(`${textCard} [data-decision-text]`)}).value`) === text && (await posts(dictationMark)).length === 0);
 	await shot("s4-text");
 	mark = (await posts()).length;
 	await click(`${textCard} [data-text-answer]`);
@@ -580,7 +564,7 @@ try {
 	// ===== S12: goals by period and the rank they give ================================================
 	console.log("\n== S12 goals");
 	for (const [id, period, weight, title] of [["g-year", "year", 5, "유료 고객 백 곳"], ["g-quarter", "quarter", 4, "결제 붙이기"], ["g-month", "month", 3, "온보딩 다듬기"], ["g-week", "week", 2, "가입 화면 고치기"]]) {
-		await ok(main, "goal.set", { org: "org-2", goal: { id, period, weight, title } });
+		await ok(main, "goal.set", { org: "org-2", goal: { id, period, weight, title, parent: { quarter: "g-year", month: "g-quarter", week: "g-month" }[period] ?? null } });
 	}
 	const unmapped = await order("보라", "문서 정리하기", "문서를 정리해 주세요", ["끝남"]);
 	await assign(unmapped, "role-7", "head-2");
@@ -589,9 +573,9 @@ try {
 	await until(async () => (await item(mapped)).state === "assigned" && (await item(unmapped)).state === "assigned", "both items assigned");
 	await open(PHONE);
 	await boardDrawn();
-	const goalsDrawn = await ev(`(() => { const block = document.querySelector('#orgsBody [data-org="org-2"]'); return { labels: [...block.querySelectorAll('dt')].map((node) => node.textContent), text: block.textContent }; })()`);
-	const periods = ["연 목표", "분기 목표", "월 목표", "주 목표"];
-	check("S12: the goals of the four periods are listed by period", fmt(goalsDrawn.labels.filter((label) => periods.includes(label))) === fmt(periods) && ["유료 고객 백 곳", "결제 붙이기", "온보딩 다듬기", "가입 화면 고치기"].every((title) => goalsDrawn.text.includes(title)), fmt(goalsDrawn.labels));
+	const goalsDrawn = await ev("document.querySelector('[data-org=org-2]').textContent");
+	check("B: goals follow their parent links as quarter → month → week", await exists('[data-goal="g-quarter"] [data-goal="g-month"] [data-goal="g-week"]'));
+	check("B: annual and final goals are not displayed", !/유료 고객 백 곳|최종 목표|연 목표/.test(goalsDrawn));
 	const ranked = (await get("/api/org/work")).items.map((entry) => entry.id);
 	const drawnOrder = await ev("[...document.querySelectorAll('#workBody .group[data-state=assigned] .work')].map((row) => row.dataset.id)");
 	check("S12: in 일 the item mapped to the weight-5 goal ranks above the unmapped one, as the server ranks them", drawnOrder.indexOf(mapped) !== -1 && drawnOrder.indexOf(mapped) < drawnOrder.indexOf(unmapped) && ranked.indexOf(mapped) < ranked.indexOf(unmapped), fmt({ page: drawnOrder, mapped, unmapped }));
@@ -601,80 +585,21 @@ try {
 	}
 	await resize(PHONE);
 
-	// ===== S7: a retirement with a successor and a merge ==============================================
-	console.log("\n== S7 retire and merge");
-	const leaving = await work("하람", "role-3", "head-2", "견적서 보내기");
-	await ok(main, "work.cancel", { workId: leaving.workId });
-	const closedOrder = await item(leaving.workId);
-	const memoryBefore = registryNow().personas.find((persona) => persona.id === "role-3").memoryId;
-	await open(PHONE);
-	await boardDrawn();
-	mark = (await posts()).length;
-	check("S7: a direct retirement does not need a decision card", await ev("document.querySelector('.decision[data-family=retire]') === null"));
-	await click("[data-direct-retire]");
-	check("S7: the retirement form leaves selection to the owner", await ev("document.querySelector('#directForm [name=personaId]').value === ''"));
-	await setValue("#directForm [name=personaId]", "role-3");
-	await setValue("#directForm [name=successor]", "role-4");
-	await setValue("#directForm [name=reason]", "자리 이동");
-	await shot("s7-direct-retire");
-	await click("#directSubmit");
-	await until(async () => (await posts(mark)).find((entry) => entry.body.verb === "registry.retire" && entry.answer), "the direct retirement response");
-	await until(async () => (await personaById("role-3")).state === "retired", "role-3 retired");
-	const direct = (await posts(mark)).filter((entry) => ["registry.retire", "proposal.answer"].includes(entry.body.verb));
-	check("S7: retirement submits only the direct command with the typed successor", direct.length === 1 && direct[0].status === 200 && direct[0].body.verb === "registry.retire" && direct[0].body.args.successor === "role-4", fmt(direct));
-	const retired = registryNow().personas.find((persona) => persona.id === "role-3");
-	check("S7: the retired persona keeps its memory id", retired.memoryId === memoryBefore && fmt(retired.successors) === fmt(["role-4"]), fmt({ before: memoryBefore, after: retired.memoryId, successors: retired.successors }));
-	check("S7: retirement leaves the cancelled order with its original assignee", closedOrder.state === "cancelled" && closedOrder.assignee === "role-3" && fmt(await item(leaving.workId)) === fmt(closedOrder));
-	const agents = fs.readFileSync(path.join(orgDir, "org-2", "role-4", "AGENTS.md"), "utf8");
-	const facts = agents.slice(agents.indexOf(FACTS_START), agents.indexOf(FACTS_END));
-	check("S7: the successor's AGENTS.md facts block names the retired persona's memory folder", agents.includes(FACTS_START) && facts.includes(memoryBefore), facts.split("\n").find((line) => line.includes("메모리")) ?? "no memory line");
-	await open(PHONE);
-	await boardDrawn();
-	check("S7: a direct merge does not need a decision card", await ev("document.querySelector('.decision[data-family=merge]') === null"));
-	await click("[data-direct-merge]");
-	check("S7: the merge form leaves both targets to the owner", await ev("document.querySelector('#directForm [name=from]').value === '' && document.querySelector('#directForm [name=into]').value === ''"));
-	await setValue("#directForm [name=from]", "role-5");
-	await setValue("#directForm [name=into]", "role-6");
-	await setValue("#directForm [name=reason]", "같은 일");
-	await shot("s7-direct-merge");
-	mark = (await posts()).length;
-	await click("#directSubmit");
-	await until(async () => (await personaById("role-5")).state === "retired", "role-5 merged");
-	const merged = await until(async () => (await posts(mark)).find((entry) => entry.body.verb === "registry.merge" && entry.answer), "the direct merge response");
-	check("S7: merge submits only the direct command with the typed targets", merged.status === 200 && fmt(merged.body.args) === fmt({ from: "role-5", into: "role-6", reason: "같은 일" }) && !(await posts(mark)).some((entry) => entry.body.verb === "proposal.answer"), fmt(merged.body));
-	await open(PHONE);
-	await boardDrawn();
-	const links = {};
-	for (const id of ["role-3", "role-4", "role-5", "role-6"]) links[id] = (await personRow(id))?.links ?? null;
-	check("S7: the retirement shows its link on both personas", links["role-3"] === "후임 가온" && links["role-4"] === "전임 하람", fmt(links));
-	check("S7: the merge through 통폐합 shows the same link on both personas", links["role-5"] === "후임 다온" && links["role-6"] === "전임 나래", fmt(links));
-	for (const next of SIZES) {
-		await resize(next);
-		await shot("s7");
-	}
-	await resize(PHONE);
-
-	// ===== S8: an improvement cycle and 되돌리기 ======================================================
-	console.log("\n== S8 improvement rollback");
+	// S7 keeps the same screenshot name for the owner's follow-up review.
+	await click('#peopleBody [data-id="role-1"] summary');
+	await click('[data-model="role-1"]');
+	check("C: model and thinking level are editable", await ev("document.querySelector('dialog[open] select[name=model]').options.length > 1 && document.querySelector('dialog[open] select[name=thinking]').value === 'high'"));
+	const model = await ev("document.querySelector('dialog[open] select[name=model]').options[1].value");
+	await setValue('dialog[open] [name=model]', model);
+	await setValue('dialog[open] [name=thinking]', 'xhigh');
+	await click('dialog[open] [type=submit]');
+	await waitFor("!document.querySelector('dialog[open]')", "model saved");
+	const changed = await personaById(minseo);
+	check("C: the saved choice is persisted", changed.model === model && changed.thinking === "xhigh", fmt(changed));
 	fs.mkdirSync(path.join(orgDir, "improve", "cycles"), { recursive: true });
-	writeJson(path.join(orgDir, "improve", "state.json"), { v: 1, cycle: 1, cadence: "daily", stableRun: 0, active: 1, lastRunAt: Date.now() });
-	await ok(main, "policy.set", { key: "nudge.minGapMin", value: 60 });
-	writeJson(path.join(orgDir, "improve", "cycles", "1.json"), { target: "policy.nudge.minGapMin", before: 45, after: 60, commit: "seed", metric: "correction_ratio", expect: "down", guardrails: [], baseline: { correction_ratio: 0.5 } });
-	await open(PHONE);
-	await boardDrawn();
-	const cycleMeta = await ev("document.querySelector('#improveBody [data-cycle=\"1\"] .meta')?.textContent ?? null");
-	check("S8: the seeded cycle shows its change from 45 to 60 with 되돌리기", cycleMeta?.includes("45 → 60") && (await exists('#improveBody [data-rollback="1"]')), cycleMeta);
-	for (const next of SIZES) {
-		await resize(next);
-		await shot("s8");
-	}
-	await resize(PHONE);
-	mark = (await posts()).length;
-	await click('#improveBody [data-rollback="1"]');
-	await waitFor("document.querySelector('#improveBody [data-cycle=\"1\"]').dataset.result === 'rolled_back'", "the cycle reads rolled back");
-	made = (await posts(mark)).filter((entry) => entry.body.verb === "improve.rollback");
-	const chip = await ev("document.querySelector('#improveBody [data-cycle=\"1\"] .chip').textContent");
-	check("S8: after 되돌리기 policy.json holds 45 again and the cycle reads 되돌림", made.length === 1 && made[0].status === 200 && readJson(path.join(orgDir, "policy.json")).nudge.minGapMin === 45 && chip === "되돌림", fmt({ made: made.map((entry) => entry.status), chip }));
+	writeJson(path.join(orgDir, "improve", "cycles", "1.json"), { target: "policy.nudge.minGapMin", before: 45, after: 60 });
+	check("E: metrics and cycles remain available but the board has no improvement UI", Object.hasOwn(await get("/api/org/metrics"), "correction_ratio") && (await get("/api/org/cycles")).items.length >= 1 && !(await exists("#improve, [href='#improve']")));
+	await shotBoth("s7");
 
 	// ===== S11: a voice vendor switch changes the policy only through the confirm sheet ===============
 	console.log("\n== S11 voice vendor switch");

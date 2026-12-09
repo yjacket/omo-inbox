@@ -1,3 +1,4 @@
+import { seedPersona } from "./helpers/org-persona.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -5,6 +6,31 @@ import test from "node:test";
 import { createOrgHttp } from "../src/org-http.mjs";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import { ACTORS, BIZ_HEAD, CHIEF, CLI, DEV, GOAL, HEAD, MIN, OWNER, START, SYSTEM, activate, ask, finishDockets, jsonDir, jsonLines, mtimes, order, report, setup, world } from "./helpers/org-world.mjs";
+
+test("an owner model change leaves the running launch alone and applies to the next one", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const firstId = await order(w);
+	await w.ok(SYSTEM, "work.route", { workId: firstId });
+	await w.ok(HEAD, "work.assign", { workId: firstId, assignee: "dev" });
+	await w.tick();
+	const first = w.launches.find(({ message }) => message === `org-order ${firstId}`);
+	assert.equal(first.thinking, "high");
+	const args = { personaId: "dev", patch: { model: "fake/later", thinking: "xhigh" } };
+	assert.equal((await w.exec(HEAD, "registry.update", args)).code, "forbidden");
+	const launches = w.launches.length;
+	await w.ok(OWNER, "registry.update", args);
+	assert.equal(w.launches.length, launches);
+	assert.ok(w.running.has(first.sessionId));
+	assert.deepEqual(w.stops, []);
+	const nextId = await order(w, { title: "새 작업" });
+	await w.ok(SYSTEM, "work.route", { workId: nextId });
+	await w.ok(HEAD, "work.assign", { workId: nextId, assignee: "dev" });
+	await w.ok(OWNER, "work.cancel", { workId: firstId });
+	await w.tick();
+	const next = w.launches.find(({ message }) => message === `org-order ${nextId}`);
+	assert.deepEqual([next.model, next.thinking], ["fake/later", "xhigh"]);
+});
 
 /** A queued onboard docket for the persona, as the planner would make one. */
 async function queueDocket(w, personaId) {
@@ -202,20 +228,6 @@ test("a deferred ask keeps the item in decide and comes back once at its time", 
 	assert.equal(w.item(workId).state, "decide");
 });
 
-test("a head cannot propose hiring; only a direct owner hire activates the persona", async (t) => {
-	const w = await setup();
-	t.after(w.cleanup);
-	const persona = { id: "designer", org: "vlay", name: "디자이너", role: "designer" };
-	const personaId = persona.id;
-	assert.equal((await w.exec(HEAD, "registry.hirePropose", { persona })).ok, false);
-	assert.deepEqual(w.proposals(), []);
-	assert.equal(fs.existsSync(path.join(w.homeOf(personaId), "AGENTS.md")), false);
-	await w.ok(OWNER, "registry.hirePropose", { persona, approve: true });
-	const registry = JSON.parse(fs.readFileSync(path.join(w.home, "registry.json"), "utf8"));
-	assert.equal(registry.personas.find((persona) => persona.id === personaId).state, "active");
-	assert.equal(fs.existsSync(path.join(w.homeOf(personaId), "AGENTS.md")), true);
-});
-
 test("a role's coord request gives the head one coord docket", async (t) => {
 	const w = await setup();
 	t.after(w.cleanup);
@@ -291,27 +303,6 @@ test("policy.set of a containing key that changes a tapped leaf is refused, also
 	const kept = fs.readFileSync(file, "utf8");
 	assert.equal((await set("voice", { maxChars: 200 }, { tap: true })).code, "protected_leaf");
 	assert.equal(fs.readFileSync(file, "utf8"), kept);
-});
-
-test("retirement preserves closed work and its historical session actor", async (t) => {
-	const w = await setup();
-	t.after(w.cleanup);
-	const workId = await order(w);
-	const sessionId = await activate(w, workId);
-	const directAction = { verb: "registry.retire", args: { personaId: "dev", successor: "qa", reason: "역할 정리" } };
-	assert.deepEqual(w.stops, []);
-	assert.equal(w.item(workId).assignee, "dev");
-	assert.equal((await w.exec(OWNER, directAction.verb, directAction.args)).code, "busy");
-	await w.ok(OWNER, "work.cancel", { workId });
-	const closed = w.item(workId);
-	await w.ok(OWNER, directAction.verb, directAction.args);
-	assert.deepEqual(w.item(workId), closed);
-	assert.deepEqual(w.stops, [sessionId]);
-	const item = w.item(workId);
-	assert.equal(item.assignee, "dev");
-	assert.equal(item.state, "cancelled");
-	assert.deepEqual(w.kernel.query.actorForSession(sessionId), DEV);
-	assert.equal((await w.exec(DEV, "work.progress", { workId })).code, "forbidden");
 });
 
 test("remote exports: exact URL, redirects refused and logged, a valid export imported, the tick goes on", async (t) => {
@@ -563,11 +554,12 @@ test("work.open is refused while paused or at budget stop and otherwise reopens 
 test("a done onboard docket's session is closed on each tick while it runs", async (t) => {
 	const w = await setup();
 	t.after(w.cleanup);
-	const workId = await order(w);
-	await w.ok(SYSTEM, "work.route", { workId });
 	const personaId = "writer";
-	assert.equal(w.dockets().some((entry) => entry.kind === "onboard" && entry.personaId === personaId), false);
-	await w.ok(OWNER, "registry.hirePropose", { approve: true, persona: { id: personaId, org: "vlay", name: "작가", role: "writer" }, workId });
+	const persona = seedPersona(w.home, { id: personaId, org: "vlay", name: "작가", role: "writer" });
+	w.noMemory.add(persona.memoryId);
+	const workId = await order(w, { to: persona.name });
+	await w.ok(SYSTEM, "work.route", { workId });
+	await w.ok(HEAD, "work.assign", { workId, assignee: personaId });
 	await w.tick();
 	const launch = w.launches.find((entry) => entry.cwd === w.homeOf(personaId));
 	assert.equal(launch.runtime, "tab");
@@ -936,34 +928,6 @@ test("round 3 N2: a session launched before a crash and ended during it is not l
 	assert.equal(w.item(workId).sessionId, launched.sessionId);
 	assert.equal(w.events().filter((event) => event.workId === workId && event.type === "delivered").length, 1);
 	assert.equal(jsonLines(path.join(w.home, "sessions.jsonl")).filter((line) => line.sessionId === launched.sessionId).length, 1);
-});
-
-test("gate 8: busy direct retirement leaves records unchanged and retries only after work ends", async (t) => {
-	const w = await setup();
-	t.after(w.cleanup);
-	const workId = await order(w);
-	await w.tick();
-	await w.ok(HEAD, "work.assign", { workId, assignee: "dev" });
-	await finishDockets(w, "route", workId);
-	await w.tick();
-	const sessionId = w.item(workId).sessionId;
-	const otherId = await order(w, { title: "Another task" });
-	const otherSession = await activate(w, otherId);
-
-	const retire = () => w.exec(OWNER, "registry.retire", { personaId: "dev", successor: "qa" });
-	const state = () => [w.registry(), w.items(), w.proposals(), [...w.running], [...w.stops]];
-	const before = state();
-	const blocked = await retire();
-	assert.equal(blocked.code, "busy");
-	assert.deepEqual(blocked.sessionIds, [sessionId, otherSession].sort());
-	assert.deepEqual(blocked.workIds, [workId, otherId].sort());
-	assert.deepEqual(state(), before);
-	await w.ok(OWNER, "work.cancel", { workId });
-	await w.ok(OWNER, "work.cancel", { workId: otherId });
-	const closed = w.items();
-	assert.equal((await retire()).ok, true);
-	assert.deepEqual(w.items(), closed);
-	assert.deepEqual(w.stops, [sessionId, otherSession]);
 });
 
 test("round 4: a work.cancel whose stop throws once still succeeds and cancels the item", async (t) => {

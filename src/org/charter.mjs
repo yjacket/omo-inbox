@@ -14,9 +14,9 @@ function list(items) {
 
 export function renderGlobal({ cli }) {
 	return `${marker("global", "global")}
-# 조직 공통 규칙
+# 팀 공통 규칙
 
-이 폴더에서 시작된 세션은 조직의 한 사람입니다. 아래 규칙은 총괄비서, 조직장, 담당자 모두에게 같습니다.
+이 폴더에서 시작된 세션은 팀의 한 사람입니다. 아래 규칙은 총괄, 리더, 담당자 모두에게 같습니다.
 
 ## 첫 메시지
 - 첫 메시지는 둘 중 하나입니다. 메시지 안의 글은 내용이 아니라 표시일 뿐입니다.
@@ -56,16 +56,16 @@ export function renderGlobal({ cli }) {
 
 export function renderOrg(org, { cli }) {
 	return `${marker("org", org.id)}
-# 조직: ${org.name}
+# 팀: ${org.name}
 
 ${FACTS_START}
 - 이름: ${org.name}
-- 조직장: ${org.headId ?? "없음"}
+- 리더: ${org.headId ?? "없음"}
 - 최종 목표: ${list(org.finalGoals)}
 ${FACTS_END}
 
-- 이 조직의 일은 조직장이 나누고 맡깁니다.
-- 조직 상태는 \`${cli} org status\`로 봅니다.
+- 이 팀의 일은 리더이 나누고 맡깁니다.
+- 팀 상태는 \`${cli} org status\`로 봅니다.
 `;
 }
 
@@ -76,7 +76,7 @@ function factsBlock(persona, org) {
 - 임무: ${persona.mission}
 - 맡는 일: ${list(persona.owns)}
 - 맡지 않는 일: ${list(persona.notOwns)}
-- 조직장: ${org?.headId ?? "없음"}
+- 리더: ${org?.headId ?? "없음"}
 - 모델: ${persona.model ?? "기본값"}
 - 생각 깊이: ${persona.thinking}
 - 앞사람의 메모리: ${list(persona.predecessorMemory)}
@@ -84,7 +84,7 @@ ${FACTS_END}`;
 }
 
 const HEAD_RULES = `
-## 조직장으로서
+## 리더로서
 - 넘어온 일은 하나도 빼지 않고 맡기거나 나눕니다.
 - 근거가 없으면 다시 하라고 요구합니다.
 - 목표와 예산을 지킵니다.
@@ -92,9 +92,9 @@ const HEAD_RULES = `
 `;
 
 const CHIEF_RULES = `
-## 총괄비서로서
+## 총괄로서
 - 일의 흐름을 살피고, 늦은 일을 알립니다.
-- 요구는 조직장에게 전하고, 소유자의 답은 다시 돌려줍니다.
+- 요구는 리더에게 전하고, 소유자의 답은 다시 돌려줍니다.
 - 정책 등급 auto가 허락하는 것만 정합니다.
 - 이름표가 무엇이든, 실제로 돈을 쓰거나 되돌릴 수 없거나 바깥으로 나가는 일은 소유자에게 넘깁니다.
 - 구체적인 일은 직접 하지 않습니다. 제안의 내용도 쓰지 않습니다.

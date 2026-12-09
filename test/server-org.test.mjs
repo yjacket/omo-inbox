@@ -1,3 +1,4 @@
+import { seedPersona } from "./helpers/org-persona.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -149,7 +150,7 @@ async function tick(ctx) {
 /** Every persona's memory exists, so the planner sends no onboard dockets. */
 async function initOrg(ctx, extra = {}) {
 	await ok(ctx, "registry.init", { ...INIT, ...extra });
-	await ok(ctx, "registry.hirePropose", { approve: true, persona: DEV });
+	seedPersona(ctx.orgDir, DEV);
 	const { personas } = JSON.parse(fs.readFileSync(path.join(ctx.orgDir, "registry.json"), "utf8"));
 	for (const persona of personas) fs.mkdirSync(path.join(ctx.tmp.home, "memory", "agents", persona.memoryId, "repo"), { recursive: true });
 }
@@ -505,57 +506,6 @@ test("an item of a persona's session is push-suppressed and sends neither its pu
 	assert.ok(pushes.every((line) => !JSON.stringify(line).includes(persona.id) && !JSON.stringify(line).includes("sid-persona")));
 });
 
-test("HTTP direct retirement of a sink session requires closed work and proof without waiting for an exit timer", async (t) => {
-	const ctx = await withOrg(t);
-	await initOrg(ctx);
-	await ok(ctx, "registry.hirePropose", { approve: true, persona: { ...DEV, id: "next", name: "후임" } });
-	const workId = await order(ctx);
-	const route = await tickUntilLaunch(ctx, /^org-docket /);
-	const asHead = { sessionId: route.sessionId };
-	await ok(ctx, "work.assign", { workId, assignee: DEV.id }, asHead);
-	await ok(ctx, "docket.done", { docketId: route.message.slice("org-docket ".length) }, asHead);
-	const { sessionId } = await tickUntilLaunch(ctx, new RegExp(`^org-order ${workId}$`));
-	await ok(ctx, "work.ack", { workId }, { sessionId });
-
-	const dir = path.join(ctx.home, "data", "org-attempts");
-	const { attempt } = JSON.parse(fs.readFileSync(path.join(dir, `${sessionId}.json`), "utf8"));
-	const exitFile = path.join(dir, `${sessionId}.${attempt}.exit.json`);
-	const receipt = fs.readFileSync(exitFile, "utf8");
-	assert.equal(JSON.parse(receipt).error, "launch_sink");
-	const stopTimers = [];
-	const timers = ctx.timers.timers;
-	t.mock.method(timers, "set", (id, timer) => {
-		if ([5000, 15000].includes(timer.ms)) {
-			stopTimers.push(timer.ms);
-			queueMicrotask(() => {
-				if (timers.delete(id)) timer.fn();
-			});
-		}
-		return Map.prototype.set.call(timers, id, timer);
-	});
-	const retire = () => cmd(ctx, "registry.retire", { personaId: DEV.id, successor: "next", reason: "자리 이동" }, { commandId: "retire-from-sink" });
-	fs.unlinkSync(exitFile);
-	const failed = await retire();
-	assert.equal(failed.status, 409);
-	assert.equal(failed.body.code, "busy");
-	assert.deepEqual(failed.body.sessionIds, [sessionId]);
-	assert.deepEqual(failed.body.workIds, [workId]);
-	assert.equal((await getJson(ctx, `/api/org/work/${workId}`)).body.assignee, DEV.id);
-
-	await ok(ctx, "work.cancel", { workId });
-	const waitingForProof = await retire();
-	assert.deepEqual(waitingForProof.body.sessionIds, [sessionId]);
-	assert.deepEqual(waitingForProof.body.workIds, []);
-	fs.writeFileSync(exitFile, receipt);
-	const done = await retire();
-	assert.equal(done.status, 200);
-	assert.deepEqual(done.body, { ok: true, result: { personaId: DEV.id, state: "retired" } });
-	const closed = (await getJson(ctx, `/api/org/work/${workId}`)).body;
-	assert.equal(closed.assignee, DEV.id);
-	assert.equal(closed.state, "cancelled");
-	assert.deepEqual(stopTimers, [], "the HTTP reply needed no launcher deadline, with or without a sink receipt");
-});
-
 test("deferring one of two asks and answering the other keeps the item in decide; the deferred one comes back open with one notice", async (t) => {
 	const ctx = await withOrg(t);
 	await initOrg(ctx);
@@ -733,4 +683,20 @@ test("readMemoryUsage sums the reflection runs of one persona and nothing else",
 	fs.mkdirSync(path.dirname(runs("linked-1")), { recursive: true });
 	fs.symlinkSync(path.join(tmp.home, "elsewhere"), runs("linked-1"), "junction");
 	assert.equal(read("linked-1", START, START + 60 * MIN), null);
+});
+
+test("HTTP removed structure verbs are unknown and do not publish anything", async (t) => {
+	const ctx = await withOrg(t);
+	await initOrg(ctx);
+	const registryFile = path.join(ctx.orgDir, "registry.json");
+	const before = fs.readFileSync(registryFile, "utf8");
+	const ledger = path.join(ctx.orgDir, "ledger");
+	const snapshot = () => (fs.existsSync(ledger) ? fs.readdirSync(ledger) : []).filter((name) => name.startsWith("commands-")).map((name) => fs.readFileSync(path.join(ledger, name), "utf8"));
+	const receipts = snapshot();
+	for (const verb of ["registry.hirePropose", "registry.retire", "registry.merge", "registry.handover", "registry.succession"]) {
+		const { body } = await cmd(ctx, verb, { personaId: DEV.id }, { commandId: "registry-init" });
+		assert.equal(body.code, "bad_verb", verb);
+	}
+	assert.equal(fs.readFileSync(registryFile, "utf8"), before);
+	assert.deepEqual(snapshot(), receipts);
 });

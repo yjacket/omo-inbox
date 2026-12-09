@@ -35,7 +35,7 @@ const CONV_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const OWNER = { kind: "owner", personaId: null };
 
 const SPEECH = {
-	org_off: "조직이 아직 없습니다.",
+	org_off: "팀이 아직 없습니다.",
 	needs_tap: "화면의 카드를 눌러 확인해 주세요.",
 	persona_session: "그 세션에는 이렇게 보낼 수 없습니다.",
 	cancelled: "초안을 취소했습니다.",

@@ -13,9 +13,7 @@ import { createRegistry } from "./registry.mjs";
 export const ORG_USAGE = [
 	"org init --chief <id>:<name> --org <id>:<name>:<headId>:<headName> [--org ...] [--model id] [--thinking level] [--confidential] [--paused]",
 	"org status | doctor | metrics | pause | resume",
-	"org hire --org o --id i --name n --role r --mission m --owns a,b [--not-owns a,b] [--thinking level] [--model id] [--runtime r] [--work workId]",
 	"org rename <id> <name> | update <personaId> --file patch.json",
-	"org retire <id> --reason t [--successor id] | merge --from id --into id --reason t",
 	"org order show|ack <workId>",
 	"org order progress <workId> --text t [--next-check iso] | coord <workId> --need t --reason t | report <workId> --file report.json",
 	"org docket show <id> | done <id> [--note t] [--ask question]",
@@ -47,7 +45,6 @@ class Refused extends Error {
 const ok = () => "ok";
 const okProposal = (result) => `ok ${result.proposalId}`;
 const okWork = (result) => `ok ${result.workId} ${result.state}`;
-const list = (text) => text.split(",").map((entry) => entry.trim()).filter(Boolean);
 
 function parts(text, count, flag) {
 	const found = text.split(":");
@@ -156,16 +153,6 @@ const VERBS = {
 	},
 	status: { run: status },
 	doctor: { run: doctor },
-	hire: {
-		need: ["org", "id", "name", "role", "mission", "owns"],
-		may: ["not-owns", "thinking", "model", "runtime", "work"],
-		run(c) {
-			const persona = given(c.opts, { org: "org", id: "id", name: "name", role: "role", mission: "mission", thinking: "thinking", model: "model", runtime: "runtime" });
-			persona.owns = list(c.opts.owns);
-			if (c.opts["not-owns"] !== undefined) persona.notOwns = list(c.opts["not-owns"]);
-			return c.command("registry.hirePropose", { approve: true, persona, ...given(c.opts, { work: "workId" }) }, (result) => `ok ${result.personaId} ${result.state}`);
-		},
-	},
 	rename: {
 		pos: 2,
 		run: (c) => c.command("registry.rename", { personaId: c.pos[0], name: c.pos[1] }, (result) => `ok ${result.personaId}`),
@@ -174,16 +161,6 @@ const VERBS = {
 		pos: 1,
 		need: ["file"],
 		run: async (c) => c.command("registry.update", { personaId: c.pos[0], patch: await c.file() }, (result) => `ok ${result.personaId} ${result.rev}`),
-	},
-	retire: {
-		pos: 1,
-		need: ["reason"],
-		may: ["successor"],
-		run: (c) => c.command("registry.retire", { personaId: c.pos[0], ...given(c.opts, { reason: "reason", successor: "successor" }) }, (result) => `ok ${result.personaId} ${result.state}`),
-	},
-	merge: {
-		need: ["from", "into", "reason"],
-		run: (c) => c.command("registry.merge", given(c.opts, { from: "from", into: "into", reason: "reason" }), (result) => `ok ${result.personaId} ${result.state}`),
 	},
 	"order show": { pos: 1, run: (c) => show(c, "work") },
 	"order ack": { pos: 1, run: (c) => c.command("work.ack", { workId: c.pos[0] }, ok) },
@@ -372,16 +349,7 @@ export async function runOrg(argv, { call, out, err, env, cwd, readFile, uuid, s
 				if (session) body.sessionId = session;
 				if (opts.owner) body.owner = true;
 				const res = await call("POST", "/api/org/cmd", body);
-				if (res.status !== 200 || res.json?.ok !== true) {
-					const failure = new Refused(res);
-					if (res.json && ["registry.hirePropose", "registry.retire", "registry.merge"].includes(verb)) {
-						const { code, ok, ...details } = res.json;
-						failure.message = opts.json ? JSON.stringify(res.json) : [failure.message,
-							...Object.entries(details).map(([key, value]) => `${key}: ${Array.isArray(value) ? value.join(", ") : value}`),
-						].join("\n");
-					}
-					throw failure;
-				}
+				if (res.status !== 200 || res.json?.ok !== true) throw new Refused(res);
 				c.out(opts.json ? JSON.stringify(res.json) : await line(res.json.result));
 				if (!opts.json) for (const warning of res.json.warnings ?? []) err(warning);
 			},

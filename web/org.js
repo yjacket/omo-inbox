@@ -1,5 +1,7 @@
+import { cardDictation } from "./live-vendors.js";
+
 /*
- * 조직 (web/org.html). Reads the organization routes and draws eight sections. Every action is one owner
+ * 팀 (web/org.html). Reads the organization routes and draws eight sections. Every action is one owner
  * command posted to /api/org/cmd; text from the server enters the page as text nodes only.
  */
 
@@ -15,16 +17,10 @@ const VENDORS = [
 	{ kind: "openai-live", label: "GPT-Live", to: "OpenAI로" },
 	{ kind: "gemini-live", label: "Gemini", to: "Google로" },
 ];
-const PERIODS = [["year", "연 목표"], ["quarter", "분기 목표"], ["month", "월 목표"], ["week", "주 목표"]];
+const PERIODS = new Map([["quarter", "분기 목표"], ["month", "월간 목표"], ["week", "주간 목표"]]);
 const GOAL_STATES = { met: "달성", missed: "미달", dropped: "접음" };
 const LEVELS = { ok: "정상", warn: "곧 한도", stop: "한도 도달" };
-const KINDS = { chief: "총괄비서", head: "조직장" };
-const PERSONA_STATES = {
-	proposed: ["승인 대기", "chip-needs"],
-	active: ["활동 중", "chip-working"],
-	draining: ["정리 중", "chip-working"],
-	retired: ["내보냄", "chip-ended"],
-};
+const KINDS = { chief: "총괄", head: "리더" };
 const WORK_GROUPS = [
 	["decide", "결정 대기"],
 	["check", "점검 중"],
@@ -43,7 +39,7 @@ const REPORTED = new Set(["decide", "done"]);
 const EVENTS = {
 	created: "접수",
 	confirmed: "확정",
-	routed: "조직장에게 전달",
+	routed: "리더에게 전달",
 	assigned: "배정",
 	delivered: "실행",
 	acked: "시작",
@@ -66,7 +62,6 @@ const EVENTS = {
 	heard: "들음",
 	joined: "합침",
 };
-const CYCLE_RESULTS = { kept: ["유지", "chip-ok"], rolled_back: ["되돌림", "chip-ended"], diverged: ["이후 바뀜", "chip-ended"] };
 // The live page's words for the same effects.
 const EFFECTS = { spend: "돈을 씀", irreversible: "되돌릴 수 없음", public: "외부로 나감" };
 const REFUSALS = {
@@ -74,7 +69,6 @@ const REFUSALS = {
 	duplicate_name: "이미 있는 이름입니다",
 	bad_name: "이름을 적어 주세요",
 	no_names: "이름을 모두 적어 주세요",
-	no_role: "이름과 역할을 적어 주세요",
 	bad_state: "이미 처리된 건입니다",
 	exists: "이미 만들어져 있습니다",
 	offline: "서버에 보내지 못했습니다",
@@ -86,12 +80,10 @@ const URLS = {
 	digest: () => "/api/org/digest",
 	work: () => "/api/org/work",
 	calendar: () => `/api/org/calendar?from=${encodeURIComponent(new Date().toISOString())}`,
-	metrics: () => "/api/org/metrics",
-	cycles: () => "/api/org/cycles",
 };
-const BOARD_READS = ["proposals", "digest", "work", "calendar", "metrics", "cycles"];
+const BOARD_READS = ["proposals", "digest", "work", "calendar"];
 
-const data = { state: null, proposals: null, digest: null, work: null, calendar: null, metrics: null, cycles: null };
+const data = { state: null, proposals: null, digest: null, work: null, calendar: null };
 const failed = new Set();
 const asked = {};
 const drawn = {};
@@ -164,11 +156,6 @@ function slot(item) {
 	return sameDay ? `${monthDay(start)} ${clock(start)}–${clock(end)}` : `${stamp(start)} – ${stamp(end)}`;
 }
 
-function percent(ratio) {
-	return typeof ratio === "number" ? `${Math.round(ratio * 100)}%` : null;
-}
-
-/** Dollars to the cent, without the cents when there are none. Anything used reads as at least a cent, as its bar shows. */
 function usd(amount) {
 	const cents = amount > 0 ? Math.max(0.01, Math.round(amount * 100) / 100) : 0;
 	return `$${cents.toLocaleString("en-US", { minimumFractionDigits: Number.isInteger(cents) ? 0 : 2, maximumFractionDigits: 2 })}`;
@@ -389,53 +376,10 @@ function setVendor(kind) {
 	);
 }
 
-function openDirect(action) {
-	const { verb, args } = action;
-	const merge = verb === "registry.merge";
-	if (!merge && verb !== "registry.retire") return;
-	const title = merge ? "직접 병합" : "직접 퇴임 · 승계";
-	const fields = merge ? [["from", "합칠 페르소나 ID", args.from], ["into", "받을 페르소나 ID", args.into], ["reason", "이유", args.reason]]
-		: [["personaId", "퇴임할 페르소나 ID", args.personaId], ["successor", "후임 페르소나 ID", args.successor], ["reason", "이유", args.reason]];
-	const dialog = h("dialog", { class: "sheet", id: "directSheet", "aria-labelledby": "directTitle" });
-	const status = h("p", { class: "status is-error", role: "status", id: "directStatus" });
-	const submitButton = h("button", { type: "submit", class: "btn", id: "directSubmit" }, "실행");
-	const closeButton = h("button", { type: "button", class: "ctl" }, "닫기");
-	const form = h("form", { class: "sheet-in", id: "directForm" }, h("h2", { id: "directTitle" }, title),
-		...fields.map(([name, label, value]) => h("label", { class: "field" }, h("span", { class: "label" }, label),
-			h("input", { type: "text", name, value: value ?? "", autocomplete: "off" }))),
-		status, h("div", { class: "sheet-row" }, submitButton, closeButton));
-	closeButton.addEventListener("click", () => dialog.close());
-	form.addEventListener("submit", async (event) => {
-		event.preventDefault();
-		const typed = Object.fromEntries(fields.map(([name]) => [name, form.elements[name].value]));
-		if (!merge) typed.successor ||= null;
-		const result = await submit("direct", submitButton, status, () => command(verb, typed));
-		if (result?.ok) {
-			if (result.warnings?.length) submitButton.disabled = true;
-			else dialog.close();
-			await refresh();
-		}
-	});
-	dialog.addEventListener("close", () => dialog.remove(), { once: true });
-	dialog.append(form);
-	$("app").append(dialog);
-	dialog.showModal();
-}
-
 async function pause() {
 	const result = await run("pause", () => command("kernel.pause", {}));
 	// The 멈춤 line is the state and holds its undo, so it is what the owner sees next.
 	if (result?.ok) $("resume").focus();
-}
-
-/** The number after the highest one taken in the registry, retired personas included. */
-function freeId(prefix) {
-	const ids = [
-		...data.state.orgs.map((org) => org.id),
-		...data.state.personas.map((persona) => persona.id),
-	];
-	const numbers = ids.map((id) => new RegExp(`^${prefix}-(\\d+)$`).exec(id)).filter(Boolean).map((match) => Number(match[1]));
-	return `${prefix}-${Math.max(0, ...numbers) + 1}`;
 }
 
 /** A form that is not redrawn: its button is locked while the command runs and the refusal lands in its status line. */
@@ -451,7 +395,7 @@ async function submit(key, button, status, task) {
 	return result;
 }
 
-// --- 조직 -----------------------------------------------------------------------------------------------
+// --- 팀 -----------------------------------------------------------------------------------------------
 
 /** What was used of the week's cap: a bar of the share, the two figures and the server's level in words. */
 function budgetOf(entity) {
@@ -477,22 +421,82 @@ function goalLine(goal) {
 	return [parts.filter(Boolean).join(" "), GOAL_STATES[goal.state] ? [" ", h("span", { class: "chip chip-ended" }, GOAL_STATES[goal.state])] : null];
 }
 
+function goalTree(goals) {
+	const visible = goals.filter((goal) => PERIODS.has(goal.period));
+	if (!visible.length) return null;
+	const order = [...PERIODS.keys()];
+	const byId = new Map(visible.map((goal) => [goal.id, goal]));
+	const children = new Map();
+	for (const goal of visible) {
+		const parent = byId.get(goal.parent);
+		const key = parent && order.indexOf(parent.period) === order.indexOf(goal.period) - 1 ? parent.id : null;
+		if (!children.has(key)) children.set(key, []);
+		children.get(key).push(goal);
+	}
+	const render = (id) => children.has(id) ? h("ul", { class: "goal-tree" }, ...children.get(id).map((goal) =>
+		h("li", { "data-goal": goal.id, "data-period": goal.period }, h("span", { class: "meta" }, PERIODS.get(goal.period)),
+			" ", goalLine(goal), render(goal.id)),
+	)) : null;
+	return render(null);
+}
+
+function editSettings(title, key, fields, action) {
+	const dialog = h("dialog", { class: "sheet", "aria-label": title });
+	const status = h("p", { class: "status is-error", role: "status" });
+	const save = h("button", { type: "submit", class: "btn" }, "저장");
+	const close = h("button", { type: "button", class: "ctl" }, "닫기");
+	const form = h("form", { class: "sheet-in" }, h("h2", null, title), ...fields.map(([label, input]) =>
+		h("label", { class: "field" }, h("span", { class: "label" }, label), input)), status,
+		h("div", { class: "sheet-row" }, save, close));
+	close.addEventListener("click", () => dialog.close());
+	dialog.addEventListener("close", () => dialog.remove(), { once: true });
+	form.addEventListener("submit", async (event) => {
+		event.preventDefault();
+		const result = await submit(key, save, status, () => action(form.elements));
+		if (!result?.ok) return;
+		if (result.warnings?.length) save.disabled = true;
+		else dialog.close();
+		await refresh();
+	});
+	dialog.append(form);
+	$("app").append(dialog);
+	dialog.showModal();
+}
+
+function selectOf(name, entries, value) {
+	const select = h("select", { name }, ...entries.map(([id, label]) => h("option", { value: id }, label)));
+	if (entries.some(([id]) => id === value)) select.value = value;
+	return select;
+}
+
+function openGoalSetup(orgId) {
+	const org = data.state.orgs.find((entry) => entry.id === orgId && !entry.remote);
+	if (!org) return;
+	const title = h("input", { name: "title", required: true });
+	editSettings(`${org.name} 목표 설정`, `goals:${org.id}`, [
+		["기간", selectOf("period", [...PERIODS], "quarter")],
+		["목표", title],
+	], (fields) => {
+		const text = fields.title.value.trim();
+		if (!text) return { ok: false, code: "bad_goal" };
+		return command("goal.set", { org: org.id, goal: { id: commandId(), title: text, period: fields.period.value, weight: 3 } });
+	});
+}
+
 function drawOrgs() {
 	const { orgs } = data.state;
-	$("orgsSum").textContent = orgs.length ? `${orgs.length}곳` : "";
-	if (orgs.length === 0) return [h("p", { class: "empty" }, "조직이 없습니다")];
+	$("orgsSum").textContent = orgs.length ? `${orgs.length}개` : "";
+	if (orgs.length === 0) return [h("p", { class: "empty" }, "팀이 없습니다")];
 	return orgs.map((org) => {
 		const facts = [];
 		if (!org.remote) {
-			facts.push(fact("조직장", org.headId ? nameOf(org.headId) : none()));
+			facts.push(fact("리더", org.headId ? nameOf(org.headId) : none()));
 			facts.push(fact("예산", budgetOf(org)));
 		}
-		facts.push(fact("최종 목표", plainList(org.finalGoals)));
-		for (const [period, label] of PERIODS) {
-			const goals = org.goals.filter((goal) => goal.period === period);
-			if (goals.length) facts.push(fact(label, plainList(goals.map(goalLine))));
-		}
-		if (org.goals.length === 0) facts.push(fact("목표", none()));
+		const tree = goalTree(org.goals);
+		facts.push(fact("목표", tree ?? (org.remote ? none() : h("button", {
+			type: "button", class: "ctl", "data-goal-setup": org.id, "data-fk": `goals:${org.id}`,
+		}, "설정"))));
 		return h(
 			"article",
 			{ class: "block", "data-org": org.id },
@@ -504,20 +508,25 @@ function drawOrgs() {
 
 // --- 담당자 ---------------------------------------------------------------------------------------------
 
+function openModel(personaId) {
+	const persona = data.state.personas.find((entry) => entry.id === personaId && entry.state === "active");
+	if (!persona) return;
+	const { models, thinkingLevels } = data.state.modelOptions;
+	const choices = [...new Set([...models, persona.model].filter(Boolean))];
+	editSettings(`${persona.name} 모델 설정`, `model:${persona.id}`, [
+		["모델", selectOf("model", [["", "기본 모델"], ...choices.map((model) => [model, model])], persona.model ?? "")],
+		["사고 수준", selectOf("thinking", thinkingLevels.map((level) => [level, level]), persona.thinking)],
+	], (fields) => command("registry.update", { personaId, patch: { model: fields.model.value || null, thinking: fields.thinking.value } }));
+}
+
 function personRow(persona) {
 	const key = `person:${persona.id}`;
-	const [stateLabel, stateChip] = PERSONA_STATES[persona.state];
-	const links = [
-		persona.predecessors.length ? `전임 ${persona.predecessors.map(nameOf).join(", ")}` : null,
-		persona.successors.length ? `후임 ${persona.successors.map(nameOf).join(", ")}` : null,
-	].filter(Boolean);
 	const facts = [
 		h(
 			"span",
 			{ class: "row-head" },
 			h("span", { class: "title" }, persona.name),
 			KINDS[persona.kind] ? h("span", { class: "chip chip-working" }, KINDS[persona.kind]) : null,
-			h("span", { class: `chip ${stateChip}` }, stateLabel),
 			persona.state === "active" && !persona.memoryReady ? h("span", { class: "chip chip-working", "data-first-run": true }, "첫 가동 대기") : null,
 		),
 		h("span", { class: persona.running > 0 ? "side on" : "side" }, `실행 ${persona.running}`),
@@ -528,12 +537,9 @@ function personRow(persona) {
 			persona.model ? h("span", { class: "id" }, persona.model) : "기본 모델",
 			` · ${persona.thinking}`,
 		),
-		persona.state === "retired" ? null : budgetOf(persona),
-		links.length ? h("span", { class: "meta", "data-links": true }, links.join(" · ")) : null,
+		budgetOf(persona),
 	];
-	const attrs = { class: "row person", "data-id": persona.id, "data-state": persona.state };
-	// A persona that has left has nothing to act on, so its row does not open.
-	if (persona.state === "retired") return h("div", attrs, ...facts);
+	const attrs = { class: "row person", "data-id": persona.id };
 	return h(
 		"details",
 		{ ...attrs, open: openPeople.has(persona.id) },
@@ -545,8 +551,8 @@ function personRow(persona) {
 				"div",
 				{ class: "row-actions" },
 				h("button", { type: "button", class: "ctl", "data-rename": persona.id, "data-fk": `rename:${persona.id}` }, "이름 바꾸기"),
-				persona.kind === "role" && persona.state === "active"
-					? h("button", { type: "button", class: "ctl", "data-retire": persona.id, "data-fk": `retire:${persona.id}`, "aria-disabled": lock(key) }, "내보내기")
+				persona.state === "active"
+					? h("button", { type: "button", class: "ctl", "data-model": persona.id, "data-fk": `model:${persona.id}` }, "모델 설정")
 					: null,
 			),
 			noteLine(key),
@@ -555,9 +561,10 @@ function personRow(persona) {
 }
 
 function drawPeople() {
-	const { orgs, personas } = data.state;
-	$("peopleSum").textContent = `${personas.filter((persona) => persona.state !== "retired").length}명`;
-	const place = (persona) => (persona.state === "retired" ? 2 : persona.kind === "head" ? 0 : 1);
+	const { orgs } = data.state;
+	const personas = data.state.personas.filter((persona) => persona.state === "active");
+	$("peopleSum").textContent = `${personas.length}명`;
+	const place = (persona) => (persona.kind === "head" ? 0 : 1);
 	const rowsOf = (list) => h("div", { class: "rows" }, ...list.map(personRow));
 	const groups = [rowsOf(personas.filter((persona) => persona.kind === "chief"))];
 	for (const org of orgs) {
@@ -566,22 +573,6 @@ function drawPeople() {
 	}
 	return groups;
 }
-
-function drawHireOrgs() {
-	const local = data.state.orgs.filter((org) => !org.remote);
-	const select = $("hireOrg");
-	const signature = JSON.stringify(local.map((org) => [org.id, org.name]));
-	if (select.dataset.signature !== signature) {
-		const chosen = select.value;
-		select.replaceChildren(...local.map((org) => h("option", { value: org.id }, org.name)));
-		select.dataset.signature = signature;
-		if (local.some((org) => org.id === chosen)) select.value = chosen;
-	}
-	$("hireOrgField").hidden = local.length < 2;
-	$("hire").hidden = local.length === 0;
-}
-
-// --- 내 결정, 채용·통폐합 제안 ---------------------------------------------------------------------------
 
 const waiting = () => data.proposals.items.filter((proposal) => proposal.asked === "owner" && (proposal.state === "open" || proposal.state === "parked"));
 
@@ -603,6 +594,17 @@ function proposalCard(proposal, waitedMs) {
 	].filter(Boolean);
 	const options = [...choices].sort((left, right) => Number(right.rec === true) - Number(left.rec === true));
 	const locked = lock(key) || proposal.state !== "open";
+	const input = h("textarea", { "data-decision-text": true, "data-fk": `text:${proposal.id}`, rows: "2", disabled: locked,
+		"aria-label": options.length ? "답변 메모" : "답변", placeholder: options.length ? "답변 메모 (선택)" : "답변" });
+	const dictate = locked || !data.state.policy.voice.allowed.includes("webspeech") ? null : cardDictation(input, {
+		allowed: true,
+		key: JSON.stringify([proposal.id, revision.n, proposal.cardEpoch]),
+		lookup: () => {
+			const card = $(proposal.id);
+			return card?.dataset.revision === String(revision.n) && card.dataset.cardEpoch === String(proposal.cardEpoch ?? 0)
+				? card.querySelector("[data-decision-text]") : null;
+		},
+	});
 	return h(
 		"article",
 		{ class: "row decision", id: proposal.id, "data-id": proposal.id, "data-family": proposal.family, "data-state": proposal.state, "data-revision": revision.n, "data-card-epoch": proposal.cardEpoch ?? 0 },
@@ -621,13 +623,10 @@ function proposalCard(proposal, waitedMs) {
 					option.why ? h("span", { class: "why" }, option.why) : null,
 				),
 			),
-			options.length ? null : h("input", { type: "text", "data-decision-text": true, "data-fk": `text:${proposal.id}`, "aria-label": "답변", placeholder: "답변" }),
 			options.length ? null : h("span", { class: "why" }, proposal.textEffectLine),
 			options.length ? null : h("button", { type: "button", class: "ctl", "data-text-answer": true, "aria-disabled": locked }, "답변 보내기"),
 		),
-		proposal.state === "open"
-			? h("div", { class: "row-actions" }, h("button", { type: "button", class: "ctl", "data-later": proposal.id, "data-fk": `later:${proposal.id}`, "aria-disabled": lock(key) }, "나중에"))
-			: null,
+		h("div", { class: "row-actions" }, input, dictate),
 		noteLine(key),
 	);
 }
@@ -792,73 +791,13 @@ function drawCalendar() {
 
 // --- 개선 -----------------------------------------------------------------------------------------------
 
-function changeOf(cycle) {
-	const show = (value) => (typeof value === "string" ? value : JSON.stringify(value));
-	const texts = typeof cycle.before === "string" && typeof cycle.after === "string" && cycle.before.length + cycle.after.length > 80;
-	return texts ? `${cycle.before.length}자 → ${cycle.after.length}자` : `${show(cycle.before)} → ${show(cycle.after)}`;
-}
-
-function cycleRow(cycle) {
-	const key = `cycle:${cycle.n}`;
-	const [label, chip] = CYCLE_RESULTS[cycle.result] ?? ["평가 중", "chip-working"];
-	return h(
-		"div",
-		{ class: "row", "data-cycle": cycle.n, "data-result": cycle.result },
-		h("div", { class: "row-head" }, h("span", { class: "title" }, `주기 ${cycle.n}`), h("span", { class: `chip ${chip}` }, label)),
-		h("div", { class: "meta" }, h("span", { class: "id" }, cycle.target), ` ${changeOf(cycle)}`),
-		cycle.result === undefined || cycle.result === "kept"
-			? h("div", { class: "row-actions" }, h("button", { type: "button", class: "ctl", "data-rollback": cycle.n, "data-fk": `rollback:${cycle.n}`, "aria-disabled": lock(key) }, "되돌리기"))
-			: null,
-		noteLine(key),
-	);
-}
-
-function drawImprove() {
-	const metrics = data.metrics;
-	const burn = Object.entries(metrics.budget_burn);
-	const rows = [
-		["다시 이어갈 때 말한 횟수", metrics.resume_utterances_median === null ? null : `${metrics.resume_utterances_median}번`, "resume_utterances_median"],
-		["지시 고침 비율", percent(metrics.correction_ratio), "correction_ratio"],
-		["결정 재요청 비율", percent(metrics.change_request_ratio), "change_request_ratio"],
-		["세워 둔 주제 재개율", percent(metrics.parked_recall_rate), "parked_recall_rate"],
-		["제안 수락률", percent(metrics.proposal_acceptance_rate), "proposal_acceptance_rate"],
-		["내 답을 기다린 시간", span(metrics.blocked_on_owner_ms), "blocked_on_owner_ms"],
-		...(burn.length ? burn.map(([org, ratio]) => [`예산 소진 · ${orgName(org)}`, percent(ratio), "budget_burn"]) : [["예산 소진", null, "budget_burn"]]),
-	];
-	const cycles = [...data.cycles.items].sort((left, right) => right.n - left.n);
-	$("improveSum").textContent = cycles.length ? `주기 ${cycles.length}번` : "";
-	return [
-		h(
-			"div",
-			{ class: "group" },
-			h("div", { class: "group-head" }, h("h3", null, "지표")),
-			h(
-				"dl",
-				{ class: "rows" },
-				...rows.map(([label, value, name]) =>
-					h("div", { class: "row kv", "data-metric": name }, h("dt", null, label), h("dd", null, value ?? [h("span", { class: "none", "aria-hidden": "true" }, "–"), h("span", { class: "vh" }, "값 없음")])),
-				),
-			),
-		),
-		h(
-			"div",
-			{ class: "group" },
-			h("div", { class: "group-head" }, h("h3", null, "개선 주기")),
-			cycles.length ? h("div", { class: "rows" }, ...cycles.map(cycleRow)) : h("p", { class: "empty" }, "개선 주기가 아직 없습니다"),
-		),
-	];
-}
-
-// --- 설정 -----------------------------------------------------------------------------------------------
-
-/** 멈추기, while the organization runs. Paused, the 멈춤 line above the board is the state and holds 재개. */
 function pauseGroup() {
 	if (data.state.paused) return [];
 	return [
 		h(
 			"div",
 			{ class: "group" },
-			h("div", { class: "group-head" }, h("h3", null, "조직 전체")),
+			h("div", { class: "group-head" }, h("h3", null, "팀 전체")),
 			h("div", { class: "rows" }, h("div", { class: "row ctl-row" }, h("span", { class: "title" }, "가동 중"), h("button", { type: "button", class: "ctl", "data-pause": true, "data-fk": "pause", "aria-disabled": lock("pause") }, "멈추기"))),
 		),
 		noteLine("pause"),
@@ -900,12 +839,11 @@ function drawSettings() {
 
 // --- drawing --------------------------------------------------------------------------------------------
 
-// The sections that have a read of their own; 조직, 담당자 and 설정 are drawn from the state.
+// The sections that have a read of their own; 팀, 담당자 and 설정 are drawn from the state.
 const SECTIONS = [
 	{ id: "decide", needs: ["proposals"], draw: drawDecide },
 	{ id: "work", needs: ["work"], draw: drawWork },
 	{ id: "calendar", needs: ["calendar"], draw: drawCalendar },
-	{ id: "improve", needs: ["metrics", "cycles"], draw: drawImprove },
 ];
 
 /** Replaces what a section shows only when it differs, and keeps the focus on the same control. */
@@ -916,7 +854,13 @@ function paint(id, nodes) {
 	drawn[id] = html;
 	const focused = body.contains(document.activeElement) ? document.activeElement.closest("[data-fk]") : null;
 	body.setAttribute("aria-busy", "false");
+	const replies = id === "decide" ? new Map([...body.querySelectorAll(".decision")].map((card) => [card.id, card])) : null;
 	body.replaceChildren(...nodes);
+	for (const card of body.querySelectorAll(".decision")) {
+		const previous = replies?.get(card.id);
+		if (!previous || previous.dataset.revision !== card.dataset.revision || previous.dataset.cardEpoch !== card.dataset.cardEpoch) continue;
+		card.querySelector("[data-decision-text]").value = previous.querySelector("[data-decision-text]").value;
+	}
 	if (focused) body.querySelector(`[data-fk="${CSS.escape(focused.dataset.fk)}"]`)?.focus({ preventScroll: true });
 }
 
@@ -970,13 +914,12 @@ function render() {
 	$("startForm").hidden = state.exists;
 	$("board").hidden = !state.exists;
 	if (!state.exists) {
-		document.title = "조직";
+		document.title = "팀";
 		if (orgRows().length === 0) addOrgRow();
 		return;
 	}
-	document.title = state.openProposals > 0 ? `(${state.openProposals}) 조직` : "조직";
+	document.title = state.openProposals > 0 ? `(${state.openProposals}) 팀` : "팀";
 	$("paused").hidden = !state.paused;
-	drawHireOrgs();
 	paint("orgs", drawOrgs());
 	paint("people", drawPeople());
 	paint("settings", drawSettings());
@@ -985,7 +928,7 @@ function render() {
 	applyHash();
 }
 
-// --- 조직 만들기 ----------------------------------------------------------------------------------------
+// --- 팀 만들기 ----------------------------------------------------------------------------------------
 
 const orgRows = () => [...$("orgRows").querySelectorAll("[data-row]")];
 
@@ -993,9 +936,9 @@ function labelOrgRows() {
 	const rows = orgRows();
 	rows.forEach((row, index) => {
 		const [org, head, remove] = row.children;
-		org.setAttribute("aria-label", `조직 ${index + 1} 이름`);
-		head.setAttribute("aria-label", `조직 ${index + 1} 조직장 이름`);
-		remove.setAttribute("aria-label", `조직 ${index + 1} 빼기`);
+		org.setAttribute("aria-label", `팀 ${index + 1} 이름`);
+		head.setAttribute("aria-label", `팀 ${index + 1} 리더 이름`);
+		remove.setAttribute("aria-label", `팀 ${index + 1} 빼기`);
 	});
 	$("orgRows").toggleAttribute("data-single", rows.length === 1);
 }
@@ -1042,35 +985,6 @@ $("startForm").addEventListener("submit", async (event) => {
 	if (result?.ok) await refresh();
 });
 
-// --- 채용, 이름 바꾸기 ----------------------------------------------------------------------------------
-
-$("hireForm").addEventListener("submit", async (event) => {
-	event.preventDefault();
-	const form = event.target;
-	const empty = [form.elements.name, form.elements.role].find((input) => input.value.trim() === "");
-	if (empty) {
-		setStatus($("hireStatus"), "no_role");
-		empty.focus();
-		return;
-	}
-	const persona = {
-		org: form.elements.org.value,
-		name: form.elements.name.value.trim(),
-		role: form.elements.role.value.trim(),
-		mission: form.elements.mission.value.trim(),
-		owns: form.elements.owns.value.split(/[,\n]/).map((entry) => entry.trim()).filter(Boolean),
-	};
-	const result = await submit("hire", $("hireSubmit"), $("hireStatus"), async () => {
-		// The id is numbered from what the server holds now, not from the last poll.
-		await Promise.all([read("state"), read("proposals")]);
-		return command("registry.hirePropose", { persona: { id: freeId("role"), ...persona }, approve: true });
-	});
-	if (!result?.ok) return;
-	form.reset();
-	if (!result.warnings?.length) $("hire").open = false;
-	await refresh();
-});
-
 function openRename(personaId) {
 	renaming = personaId;
 	const input = $("renameForm").elements.name;
@@ -1103,23 +1017,19 @@ $("app").addEventListener("click", (event) => {
 		return;
 	}
 	if (hit("[data-retry]")) return void refresh();
-	if (hit("[data-direct-merge]")) return openDirect({ verb: "registry.merge", args: {} });
-	if (hit("[data-direct-retire]")) return openDirect({ verb: "registry.retire", args: {} });
+	const setup = hit("[data-goal-setup]");
+	if (setup) return openGoalSetup(setup.dataset.goalSetup);
 	const option = hit(".opt, [data-text-answer]");
 	if (option) {
 		const card = option.closest("[data-id]");
 		const text = card.querySelector("[data-decision-text]");
-		if (text && !text.value.trim()) return text.focus();
+		if (option.matches("[data-text-answer]") && !text.value.trim()) return text.focus();
 		return void answer(card.dataset.id, Number(card.dataset.revision), Number(card.dataset.cardEpoch), option.dataset.choice ?? null, text?.value);
 	}
-	const later = hit("[data-later]");
-	if (later) return void run(`proposal:${later.dataset.later}`, () => command("proposal.later", { proposalId: later.dataset.later }));
+	const model = hit("[data-model]");
+	if (model) return openModel(model.dataset.model);
 	const rename = hit("[data-rename]");
 	if (rename) return openRename(rename.dataset.rename);
-	const out = hit("[data-retire]");
-	if (out) return openDirect({ verb: "registry.retire", args: { personaId: out.dataset.retire } });
-	const back = hit("[data-rollback]");
-	if (back) return void run(`cycle:${back.dataset.rollback}`, () => command("improve.rollback", { cycleId: Number(back.dataset.rollback) }));
 	if (hit("[data-pause]")) return void pause();
 	const record = hit("[data-record]");
 	if (record) {
@@ -1163,7 +1073,7 @@ keepOpen("workBody", openWork, showRecord);
 keepOpen("peopleBody", openPeople);
 
 // What a form said about the last try goes once the owner changes it.
-for (const [form, status] of [["startForm", "startStatus"], ["hireForm", "hireStatus"], ["renameForm", "renameStatus"]]) {
+for (const [form, status] of [["startForm", "startStatus"], ["renameForm", "renameStatus"]]) {
 	$(form).addEventListener("input", () => setStatus($(status), null));
 }
 

@@ -8,13 +8,14 @@ import { createLive, loadKeys } from "./live.mjs";
 import { noticeItemInput, validateNotice } from "./notices.mjs";
 import { createOrgGit } from "./org-git.mjs";
 import { createOrgLauncher } from "./org-launch.mjs";
-import { createOrgModel } from "./org-model.mjs";
+import { createOrgModel, DEFAULT_FAST } from "./org-model.mjs";
 import { renderVoice } from "./org/charter.mjs";
 import { createKernel } from "./org/kernel.mjs";
 import { orgHome, orgPaths } from "./org/paths.mjs";
 import { ORG_PRODUCER } from "./policy.mjs";
 import { loadPolicy } from "./org/policy.mjs";
 import { decisionEffectLine, displayOptions } from "./org/proposals.mjs";
+import { THINKING_LEVELS } from "./org/registry.mjs";
 import { OrgError, readJson, readJsonl, writeJsonIfChanged } from "./org/store.mjs";
 
 /**
@@ -272,7 +273,13 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 	async function getApi(parts, query) {
 		if (parts[2] === "live") return { body: await live.conversation(parts[4]) };
 		const [, , , what, id] = parts;
-		if (what === "state" && parts.length === 4) return { body: kernel.exists() ? { exists: true, ...(await kernel.query.state()) } : { exists: false } };
+		if (what === "state" && parts.length === 4) {
+			if (!kernel.exists()) return { body: { exists: false } };
+			const state = await kernel.query.state();
+			const { gather, decide } = state.policy.improve.models;
+			const modelOptions = { models: [...new Set([...DEFAULT_FAST, ...gather, ...decide])], thinkingLevels: THINKING_LEVELS };
+			return { body: { exists: true, ...state, modelOptions } };
+		}
 		if (!kernel.exists()) return { status: 404, body: { ok: false, code: "no_org" } };
 		const q = (key) => query.get(key) ?? undefined;
 		const filter = (keys) => Object.fromEntries(keys.filter((key) => query.has(key)).map((key) => [key, query.get(key)]));
@@ -546,7 +553,7 @@ export function createOrgRuntime({
 
 	function pause() {
 		fs.writeFileSync(P.paused, "");
-		return notify({ key: "org:paused", urgency: "now", title: "조직이 멈췄습니다", body: "조직 점검이 세 번 연속 실패해 멈췄습니다. 로그를 확인한 뒤 다시 시작해 주세요." });
+		return notify({ key: "org:paused", urgency: "now", title: "팀이 멈췄습니다", body: "팀 점검이 세 번 연속 실패해 멈췄습니다. 로그를 확인한 뒤 다시 시작해 주세요." });
 	}
 
 	function runTick() {

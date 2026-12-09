@@ -4,7 +4,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { sweep } from "./audit.mjs";
 import { canLaunch, level, periodStart, usageOf } from "./budget.mjs";
-import { mergeCharterFacts, renderPersona, scaffold } from "./charter.mjs";
+import { scaffold } from "./charter.mjs";
 import { checkActor, docketFacts, proxyDecision } from "./chief.mjs";
 import { buildDigest } from "./digest.mjs";
 import { canChangeRetryBarrier, planDispatch } from "./dispatch.mjs";
@@ -17,7 +17,7 @@ import { loadPolicy, needsTap, policyChangeEffect, policyFor, tappedChanges, tzO
 import { addRevision, addSignal, answer, answeredOption, escalate, isStructureDecision, isUnanswered, later, markShown, openProposal, optionsOf, reopenDue, REPORT_CHOICES, validateDecision, validateOptions } from "./proposals.mjs";
 import { createRegistry } from "./registry.mjs";
 import { conflicts, importSlots, nextNudgeAt, putItem, removeItem } from "./schedule.mjs";
-import { OrgError, appendJsonl, jsonlPrefix, makeId, readJson, readJsonl, writeJsonIfChanged, writeTextIfChanged } from "./store.mjs";
+import { OrgError, appendJsonl, makeId, readJson, readJsonl, writeJsonIfChanged, writeTextIfChanged } from "./store.mjs";
 import { createTelemetry, metrics } from "./telemetry.mjs";
 import { applyMove, tree, whereAreWe } from "./topics.mjs";
 import { applyWork, createItem } from "./work.mjs";
@@ -43,7 +43,7 @@ const SYSTEM = { kind: "system", personaId: null };
 // A refusal caused by a damaged org home gets no receipt, so the same command works once the file is repaired.
 const DAMAGE = new Set(["bad_json", "bad_jsonl", "no_registry"]);
 // Every argument that names a persona; a head's or a role's command may name only its own organization's.
-const PERSONA_ARGS = ["personaId", "assignee", "successor", "from", "into", "to", "id"];
+const PERSONA_ARGS = ["personaId", "assignee", "to", "id"];
 
 function digest(value) {
 	return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 32);
@@ -163,8 +163,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	const abs = (key) => path.join(home, key);
 	let lastSeq = null;
 	let chain = Promise.resolve();
-	const isDirectStructure = (verb) => ["registry.hirePropose", "registry.retire", "registry.merge"].includes(verb);
-	const publicationRefusal = (error) => ({ ok: false, code: "publication_failed", message: error.message });
+
 
 	/** Commands and ticks run one at a time; the caller still gets every rejection. */
 	function serial(task) {
@@ -588,19 +587,6 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		}
 	}
 
-	async function runAudit(effects, result) {
-		let failed = false;
-		for (const effect of effects) {
-			try {
-				if ((await runEffect(effect))?.ok === false) failed = true;
-			} catch (error) {
-				failed = true;
-				log(`org kernel: audit "${effect.message}" failed: ${error.message}`);
-			}
-		}
-		return failed ? { ...result, warnings: [...(result.warnings ?? []), "git_commit_failed"] } : result;
-	}
-
 	function receipt(command, at, result) {
 		appendJsonl(P.commandsFile(monthOf(at)), { commandId: command.commandId, at, verb: command.verb, result });
 	}
@@ -719,100 +705,6 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		}
 	}
 
-	async function auditStructure(command, at, intent, result) {
-		const audited = await runAudit(intent.effects, result);
-		if (audited !== result) {
-			try {
-				receipt(command, at, audited);
-			} catch (error) {
-				log(`org kernel: could not record structure warnings for ${command.commandId}: ${error.message}`);
-			}
-		}
-		recordTelemetry(command, at, intent.meta, audited, intent.telemetry);
-		return audited;
-	}
-
-	// Hire retains its all-or-nothing home/docket publication.
-	function publishHire(tx, result) {
-		const beforeSeq = lastSeq;
-		const dirs = [];
-		const staged = [];
-		const prefix = ".structure-" + digest(tx.command.commandId);
-		const mkdir = (dir) => {
-			const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
-			if (stat?.isDirectory()) return;
-			if (stat) fail("publication_failed", `${dir} is not a directory`);
-			mkdir(path.dirname(dir));
-			fs.mkdirSync(dir);
-			dirs.push(dir);
-		};
-		const put = (file, text) => {
-			const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-			if (stat && !stat.isFile()) fail("publication_failed", `${file} is not a regular file`);
-			const old = stat ? fs.readFileSync(file) : null;
-			if (old?.equals(Buffer.from(text))) return;
-			mkdir(path.dirname(file));
-			const temp = path.join(path.dirname(file), `${prefix}-${staged.length}`);
-			const entry = { file, temp, backup: old ? temp + ".bak" : null, published: false };
-			staged.push(entry);
-			if (old) fs.writeFileSync(entry.backup, old, { mode: stat.mode });
-			fs.writeFileSync(temp, text, stat ? { mode: stat.mode } : undefined);
-		};
-		const cleanup = (undo) => {
-			let failed = false;
-			for (const entry of [...staged].reverse()) {
-				if (undo && entry.published) {
-					if (entry.backup) fs.renameSync(entry.backup, entry.file);
-					else fs.rmSync(entry.file, { force: true });
-				}
-				for (const file of [entry.temp, entry.backup].filter(Boolean)) {
-					try {
-						fs.rmSync(file, { force: true });
-					} catch (error) {
-						if (undo) throw error;
-						failed = true;
-						log(`org kernel: hire cleanup ${file} failed: ${error.message}`);
-					}
-				}
-			}
-			if (undo) {
-				for (const dir of dirs.reverse()) fs.rmdirSync(dir);
-				lastSeq = beforeSeq;
-			}
-			return failed;
-		};
-		try {
-			const { command, at } = tx;
-			const append = (file, lines) => {
-				const prior = readText(file, "");
-				const content = jsonlPrefix(prior, prior !== "" && !prior.endsWith("\n") && readJsonl(file).torn);
-				put(file, content + lines.map((line) => JSON.stringify(line) + "\n").join(""));
-			};
-			for (const [key, entry] of tx.writes) put(abs(key), bytesOf(entry));
-			if (tx.events.length) {
-				append(P.eventsFile(monthOf(at)), tx.events.map((event) => ({ ...event, commandId: command.commandId, seq: nextSeq() })));
-			}
-			const commands = P.commandsFile(monthOf(at));
-			const seq = (readJsonl(commands).records.at(-1)?.seq ?? 0) + 1;
-			append(commands, [{ commandId: command.commandId, at, verb: command.verb, result, seq }]);
-			for (const entry of staged) {
-				fs.renameSync(entry.temp, entry.file);
-				entry.published = true;
-			}
-		} catch (error) {
-			cleanup(true);
-			throw error;
-		}
-		return cleanup;
-	}
-
-	function stageCharters(ctx, message) {
-		const { tx } = ctx;
-		const results = scaffold({ home, registry: regNow(ctx), cli, exists: fs.existsSync,
-			read: (file) => fs.readFileSync(file, "utf8"), write: tx.putText });
-		tx.definitions(message, ["registry.json", ...Object.entries(results).filter(([, state]) => state !== "kept").map(([file]) => rel(file))], false);
-	}
-
 	async function run(command) {
 		if (!isPlain(command) || typeof command.commandId !== "string" || command.commandId === "" || !isPlain(command.actor) || typeof command.verb !== "string") {
 			return { ok: false, code: "bad_command", message: "a command needs commandId, actor and verb" };
@@ -825,7 +717,6 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		if (known) return settle(command, known.intent, known.at);
 		const at = now();
 		const tx = createTx(command, at);
-		const direct = isDirectStructure(command.verb);
 		let outcome;
 		const applied = [];
 		try {
@@ -842,37 +733,14 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				if (command.verb === "proposal.answer") checkAnswerWrites(tx);
 			}
 		} catch (error) {
-			if (!(error instanceof OrgError)) {
-				if (direct) return publicationRefusal(error);
-				throw error;
-			}
+			if (!(error instanceof OrgError)) throw error;
 			const result = { ok: false, code: error.code, message: error.message };
-			if (error.code === "busy") Object.assign(result, { sessionIds: error.sessionIds, workIds: error.workIds });
-			if (direct || DAMAGE.has(error.code)) return result;
+			if (DAMAGE.has(error.code)) return result;
 			receipt(command, at, result);
 			recordTelemetry(command, at, tx.meta, result, []);
 			return result;
 		}
 		const result = { ok: true, result: outcome };
-		if (tx.atomicHire) {
-			let cleanup;
-			try {
-				cleanup = publishHire(tx, result);
-			} catch (error) {
-				return publicationRefusal(error);
-			}
-			const published = cleanup(false) ? { ...result, warnings: ["cleanup_failed"] } : result;
-			const audited = await runAudit(tx.effects, published);
-			if (audited !== result) {
-				try {
-					receipt(command, at, audited);
-				} catch (error) {
-					log(`org kernel: could not record hire warnings for ${command.commandId}: ${error.message}`);
-				}
-			}
-			recordTelemetry(command, at, tx.meta, audited, tx.telemetry);
-			return audited;
-		}
 		if (command.verb === "proposal.answer") {
 			const stoppedSessionIds = [];
 			const stoppedAttemptIds = [];
@@ -918,30 +786,6 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			session: tx.session,
 			result,
 		};
-		if (tx.idleStructure) {
-			intent.idleStructure = true;
-			// Publish the registry last, after the related dockets and charters.
-			intent.writes.sort(([a], [b]) => Number(a === rel(P.registry)) - Number(b === rel(P.registry)));
-			try {
-				for (const [key, entry] of intent.writes) entry.beforeText = readText(abs(key), null);
-				appendJsonl(P.commandsFile(monthOf(at)), { commandId: command.commandId, at, verb: command.verb, actor: command.actor, intent });
-				applyIntent(command.commandId, intent);
-				receipt(command, at, result);
-			} catch (error) {
-				const refusal = publicationRefusal(error);
-				try {
-					// If a write reported failure after the complete receipt reached disk,
-					// the result is already committed.
-					if (ledgerEntry(command.commandId, at)?.result?.ok) return auditStructure(command, at, intent, result);
-					restoreStructure(intent);
-					receipt(command, at, refusal);
-				} catch (rollbackError) {
-					log(`org kernel: structure rollback for ${command.commandId} pending: ${rollbackError.message}`);
-				}
-				return refusal;
-			}
-			return auditStructure(command, at, intent, result);
-		}
 		// The intent line comes first: a crash after it is finished by recover(), never run again.
 		appendJsonl(P.commandsFile(monthOf(at)), { commandId: command.commandId, at, verb: command.verb, actor: command.actor, intent });
 		return settle(command, intent, at);
@@ -958,12 +802,6 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	function verbOrg({ args, registry }, verb) {
 		const personaOrg = (id) => registry.personas.find((persona) => persona.id === id)?.org;
 		switch (verb) {
-			case "registry.hirePropose":
-				return args.persona?.org;
-			case "registry.retire":
-				return personaOrg(args.personaId);
-			case "registry.merge":
-				return personaOrg(args.from);
 			case "goal.set":
 			case "goal.remove":
 			case "proposal.open":
@@ -1040,8 +878,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	async function perform(tx) {
 		const { actor, verb } = tx.command;
 		const args = isPlain(tx.command.args) ? tx.command.args : {};
-		if ((verb === "proposal.open" && isStructureDecision(args.family)) ||
-			(verb === "registry.hirePropose" && args.approve !== true)) fail("structure_owner_only", "organization structure changes require a direct owner command");
+		if (verb === "proposal.open" && isStructureDecision(args.family)) fail("structure_owner_only", "organization structure changes are not supported");
 		const handler = Object.hasOwn(HANDLERS, verb) ? HANDLERS[verb] : null;
 		if (!handler) fail("bad_verb", `unknown verb ${verb}`);
 		const registry = tx.read(P.registry, null);
@@ -1283,50 +1120,6 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		}
 	}
 
-	function onboardDocket(ctx, persona) {
-		const docket = {
-			id: ctx.tx.makeId("k"),
-			kind: "onboard",
-			org: persona.org,
-			personaId: persona.id,
-			subject: { type: "persona", id: persona.id },
-			workId: null,
-			proposalId: null,
-			facts: {},
-			attempt: 0,
-			launchedAt: null,
-			state: "queued",
-			sessionId: null,
-			createdAt: ctx.at,
-			result: null,
-		};
-		ctx.tx.put(P.docketFile(docket.id), docket);
-		ctx.tx.answerCheck?.newRecords.add(rel(P.docketFile(docket.id)));
-	}
-
-	async function requireIdle(...personas) {
-		const involved = new Set(personas.filter(Boolean));
-		const workIds = allItems().filter(({ assignee, state }) => involved.has(assignee) && !CLOSED_WORK.has(state)).map(({ id }) => id);
-		const sessions = new Set(sessionList().filter(({ personaId }) => involved.has(personaId)).map(({ sessionId }) => sessionId));
-		const sessionIds = [];
-		for (const id of sessions) {
-			const proof = launcher.sessionEvidence?.(id);
-			if (!proof?.attempts?.length || proof.attempts.some(({ terminal }) => terminal !== true) ||
-				await (isRunning ?? launcher.isRunning)(id)) sessionIds.push(id);
-		}
-		if (sessionIds.length || workIds.length) {
-			throw Object.assign(new OrgError("busy", "finish the assigned work and let all sessions exit before changing structure"),
-				{ sessionIds: sessionIds.sort(), workIds: workIds.sort() });
-		}
-	}
-
-	function closeRetiredDockets(ctx, retiredId) {
-		for (const docket of allDockets()) {
-			if (docket.personaId !== retiredId || !["queued", "launched"].includes(docket.state)) continue;
-			ctx.tx.put(P.docketFile(docket.id), { ...docket, state: "done", result: "persona_retired" });
-		}
-	}
-
 	async function pullExport(org, policy) {
 		const url = `${org.remote.base}/api/org/export?org=${encodeURIComponent(org.id)}`;
 		let response;
@@ -1483,48 +1276,11 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		});
 	}
 
-	async function directRetire(ctx, merge) {
-		ctx.tx.idleStructure = true;
-		const { args } = ctx;
-		const registry = registryOf(ctx);
-		const sourceId = merge ? args.from : args.personaId;
-		const successor = (merge ? args.into : args.successor) ?? null;
-		if (!isId(sourceId) || (successor !== null && !isId(successor)) ||
-			(merge && successor === null) || (args.reason !== undefined && typeof args.reason !== "string")) fail("bad_args");
-		const source = regNow(ctx).personas.find(({ id }) => id === sourceId);
-		if (merge) registry.mergePropose(args);
-		else registry.retirePropose(sourceId, { successor, reason: args.reason });
-		if (source?.kind === "chief") fail("one_chief", "the chief cannot be removed");
-		const persona = merge ? registry.mergeApprove(args) : registry.retireApprove(sourceId, successor);
-		await requireIdle(persona.id, successor);
-		closeRetiredDockets(ctx, persona.id);
-		stageCharters(ctx, merge ? `merge ${sourceId} into ${successor}` : `retire ${sourceId}`);
-		return { personaId: persona.id, state: persona.state };
-	}
-
 	const HANDLERS = {
 		"registry.addRemote"(ctx) {
 			const org = registryOf(ctx).addRemote(ctx.args);
 			ctx.tx.definitions(`add remote ${org.id}`, ["registry.json"]);
 			return { orgId: org.id };
-		},
-		"registry.hirePropose"(ctx) {
-			const { args } = ctx;
-			ctx.tx.atomicHire = true;
-			const registry = registryOf(ctx);
-			if (args.workId !== undefined && (!ctx.item || ctx.item.org !== args.persona?.org || ctx.item.state !== "routed")) {
-				fail("bad_state", "work is not waiting for assignment");
-			}
-			const candidate = registry.hirePropose(args.persona, "owner", { replaceProposed: true });
-			const persona = registry.hireApprove(candidate.id);
-			const file = path.join(persona.home, "AGENTS.md");
-			const org = regNow(ctx).orgs.find(({ id }) => id === persona.org);
-			if (args.workId !== undefined) onboardDocket(ctx, persona);
-			const fresh = renderPersona(persona, org, { cli });
-			const old = readText(file, null);
-			ctx.tx.putText(file, old === null ? fresh : mergeCharterFacts(old, fresh, { appendUnmarked: true }));
-			ctx.tx.definitions(`hire ${persona.id}`, ["registry.json", rel(file)], false);
-			return { personaId: persona.id, state: "active" };
 		},
 		"registry.rename"(ctx) {
 			const persona = registryOf(ctx).rename(ctx.args.personaId, ctx.args.name);
@@ -1536,9 +1292,6 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			ctx.tx.definitions(`update ${persona.id}`, ["registry.json"]);
 			return { personaId: persona.id, rev: persona.rev };
 		},
-		"registry.retire": (ctx) => directRetire(ctx, false),
-		"registry.merge": (ctx) => directRetire(ctx, true),
-
 		"work.draft"(ctx) {
 			const draft = createDraft(ctx.args, { now: ctx.at, makeId: ctx.tx.makeId, registry: ctx.registry });
 			ctx.tx.put(P.draftFile(draft.id), draft);
@@ -1656,7 +1409,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 					speakable: question,
 					options: [
 						{ value: "again", label: "다시 맡기기", why: "횟수를 처음부터 다시 셉니다", rec: true, args: { workId: item.id } },
-						{ value: "reroute", label: "다른 담당자", why: "조직장이 다시 배정합니다", rec: false, args: { workId: item.id, assignee: null } },
+						{ value: "reroute", label: "다른 담당자", why: "리더이 다시 배정합니다", rec: false, args: { workId: item.id, assignee: null } },
 						{ value: "cancel", label: "취소", why: "지시를 닫습니다", rec: false, args: { workId: item.id } },
 					],
 					effect: { kind: "plain", reversible: "yes", withinGoal: false, withinBudget: true },
@@ -1981,14 +1734,13 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 
 	// --- the tick --------------------------------------------------------------
 
-	async function closeFinished(registry) {
+	async function closeFinished() {
 		const seen = new Set();
 		for (const session of sessionList()) {
 			if (seen.has(session.sessionId)) continue;
 			seen.add(session.sessionId);
 			const docket = session.docketId ? docketOf(session.docketId) : null;
-			const persona = registry.personas.find((entry) => entry.id === session.personaId);
-			const finished = (docket?.kind === "onboard" && docket.state === "done") || (persona?.state === "retired" && persona.runtime === "tab");
+			const finished = docket?.kind === "onboard" && docket.state === "done";
 			if (finished && (await isRunning(session.sessionId))) await closeSession(session.sessionId);
 		}
 	}
@@ -2063,7 +1815,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		if (!exists() || paused()) return;
 		const at = now();
 		const policy = policyNow();
-		await closeFinished(registryData());
+		await closeFinished();
 		await dispatch(policy, at);
 
 		const registry = registryData();
@@ -2261,13 +2013,11 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		execute: (command) =>
 			serial(async () => {
 				if (command?.verb === "registry.init" && command.actor?.kind === "owner") return init(command.args);
-				try {
-					await recover();
-					return await run(command);
-				} catch (error) {
-					if (isDirectStructure(command?.verb)) return publicationRefusal(error);
-					throw error;
+				if (typeof command?.verb === "string" && !Object.hasOwn(HANDLERS, command.verb)) {
+					return { ok: false, code: "bad_verb", message: `unknown verb ${command.verb}` };
 				}
+				await recover();
+				return run(command);
 			}),
 		query,
 		tick: () =>

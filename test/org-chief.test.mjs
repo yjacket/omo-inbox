@@ -104,7 +104,7 @@ const proxy = (extra = {}, { item = ITEM, usage = USAGE, choice = "yes" } = {}) 
 
 test("VERBS_BY_ACTOR lists the actor kinds of the Contracts for every verb", () => {
 	const table = {
-		owner: "registry.init registry.addRemote registry.hirePropose registry.rename registry.retire registry.merge registry.update work.draft work.revise work.confirm work.cancel work.heard work.open reminder.heard proposal.later proposal.signal topic.move calendar.sync policy.set kernel.resume",
+		owner: "registry.init registry.addRemote registry.rename registry.update work.draft work.revise work.confirm work.cancel work.heard work.open reminder.heard proposal.later proposal.signal topic.move calendar.sync policy.set kernel.resume",
 		"owner head": "goal.set goal.remove calendar.put calendar.remove budget.set",
 		system: "work.route work.deliver work.remind work.overdue work.reassign work.join proposal.reopen calendar.import docket.create docket.launched docket.fail",
 		head: "work.assign work.split work.check",
@@ -292,7 +292,7 @@ test("route, coord and demand facts list the active personas with what each owns
 
 test("onboard, check, revise and decide facts carry what each session acts on", () => {
 	const all = everyKind();
-	assert.deepEqual([all.onboard.persona.id, all.onboard.persona.predecessors], ["role-a", ["role-old"]]);
+	assert.equal(all.onboard.persona.id, "role-a");
 	assert.deepEqual(all.check.report, ITEM.report);
 	assert.equal(all.check.reworkRounds, 2);
 	assert.deepEqual([all.revise.proposal.revisions.length, all.revise.form, all.revise.silence], [1, "short", "too_long"]);

@@ -67,6 +67,12 @@ function stopTracks(stream) {
 	if (stream) for (const track of stream.getTracks()) track.stop();
 }
 
+function pauseTracks(stream) {
+	const tracks = stream?.getAudioTracks().filter((track) => track.enabled) ?? [];
+	for (const track of tracks) track.enabled = false;
+	return () => { for (const track of tracks) track.enabled = true; };
+}
+
 function sessionLimits(deps, limits, end) {
 	const max = deps.setTimer(() => end("limit"), limits.maxSessionMin * MINUTE_MS);
 	let idle = null;
@@ -153,11 +159,73 @@ function typedOnly(deps, out) {
 	};
 }
 
+export function createKoreanRecognition(Recognition, { continuous, interimResults }) {
+	const recognition = new Recognition();
+	recognition.lang = "ko-KR";
+	recognition.interimResults = interimResults;
+	recognition.continuous = continuous;
+	return recognition;
+}
+
+let dictating = null;
+
+export function cardDictation(input, { allowed, lookup = () => input, key = input, suspend = () => null } = {}) {
+	const Recognition = globalThis.SpeechRecognition || globalThis.webkitSpeechRecognition;
+	if (!Recognition) return null;
+	const enabled = typeof allowed === "function" ? allowed : () => allowed;
+	const button = document.createElement("button");
+	button.type = "button";
+	button.hidden = !enabled();
+	button.className = "ctl";
+	button.dataset.dictate = "";
+	button.textContent = "음성으로 답변";
+	button.addEventListener("click", () => {
+		if (!enabled() || input.disabled || button.getAttribute("aria-disabled") === "true") return;
+		if (dictating?.key === key) {
+			dictating.recognition.stop();
+			return;
+		}
+		if (dictating) return;
+		const recognition = createKoreanRecognition(Recognition, { continuous: true, interimResults: false });
+		const resume = suspend();
+		const finish = () => {
+			if (dictating?.recognition !== recognition) return;
+			dictating = null;
+			button.textContent = "음성으로 답변";
+			resume?.();
+		};
+		recognition.onend = finish;
+		recognition.onerror = finish;
+		recognition.onresult = (event) => {
+			if (dictating?.recognition !== recognition) return;
+			const field = lookup();
+			if (!field?.isConnected || field.disabled) return;
+			const parts = [];
+			for (let i = event.resultIndex; i < event.results.length; i += 1) {
+				if (event.results[i].isFinal) parts.push(event.results[i][0].transcript.trim());
+			}
+			const text = parts.filter(Boolean).join(" ");
+			if (text) field.value = [field.value.trim(), text].filter(Boolean).join(" ");
+		};
+		dictating = { key, recognition };
+		button.textContent = "음성 입력 끝내기";
+		try {
+			recognition.start();
+		} catch {
+			finish();
+		}
+	});
+	return button;
+}
+
 function webSpeech(deps, out) {
 	const synthesis = deps.speechSynthesis;
 	let convId = null;
 	let rate = 1;
 	let recognition = null;
+	let suspended = false;
+	let restartAfterEnd = false;
+	let aborting = false;
 	let stopped = false;
 
 	function interrupt() {
@@ -193,14 +261,12 @@ function webSpeech(deps, out) {
 		async start(options) {
 			convId = options.convId;
 			rate = options.limits.rate;
-			recognition = new deps.SpeechRecognition();
-			recognition.lang = "ko-KR";
-			recognition.interimResults = true;
-			recognition.continuous = true;
+			recognition = createKoreanRecognition(deps.SpeechRecognition, { continuous: true, interimResults: true });
 			recognition.onspeechstart = () => {
 				if (synthesis.speaking) interrupt();
 			};
 			recognition.onresult = (event) => {
+				if (suspended) return;
 				for (let i = event.resultIndex; i < event.results.length; i += 1) {
 					const result = event.results[i];
 					if (result.isFinal) out.emit({ type: "user_text", text: result[0].transcript, final: true, needsSend: true });
@@ -211,7 +277,11 @@ function webSpeech(deps, out) {
 				if (FATAL_RECOGNITION_ERRORS.has(event.error)) stop(undefined, event.error);
 			};
 			recognition.onend = () => {
-				if (!stopped) recognition.start();
+				aborting = false;
+				if (!stopped && (!suspended || restartAfterEnd)) {
+					suspended = restartAfterEnd = false;
+					recognition.start();
+				}
 			};
 			recognition.start();
 			out.emit(LISTENING);
@@ -220,6 +290,19 @@ function webSpeech(deps, out) {
 			stop("user");
 		},
 		interrupt,
+		suspendInput() {
+			if (!recognition || stopped) return null;
+			suspended = aborting = true;
+			recognition.abort();
+			return () => {
+				if (stopped) return;
+				if (aborting) restartAfterEnd = true;
+				else {
+					suspended = false;
+					recognition.start();
+				}
+			};
+		},
 		async sendText(text, turnId) {
 			const reply = await postTurn(deps, out, convId, text, turnId);
 			if (!reply) return false;
@@ -320,6 +403,7 @@ function openAiLive(deps, out) {
 	}
 
 	return {
+		suspendInput: () => pauseTracks(stream),
 		capabilities: { fullDuplex: true, bargeIn: true },
 		async start({ convId }) {
 			out.emit(CONNECTING);
@@ -497,6 +581,7 @@ function geminiLive(deps, out) {
 	}
 
 	return {
+		suspendInput: () => pauseTracks(stream),
 		capabilities: { fullDuplex: true, bargeIn: true },
 		async start(options) {
 			convId = options.convId;

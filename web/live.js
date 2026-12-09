@@ -5,7 +5,7 @@
  * page: its id and its outbox are kept in the browser, its turns on the server.
  */
 import { initialState, reduce } from "./live-core.js";
-import { createVendor } from "./live-vendors.js";
+import { cardDictation, createVendor } from "./live-vendors.js";
 
 const POST_HEADERS = { "content-type": "application/json", "x-inbox": "1" };
 const WIDE = "(min-width: 960px)";
@@ -46,7 +46,7 @@ const MIC_REFUSED = new Set(["not-allowed", "service-not-allowed", "audio-captur
 const EFFECT_LABEL = { spend: "돈을 씀", irreversible: "되돌릴 수 없음", public: "외부로 나감" };
 const MISSING_LABEL = { to: "받는 이 없음", title: "제목 없음", body: "내용 없음" };
 const SESSION_STATUS = { "needs-you": "내 차례", working: "진행 중" };
-const KIND_LABEL = { chief: "총괄비서", head: "조직장" };
+const KIND_LABEL = { chief: "총괄", head: "리더" };
 const LOAD_FAILED_TEXT = "불러오지 못했습니다";
 const FAILED_TEXT = "보내지 못했습니다";
 const SENDING_TEXT = "보내는 중";
@@ -954,13 +954,18 @@ function removeDecision(id) {
 // Each button closes over the option and the proposal revision displayed on this card.
 function decisionButtons({ id, revision, cardEpoch, textEffectLine, options }) {
 	const status = h("span", { role: "status" });
-	const input = options.length ? null : h("input", { type: "text", "data-decision-text": true, "aria-label": "답변", placeholder: "답변" });
+	const input = h("textarea", { rows: "2", "data-decision-text": true,
+		"aria-label": options.length ? "답변 메모" : "답변", placeholder: options.length ? "답변 메모 (선택)" : "답변" });
+	const dictate = cardDictation(input, {
+		allowed: () => org.data?.policy?.voice?.allowed?.includes("webspeech"),
+		suspend: () => vendor?.suspendInput?.(),
+	});
 	const choices = options.length ? options : [{ value: null, label: "답변 보내기", effectLine: textEffectLine }];
 	const buttons = choices.map(({ value, label, effectLine }) => {
 		const button = h("button", { type: "button", "data-decision-confirm": id, "data-choice": value }, label, effectLine ? h("span", { class: "effect-line" }, ` · ${effectLine}`) : null);
 		button.addEventListener("click", async () => {
 			const text = input?.value;
-			if (input && !text.trim()) {
+			if (value === null && !text.trim()) {
 				input.focus();
 				return;
 			}
@@ -983,7 +988,7 @@ function decisionButtons({ id, revision, cardEpoch, textEffectLine, options }) {
 		});
 		return button;
 	});
-	return h("div", { class: "card-foot" }, input, ...buttons, status);
+	return h("div", { class: "card-foot" }, input, dictate, ...buttons, status);
 }
 // ---------- the roster ----------
 
@@ -1023,7 +1028,6 @@ function ownSessions() {
 function personaStat(persona) {
 	if (persona.budgetLevel === "stop") return { text: "예산 한도 도달", warn: true };
 	if (persona.running > 0) return { text: `실행 ${persona.running}` };
-	if (persona.state === "draining") return { text: "정리 중" };
 	if (!persona.memoryReady) return { text: "첫 가동 대기" };
 	return null;
 }
@@ -1056,11 +1060,11 @@ function rosterNodes(own) {
 	if (org.status === "pending") {
 		if (slow) out.push(h("div", { class: "sk", "aria-hidden": "true" }, h("div", { class: "sk-bar" }), h("div", { class: "sk-bar" })));
 	} else if (org.status === "error") {
-		out.push(h("section", { class: "group" }, h("h2", null, "조직"), failedRow("org")));
+		out.push(h("section", { class: "group" }, h("h2", null, "팀"), failedRow("org")));
 	} else if (!org.data.exists) {
-		out.push(h("p", { class: "plain" }, "조직이 아직 없습니다"));
+		out.push(h("p", { class: "plain" }, "팀이 아직 없습니다"));
 	} else {
-		const shown = org.data.personas.filter((persona) => persona.state === "active" || persona.state === "draining");
+		const shown = org.data.personas.filter((persona) => persona.state === "active");
 		const chief = shown.filter((persona) => persona.kind === "chief");
 		if (chief.length) out.push(h("section", { class: "group" }, h("ul", null, chief.map(personaRow))));
 		for (const entry of org.data.orgs) {
@@ -1077,7 +1081,7 @@ function rosterNodes(own) {
 		const rows = own.map((row) => pickRow("session", row.session, rowBody(sessionTitle(row), where(row), SESSION_STATUS[row.status] ? { text: SESSION_STATUS[row.status] } : null)));
 		out.push(h("section", { class: "group" }, h("h2", null, "세션"), h("ul", null, rows)));
 	}
-	out.push(h("div", { class: "roster-foot" }, h("a", { class: "link", href: "/org" }, "조직 열기")));
+	out.push(h("div", { class: "roster-foot" }, h("a", { class: "link", href: "/org" }, "팀 열기")));
 	return out;
 }
 
@@ -1158,6 +1162,8 @@ function renderLog() {
 			els.log.append(node);
 		}
 		if (entry.kind === "turn") updateTurn(node, turns.get(entry.id));
+		const dictate = node.querySelector("[data-dictate]");
+		if (dictate) dictate.hidden = !org.data?.policy?.voice?.allowed?.includes("webspeech");
 	}
 	const hearing = state.interim ? state.interim.text : "";
 	if (hearing) {

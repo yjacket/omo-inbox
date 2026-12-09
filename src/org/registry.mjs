@@ -319,75 +319,6 @@ export function createRegistry({ home, now = Date.now, store, seeds } = {}) {
 		return errors;
 	}
 
-	function hirePropose(input, by, options = {}) {
-		ensure();
-		if (!isPlainObject(input)) fail("bad_persona", "hirePropose: persona must be an object");
-		const kind = input.kind ?? "role";
-		if (!PERSONA_KINDS.includes(kind)) fail("bad_kind", `kind: ${kind} is unknown`);
-		if (kind === "chief") fail("one_chief", "there is exactly one chief");
-		const org = orgOf(input.org);
-		if (org.remote) fail("remote_persona", `organization ${org.id} lives on another PC`);
-		const candidate = options.replaceProposed ? registry.personas.find(({ id, state, org: orgId }) =>
-			id === input.id && state === "proposed" && orgId === org.id) : null;
-		if (candidate) registry.personas.splice(registry.personas.indexOf(candidate), 1);
-		try {
-			checkPersonaInput(input);
-		} catch (error) {
-			if (candidate) registry.personas.push(candidate);
-			throw error;
-		}
-		if (kind === "head" && activeHead(org.id)) fail("head_exists", `organization ${org.id} already has a head`);
-		const persona = buildPersona({ ...input, kind, state: "proposed" }, org.id, kind);
-		if (options.workId !== undefined) persona.pending = { workId: options.workId, by };
-		registry.personas.push(persona);
-		persist();
-		return persona;
-	}
-
-	function hireApprove(id) {
-		ensure();
-		const persona = personaOf(id);
-		if (persona.state !== "proposed") fail("bad_state", `persona ${id} is not proposed`);
-		if (persona.kind === "head") {
-			const org = orgOf(persona.org);
-			if (activeHead(persona.org)) fail("head_exists", `organization ${persona.org} already has a head`);
-			org.headId = persona.id;
-		}
-		persona.state = "active";
-		persona.rev += 1;
-		delete persona.pending;
-		persist();
-		return persona;
-	}
-
-	function reject(kind, id) {
-		ensure();
-		if (kind === "hire") {
-			const index = registry.personas.findIndex((persona) => persona.id === id && persona.state === "proposed");
-			if (index < 0) fail("no_pending", `no proposed hire ${id}`);
-			const [removed] = registry.personas.splice(index, 1);
-			persist();
-			return removed;
-		}
-		if (kind === "retire") {
-			const persona = personaOf(id);
-			if (!persona.retirePending) fail("no_pending", `no proposed retire for ${id}`);
-			delete persona.retirePending;
-			persona.rev += 1;
-			persist();
-			return persona;
-		}
-		if (kind === "merge") {
-			const persona = registry.personas.find((item) => item.pendingMerge && (item.id === id || item.pendingMerge.from === id));
-			if (!persona) fail("no_pending", `no proposed merge for ${id}`);
-			delete persona.pendingMerge;
-			persona.rev += 1;
-			persist();
-			return persona;
-		}
-		fail("bad_kind", `reject: unknown kind ${kind}`);
-	}
-
 	function rename(id, name) {
 		ensure();
 		const persona = personaOf(id);
@@ -397,93 +328,6 @@ export function createRegistry({ home, now = Date.now, store, seeds } = {}) {
 		persona.rev += 1;
 		persist();
 		return persona;
-	}
-
-	function retirePropose(id, { successor, reason } = {}) {
-		ensure();
-		const persona = personaOf(id);
-		if (persona.state !== "active") fail("bad_state", `persona ${id} is not active`);
-		if (persona.kind === "head") {
-			if (!successor) fail("successor_required", "retiring a head needs a successor");
-			const next = personaOf(successor);
-			if (next.id === persona.id || next.org !== persona.org || next.state !== "active") {
-				fail("bad_successor", `successor ${successor} must be an active persona of ${persona.org}`);
-			}
-			if (next.kind === "head") fail("bad_successor", `successor ${successor} is already a head`);
-		} else if (successor) {
-			const next = personaOf(successor);
-			if (next.id === persona.id || next.state !== "active") fail("bad_successor", `successor ${successor} is not active`);
-		}
-		persona.retirePending = { successor: successor ?? null, reason: typeof reason === "string" ? reason : "" };
-		persona.rev += 1;
-		persist();
-		return persona;
-	}
-
-	function retireApprove(id, successor) {
-		ensure();
-		const persona = personaOf(id);
-		const pending = persona.retirePending;
-		if (!pending) fail("no_pending", `no proposed retire for ${id}`);
-		if (successor !== undefined && successor !== pending.successor) fail("no_pending", `no proposed retire for ${id} with that successor`);
-		if (persona.state !== "active") fail("bad_state", `persona ${id} is not active`);
-		let next = null;
-		if (pending.successor) {
-			next = personaOf(pending.successor);
-			if (next.id === persona.id || next.state !== "active") fail("bad_successor", `successor ${pending.successor} is not active`);
-		}
-		if (persona.kind === "head") {
-			if (!next) fail("successor_required", "retiring a head needs a successor");
-			if (next.org !== persona.org || next.kind === "head") fail("bad_successor", `successor ${next.id} is no longer eligible to head ${persona.org}`);
-			orgOf(persona.org).headId = next.id;
-			next.kind = "head";
-		}
-		persona.state = "retired";
-		delete persona.retirePending;
-		persona.rev += 1;
-		if (next) {
-			persona.successors.push(next.id);
-			if (!next.predecessors.includes(persona.id)) next.predecessors.push(persona.id);
-			next.rev += 1;
-		}
-		persist();
-		return persona;
-	}
-
-	function mergePropose({ from, into, reason } = {}) {
-		ensure();
-		const source = personaOf(from);
-		const target = personaOf(into);
-		if (source.id === target.id) fail("bad_merge", "merge needs two personas");
-		if (source.state !== "active") fail("bad_state", `persona ${from} is not active`);
-		if (target.state !== "active") fail("bad_state", `persona ${into} is not active`);
-		if (source.kind === "head" && target.kind === "head") fail("bad_merge", "a head cannot merge into another head");
-		source.pendingMerge = { from: source.id, into: target.id, reason: typeof reason === "string" ? reason : "" };
-		source.rev += 1;
-		persist();
-		return source;
-	}
-
-	function mergeApprove({ from, into } = {}) {
-		ensure();
-		const source = personaOf(from);
-		const target = personaOf(into);
-		if (!source.pendingMerge || source.pendingMerge.from !== source.id || source.pendingMerge.into !== target.id) fail("no_pending", `no proposed merge ${from} into ${into}`);
-		if (source.id === target.id || source.state !== "active" || target.state !== "active") fail("bad_state", "merge needs two distinct active personas");
-		if (source.kind === "head") {
-			if (target.kind === "head") fail("bad_merge", "a head cannot merge into another head");
-			if (target.org !== source.org || target.state !== "active") fail("bad_successor", `successor ${into} must be active in ${source.org}`);
-			orgOf(source.org).headId = target.id;
-			target.kind = "head";
-		}
-		source.state = "retired";
-		delete source.pendingMerge;
-		source.rev += 1;
-		source.successors.push(target.id);
-		if (!target.predecessors.includes(source.id)) target.predecessors.push(source.id);
-		target.rev += 1;
-		persist();
-		return source;
 	}
 
 	function update(id, patch) {
@@ -558,14 +402,7 @@ export function createRegistry({ home, now = Date.now, store, seeds } = {}) {
 		load,
 		validate,
 		init,
-		hirePropose,
-		hireApprove,
-		reject,
 		rename,
-		retirePropose,
-		retireApprove,
-		mergePropose,
-		mergeApprove,
 		update,
 		addRemote,
 		setOrgBudget,

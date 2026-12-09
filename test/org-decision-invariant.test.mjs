@@ -191,14 +191,6 @@ test("gate 8 finding 1: reject a stuck card whose subject and work ID disagree",
 	assert.equal(f.w.item(b).state, "active");
 });
 
-test("gate 8 finding 2: neither head candidate can be staged", async (t) => {
-	const f = await fixture(t);
-	const { w } = f;
-	const before = [w.registry(), w.proposals()];
-	for (const id of ["designer-a", "designer-b"]) assert.equal((await w.exec(HEAD, "registry.hirePropose", candidate(id))).ok, false);
-	assert.deepEqual([w.registry(), w.proposals()], before);
-});
-
 test("gate 8 finding 3: a text-only report answer records exact text without rework", async (t) => {
 	const f = await fixture(t);
 	const { workId, cards: [proposal] } = await checked(f.w, [{ id: "date", question: "Which date works?", options: [] }]);
@@ -258,30 +250,6 @@ test("gate 8: finishing the last split child puts its parent in check", async (t
 	assert.equal(w.item(last).state, "done");
 	assert.equal(w.item(parent).state, "check");
 	assert.equal(card.options[0].effectLine, `${w.item(last).id} 작업 완료`);
-});
-
-test("gate 8 finding 4: failed direct retirement can retry without a card", async (t) => {
-	const f = await fixture(t);
-	const { w } = f;
-	const first = await active(w, "First task");
-	const second = await active(w, "Second task");
-	const sid = w.item(first).sessionId;
-	const failed = w.item(second).sessionId;
-	const direct = { verb: "registry.retire", args: { personaId: "dev", successor: "qa" } };
-	const before = [w.registry(), w.items(), w.proposals()];
-	assert.deepEqual([w.running.has(sid), w.running.has(failed)], [true, true]);
-	const failure = await f.execute(direct);
-	assert.deepEqual([failure.ok, failure.code, failure.sessionIds, failure.workIds], [false, "busy", [sid, failed].sort(), [first, second].sort()]);
-	assert.deepEqual([w.registry(), w.items(), w.proposals()], before);
-	assert.deepEqual([w.running.has(sid), w.running.has(failed)], [true, true]);
-	await w.ok(OWNER, "work.cancel", { workId: first });
-	await w.ok(OWNER, "work.cancel", { workId: second });
-	assert.equal((await f.execute(direct)).ok, true);
-	assert.deepEqual(w.stops, [sid, failed]);
-	assert.deepEqual([w.item(first).assignee, w.item(second).assignee], ["dev", "dev"]);
-	const dev = persona(w, "dev");
-	assert.equal(dev.state, "retired");
-	assert.equal(dev.successors.at(-1), "qa");
 });
 
 test("gate 8 finding 5: a rework revision cannot replace again with resume", async (t) => {
@@ -347,22 +315,6 @@ test("gate 7 a second preissued grant cannot settle a completed proposal using t
 	assert.equal((await f.submit(card, "yes", first, undefined, "same-tap")).ok, true);
 	assert.equal((await f.submit(card, "yes", second, undefined, "same-tap")).ok, false);
 	assert.equal(f.proposal(id).answers.length, 1);
-});
-
-test("gate 7 a failing direct merge leaves the recorded answer and registry unchanged", async (t) => {
-	const f = await fixture(t);
-	assert.equal((await f.execute({ verb: "registry.retire", args: { personaId: "qa" } })).ok, true);
-	const prior = f.w.registry();
-	const proposalId = await f.open("budget", [option("wait", "Wait")]);
-	const { response } = await tap(f, proposalId, "wait");
-	assert.equal(response.ok, true);
-	const answered = f.proposal(proposalId);
-	const failure = await f.execute({ verb: "registry.merge", args: { from: "dev", into: "qa" } });
-	assert.equal(failure.code, "bad_state");
-	assert.match(failure.message, /qa|active/i);
-	assert.deepEqual(f.w.registry(), prior);
-	assert.equal(answered.state, "accepted");
-	assert.deepEqual(f.proposal(proposalId), answered);
 });
 
 test("gate 7 goal deletion has a distinct effect line and changes only the named goal", async (t) => {

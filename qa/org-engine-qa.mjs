@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { seedPersona } from "../test/helpers/org-persona.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -549,8 +550,8 @@ async function runQa({ root, paths, env }) {
 		console.log(`Onboarding ${id}: memory written, docket done, close ${close.deliveryId} preceded tab ${tab.pid} exit`);
 		return spec;
 	}
-	async function hire(id, name) {
-		await cmd("registry.hirePropose", { approve: true, persona: { id, org: lab, kind: "role", name, model } });
+	async function seedRole(id, name) {
+		seedPersona(org, { id, org: lab, name, model }, { cli: `node "${cli}"` });
 		assert.equal(personaOf(id).state, "active");
 		const { items } = await api("/api/org/proposals");
 		assert.ok(!items.some(({ family }) => family === "hire"));
@@ -724,8 +725,8 @@ async function runQa({ root, paths, env }) {
 		await cmd("registry.init", { chief: { id: "qa-chief", name: "QA Chief" }, orgs: [
 			{ id: lab, name: "QA Lab", head: { id: headId, name: "QA Head" } },
 		], model });
-		await hire(firstId, "QA First");
-		await hire(secondId, "QA Second");
+		await seedRole(firstId, "QA First");
+		await seedRole(secondId, "QA Second");
 		const workId = await openOrder("Engine fixture", firstId);
 		const headTab = await onboard(headId, { first: true });
 		const roleTab = await onboard(firstId);

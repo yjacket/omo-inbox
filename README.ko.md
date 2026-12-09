@@ -135,21 +135,19 @@ checkout 에서:
 | `takeover` | `<step>: <result>` 줄(모드 참고) | 0 전환함; 1 건너뜀 또는 실패 |
 | `handback` | `<step>: <result>` 줄 | 0 전환함; 1 건너뜀 또는 실패 |
 | `install [--from-package] [--no-tailscale] [--no-autostart]`, `uninstall`, `doctor` | `<step>: <result>` 줄 | 0 성공; 1 하나라도 실패 |
-| `org init --chief <id>:<name> --org <id>:<name>:<headId>:<headName> [--org ...] [--model <id>] [--thinking <level>] [--confidential] [--paused]` | `ok`와 조직 홈 경로 | 0; 1 거부(코드는 stderr); 2 사용법 오류 |
-| `org status [--json]` | 조직과 페르소나마다 한 줄: id, 상태, 열린 작업, 그리고 USD 기준 사용액/한도와 수준(`ok`, `warn`, `stop`) | 0; 1; 2 |
-| `org hire --org --id --name --role --mission --owns a,b [--not-owns a,b] [--thinking] [--model] [--runtime]` | `ok <personaId> active` (주인의 직접 채용, `approve:true`인 `registry.hirePropose`) | 0; 1; 2 |
+| `org init --chief <id>:<name> --org <id>:<name>:<headId>:<headName> [--org ...] [--model <id>] [--thinking <level>] [--confidential] [--paused]` | `ok`와 팀 홈 경로 | 0; 1 거부(코드는 stderr); 2 사용법 오류 |
+| `org status [--json]` | 팀과 페르소나마다 한 줄: id, 상태, 열린 작업, 그리고 USD 기준 사용액/한도와 수준(`ok`, `warn`, `stop`) | 0; 1; 2 |
 | `org rename <id> <name>` | `ok <id>` | 0; 1; 2 |
-| `org retire <id> --reason <text> [--successor <id>]`, `org merge --from <id> --into <id> --reason <text>` | 직접 실행하고 `ok <personaId> retired`를 출력. 조직장 퇴임은 후임자가 필요하며 조직장 권한을 이관 | 0; 1; 2 |
 | `org order show <workId>`, `org order ack <workId>` | JSON 지시서(`--json` 없이도), 또는 `ok` | 0; 1; 2 |
 | `org order progress <workId> --text <text> [--next-check <ISO time>]`, `org order coord <workId> --need --reason`, `org order report <workId> --file <report.json>` | `ok <workId> <state>` | 0; 1; 2 |
-| `org docket show <id>`, `org docket done <id> [--note <text>] [--ask <question>]` | JSON 도켓(`--json` 없이도), 또는 `ok`; 메모는 도켓의 결과로 저장. 조직장은 미배정 라우팅에서 `--ask`로 주인에게 물을 수 있습니다 | 0; 1; 2 |
+| `org docket show <id>`, `org docket done <id> [--note <text>] [--ask <question>]` | JSON 도켓(`--json` 없이도), 또는 `ok`; 메모는 도켓의 결과로 저장. 리더은 미배정 라우팅에서 `--ask`로 주인에게 물을 수 있습니다 | 0; 1; 2 |
 | `org assign <workId> --to <personaId> [--goal <goalId>]`, `org split <workId> --file <children.json>`(파일에는 자식 배열), `org check <workId> --accept` or `--rework <gap>` | `ok <workId> <state>` | 0; 1; 2 |
 | `org demand <id> --to <headId> --defect --want` | `ok` | 0; 1; 2 |
-| `org decide <proposalId> --choice <value> --reason <text>` or `--to-owner` | `ok` (총괄비서의 대리 답은 `proposal.answer`, `--to-owner`는 `proposal.escalate`) | 0; 1; 2 |
+| `org decide <proposalId> --choice <value> --reason <text>` or `--to-owner` | `ok` (총괄의 대리 답은 `proposal.answer`, `--to-owner`는 `proposal.escalate`) | 0; 1; 2 |
 | `org propose-revise <proposalId> --form --file`(파일에는 문구 `{question?, text?, speakable?}`를 넣습니다. 선택지나 대상을 바꾸려 하면 `bad_revision`) | `ok <proposalId> <n>` | 0; 1; 2 |
-| `org goal set --org --file`, `org goal rm --org <org> <goalId>` | `ok`, 조직장이 요청하면 `ok <proposalId>` | 0; 1; 2 |
+| `org goal set --org --file`, `org goal rm --org <org> <goalId>` | `ok`, 리더이 요청하면 `ok <proposalId>` | 0; 1; 2 |
 | `org budget set <orgOrPersonaId> <usd>` | `ok` | 0; 1; 2 |
-| `org calendar put --file`, `org calendar rm <id>`, `org calendar sync --org <id>` | `ok` (`sync`는 그 원격 조직의 내보내기를 바로 가져옴) | 0; 1; 2 |
+| `org calendar put --file`, `org calendar rm <id>`, `org calendar sync --org <id>` | `ok` (`sync`는 그 원격 팀의 내보내기를 바로 가져옴) | 0; 1; 2 |
 | `org export --org <id>` | 내보내기 JSON | 0; 1; 2 |
 | `org metrics [--json]` | 지표마다 한 줄 | 0; 1 |
 | `org improve run`, `org improve show`, `org improve rollback` | `ok <cycle>`, 또는 마지막 주기 | 0; 1; 2 |
@@ -158,7 +156,7 @@ checkout 에서:
 | `org open <workId>` | `ok <via>` (`work.open`은 그 지시서의 세션을 터미널 탭으로 다시 엽니다) | 0; 1; 2 |
 | `org signal <proposalId> <kind>` | `ok` | 0; 1; 2 |
 | `org pause`, `org resume` | `ok paused` 또는 `ok running` | 0; 1 |
-| `org doctor` | `ok` 또는 `fail` 줄: 레지스트리 검증, 모든 페르소나 홈의 AGENTS.md가 표식으로 시작, 조직 홈이 git 저장소, 정책 검증, 페르소나마다 지속 기억 존재(없으면 `first run pending`) | 0; 1 하나라도 실패 |
+| `org doctor` | `ok` 또는 `fail` 줄: 레지스트리 검증, 모든 페르소나 홈의 AGENTS.md가 표식으로 시작, 팀 홈이 git 저장소, 정책 검증, 페르소나마다 지속 기억 존재(없으면 `first run pending`) | 0; 1 하나라도 실패 |
 
 `inbox org`는 명령 하나를 `POST /api/org/cmd`로 보내거나 GET 경로를 읽으며, 서버에 닿지 못하면 3으로 끝납니다. CLI는 자기 세션 id(위의 `sessionOf` 규칙)를 보내고, 서버가 작업 항목이나 도켓을 거쳐 행동하는 페르소나로 바꿉니다. `--owner`는 주인 명령 표시입니다. 아무에게도 대응하지 않는 세션 id를 `--owner` 없이 보내면 `unknown_actor` 코드로 거부됩니다. 세션 id가 아예 없는 호출은 주인입니다.
 
@@ -202,7 +200,7 @@ Windows에서는 서버를 `Win32_Process.Create`(PowerShell, 숨김)로 만들�
 ## Inbox 페이지
 ### 대화 목록 (`/`)
 
-머리글에 `Inbox`, `알림 받기` 버튼, **Review** 버튼, `🙋 N`(내 차례인 대화 수, 숨긴 대화는 세지 않음), 링크 대화(`/live`)와 조직(`/org`)이 있습니다. Review 버튼에는 나를 기다리는 Review 수(`reviews.mine`, 보고 Review 포함)를 둥근 배지로 답니다. 0이면 배지가 없고, 5초마다 목록을 다시 읽을 때 같이 바뀝니다. 대화마다 한 줄: 제목, 제품과 브랜치, 상태(칩 `🙋 내 차례`, 가장 최근 항목이 막힘이면 `⛔ 막힘`, 알림이면 `🔔 알림`, 세션이 꺼져 있으면 회색 `세션 꺼짐` 칩도), 가장 최근 항목의 제목과 시각, 안 읽은 수, 프롬프트 캐시가 따뜻한 동안의 🔥 표시. 나를 기다리는 대화가 먼저(오래 기다린 순), 그다음 작업 중, 그다음 끝난 대화(최근 순)입니다. 나를 기다리는 대화 묶음의 제목은 `내 차례` 입니다. 숨긴 대화는 맨 끝 묶음 `숨긴 대화 N` 에만 나오고 기본으로 접혀 있습니다. `펼치기` / `접기` 로 바꾸고, 펼친 상태는 브라우저마다 `localStorage` 키 `inbox.hiddenOpen` 에 남습니다. 다음 판정이 있는 내 차례 줄은 상태 칩 바로 뒤에 회색 칩을 답니다: `할 일 없음`(done), `실행 대기`(plan), `마무리 남음`(ship). 세션이 종료됐고 판정이 plan이나 ship인 끝남 줄도 같은 칩을 답니다. ask, blocked, stalled 줄에는 없습니다.
+머리글에 `Inbox`, `알림 받기` 버튼, **Review** 버튼, `🙋 N`(내 차례인 대화 수, 숨긴 대화는 세지 않음), 링크 대화(`/live`)와 팀(`/org`)이 있습니다. Review 버튼에는 나를 기다리는 Review 수(`reviews.mine`, 보고 Review 포함)를 둥근 배지로 답니다. 0이면 배지가 없고, 5초마다 목록을 다시 읽을 때 같이 바뀝니다. 대화마다 한 줄: 제목, 제품과 브랜치, 상태(칩 `🙋 내 차례`, 가장 최근 항목이 막힘이면 `⛔ 막힘`, 알림이면 `🔔 알림`, 세션이 꺼져 있으면 회색 `세션 꺼짐` 칩도), 가장 최근 항목의 제목과 시각, 안 읽은 수, 프롬프트 캐시가 따뜻한 동안의 🔥 표시. 나를 기다리는 대화가 먼저(오래 기다린 순), 그다음 작업 중, 그다음 끝난 대화(최근 순)입니다. 나를 기다리는 대화 묶음의 제목은 `내 차례` 입니다. 숨긴 대화는 맨 끝 묶음 `숨긴 대화 N` 에만 나오고 기본으로 접혀 있습니다. `펼치기` / `접기` 로 바꾸고, 펼친 상태는 브라우저마다 `localStorage` 키 `inbox.hiddenOpen` 에 남습니다. 다음 판정이 있는 내 차례 줄은 상태 칩 바로 뒤에 회색 칩을 답니다: `할 일 없음`(done), `실행 대기`(plan), `마무리 남음`(ship). 세션이 종료됐고 판정이 plan이나 ship인 끝남 줄도 같은 칩을 답니다. ask, blocked, stalled 줄에는 없습니다.
 
 구역들 위에 브리핑 카드 `브리핑`(브리핑 참고)이 있습니다. 부분마다 요약 줄, 그다음 항목들입니다. 항목은 링크입니다. 세션은 그 대화로, Review는 `/p/<id>` 로, 질문과 권한 요청은 그 메시지로, 미뤄 둔 일은 그 대화로 갑니다. 미뤄 둔 일에는 `완료` 도 있어 누르면 닫힙니다. `접기` / `펼치기` 는 카드를 요약 줄만 남기고 접으며, 상태는 브라우저마다 `localStorage` 키 `inbox.briefOpen` 에 남습니다(기본은 펼침). 카드는 5초마다 목록을 다시 읽을 때 같이 바뀝니다.
 
@@ -286,7 +284,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
 
 ### Organization (`/org`)
 
-조직 보드입니다. `<org home>/registry.json`이 생기기 전에는 시작 양식을 보여 줍니다: 총괄비서 이름, 조직마다 조직 이름과 조직장 이름 한 줄, 홈을 기밀로 만드는 스위치. 그 뒤로는 조직마다 조직장, 예산, 목표를 담은 블록, 예산이 달린 페르소나(예산은 모두 사용액 / 한도와 막대, 수준 정상, 곧 한도, 한도 도달로 보임), 버튼이 달린 주인의 열린 결정(열린 결정이 있으면 폰에서는 맨 위), 서버 순위 순서의 열린 지시서, 서버가 찾은 충돌이 표시된 일정, 조직 구조 직접 실행 양식, 최근 개선 주기, 음성 업체 스위치와 멈추기가 있는 설정이 있습니다. 조직이 멈춘 동안에는 보드 위에 재개가 달린 멈춤 줄이 있습니다. 돈을 쓰거나 되돌릴 수 없거나 외부로 나가는 탭은 확인 시트를 열고, 먼저 `POST /api/org/confirm`에서 확인 토큰을 받습니다. `/org#<id>`는 그 기록을 엽니다.
+팀 보드입니다. 첫 화면에서 총괄과 팀별 리더의 이름, 홈의 기밀 여부를 정합니다. 설정 후에는 각 팀의 리더와 예산, 분기·월간·주간 목표 트리가 보입니다. 표시할 목표가 없는 팀은 `설정`에서 추가합니다. 담당자 목록에서는 예산을 보고 모델과 사고 수준을 바꿀 수 있습니다. 그 밖에 내 결정, 열린 일, 일정과 충돌, 음성 업체 설정 및 멈춤·재개를 표시합니다. 폰에서는 열린 결정이 먼저 표시됩니다.
 
 ## 브리핑
 브리핑은 세 가지를 짧은 몇 줄로 답합니다. 폰에서 읽거나 듣기 좋게 씁니다: 세션마다 어디까지 왔는지, 내 결정을 기다리는 것, 미뤄 둔 일. `inbox brief`, `GET /api/brief`, `/` 의 카드가 같은 문장을 보입니다.
@@ -366,11 +364,11 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
 
 라이브 대화: `<home>/data/live/<convId>/events.jsonl`. 턴, 도구 호출, 상태 변화마다 한 줄이라 페이지를 다시 열어도 같은 대화를 이어 갑니다.
 
-조직은 자기 홈에 삽니다(Organization의 Org home 참고):
+팀은 자기 홈에 삽니다(Organization의 Org home 참고):
 ```
 <org home>/                  비공개 로컬 git 저장소
   registry.json  policy.json  voice.md  AGENTS.md          (AGENTS.md: 1층, 모든 페르소나)
-  office/chief/AGENTS.md                                   총괄비서 홈
+  office/chief/AGENTS.md                                   총괄 홈
   <org>/AGENTS.md  <org>/goals.json                        2층과 목표
   <org>/<personaId>/AGENTS.md                              3층: 페르소나 홈이자 세션 cwd
   calendar.json
@@ -447,8 +445,8 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 | GET | `/api/threads/<sid>?since=` | read | `{thread, items: [item + status + summary + answers], events}`. 진행 항목은 `raw.text` 없이 옴 |
 | GET | `/api/threads/<sid>/episodes/<key>` | read | 차례대로 `{request, lines: [{id, at, text, headline}], final: {id, at, text} \| null}`. 마지막 메시지와 같은 마지막 줄은 다시 넣지 않음 |
 | GET | `/api/items/<itemId>` | read | 상태와 전달된 deliveryId를 담은 항목 |
-| GET | `/live`, `/org` | read | 라이브 페이지, 조직 페이지 |
-| GET | `/api/org/state` | read | `{exists, paused, policy, orgs, personas, personaSessions, counts, openProposals, oldestWaitMs, waiting}`: 조직마다 `goals`, `usedUsd`, `budgetLevel`, 페르소나마다 `usedUsd`, `budgetLevel`, `running`, `memoryReady` |
+| GET | `/live`, `/org` | read | 라이브 페이지, 팀 페이지 |
+| GET | `/api/org/state` | read | `{exists, paused, policy, orgs, personas, personaSessions, counts, openProposals, oldestWaitMs, waiting}`: 팀마다 `goals`, `usedUsd`, `budgetLevel`, 페르소나마다 `usedUsd`, `budgetLevel`, `running`, `memoryReady` |
 | GET | `/api/org/work` | read | 서버 순위 순서의 `{items}`; `?state=`, `?org=`, `?assignee=`로 거름 |
 | GET | `/api/org/work/<id>` | read | 작업 항목 하나; `?session=<sid>`이면 그 기록의 세션에만 답하고 아니면 403 |
 | GET | `/api/org/dockets/<id>` | read | 도켓; `?session=<sid>`는 위와 같음 |
@@ -468,7 +466,7 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 | POST | `/api/live/turns` | feedback | `{convId, turnId, role, via, text, final}` -> `{seq, vendorAllowed}` |
 | POST | `/api/live/turn` | feedback | `{convId, turnId, text}` -> 답; 같은 `turnId`는 저장된 답을 받고 아무것도 두 번 실행하지 않음 |
 | POST | `/api/live/watch` | feedback | `{convId, vendor}` -> `{vendorAllowed}`, 허용 목록이 바뀔 때까지 열어 두고, 아니면 25초 뒤 답합니다. 화면은 `/api/live/session`보다 먼저 이 요청을 열고, 업체가 도는 동안 하나를 열어 둡니다. 서버는 이 호출로 유료 세션의 사용 시간을 잽니다 |
-| POST | `/api/live/end` | feedback | `{convId}` -> `{ok, ended}`: 그 대화의 음성 세션 사용 시간 측정을 끝냅니다. 조직이 없어도 동작합니다 |
+| POST | `/api/live/end` | feedback | `{convId}` -> `{ok, ended}`: 그 대화의 음성 세션 사용 시간 측정을 끝냅니다. 팀이 없어도 동작합니다 |
 
 항목과 그 보기에는 `next`(계약 형태 또는 null)가 붙습니다. 내 차례 줄과 행동 가능한 닫힌 마지막 메시지가 있는 끝남 줄에는 `next: {state, label}` 또는 null이 붙습니다. 대화 보기에는 `handoff`(`{to, via, status, slug, at}` 또는 null)와 `actions`(제공자 행동)가 더해집니다. `/api/here` 는 세션의 상시 감시 수 `watch=<n>` 을 받습니다.
 
@@ -510,7 +508,7 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 
 제보 경로는 위 ALLOW 표를 바꾸지 않습니다: 읽기는 `read`, 생성과 다시 시도는 `feedback`, 맡기기는 `reopen` 입니다. 전달된 tailnet 제보 요청은 설정된 non-null 소유자도 있어야 하고, local과 알려진 PC는 지금 분류를 그대로 씁니다. 브라우저의 변경 요청은 검증된 로컬 origin이나 설정된 `publicBase` origin과 같은 `Origin` 헤더가 있어야 합니다. `Origin` 이 없는 것은 로컬의 브라우저 아닌 CLI와 테스트에만 허용하고, `Origin: null`, 다른 origin, Funnel은 거절합니다. 맡기기는 요청에서 제보 id 말고는 아무것도 받지 않습니다. 폴더와 메시지는 서버가 정합니다.
 
-조직과 라이브 경로. `config.owner`가 없으면 `/live`, `/org`, `/api/org/*`, `/api/live/*`는 모두 local에만 열립니다(pc와 tailnet은 거부). owner가 있으면 GET은 `read`, `/api/live/*`는 `feedback`, `POST /api/org/cmd`는 `feedback`이고 행위자는 서버가 정합니다: local이 아닌 요청은 주인; `sessionId`가 작업 항목이나 도켓에 속한 local 요청은 그 페르소나; 대응하지 않는 `sessionId`에 `owner: true`가 없는 local 요청은 `unknown_actor`로 거부; `sessionId` 없는 local 요청은 주인. 행위자 종류 `system`은 HTTP로 절대 받지 않습니다. `POST /api/org/confirm`은 `feedback`이고 세션 id가 실린 요청은 거부합니다. 명령은 같은 대상, 리비전, 선택에 묶이고 쓰지 않았고 만료되지 않은(2분) 확인 토큰으로만 `tap: true`를 얻습니다. 요청 본문의 `tap` 필드는 버립니다.
+팀과 라이브 경로. `config.owner`가 없으면 `/live`, `/org`, `/api/org/*`, `/api/live/*`는 모두 local에만 열립니다(pc와 tailnet은 거부). owner가 있으면 GET은 `read`, `/api/live/*`는 `feedback`, `POST /api/org/cmd`는 `feedback`이고 행위자는 서버가 정합니다: local이 아닌 요청은 주인; `sessionId`가 작업 항목이나 도켓에 속한 local 요청은 그 페르소나; 대응하지 않는 `sessionId`에 `owner: true`가 없는 local 요청은 `unknown_actor`로 거부; `sessionId` 없는 local 요청은 주인. 행위자 종류 `system`은 HTTP로 절대 받지 않습니다. `POST /api/org/confirm`은 `feedback`이고 세션 id가 실린 요청은 거부합니다. 명령은 같은 대상, 리비전, 선택에 묶이고 쓰지 않았고 만료되지 않은(2분) 확인 토큰으로만 `tap: true`를 얻습니다. 요청 본문의 `tap` 필드는 버립니다.
 
 ## 세션 깨우기와 수집
 ### 수집
@@ -637,7 +635,7 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 | notice fyi | 아니오 | - | - |
 | 캐시 알림 | 예 | 캐시가 식기 `config.json` 의 `cacheLeadMinutes`분 전(기본 5) | 열기 |
 
-- 제목은 `🙋 <대화 제목>`, 본문은 제목과 묻는 것을 가려서(redact) 120자까지. 누르면 `/s/<sid>#<itemId>` 가 열립니다. 조직이 보낸 알림은 그 알림이 가리키는 `/org` 또는 `/live` 아래 화면이 대신 열립니다. 같은 대화의 알림은 서로 바꿔 씁니다(`tag: s-<sid>`).
+- 제목은 `🙋 <대화 제목>`, 본문은 제목과 묻는 것을 가려서(redact) 120자까지. 누르면 `/s/<sid>#<itemId>` 가 열립니다. 팀이 보낸 알림은 그 알림이 가리키는 `/org` 또는 `/live` 아래 화면이 대신 열립니다. 같은 대화의 알림은 서로 바꿔 씁니다(`tag: s-<sid>`).
 - 캐시 알림: `🔥 캐시가 <n>분 뒤 식습니다`. 항목과 따뜻한 시각마다 한 번, 대화에 활성 goal이 없고 항목이 열려 있을 때만.
 - 서버를 다시 시작하면 열린 항목으로 일정을 다시 짭니다. 지난 보류는 60분이 안 된 항목이면 바로 보냅니다.
 - 에피소드: 줄은 푸시하지 않습니다. 마지막 메시지만 평소의 30초 보류로 푸시하니, 요청 하나에 푸시 하나입니다.
@@ -733,10 +731,10 @@ pi.events.on("inbox:action", (event) => {
 - 입력한 글도 같은 대화로 들어갑니다. 허용된 음성 업체가 없으면 페이지는 글 대화가 됩니다.
 - 지시와 세션에 보낼 말을 대화에서 초안으로 만듭니다. 정확한 초안은 바로 카드에 뜨며, 카드의 `보내기`를 눌러야만 확정됩니다. 대화로 고치거나 취소할 수 있습니다. 말하거나 입력한 “응”은 아무것도 확정하지 않으며, 라이브 `confirm_instruction` 도구는 `needs_tap`으로 답합니다.
 - 키 없는 대화에서는 발화 전체가 `취소`, `그만`, `됐어`, `cancel`, `never mind`일 때만 초안을 취소합니다. 부정이나 “instead”가 들어간 다른 말은 취소가 아니라 수정입니다.
-- `/live`의 `next_item`과 `answer`는 결정 자체를 보여 줍니다. `/live`와 `/org` 모두 현재 문구와 최초 선택지를 표시합니다. 리비전은 질문, 본문, 음성 문구 또는 형식만 바꿉니다. 선택지(고유한 공백 아닌 값, 표시 이름과 실행 인자), 대상, 작업 ID는 처음 정한 뒤 바뀌지 않습니다. 일반 열기 명령은 `supersedes`를 거부합니다. 선택지 없는 결정에는 답변 입력란과 별도의 답변 버튼이 있습니다.
-- 주인이 답하려면 제안, 표시된 리비전, 정확한 선택지 또는 답변에 묶인 일회용 토큰이 필요합니다. 인사 결정과 효과가 있는 결정은 화면에서 받은 `cardEpoch`를 요청에 포함해야 하며, 서버가 현재 값으로 대신하지 않습니다. “나중에”를 누르면 다시 열어도 이전 토큰은 쓸 수 없습니다. 서버를 재시작한 뒤 대화를 이어 가면, 그 대화에서 표시했고 아직 열린 결정을 저장된 제안의 현재 리비전으로 복원합니다.
+- `/live`의 `next_item`과 `answer`는 결정 자체를 보여 줍니다. `/live`와 `/org` 모두 현재 문구와 최초 선택지를 표시합니다. 리비전은 질문, 본문, 음성 문구 또는 형식만 바꿉니다. 선택지(고유한 공백 아닌 값, 표시 이름과 실행 인자), 대상, 작업 ID는 처음 정한 뒤 바뀌지 않습니다. 일반 열기 명령은 `supersedes`를 거부합니다. 카드에서 `음성으로 답변`을 눌러 입력란에 받아쓸 수 있습니다. 음성 입력을 쓸 수 없으면 이 버튼은 표시되지 않습니다. 받아쓴 내용을 검토한 뒤 답변 또는 선택 버튼을 눌러야 전송합니다.
+- 주인이 답하려면 제안, 표시된 리비전, 정확한 선택지 또는 답변에 묶인 일회용 토큰이 필요합니다. 효과가 있는 결정은 화면에서 받은 `cardEpoch`를 요청에 포함해야 하며, 서버가 현재 값으로 대신하지 않습니다. 서버를 재시작한 뒤 대화를 이어 가면, 그 대화에서 표시했고 아직 열린 결정을 저장된 제안의 현재 리비전으로 복원합니다.
 - 효과가 있는 결정은 변경을 기록하기 전에 표시 당시의 지문을 확인합니다. 리비전이나 대상이 바뀌거나 전제 조건이 맞지 않으면 기록을 바꾸지 않고 거부합니다. 주인의 HTTP 제안·보고 확정(`proposal.answer`, `work.decide` 및 확정 별칭)은 유효한 토큰 없이 실행할 수 없습니다.
-- 채용·퇴임·병합·승계는 주인만 직접 실행할 수 있습니다. 누구도 이를 위한 카드를 열 수 없고, 예전에 저장된 구조 변경 카드도 표시하지 않습니다.
+- 이 버전에서는 팀 구조를 바꿀 수 없습니다.
 - 주제 목록은 열린 주제, 세워 둔 주제, 닫힌 주제를 보여 줘서 "어디까지 했지"에 답이 있습니다. 상태 띠는 상태와 업체를, 카드는 말한 내용(보고, 결정, `show` 카드)을 보여 줍니다.
 - 비서는 초안을 한 번 되읽고 카드를 눌러 달라고 합니다. 되읽기와 카드는 부호와 소수점이 있는 수량, 완료 조건, 기한의 날짜와 현지 시각을 보존하며, 정책의 시간대와 다르면 시차도 표시합니다. `policy.voice.maxChars`보다 길거나 음성 정리가 뜻을 바꿀 내용(URL, `#`, `*`, 경로, 긴 해시 등)이 있으면 정확한 내용은 카드에 그대로 두고 음성은 카드로 안내합니다. 세션에 보낼 말을 되읽을 때는 말할 수 있는 세션 제목도 함께 읽습니다. 확정된 말은 서버가 한 번 전달합니다.
 - 주제 이동에는 지금 이야기가 어디 있는지 이름으로 답합니다.
@@ -749,10 +747,10 @@ pi.events.on("inbox:action", (event) => {
 화면 유지: 대화 중에는 화면 wake lock을 잡습니다. 이어 가기: 모든 턴이 서버에 저장되어, 새로고침이나 끊긴 연결 뒤에도 같은 대화가 이어집니다. 페이지는 `/api/live/session`을 묻기 전에 `/api/live/watch` 반복을 시작하고, 업체 실행이 끝날 때마다(시작 실패 포함) `POST /api/live/end {convId}`를 보냅니다. 주머니 보호: `주머니 잠금`이 길게 눌러 풀 때까지 잘못된 탭을 막습니다.
 
 ## Organization
-주인의 지시를 받아 일하는 에이전트 페르소나 조직입니다. `<org home>/registry.json`이 생기기 전에는 아무것도 하지 않습니다: `/org`는 시작 패널을 보여 주고 `/live`는 inbox 데이터(브리핑, 세션)로 계속 동작합니다.
+주인의 지시를 받아 일하는 에이전트 페르소나 팀입니다. `<org home>/registry.json`이 생기기 전에는 아무것도 하지 않습니다: `/org`는 시작 패널을 보여 주고 `/live`는 inbox 데이터(브리핑, 세션)로 계속 동작합니다.
 
 ### Org home
-`OMO_ORG_HOME`; 없으면 inbox 홈이 기본값(`~/.omo-inbox`)일 때 `~/.omo-org`; 아니면 `<inbox home>/org`. 그래서 임시 inbox 홈의 서버는 실제 조직 홈을 건드리지 않습니다. 비공개 로컬 git 저장소입니다(데이터 구조 참고). `inbox org init`이 만듭니다. id: 조직과 페르소나 `^[a-z][a-z0-9-]{1,30}$`; 작업 `w-YYMMDD-xxxxxx`; 주제 `t-`, 제안 `p-`, 초안 `d-`, 도켓 `k-`. `paused` 파일이 있으면 tick이 멈춥니다: 실행도, 점검도, 알림도 없습니다. 주인의 명령은 그대로 되고, 페르소나의 명령은 `paused`로 거부됩니다.
+`OMO_ORG_HOME`; 없으면 inbox 홈이 기본값(`~/.omo-inbox`)일 때 `~/.omo-org`; 아니면 `<inbox home>/org`. 그래서 임시 inbox 홈의 서버는 실제 팀 홈을 건드리지 않습니다. 비공개 로컬 git 저장소입니다(데이터 구조 참고). `inbox org init`이 만듭니다. id: 팀과 페르소나 `^[a-z][a-z0-9-]{1,30}$`; 작업 `w-YYMMDD-xxxxxx`; 주제 `t-`, 제안 `p-`, 초안 `d-`, 도켓 `k-`. `paused` 파일이 있으면 tick이 멈춥니다: 실행도, 점검도, 알림도 없습니다. 주인의 명령은 그대로 되고, 페르소나의 명령은 `paused`로 거부됩니다.
 
 `policy.json` 기본값(`DEFAULT_POLICY`; 빠진 키는 기본값을 씀):
 
@@ -780,26 +778,26 @@ pi.events.on("inbox:action", (event) => {
 | `improve.minEvents` | 20 | 주기에 필요한 텔레메트리 이벤트 수 |
 | `export.pullMin` | 30 | 원격 내보내기를 가져오는 간격, 분 |
 | `budget.usdPerMTok` | 2 | 세션이 비용을 알리지 않을 때 백만 토큰당 USD |
-| `budget.seeds.org` | 100 | 새 조직의 주간 USD |
-| `budget.seeds.head` | 15 | 새 조직장의 주간 USD |
+| `budget.seeds.org` | 100 | 새 팀의 주간 USD |
+| `budget.seeds.head` | 15 | 새 리더의 주간 USD |
 | `budget.seeds.role` | 25 | 새 담당 페르소나의 주간 USD |
-| `budget.seeds.chief` | 10 | 총괄비서의 주간 USD |
+| `budget.seeds.chief` | 10 | 총괄의 주간 USD |
 | `model.maxCallsPerHour` | 120 | 시간당 모델 호출 수 |
 
 ### Personas
-페르소나는 고정된 `id`(디렉터리)와 바꿀 수 있는 `name`, 종류(`chief`, `head`, `role`), 역할, 임무, 맡는 것과 맡지 않는 것, 모델, 사고 수준(`high`, `xhigh`, `max`; 더 낮으면 거부), 런타임(`tab` 또는 `headless`, 기본 headless), 주간 예산, 상태(`proposed`, `active`, `draining`, `retired`)를 가집니다. 홈 `<org home>/<org>/<id>`가 세션 cwd이고, 기억 id는 `<dirname>-<절대 홈 경로 sha256의 앞 8자리 hex>`라서 이름을 바꿔도 기억을 잃지 않습니다. AGENTS.md는 세 층이 적용됩니다: 모든 페르소나, 그 조직, 자기 자신. 금지 목록의 이름은 거부됩니다. 주인은 `/org` 또는 `inbox org hire`, `inbox org retire`, `inbox org merge`로 조직 구조를 직접 바꿉니다.
+페르소나는 고정된 `id`(디렉터리)와 바꿀 수 있는 `name`, 종류(`chief`, `head`, `role`), 역할, 임무, 맡는 것과 맡지 않는 것, 모델, 사고 수준(`high`, `xhigh`, `max`; 더 낮으면 거부), 런타임(`tab` 또는 `headless`, 기본 headless), 주간 예산를 가집니다. 홈 `<org home>/<org>/<id>`가 세션 cwd이고, 기억 id는 `<dirname>-<절대 홈 경로 sha256의 앞 8자리 hex>`라서 이름을 바꿔도 기억을 잃지 않습니다. AGENTS.md는 세 층이 적용됩니다: 모든 페르소나, 그 팀, 자기 자신. 금지 목록의 이름은 거부됩니다. 주인은 `/org`에서 모델과 사고 수준을 바꿀 수 있습니다. 변경은 다음 실행부터 적용되며 실행 중인 세션에는 영향을 주지 않습니다.
 
 ### Work orders
 지시는 초안이 되고, 되읽기를 거쳐, 주인이 카드의 `보내기`를 누르면 작업 항목이 됩니다. 상태: intake, ready, routed, assigned, active, check, decide, done; 그리고 coord, hold, cancelled(취소는 주인만). 실행된 세션은 고정 메시지 `org-order <workId>`나 `org-docket <docketId>`만 받고 내용은 CLI로 가져옵니다. 페르소나의 세션은 서버가 직접 시작했거나 그 프로세스의 명령줄에 세션 id가 보일 때만 멈춥니다. 항목마다 목표, 이유, 완료 조건, 기한, 되돌릴 수 있는지를 적습니다. 모든 변경은 명령입니다: 같은 `commandId`는 첫 결과를 다시 돌려주고, 낡은 `rev`는 `stale`로 거부됩니다.
 
 ### Coordination
-다른 페르소나의 일이 필요한 담당자는 `order coord`를 보냅니다. 조직장이 coord 도켓을 받아 그 부분을 배정하고, 새 지시서가 그 페르소나의 홈에서 실행됩니다. 조직장은 항목을 합쳐서 전체를 덮는 부분들로 나눌 수 있고, 모든 자식이 끝나면 부모가 check로 갑니다.
+다른 페르소나의 일이 필요한 담당자는 `order coord`를 보냅니다. 리더이 coord 도켓을 받아 그 부분을 배정하고, 새 지시서가 그 페르소나의 홈에서 실행됩니다. 리더은 항목을 합쳐서 전체를 덮는 부분들로 나눌 수 있고, 모든 자식이 끝나면 부모가 check로 갑니다.
 
 ### Heads
-조직장은 자기 조직의 일만 라우팅, 배정, 분할, 점검합니다. 목표는 제안으로 정하고 조직 예산 한도 안에서 페르소나들에게 예산을 나눕니다. 기존 페르소나 중 적합한 사람이 없으면 지시를 미배정으로 두고 보고에서 주인에게 묻습니다. 3번(`audit.reworkRounds`)을 넘게 되돌려진 항목은 보류되고 rework 제안이 열립니다.
+리더은 자기 팀의 일만 라우팅, 배정, 분할, 점검합니다. 목표는 제안으로 정하고 팀 예산 한도 안에서 페르소나들에게 예산을 나눕니다. 기존 페르소나 중 적합한 사람이 없으면 지시를 미배정으로 두고 보고에서 주인에게 묻습니다. 3번(`audit.reworkRounds`)을 넘게 되돌려진 항목은 보류되고 rework 제안이 열립니다.
 
 ### Chief secretary
-총괄비서는 `/live`에서 말하지 않습니다. 주인은 거기서 음성비서와 이야기합니다. 총괄비서의 알림, 전달하는 요구, 사후 보고는 음성비서가 넘겨주는 항목과 알림으로 주인에게 닿습니다. 총괄비서는 결정이 auto 등급일 때만 주인 대신 답합니다: 되돌릴 수 있고, 활성 목표 안이고, 예산 안일 때입니다. 그 뒤 알림 하나로 주인에게 알립니다. 예산을 넘는 지출, 되돌릴 수 없거나 파괴적인 효과, 공개나 외부 전송, 목표나 예산 변경은 주인 몫입니다(`policy.decision.owner`). 지출, 되돌릴 수 없는 효과, 공개 효과는 모든 경로에서 화면 탭도 필요합니다(`policy.decision.tap`). 탭이 없으면 명령은 `needs_tap`을 돌려주고 아무것도 바꾸지 않습니다.
+총괄는 `/live`에서 말하지 않습니다. 주인은 거기서 음성비서와 이야기합니다. 총괄의 알림, 전달하는 요구, 사후 보고는 음성비서가 넘겨주는 항목과 알림으로 주인에게 닿습니다. 총괄는 결정이 auto 등급일 때만 주인 대신 답합니다: 되돌릴 수 있고, 활성 목표 안이고, 예산 안일 때입니다. 그 뒤 알림 하나로 주인에게 알립니다. 예산을 넘는 지출, 되돌릴 수 없거나 파괴적인 효과, 공개나 외부 전송, 목표나 예산 변경은 주인 몫입니다(`policy.decision.owner`). 지출, 되돌릴 수 없는 효과, 공개 효과는 모든 경로에서 화면 탭도 필요합니다(`policy.decision.tap`). 탭이 없으면 명령은 `needs_tap`을 돌려주고 아무것도 바꾸지 않습니다.
 
 ### Proposals and nudges
 | 선택지 | 즉시 생기는 결과와 허용되는 변경 | 전제 조건과 복구 |
@@ -814,37 +812,33 @@ pi.events.on("inbox:action", (event) => {
 
 효과가 있는 결정은 선택지에 필요한 기록과 필드가 표시했을 때와 같을 때만 적용합니다. 달라졌다면 서버는 `stale_card`와 변경된 기록을 알리고 카드와 업무 기록을 바꾸지 않습니다. 전제 조건이 여전히 충족된다면 새 카드를 표시해 다시 답할 수 있습니다.
 
-`/org` 직접 실행 양식과 주인의 CLI 명령은 실행 시 제출한 값과 현재 대상을 검증해 적용합니다. 실패하면 코드를 반환하고 일부 기록만 남기지 않습니다. 홈을 만들 수 없는 채용은 페르소나와 온보딩 도켓을 남기지 않습니다. 퇴임·병합·승계는 후임자를 포함한 모든 당사자에게 미완료 배정 업무나 실행 중이거나 종료가 증명되지 않은 세션이 없어야 합니다. 이 명령은 세션을 멈추거나 시작하지 않고 업무도 옮기지 않습니다. 당사자가 바쁘면 아무것도 바꾸지 않고 `busy`와 `sessionIds`, `workIds`를 반환합니다. 업무를 마치고 모든 실행 시도가 끝난 뒤 다시 실행합니다. 커널 저널은 기록 중단에서 복구하며 퇴임한 페르소나에 미완료 업무를 배정하지 않습니다.
-
 직접 명령의 결과는 보드 새로고침이 아니라 명령의 응답으로 확인합니다. 정의 파일을 처리하는 Git 프로세스에는 시간 제한이 있습니다. 감사 커밋이 실패하거나 시간이 초과되면 로그에 남기고, 성공한 명령의 HTTP와 두 CLI 출력 형식에 `warnings: ["git_commit_failed"]`를 반환합니다.
 
-채용을 기록한 뒤 백업 정리에 실패해도 채용은 성공합니다. 응답에는 `cleanup_failed` 경고가 포함되며, 재시작 뒤 같은 명령을 다시 요청해도 이 경고가 유지됩니다.
-
-기존 홈에 직접 채용할 때는 `AGENTS.md`에서 생성된 사실 블록만 갱신하고, 블록이 없으면 끝에 추가합니다. 기록 중에 거부된 퇴임·병합·승계는 되돌리며 복구 과정에서 실행하지 않습니다. 직접 실행 양식은 바쁜 경우 남은 업무와 세션 ID를 표시하고, 성공 경고도 화면에 남깁니다. 주인에게 넘긴 보고는 총괄비서 명령이 아니라 주인이 권한을 받은 카드로만 결정합니다.
+주인에게 넘긴 보고는 총괄 명령이 아니라 주인이 권한을 받은 카드로만 결정합니다.
 
 카드 식별값은 카드가 의존하는 기록과 필드에서 만들어집니다. 서버를 재시작한 뒤 이미 표시된 카드는 그 기록과 필드가 모두 그대로일 때만 새 승인 토큰을 받을 수 있습니다. 달라졌다면 오래된 카드로 거부됩니다. 재시작 전에 발급된 승인 토큰은 다시 쓸 수 없습니다.
 
 선택지가 있는 결정에는 정확한 선택지 값으로만 답합니다. 자유 입력은 메모로 덧붙일 수 있지만 선택을 대신하지 않으며, 선택지가 없을 때만 글로만 답할 수 있습니다. 기본 거부 리비전에는 기본 선택지(`rec: true`)가 하나 있어야 합니다. 거부 기한이 지나면 그 선택지만 적용합니다. 기존 제안에 유효한 기본 선택지가 없다면 미답으로 남아 일반 알림 규칙을 따릅니다.
 
-주인이 답하지 않은 결정은 다시 옵니다. 매번 침묵의 이유 추정(너무 김, 불분명, 정보 부족, 때가 나쁨, 우선순위 낮음, 반대)에서 고른 다른 형태로 옵니다. 한도: 결정마다 최소 45분 간격, 하루 최대 6번 푸시, 현지 23:00부터 08:00 사이엔 없음. 기본 거부 형태는 60분을 줍니다. "나중에"는 180분 또는 주인이 말한 시각까지 세워 두고, 세워 둔 결정은 그 시각에 다시 돌아오며 세워 둔 동안에도 답하지 않은 것으로 셉니다. 열린 결정은 버려지지 않습니다. 점검(15분마다)은 주인에게 알림을 최대 하나만 보내고, 한 주제의 첫 알림은 다시 재촉하기보다 먼저 갑니다. 음성으로 들은 결정도 푸시한 결정과 같은 규칙으로 다음 재촉 시각을 받습니다. 기본 거부 결정의 기본값은 창이 지나면 점검이 적용하고, 총괄비서는 자기에게 맡겨진 결정에만 답합니다. 직접 승인이나 거절(`inbox org approve`, `inbox org reject`)은 같은 대상의 열린 승인 제안도 닫습니다. 답은 결정의 선택지 하나를 고르거나, 선택지 없이 비어 있지 않은 글을 담아야 합니다: 그 밖의 답은 `bad_choice`로 거절되고 아무것도 바뀌지 않습니다.
+주인이 답하지 않은 결정은 다시 옵니다. 매번 침묵의 이유 추정(너무 김, 불분명, 정보 부족, 때가 나쁨, 우선순위 낮음, 반대)에서 고른 다른 형태로 옵니다. 한도: 결정마다 최소 45분 간격, 하루 최대 6번 푸시, 현지 23:00부터 08:00 사이엔 없음. 기본 거부 형태는 60분을 줍니다. 열린 결정은 버려지지 않습니다. 점검(15분마다)은 주인에게 알림을 최대 하나만 보내고, 한 주제의 첫 알림은 다시 재촉하기보다 먼저 갑니다. 음성으로 들은 결정도 푸시한 결정과 같은 규칙으로 다음 재촉 시각을 받습니다. 기본 거부 결정의 기본값은 창이 지나면 점검이 적용하고, 총괄는 자기에게 맡겨진 결정에만 답합니다. 직접 승인이나 거절(`inbox org approve`, `inbox org reject`)은 같은 대상의 열린 승인 제안도 닫습니다. 답은 결정의 선택지 하나를 고르거나, 선택지 없이 비어 있지 않은 글을 담아야 합니다: 그 밖의 답은 `bad_choice`로 거절되고 아무것도 바뀌지 않습니다.
 
 ### Topics
 대화는 주제 트리를 유지합니다: open, branch, merge, park, resume, close, promote. 닫힌 주제는 결론과 효과(adopted, rejected, conditional, info, deferred)를, 세워 둔 주제는 언제 또는 어떤 조건에서 재개할지를 기록합니다. 열린 갈래로 돌아가는 것은 `resume`이고, 현재 주제는 마지막 이동을 따르며, promote된 주제는 옛 부모를 떠납니다.
 
 ### Budgets
-비용은 세션마다의 사용량과 그 페르소나에 대한 엔진의 메모리 회고 실행에서 USD로 읽고, 없으면 토큰으로 계산합니다. 기본 주간 한도(USD 상당): 조직 100, 담당자 25, 조직장 15, 총괄비서 10. 예산 없이 만든 페르소나나 조직은 그 종류의 기본값을 받습니다. 80%에서 조직장에게 알리고, 100%에서 그 페르소나는 어떤 실행도 새로 시작하지 않으며 예산 제안이 하나 열립니다. 한도를 올리면 보류된 일이 재개됩니다.
+비용은 세션마다의 사용량과 그 페르소나에 대한 엔진의 메모리 회고 실행에서 USD로 읽고, 없으면 토큰으로 계산합니다. 기본 주간 한도(USD 상당): 팀 100, 담당자 25, 리더 15, 총괄 10. 예산 없이 만든 페르소나나 팀은 그 종류의 기본값을 받습니다. 80%에서 리더에게 알리고, 100%에서 그 페르소나는 어떤 실행도 새로 시작하지 않으며 예산 제안이 하나 열립니다. 한도를 올리면 보류된 일이 재개됩니다.
 
 ### Goals and calendar
-조직마다 최종 목표와 목표가 `<org>/goals.json`에 있고, 일은 기여하는 목표에 따라 순위가 정해집니다. 일정 하나에 모든 조직의 항목이 들어가고, 겹치면 충돌 제안을 엽니다. 제목이 없는 시간대는 그 조직 이름으로 부릅니다.
+팀마다 최종 목표와 목표가 `<org>/goals.json`에 있고, 일은 기여하는 목표에 따라 순위가 정해집니다. 일정 하나에 모든 팀의 항목이 들어가고, 겹치면 충돌 제안을 엽니다. 제목이 없는 시간대는 그 팀 이름으로 부릅니다.
 
 ### Telemetry
 `telemetry/<YYYY-MM>.jsonl`은 id와 열거값만 기록하고 주인의 글은 절대 넣지 않습니다: 명령마다 이벤트 하나, 그리고 `intake.confirmed`, `proposal.answered`, `budget.level` 같은 지표 이벤트. `inbox org metrics`와 `/api/org/metrics`가 읽습니다.
 
 ### Improvement loop
-루프는 텔레메트리를 읽고 주기마다 정의 파일 하나를 조직 홈의 커밋으로 바꾸며, 되돌릴 수 있습니다. 연속 3주기가 되돌림 없이 지나기 전까지는 매일, 그 뒤로는 매주 돕니다. 4번째 주기마다 탐색할 수 있고, 이벤트가 최소 20개 필요합니다. 싼 모델이 모으고 최상위 모델이 정합니다. 권한 관문, 개인정보, 예산 상한, 모델 하한, 역할 분리는 루프 밖입니다: `decision`, `export`, `confidential`, `voice.allowed`는 절대 바꾸지 못합니다.
+루프는 텔레메트리를 읽고 주기마다 정의 파일 하나를 팀 홈의 커밋으로 바꾸며, 되돌릴 수 있습니다. 연속 3주기가 되돌림 없이 지나기 전까지는 매일, 그 뒤로는 매주 돕니다. 4번째 주기마다 탐색할 수 있고, 이벤트가 최소 20개 필요합니다. 싼 모델이 모으고 최상위 모델이 정합니다. 권한 관문, 개인정보, 예산 상한, 모델 하한, 역할 분리는 루프 밖입니다: `decision`, `export`, `confidential`, `voice.allowed`는 절대 바꾸지 못합니다.
 
 ### Two PCs
-PC마다 자기 설치본과 조직 홈을 돌립니다. 다른 PC의 조직은 `inbox org add-remote`로 추가하고, 이 PC가 그쪽 `GET /api/org/export`를 30분마다 가져옵니다: 바쁜 시간대와 개수만이고, 제목은 기본으로 꺼져 있습니다(`export.titles: false`, 내보내는 PC에서 켬). 회사 글은 그 PC를 떠나지 않습니다.
+PC마다 자기 설치본과 팀 홈을 돌립니다. 다른 PC의 팀은 `inbox org add-remote`로 추가하고, 이 PC가 그쪽 `GET /api/org/export`를 30분마다 가져옵니다: 바쁜 시간대와 개수만이고, 제목은 기본으로 꺼져 있습니다(`export.titles: false`, 내보내는 PC에서 켬). 회사 글은 그 PC를 떠나지 않습니다.
 
 ## Tailnet
 - 포트 4388만 씁니다: `tailscale serve --bg --https=4388 http://127.0.0.1:4387`.
@@ -872,7 +866,7 @@ Inbox 차례 흐름 브라우저 QA: `bun qa/turn-list-qa.mjs`(포트 4395), `bu
 
 Inbox 페이지 브라우저 QA: `bun qa/inbox-qa.mjs`(포트 4394)도 같은 방식입니다.
 
-라이브 음성과 조직의 브라우저 QA: `bun qa/live-qa.mjs`(포트 4406), `bun qa/org-qa.mjs`(포트 4407, 4409), `bun qa/org-engine-qa.mjs`(포트 4408과 임시 포트의 가짜 제공자). `fake` 음성 업체와 임시 inbox, 조직 홈을 쓰고, 유료 API는 절대 부르지 않습니다.
+라이브 음성과 팀의 브라우저 QA: `bun qa/live-qa.mjs`(포트 4406), `bun qa/org-qa.mjs`(포트 4407, 4409), `bun qa/org-engine-qa.mjs`(포트 4408과 임시 포트의 가짜 제공자). `fake` 음성 업체와 임시 inbox, 팀 홈을 쓰고, 유료 API는 절대 부르지 않습니다.
 
 ## 개발
 - git worktree의 브랜치에서 작업하고 `main` 으로 PR을 엽니다. `main` 에 직접 푸시, 강제 푸시, 브랜치 삭제는 막혀 있고, PR은 `test` 검사(`.github/workflows/test.yml`, windows-latest, `npm test`)를 통과해야 병합됩니다.

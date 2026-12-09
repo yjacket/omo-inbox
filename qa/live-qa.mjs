@@ -1,3 +1,4 @@
+import { seedPersona } from "../test/helpers/org-persona.mjs";
 /* Browser QA for the live page (plan todo 34).
  *
  * Usage: bun qa/live-qa.mjs [screens dir]
@@ -233,7 +234,7 @@ const HOOKS = `(() => {
 		const ask = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
 		navigator.mediaDevices.getUserMedia = (constraints) => { media.getUserMedia += 1; return ask(constraints); };
 	}
-	const Recognition = counted("SpeechRecognition", window.SpeechRecognition || window.webkitSpeechRecognition || class {});
+	const Recognition = counted("SpeechRecognition", class { start() { window.__dictation = this; } stop() { this.onend?.(); } });
 	window.SpeechRecognition = Recognition;
 	window.webkitSpeechRecognition = Recognition;
 	window.RTCPeerConnection = counted("RTCPeerConnection", window.RTCPeerConnection);
@@ -361,8 +362,8 @@ async function setupOrg() {
 			{ id: "dev", name: "개발", head: { id: "dev-head", name: "개발장" } },
 		],
 	});
-	await command("registry.hirePropose", { approve: true, persona: { id: "care", org: "shop", name: "고객 담당", role: "고객 응대", mission: "문의에 답합니다", owns: ["support"] } });
-	await command("registry.hirePropose", { approve: true, persona: { id: "design", org: "dev", name: "디자인 담당", role: "디자인", mission: "화면과 인쇄물을 만듭니다", owns: ["design"] } });
+	seedPersona(orgHome, { id: "care", org: "shop", name: "고객 담당", role: "고객 응대", mission: "문의에 답합니다", owns: ["support"] });
+	seedPersona(orgHome, { id: "design", org: "dev", name: "디자인 담당", role: "디자인", mission: "화면과 인쇄물을 만듭니다", owns: ["design"] });
 	const state = await orgState();
 	personas = Object.fromEntries(state.personas.map((persona) => [persona.id, persona]));
 	// Every persona's memory is there, so a launch needs no onboarding first.
@@ -686,8 +687,12 @@ async function s13() {
 	check("S13 reload restores both open cards with current wording, but not the parked card", fmt(restored.choices) === fmt(["raise", "wait"]) && restored.terms.includes("이번 주 상한은") && !restored.terms.includes("올릴지 정해 주세요") && !(await ev(`!!document.querySelector(${fmt(parkedSelector)})`)), fmt(restored));
 	await waitChip("듣는 중");
 	await shots("S13");
-	const exact = "  Tuesday 15:30  ";
-	await ev(`(document.querySelector(${fmt(field)}).value = ${fmt(exact)}, true)`);
+	const exact = "Tuesday 15:30";
+	check("F: the decision has dictation instead of Later", await ev("!!document.querySelector('#log [data-dictate]') && !document.querySelector('#log [data-later]')"));
+	const dictate = field.replace("[data-decision-text]", "[data-dictate]");
+	await tap(dictate);
+	await ev(`(() => { const result = [{ transcript: ${fmt(exact)} }]; result.isFinal = true; const r = window.__dictation; r.onresult({ resultIndex: 0, results: [result] }); r.onend(); })()`);
+	check("F: dictated text is editable and has not answered the decision", await ev(`document.querySelector(${fmt(field)}).value`) === exact && (await proposalOf(textDecision.id)).state === "open");
 	await tap(textButton);
 	const answeredText = await until(async () => (await proposalOf(textDecision.id)).answers[0], "exact text answer committed");
 	check("S13 optionless decision commits exact text only on its button", answeredText.text === exact && answeredText.choice === null && answeredText.via === "screen", fmt(answeredText));

@@ -1,3 +1,4 @@
+import { seedPersona } from "./helpers/org-persona.mjs";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
@@ -85,7 +86,7 @@ async function fixture(t) {
 		assert.ok(token, `shown choice ${choice} can receive a grant`);
 		return { token, receipt: await answer(c, choice, token, text) };
 	};
-	await w.ok(OWNER, "registry.hirePropose", { approve: true, persona: { id: "bystander", org: "vlay", name: "Bystander", role: "role" } });
+	seedPersona(w.home, { id: "bystander", org: "vlay", name: "Bystander" });
 	const bystander = await order(w, { title: "Unrelated work" });
 	const bystanderSession = await activate(w, bystander, { assignee: "bystander" });
 	// Routing is finished; only the unrelated assignee's session stays live.
@@ -161,165 +162,6 @@ test("N1 a budget answer grant requires the epoch the owner was shown", expected
 	refused(receipt);
 	assert.deepEqual(f.snapshot(), before);
 });
-
-const typedArtist = { ...artist, name: "Typed Artist", mission: "Design the typed brief", owns: ["illustrations", "layouts"] };
-
-test("control direct hire applies the typed owner input and writes a charter without a card", expected, async (t) => {
-	const f = await fixture(t);
-	const { w } = f;
-	const before = w.proposals();
-	const receipt = await f.cmd(hire.direct, { approve: true, persona: typedArtist });
-	assert.equal(receipt.ok, true, JSON.stringify(receipt));
-	assert.equal(receipt.result.personaId, typedArtist.id);
-	const { state, name, mission, owns } = f.persona(typedArtist.id);
-	assert.deepEqual({ state, name, mission, owns }, { state: "active", name: typedArtist.name, mission: typedArtist.mission, owns: typedArtist.owns });
-	const charter = fs.readFileSync(path.join(w.homeOf(typedArtist.id), "AGENTS.md"), "utf8");
-	assert.ok(charter.includes(typedArtist.mission) && charter.includes("layouts"));
-	assert.deepEqual(w.proposals(), before);
-	f.checkBystander();
-});
-
-test("N2 direct hire with EEXIST leaves no persona, work change, home changes, or onboarding docket", expected, async (t) => {
-	const f = await fixture(t);
-	const blocked = f.w.homeOf(typedArtist.id);
-	fs.writeFileSync(blocked, "Occupied by a file");
-	const before = f.snapshot();
-	const receipt = await f.cmd(hire.direct, { approve: true, persona: typedArtist });
-	assert.deepEqual({
-		ok: receipt.ok, coded: typeof receipt.code === "string" && receipt.code.length > 0,
-		persona: f.persona(typedArtist.id), occupied: fs.readFileSync(blocked, "utf8"),
-		onboarding: f.w.dockets().filter(({ kind, personaId }) => kind === "onboard" && personaId === typedArtist.id),
-	}, { ok: false, coded: true, persona: undefined, occupied: "Occupied by a file", onboarding: [] });
-	assert.deepEqual(f.snapshot(), before);
-});
-
-for (const family of ["retire", "merge", "succession"]) {
-	const { direct, args } = removal[family];
-	const typedArgs = { ...args, reason: `Typed ${family} reason` };
-	test(`control ${family} owner operation applies the typed target without a card tap`, expected, async (t) => {
-		const f = await fixture(t);
-		const { w } = f;
-		const { workId, sessionId } = family === "succession" ? {} : await targetWork(w);
-		if (workId) await w.ok(OWNER, "work.cancel", { workId });
-		const cards = w.proposals();
-		const receipt = await w.exec(OWNER, direct, typedArgs);
-		assert.equal(receipt.ok, true, JSON.stringify(receipt));
-		const source = typedArgs.from ?? typedArgs.personaId;
-		const target = typedArgs.into ?? typedArgs.successor;
-		assert.equal(receipt.result.personaId, source);
-		assert.equal(f.persona(source).state, "retired");
-		assert.deepEqual(f.persona(source).successors, [target]);
-		assert.ok(f.persona(target).predecessors.includes(source));
-		assert.deepEqual(w.proposals(), cards);
-		if (family === "succession") {
-			assert.equal(byId(w.registry().orgs, "vlay").headId, target);
-			assert.equal(f.persona(target).kind, "head");
-		} else {
-			assert.equal(w.item(workId).assignee, "dev");
-			assert.equal(w.item(workId).state, "cancelled");
-			assert.deepEqual(w.stops, [sessionId]);
-			assert.ok(!w.running.has(sessionId));
-		}
-		f.checkBystander();
-	});
-
-	test(`N2 direct ${family} applies owner input without staging a proposal`, expected, async (t) => {
-		const f = await fixture(t);
-		const { w } = f;
-		const { workId, sessionId } = family === "succession" ? {} : await targetWork(w);
-		if (workId) await w.ok(OWNER, "work.cancel", { workId });
-		const before = w.proposals();
-		const receipt = await f.cmd(direct, typedArgs);
-		assert.equal(receipt.ok, true, JSON.stringify(receipt));
-		const source = typedArgs.from ?? typedArgs.personaId;
-		const target = typedArgs.into ?? typedArgs.successor;
-		assert.equal(f.persona(source).state, "retired");
-		assert.deepEqual(f.persona(source).successors, [target]);
-		assert.ok(f.persona(target).predecessors.includes(source));
-		assert.deepEqual(w.proposals(), before);
-		if (family === "succession") {
-			assert.equal(byId(w.registry().orgs, "vlay").headId, target);
-			assert.equal(f.persona(target).kind, "head");
-		} else {
-			assert.equal(w.item(workId).assignee, "dev");
-			assert.equal(w.item(workId).state, "cancelled");
-			assert.ok(!w.running.has(sessionId));
-		}
-		f.checkBystander();
-	});
-}
-
-for (const family of ["retire", "merge"]) {
-	test(`N2 ${family} needs exit receipts for both overlapping launch attempts`, expected, async (t) => {
-		const f = await fixture(t);
-		const { w } = f;
-		const wt = "C:\\fake\\wt.exe";
-		const omo = "C:\\fake\\omo.exe";
-		const prefixes = [];
-		const alive = new Set();
-		const launch = createOrgLauncher({
-			home: f.home, orgHome: w.home, env: { PATH: "C:\\fake;" }, now: () => w.clock,
-			exists: (file) => [wt, omo].includes(file), pidAlive: (pid) => alive.has(pid),
-			pidCommandLine: () => `omo --session ${sessionId}`,
-			setTimer: (fn) => { const timer = { cancelled: false }; queueMicrotask(() => { if (!timer.cancelled) fn(); }); return timer; },
-			clearTimer: (timer) => { timer.cancelled = true; },
-			spawnImpl(cmd, args) {
-				const child = new EventEmitter();
-				if (cmd === wt) prefixes.push(args[args.indexOf("--org-tab-supervisor") + 1]);
-				else assert.equal(cmd, "taskkill");
-				queueMicrotask(() => child.emit("close", 0));
-				return child;
-			},
-		});
-		const fake = { ...w.launcher };
-		let sessionId;
-		w.launcher.launch = (spec) => spec.runtime === "tab" && spec.message.startsWith("org-order") ? launch.launch(spec) : fake.launch(spec);
-		w.launcher.isRunning = (id) => id === sessionId ? launch.isRunning(id) : fake.isRunning(id);
-		w.launcher.sessionEvidence = (id) => id === sessionId ? launch.sessionEvidence(id) : fake.sessionEvidence(id);
-		await w.ok(OWNER, "registry.update", { personaId: "dev", patch: { runtime: "tab" } });
-		const target = await targetWork(w);
-		sessionId = target.sessionId;
-		// Windows Terminal has acknowledged launch one, but its supervisor has not reported start.
-		await w.ok(OWNER, "work.open", { workId: target.workId });
-		assert.equal(prefixes.length, 2);
-		assert.equal(f.sessions().filter((entry) => entry.sessionId === sessionId).length, 2);
-		const [first, second] = prefixes;
-		assert.notEqual(first, second);
-		alive.add(301);
-		fs.writeFileSync(`${first}.start.json`, JSON.stringify({ pid: 301 }));
-		fs.writeFileSync(`${second}.start.json`, JSON.stringify({ pid: 302 }));
-		fs.writeFileSync(`${second}.exit.json`, JSON.stringify({ pid: 302, code: 0, signal: null, error: null }));
-
-		const { direct, args } = removal[family];
-		const before = f.snapshot();
-		const receipt = await w.exec(OWNER, direct, args);
-		assert.equal(receipt.code, "busy", JSON.stringify(receipt));
-		refused(receipt);
-		assert.deepEqual(receipt.sessionIds, [sessionId]);
-		assert.deepEqual(receipt.workIds, [target.workId]);
-		assert.deepEqual(w.stops, []);
-		assert.equal(fs.existsSync(`${first}.exit.json`), false);
-		assert.deepEqual(f.snapshot(), before);
-		f.checkBystander();
-	});
-}
-
-for (const family of ["retire", "merge", "succession"]) {
-	test(`N2 direct ${family} refuses a retired target without staging a partial operation`, expected, async (t) => {
-		const f = await fixture(t);
-		const { w } = f;
-		const { direct, args } = removal[family];
-		const target = args.into ?? args.successor;
-		const retireTarget = { personaId: target, successor: null, reason: "Unavailable target" };
-		await w.ok(OWNER, "registry.retire", retireTarget);
-		const before = f.snapshot();
-		const receipt = await f.cmd(direct, args);
-		refused(receipt);
-		assert.deepEqual(f.snapshot(), before);
-		assert.ok(!["bad_verb", "no_pending", "needs_tap", "not_found"].includes(receipt.code),
-			`the direct verb must validate an existing retired target, not refuse a missing command, proposal or grant: ${receipt.code}`);
-	});
-}
 
 async function checked(f, choices) {
 	const { w } = f;
@@ -485,34 +327,3 @@ for (const revise of [false, true]) {
 	});
 }
 
-for (const family of ["hire", "retire", "merge", "succession"]) {
-	test(`N5 direct ${family} changes only its typed targets and not any card`, expected, async (t) => {
-		const f = await fixture(t);
-		const action = family === "hire" ? hire : removal[family];
-		const args = family === "hire" ? { ...action.args, persona: typedArtist } : action.args;
-		const cards = f.w.proposals();
-		const receipt = await f.cmd(action.direct, args, undefined, `perform-${family}`);
-		assert.equal(receipt.ok, true, JSON.stringify(receipt));
-		assert.deepEqual(f.w.proposals(), cards);
-		if (family === "hire") {
-			assert.equal(f.persona(typedArtist.id).mission, typedArtist.mission);
-			assert.equal(f.persona(typedArtist.id).state, "active");
-			assert.ok(fs.existsSync(path.join(f.w.homeOf(typedArtist.id), "AGENTS.md")));
-		} else {
-			assert.equal(f.persona(args.from ?? args.personaId).state, "retired");
-		}
-		f.checkBystander();
-	});
-}
-
-test("N5 two candidates cannot stage offers on the same routed order", expected, async (t) => {
-	const f = await fixture(t);
-	const { w } = f;
-	const workId = await order(w, { title: "No fit for this order" });
-	await w.ok(SYSTEM, "work.route", { workId });
-	const before = f.snapshot();
-	for (const persona of [artist, writer]) refused(await w.exec(HEAD, hire.direct, { persona, workId }));
-	assert.deepEqual(f.snapshot(), before);
-	assert.equal(w.item(workId).assignee, null);
-	f.checkBystander();
-});

@@ -6,13 +6,13 @@
 	<meta name="color-scheme" content="light dark">
 	<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f3f4f6">
 	<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111214">
-	<meta name="description" content="조직과 담당자, 내 결정, 맡긴 일을 보는 곳">
+	<meta name="description" content="팀과 담당자, 내 결정, 맡긴 일을 보는 곳">
 	<meta name="robots" content="noindex">
 	<link rel="icon" href="data:,">
-	<title>조직</title>
+	<title>팀</title>
 	<style>
 		/*
-		 * 조직 (web/org.html, web/org.js). Tokens are web/inbox.html's `:root` and its dark overrides, copied by name
+		 * 팀 (web/org.html, web/org.js). Tokens are web/inbox.html's `:root` and its dark overrides, copied by name
 		 * and value (DESIGN.md tables), with `--accent-rgb` and `--tap` from web/thread.html. The names under
 		 * "this page" are new: the section heading step, the wide measure with its aside for the two-column
 		 * layout, and the sizes of the meter, the switch and the sheet (scrim and shadow as in web/report.css).
@@ -114,7 +114,7 @@
 		.vh { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 		.page { max-width: var(--measure); margin: 0 auto; padding: var(--s6) var(--s4) var(--s10); }
 
-		/* header: ‹ Inbox, 조직, 대화 */
+		/* header: ‹ Inbox, 팀, 대화 */
 		.top { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); margin-bottom: var(--s5); }
 		.heads { display: flex; align-items: center; gap: var(--s3); min-width: 0; }
 		.tools { display: flex; align-items: center; gap: var(--s2); flex: none; margin-left: auto; }
@@ -270,7 +270,7 @@
 			font-variant-numeric: tabular-nums;
 		}
 
-		/* sections: one column on a phone, an aside beside the main column when wide. 조직, 담당자 and 설정 come from
+		/* sections: one column on a phone, an aside beside the main column when wide. 팀, 담당자 and 설정 come from
 		 * the read that shows the board at all, so its placeholder and its notice above the board are theirs too.
 		 * On one column 내 결정 stands first in .cols while a decision waits (placeDecide in org.js), so the order
 		 * on screen is the order of the document in both layouts. */
@@ -343,7 +343,10 @@
 		.chip-ok, .rec { background: rgb(var(--ok-rgb) / 0.14); color: var(--ok); }
 		.chip-blocked { background: rgb(var(--danger-rgb) / 0.14); color: var(--danger); }
 
-		/* 조직: one block each, label and value pairs */
+		.goal-tree { margin: 0; padding-inline-start: var(--s4); }
+		.goal-tree li + li, .goal-tree .goal-tree { margin-top: var(--s1); }
+
+		/* 팀: one block each, label and value pairs */
 		.block { display: grid; gap: var(--s3); padding: var(--s3) var(--s4); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-row); }
 		.facts { display: grid; gap: var(--s2); margin: 0; }
 		.facts > div { display: grid; grid-template-columns: var(--facts-label) minmax(0, 1fr); column-gap: var(--s3); align-items: baseline; }
@@ -427,7 +430,7 @@
 		.kv dt { min-width: 0; overflow-wrap: anywhere; }
 		.kv dd { flex: none; margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
-		/* forms: 조직 만들기, 채용, 이름 바꾸기 */
+		/* forms: 팀 만들기, 채용, 이름 바꾸기 */
 		.panel { display: grid; gap: var(--s4); padding: var(--s4); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-row); }
 		/* the one panel of a page with nothing else on it stands in the middle of the column */
 		.start { max-width: var(--panel); margin-inline: auto; }
@@ -457,10 +460,7 @@
 		.org-rows[data-single] .org-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 		.org-rows[data-single] .ctl { display: none; }
 		.add { justify-self: start; }
-		.hire { margin-top: var(--s4); }
-		.hire > summary { display: inline-flex; gap: var(--s2); }
-		.hire[open] > summary { margin-bottom: var(--s3); }
-		.hire > summary::before { border-color: currentColor; }
+
 
 		/* a row with its control at the end: the switches (회사 자료 PC, 음성 업체) and 멈추기 */
 		.ctl-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); min-height: var(--tap); }
@@ -580,7 +580,7 @@
 		<header class="top">
 			<div class="heads">
 				<a class="back" href="/">‹ Inbox</a>
-				<h1>조직</h1>
+				<h1>팀</h1>
 			</div>
 			<nav class="tools" aria-label="도구">
 				<a class="ctl" href="/live">대화</a>
@@ -594,16 +594,16 @@
 			<div class="sk" id="stateWait" aria-hidden="true"><i></i><i></i></div>
 
 			<form class="panel start" id="startForm" novalidate hidden>
-				<h2>조직 만들기</h2>
+				<h2>팀 만들기</h2>
 				<label class="field">
-					<span class="label">총괄비서 이름</span>
+					<span class="label">총괄 이름</span>
 					<input type="text" name="chief" autocomplete="off">
 				</label>
-				<div class="orgs-field" role="group" aria-label="조직">
+				<div class="orgs-field" role="group" aria-label="팀">
 					<div class="org-rows" id="orgRows">
-						<div class="org-row" aria-hidden="true"><span class="label">조직 이름</span><span class="label">조직장 이름</span></div>
+						<div class="org-row" aria-hidden="true"><span class="label">팀 이름</span><span class="label">리더 이름</span></div>
 					</div>
-					<button type="button" class="ctl add" id="addOrg">조직 추가</button>
+					<button type="button" class="ctl add" id="addOrg">팀 추가</button>
 				</div>
 				<label class="ctl-row">
 					<span class="switch-label">
@@ -623,51 +623,22 @@
 					<button type="button" class="btn" id="resume">재개</button>
 				</div>
 				<nav class="jump" aria-label="섹션">
-					<a href="#orgs">조직</a>
+					<a href="#orgs">팀</a>
 					<a href="#people">담당자</a>
 					<a href="#decide">내 결정<span class="count" id="decideCount" hidden></span></a>
 					<a href="#work">일</a>
 					<a href="#calendar">일정</a>
-					<a href="#changes">조직 구조 변경</a>
-					<a href="#improve">개선</a>
 					<a href="#settings">설정</a>
 				</nav>
 				<div class="cols" id="cols">
 					<div class="col">
 						<section class="sec" id="orgs" aria-labelledby="orgsTitle">
-							<div class="sec-head"><h2 id="orgsTitle">조직</h2><span class="sum" id="orgsSum"></span></div>
+							<div class="sec-head"><h2 id="orgsTitle">팀</h2><span class="sum" id="orgsSum"></span></div>
 							<div class="sec-body" id="orgsBody"></div>
 						</section>
 						<section class="sec" id="people" aria-labelledby="peopleTitle">
 							<div class="sec-head"><h2 id="peopleTitle">담당자</h2><span class="sum" id="peopleSum"></span></div>
 							<div class="sec-body" id="peopleBody"></div>
-							<details class="hire" id="hire">
-								<summary class="ctl">채용</summary>
-								<form class="panel" id="hireForm" novalidate>
-									<label class="field" id="hireOrgField">
-										<span class="label">조직</span>
-										<select name="org" id="hireOrg"></select>
-									</label>
-									<label class="field">
-										<span class="label">이름</span>
-										<input type="text" name="name" autocomplete="off">
-									</label>
-									<label class="field">
-										<span class="label">역할</span>
-										<input type="text" name="role" autocomplete="off">
-									</label>
-									<label class="field">
-										<span class="label">임무</span>
-										<textarea name="mission" rows="2"></textarea>
-									</label>
-									<label class="field">
-										<span class="label">맡는 일</span>
-										<input type="text" name="owns" autocomplete="off" placeholder="예: 코드, 배포">
-									</label>
-									<p class="status is-error" id="hireStatus" role="status"></p>
-									<div class="actions"><button type="submit" class="btn" id="hireSubmit">채용</button></div>
-								</form>
-							</details>
 						</section>
 					</div>
 					<div class="col" id="main">
@@ -685,18 +656,6 @@
 							<div class="sec-head"><h2 id="calendarTitle">일정</h2><span class="sum" id="calendarSum"></span></div>
 							<div class="notice" id="calendarError" role="status" hidden><span>불러오지 못했습니다</span><button type="button" data-retry>다시 시도</button></div>
 							<div class="sec-body" id="calendarBody" aria-busy="true"><div class="sk" aria-hidden="true"><i></i><i></i></div></div>
-						</section>
-						<section class="sec" id="changes" aria-labelledby="changesTitle">
-							<div class="sec-head"><h2 id="changesTitle">조직 구조 변경</h2></div>
-							<div class="row-actions">
-								<button class="ctl" type="button" data-direct-retire>직접 퇴임 · 승계</button>
-								<button class="ctl" type="button" data-direct-merge>직접 병합</button>
-							</div>
-						</section>
-						<section class="sec" id="improve" aria-labelledby="improveTitle">
-							<div class="sec-head"><h2 id="improveTitle">개선</h2><span class="sum" id="improveSum"></span></div>
-							<div class="notice" id="improveError" role="status" hidden><span>불러오지 못했습니다</span><button type="button" data-retry>다시 시도</button></div>
-							<div class="sec-body" id="improveBody" aria-busy="true"><div class="sk" aria-hidden="true"><i></i><i></i></div></div>
 						</section>
 						<section class="sec" id="settings" aria-labelledby="settingsTitle">
 							<div class="sec-head"><h2 id="settingsTitle">설정</h2></div>

@@ -1,3 +1,4 @@
+import { seedPersona } from "./helpers/org-persona.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -67,11 +68,10 @@ test("the id office is reserved for the chief's home", (t) => {
 		assert.equal(codeOf(() => attempt.registry.init(args)), "reserved_id");
 		assert.equal(attempt.registry.load(), null);
 	}
-	const { registry } = setup(t);
+	const { home, registry } = setup(t);
 	initOrg(registry);
 	assert.equal(codeOf(() => registry.addRemote({ id: "office", name: "Far", base: "http://127.0.0.1:4409" })), "reserved_id");
-	registry.hirePropose({ id: "writer", org: "acme", name: "Sora" });
-	registry.hireApprove("writer");
+	seedPersona(home, { id: "writer", org: "acme", name: "Sora" });
 	const loaded = registry.load();
 	const orgDraft = structuredClone(loaded);
 	orgDraft.orgs[0].id = "office";
@@ -100,27 +100,12 @@ test("a refused init leaves nothing behind and the same instance can retry", (t)
 	assert.deepEqual(registry.validate(registry.load()), []);
 });
 
-test("a refused hirePropose leaves the stored registry unchanged", (t) => {
-	const { registry } = setup(t);
-	initOrg(registry);
-	const before = structuredClone(registry.load());
-	assert.equal(codeOf(() => registry.hirePropose({ id: "bad-one", org: "acme", name: BANNED_UPPER })), "banned_name");
-	assert.deepEqual(registry.load(), before);
-	assert.equal(registry.get("bad-one"), null);
-	assert.deepEqual(registry.validate(registry.load()), []);
-});
-
 test("budgets without an explicit value take the seeds, never zero", (t) => {
 	const { registry } = setup(t);
 	const initial = initOrg(registry);
 	assert.deepEqual(initial.orgs[0].budget, { period: "week", usd: 100 });
 	assert.deepEqual(initial.personas.find((persona) => persona.kind === "chief").budget, { period: "week", usd: 10 });
 	assert.deepEqual(initial.personas.find((persona) => persona.kind === "head").budget, { period: "week", usd: 15 });
-	const role = registry.hirePropose({ id: "writer", org: "acme", name: "Sora" });
-	assert.deepEqual(role.budget, { period: "week", usd: 25 });
-	registry.hireApprove("writer");
-	const paid = registry.hirePropose({ id: "editor", org: "acme", name: "Nari", budget: { period: "week", usd: 40 } });
-	assert.deepEqual(paid.budget, { period: "week", usd: 40 });
 	const remote = registry.addRemote({ id: "branch", name: "Branch", base: "http://127.0.0.1:4409" });
 	assert.deepEqual(remote.budget, { period: "week", usd: 100 });
 	assert.deepEqual(registry.validate(registry.load()), []);
@@ -129,66 +114,32 @@ test("budgets without an explicit value take the seeds, never zero", (t) => {
 test("a banned name returns banned_name in either script or case", (t) => {
 	const { registry } = setup(t);
 	initOrg(registry);
-	assert.equal(codeOf(() => registry.hirePropose({ id: "bad-one", org: "acme", name: BANNED_KO })), "banned_name");
-	assert.equal(codeOf(() => registry.hirePropose({ id: "bad-two", org: "acme", name: BANNED_UPPER })), "banned_name");
 	assert.equal(codeOf(() => registry.rename("acme-head", BANNED_MIXED)), "banned_name");
 });
 
-test("thinking medium on a role returns effort_floor", (t) => {
+test("thinking medium on a persona returns effort_floor", (t) => {
 	const { registry } = setup(t);
 	initOrg(registry);
-	const persona = { id: "writer", org: "acme", name: "Sora", thinking: "medium" };
-	assert.equal(codeOf(() => registry.hirePropose(persona)), "effort_floor");
-	registry.hirePropose({ ...persona, thinking: "high" });
-	registry.hireApprove("writer");
-	assert.equal(codeOf(() => registry.update("writer", { thinking: "medium" })), "effort_floor");
+	assert.equal(codeOf(() => registry.update("acme-head", { thinking: "medium" })), "effort_floor");
 });
 
 test("a duplicate id is refused", (t) => {
 	const { registry } = setup(t);
 	initOrg(registry);
-	assert.equal(codeOf(() => registry.hirePropose({ id: "acme-head", org: "acme", name: "Other" })), "duplicate_id");
-	assert.equal(codeOf(() => registry.hirePropose({ id: "acme", org: "acme", name: "Other" })), "duplicate_id");
 	assert.equal(codeOf(() => registry.addRemote({ id: "acme", name: "Far", base: "http://127.0.0.1:4409" })), "duplicate_id");
 });
 
 test("rename keeps memoryId and the computed home", (t) => {
 	const { registry } = setup(t);
 	initOrg(registry);
-	const hired = registry.hirePropose({ id: "writer", org: "acme", name: "Sora" });
-	registry.hireApprove("writer");
-	const memoryId = hired.memoryId;
-	const home = hired.home;
-	const renamed = registry.rename("writer", "Sora Two");
+	const original = registry.get("acme-head");
+	const memoryId = original.memoryId;
+	const home = original.home;
+	const renamed = registry.rename("acme-head", "Sora Two");
 	assert.equal(renamed.name, "Sora Two");
 	assert.equal(renamed.memoryId, memoryId);
 	assert.equal(renamed.home, home);
-	assert.equal(codeOf(() => registry.rename("acme-head", "sora two")), "duplicate_name");
-});
-
-test("retireApprove retires, keeps the home and links successor and predecessor", (t) => {
-	const { registry } = setup(t);
-	initOrg(registry);
-	registry.hirePropose({ id: "writer", org: "acme", name: "Sora" });
-	registry.hireApprove("writer");
-	registry.hirePropose({ id: "writer-two", org: "acme", name: "Nari" });
-	registry.hireApprove("writer-two");
-	const before = registry.get("writer");
-	const home = before.home;
-	registry.retirePropose("writer", { successor: "writer-two", reason: "handover" });
-	const retired = registry.retireApprove("writer");
-	assert.equal(retired.state, "retired");
-	assert.equal(retired.home, home);
-	assert.deepEqual(retired.successors, ["writer-two"]);
-	assert.deepEqual(registry.get("writer-two").predecessors, ["writer"]);
-	assert.equal(registry.head("acme").id, "acme-head");
-});
-
-test("a second head for one organization is refused", (t) => {
-	const { registry } = setup(t);
-	initOrg(registry);
-	assert.equal(codeOf(() => registry.hirePropose({ id: "second-head", org: "acme", name: "Other", kind: "head" })), "head_exists");
-	assert.equal(activeHeads(registry, "acme").length, 1);
+	assert.equal(codeOf(() => registry.rename("chief-1", "sora two")), "duplicate_name");
 });
 
 test("addRemote creates an organization without a head that validates clean", (t) => {
@@ -200,7 +151,6 @@ test("addRemote creates an organization without a head that validates clean", (t
 	assert.equal(registry.head("branch"), null);
 	assert.deepEqual(registry.personasOf("branch"), []);
 	assert.deepEqual(registry.validate(registry.load()), []);
-	assert.equal(codeOf(() => registry.hirePropose({ id: "far-role", org: "branch", name: "Far" })), "remote_persona");
 });
 
 test("addRemote refuses a base with a path, query or fragment", (t) => {
@@ -215,63 +165,12 @@ test("addRemote refuses a base with a path, query or fragment", (t) => {
 test("update refuses a patch containing id or home and applies allowed fields", (t) => {
 	const { registry } = setup(t);
 	initOrg(registry);
-	registry.hirePropose({ id: "writer", org: "acme", name: "Sora" });
-	registry.hireApprove("writer");
-	assert.equal(codeOf(() => registry.update("writer", { id: "other" })), "bad_field");
-	assert.equal(codeOf(() => registry.update("writer", { home: "/tmp/other" })), "bad_field");
-	assert.equal(codeOf(() => registry.update("writer", { org: "other" })), "bad_field");
-	const updated = registry.update("writer", { mission: "write", owns: ["docs"] });
+	assert.equal(codeOf(() => registry.update("acme-head", { id: "other" })), "bad_field");
+	assert.equal(codeOf(() => registry.update("acme-head", { home: "/tmp/other" })), "bad_field");
+	assert.equal(codeOf(() => registry.update("acme-head", { org: "other" })), "bad_field");
+	const updated = registry.update("acme-head", { mission: "write", owns: ["docs"] });
 	assert.equal(updated.mission, "write");
 	assert.deepEqual(updated.owns, ["docs"]);
-	assert.deepEqual(registry.validate(registry.load()), []);
-});
-
-test("retiring a head needs a successor and keeps exactly one head", (t) => {
-	const { registry } = setup(t);
-	initOrg(registry);
-	registry.hirePropose({ id: "branch-manager", org: "acme", name: "Nari" });
-	registry.hireApprove("branch-manager");
-	assert.equal(activeHeads(registry, "acme").length, 1);
-	assert.equal(codeOf(() => registry.retirePropose("acme-head", { reason: "away" })), "successor_required");
-	registry.retirePropose("acme-head", { successor: "branch-manager", reason: "away" });
-	registry.retireApprove("acme-head");
-	const heads = activeHeads(registry, "acme");
-	assert.equal(heads.length, 1);
-	assert.equal(heads[0].id, "branch-manager");
-	assert.equal(registry.head("acme").id, "branch-manager");
-	assert.equal(registry.get("acme-head").state, "retired");
-	assert.deepEqual(registry.validate(registry.load()), []);
-});
-
-test("reject clears a proposed hire, retire or merge", (t) => {
-	const { registry } = setup(t);
-	initOrg(registry);
-	registry.hirePropose({ id: "writer", org: "acme", name: "Sora" }, { kind: "owner", personaId: "chief-1" }, { workId: "w-1" });
-	assert.equal(registry.get("writer").pending.workId, "w-1");
-	registry.reject("hire", "writer");
-	assert.equal(registry.get("writer"), null);
-	registry.hirePropose({ id: "writer-two", org: "acme", name: "Nari" });
-	registry.hireApprove("writer-two");
-	registry.retirePropose("writer-two", {});
-	registry.reject("retire", "writer-two");
-	assert.equal(registry.get("writer-two").state, "active");
-	assert.equal(registry.get("writer-two").retirePending, undefined);
-	registry.mergePropose({ from: "writer-two", into: "acme-head", reason: "same work" });
-	registry.reject("merge", "writer-two");
-	assert.equal(registry.get("writer-two").state, "active");
-	assert.equal(registry.get("writer-two").pendingMerge, undefined);
-});
-
-test("mergeApprove retires from and links it to into", (t) => {
-	const { registry } = setup(t);
-	initOrg(registry);
-	registry.hirePropose({ id: "writer", org: "acme", name: "Sora" });
-	registry.hireApprove("writer");
-	registry.mergePropose({ from: "writer", into: "acme-head", reason: "same work" });
-	const retired = registry.mergeApprove({ from: "writer", into: "acme-head" });
-	assert.equal(retired.state, "retired");
-	assert.deepEqual(retired.successors, ["acme-head"]);
-	assert.deepEqual(registry.get("acme-head").predecessors, ["writer"]);
 	assert.deepEqual(registry.validate(registry.load()), []);
 });
 
