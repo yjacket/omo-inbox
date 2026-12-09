@@ -9,13 +9,64 @@ import { createKernel } from "../src/org/kernel.mjs";
 import { memoryIdFor } from "../src/org/paths.mjs";
 import { personaModelOptions } from "../src/org/registry.mjs";
 import { appendJsonl, makeId } from "../src/org/store.mjs";
-import { CHIEF, DEV, HEAD, OWNER, SYSTEM, order, setup, world } from "./helpers/org-world.mjs";
+import { CHIEF, DEV, HEAD, OWNER, SYSTEM, activate, order, setup, world } from "./helpers/org-world.mjs";
 
 const HIRE = { org: "vlay", name: "미래", job: "문서를 점검합니다" };
 const model = personaModelOptions().models[0];
 const modelAndThinking = { model, thinking: "xhigh" };
 const find = (w, id) => w.registry().personas.find((row) => row.id === id);
 const idFor = (w, commandId) => makeId("person", w.clock, () => crypto.createHash("sha256").update(`${commandId}\0${0}`).digest());
+
+test("a fired persona's historical order stays readable but CLI open never resumes it", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const workId = await order(w);
+	const sessionId = await activate(w, workId);
+	w.running.delete(sessionId);
+	await w.ok(OWNER, "work.cancel", { workId });
+	await w.ok(OWNER, "persona.fire", { personaId: DEV.personaId });
+	const item = w.kernel.query.workItem(workId);
+	assert.equal(item.state, "cancelled");
+	assert.equal(item.assignee, DEV.personaId);
+	const launchCount = w.launchCalls;
+	const out = [], err = [];
+	const exit = await runOrg(["open", workId], {
+		call: async (_method, _route, { commandId, verb, args }) => {
+			const json = await w.exec(OWNER, verb, args, commandId);
+			return { status: json.ok ? 200 : 409, json };
+		},
+		uuid: () => "cli-open-fired", env: {}, sessionOf: () => ({ id: null }),
+		out: (line) => out.push(line), err: (line) => err.push(line),
+	});
+	assert.deepEqual({ exit, err, out, launches: w.launchCalls - launchCount }, { exit: 1, err: ["persona_fired"], out: [], launches: 0 });
+	assert.deepEqual(w.kernel.query.workItem(workId), item);
+});
+
+test("a pending draft must be readdressed after its requested persona is fired", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { draft } = await w.ok(OWNER, "work.draft", {
+		to: "개발자", title: "문서 수정", body: "문서를 고쳐 주세요", doneWhen: ["최신 문서"],
+	});
+	assert.equal(draft.requested, DEV.personaId);
+	const earlierWorkId = await order(w);
+	const earlier = w.item(earlierWorkId);
+	assert.equal(earlier.requested, DEV.personaId);
+	await w.ok(OWNER, "persona.fire", { personaId: DEV.personaId });
+	const confirm = (revision) => w.exec(OWNER, "work.confirm", { draftId: draft.id, revision, via: "screen", tap: true });
+	const refused = await confirm(draft.revision);
+	assert.deepEqual({ ok: refused.ok, code: refused.code, items: w.items(), dockets: w.dockets() },
+		{ ok: false, code: "persona_fired", items: [earlier], dockets: [] });
+	const revised = await w.ok(OWNER, "work.revise", { draftId: draft.id, patch: { to: "검수자" } });
+	const accepted = await confirm(revised.draft.revision);
+	assert.equal(accepted.ok, true);
+	await w.tick();
+	const route = w.dockets().find(({ kind, workId }) => kind === "route" && workId === accepted.result.workId);
+	assert.equal((await w.kernel.query.docket(route.id)).facts.work.requested, "qa");
+	const earlierRoute = w.dockets().find(({ kind, workId }) => kind === "route" && workId === earlierWorkId);
+	assert.equal((await w.kernel.query.docket(earlierRoute.id)).facts.work.requested, null);
+	assert.equal(w.item(earlierWorkId).requested, DEV.personaId, "historical records retain their original recipient");
+});
 
 function snapshot(w) {
 	return {

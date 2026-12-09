@@ -5,6 +5,8 @@ import path from "node:path";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 import { createServer } from "../src/server.mjs";
 import { createReopener } from "../src/reopen.mjs";
+import { appendJsonl } from "../src/org/store.mjs";
+import { DEV, OWNER, setup } from "./helpers/org-world.mjs";
 
 const START = Date.parse("2026-10-17T00:00:00Z");
 const TAILNET = { "x-forwarded-for": "100.64.0.50", "tailscale-user-login": "owner@example.com" };
@@ -20,6 +22,7 @@ async function withServer(t, options = {}) {
 		config: { v: 1, port: 0, publicBase: null, pcTailnetIps: ["100.64.0.9"] },
 		now: () => new Date(START),
 		reopener: options.reopener,
+		env: options.orgHome ? { ...process.env, OMO_ORG_HOME: options.orgHome, INBOX_ORG_MEMORY_ROOT: path.join(tmp.home, "memory") } : process.env,
 	});
 	const { port } = await server.listen();
 	t.after(async () => {
@@ -57,6 +60,21 @@ const okReopener = (calls = []) => ({
 		calls.push({ sid, thread });
 		return { ok: true, via: "wt" };
 	},
+});
+
+test("thread reopen refuses a fired persona's session without calling the reopener", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	appendJsonl(path.join(w.home, "sessions.jsonl"), { sessionId: SID, personaId: DEV.personaId });
+	w.launcher.sessionEvidence = () => ({ attempts: [{ terminal: true }] });
+	const calls = [];
+	const ctx = await withServer(t, { orgHome: w.home, reopener: okReopener(calls) });
+	await seed(ctx, { cwd: w.homeOf(DEV.personaId) });
+	const reopen = () => postJson(ctx, `/api/threads/${SID}/reopen`);
+	assert.deepEqual(await reopen(), { status: 200, body: { ok: true, via: "wt" } });
+	await w.ok(OWNER, "persona.fire", { personaId: DEV.personaId });
+	assert.deepEqual({ ...await reopen(), calls: calls.length }, { status: 409, body: { error: "persona_fired" }, calls: 1 });
+	assert.equal((await getJson(ctx, `/api/threads/${SID}`)).status, 200);
 });
 
 test("a known session is reopened through the injected reopener; the body is ignored", async (t) => {

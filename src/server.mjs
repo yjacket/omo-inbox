@@ -1182,6 +1182,7 @@ export function createServer({
 				if (error.code === "not_found") return sendJson(res, 404, { error: "not_found" });
 				throw error;
 			}
+			if (org.firedSession(sid)) return sendJson(res, 409, { error: "persona_fired" });
 			if (isLive(sid) || isRecent(sid)) return sendJson(res, 409, { error: "live" });
 			const result = await reopenSessions.reopen(sid, view.thread);
 			appendLog(dir.logs, `relaunch ${sid} -> ${result.ok ? result.via : result.error}`);

@@ -195,6 +195,10 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	const allProposals = () => listJson(P.proposals).filter(({ family }) => !isStructureDecision(family));
 	const allReminders = () => listJson(P.reminders);
 	const sessionList = () => readJsonl(P.sessions).records;
+	const personaForSession = (sessionId, registry) => {
+		const session = sessionList().find((entry) => entry.sessionId === sessionId);
+		return session ? (registry ?? registryData())?.personas.find((entry) => entry.id === session.personaId) : undefined;
+	};
 	const topicEvents = () => readJsonl(P.topicsEvents).records;
 	const calendarNow = () => readJson(P.calendar, { v: 1, items: [] });
 	const goalsOf = (org) => (isId(org) ? readJson(P.orgGoals(org), []) : []);
@@ -653,6 +657,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		const line = intent.session;
 		try {
 			if (sessionList().some((entry) => entry.commandId === line.commandId)) return {};
+			if (registryData()?.personas.some(({ id, state }) => id === line.personaId && state === "retired")) return { error: "persona_fired" };
 			if (await launcher.isRunning(sessionId)) {
 				appendJsonl(P.sessions, line);
 				return {};
@@ -1415,6 +1420,10 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (args.revision !== draft.revision) fail("stale_revision", `${draft.id} was revised`);
 			const confirmed = confirmDraft(draft, args);
 			if (!confirmed.ok) fail(confirmed.code, `the draft is not confirmed: ${confirmed.code}`);
+			const fired = confirmed.message
+				? personaForSession(confirmed.message.session, ctx.registry)?.state === "retired"
+				: ctx.registry.personas.some(({ id, state }) => state === "retired" && (id === draft.requested || id === draft.to.personaId));
+			if (fired) fail("persona_fired", "choose a new recipient before confirming");
 			ctx.tx.telemetry.push({ event: "intake.confirmed" });
 			if (confirmed.message) {
 				ctx.tx.put(P.draftFile(draft.id), { ...draft, state: "confirmed" });
@@ -1536,7 +1545,10 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (paused()) fail("paused", "the organization is paused");
 			if (!item.sessionId || !item.assignee) fail("bad_state", `${item.id} has no session to open`);
 			const registry = ctx.registry;
-			const persona = registry.personas.find((entry) => entry.id === item.assignee);
+			const persona = need(registry.personas.find((entry) => entry.id === item.assignee), "assignee");
+			if (persona.state === "retired" || personaForSession(item.sessionId, registry)?.state === "retired") {
+				fail("persona_fired", "a fired persona's session cannot be reopened");
+			}
 			const org = registry.orgs.find((entry) => entry.id === persona.org) ?? persona;
 			const usage = usageFor(registry, ctx.policy, ctx.at);
 			const verdict = canLaunch({ persona, org, personaUsage: usage.personas[persona.id] ?? 0, orgUsage: usage.orgs[persona.org] ?? 0 });
@@ -2103,10 +2115,11 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				.sort((left, right) => left.n - right.n);
 		},
 		actorForSession(sessionId) {
-			const session = sessionList().find((entry) => entry.sessionId === sessionId);
-			if (!session) return null;
-			const persona = registryData()?.personas.find((entry) => entry.id === session.personaId);
+			const persona = personaForSession(sessionId);
 			return persona ? { kind: persona.kind, personaId: persona.id } : null;
+		},
+		firedSession(sessionId) {
+			return personaForSession(sessionId)?.state === "retired";
 		},
 	};
 

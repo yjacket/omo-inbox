@@ -421,7 +421,8 @@ async function pick(type, id) {
 		return;
 	}
 	if (type === "persona") {
-		const persona = org.data.personas.find((entry) => entry.id === id);
+		const persona = org.data?.personas.find((entry) => entry.id === id && entry.state === "active");
+		if (!persona) return;
 		addressee = { type, id, org: persona.org, name: persona.name };
 	} else {
 		addressee = { type, id, name: sessionTitle(sessions.rows.find((row) => row.session === id)) };
@@ -1005,6 +1006,9 @@ async function loadOrg() {
 		const data = await getJson("/api/org/state");
 		org = { status: "ok", data };
 		organized = data.exists;
+		if (addressee?.type === "persona" && !data.personas?.some(({ id, state }) => id === addressee.id && state === "active")) {
+			addressee = null;
+		}
 	} catch (error) {
 		console.error("live: organization not loaded", error);
 		org = { status: "error" };
