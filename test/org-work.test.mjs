@@ -256,8 +256,8 @@ test("an accept on a report with an unmet criterion gets no_evidence", () => {
 
 	const empty = goodReport();
 	empty.doneWhen[1] = { criterion: "reviewed", met: true, evidence: "" };
-	item = atActive();
-	item = run(item, "report", { report: empty }, roleA).item;
+	item = run(atActive(), "report", { report: empty }, roleA).item;
+	assert.equal(item.report.doneWhen[1].evidenceStatus, "invalid");
 	assert.equal(codeOf(() => run(item, "check", { accept: true }, head)), "no_evidence");
 });
 

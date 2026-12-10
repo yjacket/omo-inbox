@@ -355,8 +355,9 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		const { tz } = policy();
 		const text = readback(draft, await registryOf(), tz);
 		state.draft = { ...draft, readback: text, deadline: draft.due ? dueText(draft.due, tz) : null };
-		const heard = isSessionMessage(draft) && !draft.to.name ? null : wholeSpeech(`${text} ${SPEECH.needs_tap}`);
 		state.restate = null;
+		if (draft.refusal) return { ...refused(draft.refusal, text), draft: state.draft };
+		const heard = isSessionMessage(draft) && !draft.to.name ? null : wholeSpeech(`${text} ${SPEECH.needs_tap}`);
 		return heard === null ? { ...refused("needs_tap"), draft: state.draft } : { ok: true, speech: heard, draft: state.draft };
 	}
 

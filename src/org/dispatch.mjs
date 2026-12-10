@@ -1,4 +1,4 @@
-import { canLaunch, periodStart } from "./budget.mjs";
+import { canLaunch, OVERALL_BUDGET_ID, periodStart } from "./budget.mjs";
 import { tzOffsetMin } from "./policy.mjs";
 import { answeredOption, isUnanswered, optionsOf } from "./proposals.mjs";
 import { makeId } from "./store.mjs";
@@ -46,7 +46,10 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 	const personas = new Map(registry.personas.map((persona) => [persona.id, persona]));
 	const orgs = new Map(registry.orgs.map((org) => [org.id, org]));
 	const chief = registry.personas.find((persona) => persona.kind === "chief");
-	const headOf = (orgId) => personas.get(orgs.get(orgId).headId);
+	const headOf = (orgId) => {
+		const head = personas.get(orgs.get(orgId)?.headId);
+		return head?.state === "active" && head.kind === "head" && head.org === orgId ? head : null;
+	};
 	const ackMs = policy.audit.ackTimeoutMin * 60000;
 	const history = new Map(items.map((item) => [item.id, []]));
 	for (const event of events) history.get(event.workId)?.push(event);
@@ -128,13 +131,17 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 		});
 	};
 
-	/** The chief belongs to no registered organization, so only the persona cap bounds it. */
 	const budgetOf = (persona) => {
-		const org = orgs.get(persona.org) ?? persona;
+		const org = orgs.get(persona.org);
 		const personaUsage = usage.personas[persona.id] ?? 0;
 		const orgUsage = usage.orgs[persona.org] ?? 0;
-		const verdict = canLaunch({ persona, org, personaUsage, orgUsage });
+		const overallCap = policy.budget.overallUsd;
+		const overallUsage = usage.overall ?? 0;
+		const verdict = canLaunch({ persona, org, personaUsage, orgUsage, overallCap, overallUsage });
 		if (verdict.ok) return null;
+		if (verdict.code === "budget_overall") {
+			return { scope: { type: "overall", id: OVERALL_BUDGET_ID }, org: chief.org, name: "전체", cap: overallCap, used: overallUsage };
+		}
 		return verdict.code === "budget_persona"
 			? { scope: { type: "persona", id: persona.id }, org: persona.org, name: persona.name, cap: persona.budget.usd, used: personaUsage }
 			: { scope: { type: "org", id: org.id }, org: org.id, name: org.name, cap: org.budget.usd, used: orgUsage };
@@ -186,7 +193,13 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 	};
 
 	const workDocket = (kind, item) => {
-		const fields = { org: item.org, personaId: headOf(item.org).id, subject: { type: "work", id: item.id }, workId: item.id };
+		const head = headOf(item.org);
+		if (!head) {
+			if (kind === "route" && !proposals.some((p) => p.routeAsk && p.workId === item.id)) command("proposal.open", { family: "ask", routeAsk: true, org: item.org, workId: item.id,
+				question: `${item.title}: 맡길 팀이나 리더를 찾지 못했습니다. 어느 팀이나 리더에게 맡길까요?` });
+			return;
+		}
+		const fields = { org: item.org, personaId: head.id, subject: { type: "work", id: item.id }, workId: item.id };
 		ensureDocket(kind, fields, item.title);
 	};
 
@@ -205,8 +218,9 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 			const answered = list.findLast((event) => ANSWERING_EVENTS.has(event.type))?.seq ?? 0;
 			const since = list.filter((event) => event.seq > answered);
 			if (since.filter((event) => event.type === "delivered" && event.data.resume).length >= 2) {
-				if (!since.some((event) => event.type === "demand" && event.data.defect === "silent")) {
-					command("work.demand", { workId: item.id, to: headOf(item.org).id, defect: "silent", want: "맡은 세션이 보고 없이 끝났습니다. 다시 배정하거나 막힌 곳을 확인하세요." });
+				const head = headOf(item.org);
+				if (head && !since.some((event) => event.type === "demand" && event.data.defect === "silent")) {
+					command("work.demand", { workId: item.id, to: head.id, defect: "silent", want: "맡은 세션이 보고 없이 끝났습니다. 다시 배정하거나 막힌 곳을 확인하세요." });
 				}
 				continue;
 			}
@@ -257,7 +271,9 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 
 	// Rule 16.
 	for (const item of items) {
-		if (item.state === "hold" && item.hold.reason === "budget" && !budgetOf(personas.get(item.assignee))) command("work.resume", { workId: item.id });
+		if (item.state !== "hold" || item.hold.reason !== "budget") continue;
+		const persona = personas.get(item.assignee);
+		if (persona?.state === "active" && !budgetOf(persona)) command("work.resume", { workId: item.id });
 	}
 
 	// Rule 17.
@@ -277,7 +293,7 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 				return raise?.period === period && raise.scope?.type === scope.type && raise.scope.id === scope.id;
 			});
 			if (asked) continue;
-			const usd = Math.ceil(used + cap);
+			const usd = Math.max(Math.floor(used) + 1, Math.ceil(used + cap));
 			const speakable = `${name}의 이번 주 예산 ${cap}달러를 다 썼습니다. 상한을 ${usd}달러로 올릴까요, 다음 주까지 기다릴까요?`;
 			command("proposal.open", {
 				family: "budget",

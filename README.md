@@ -796,6 +796,8 @@ In an expanded `담당자` row, tap `해고`, then confirm with `해고` or back
 Past work and threads stay readable. Opening a fired persona's past work or reopening its session is refused with `persona_fired`. A draft still addressed to a fired persona cannot be confirmed until its recipient is changed. When `/live` refreshes the roster, it clears a selected persona who was fired, so the next draft has no explicit recipient override.
 
 ### Work orders
+A report with missing or invalid evidence is still filed for review, with the evidence gaps marked per criterion. The head can return it for rework. Accepting the report or completing the work requires every criterion to be met and supported by non-blank text, a reference with a non-blank `ref`, or a non-empty list of those; otherwise it returns `no_evidence`.
+
 An instruction becomes a draft, is read back, and turns into a work item when the owner taps `보내기` on its card. States: intake, ready, routed, assigned, active, check, decide, done; plus coord, hold and cancelled (cancel is the owner's only). A launched session gets only the fixed message `org-order <workId>` or `org-docket <docketId>` and pulls the content through the CLI. A persona's session is stopped only when the server started it itself or the process's command line shows the session id. Each item names its goal, why, when it's done, its due time and whether it can be undone. Every change is a command: the same `commandId` replays the first result, and a stale `rev` is refused with `stale`.
 
 ### Coordination
@@ -805,9 +807,13 @@ An assignee that needs another persona's work sends `order coord`; the head gets
 A head routes, assigns, splits and checks the work of its own organization only. It sets goals through a proposal and divides its organization's budget among its personas within the organization's cap. If no existing persona fits an order, it leaves the order unassigned and asks the owner in its report. An item sent back more than 3 times (`audit.reworkRounds`) is held and opens a rework proposal.
 
 ### Chief secretary
+The chief takes no work orders. An order addressed to the chief is refused with `chief_cannot_receive_work`, and the read-back card asks the owner to choose a team or leader. If an already accepted order has no team or active leader to route it, dispatch asks the owner instead of failing the tick.
+
 The chief secretary doesn't speak in `/live`; the owner talks with the voice assistant there. Its reminders, relayed demands and after-reports reach the owner through the items the voice assistant hands over and through notices. The chief secretary answers decisions in the owner's place only when the decision is class auto: reversible, inside an active goal and inside the budget. It tells the owner afterwards in one reminder. Spending beyond budget, irreversible or destructive effects, public or external sends, and goal or budget changes stay with the owner (`policy.decision.owner`). Spending, irreversible and public effects also need a tap on screen (`policy.decision.tap`), on every channel; without one the command returns `needs_tap` and changes nothing.
 
 ### Proposals and nudges
+A push counts as shown and toward the daily limit only after the notifier confirms delivery. A failed delivery remains eligible on the next tick.
+
 | Choice | Immediate result and allowed changes | Preconditions and recovery |
 | --- | --- | --- |
 | Report `finish`, `continue` | A final card explicitly displayed as closing records the answer and completes the work or returns it to its assignee, respectively. Finishing can join the parent when every child is done; continuation leaves launch to dispatch. Other cards only record the answer. | The grant identifies the displayed round and closing authority. A stale closing card refuses if another sibling is pending; reread it. A cached record-only card never becomes a closing card. |
@@ -834,7 +840,7 @@ A decision the owner hasn't answered comes back, each time in a different form c
 The conversation keeps a topic tree: open, branch, merge, park, resume, close and promote. A closed topic records its conclusion and its effect (adopted, rejected, conditional, info, deferred); a parked one records when or on what condition it resumes. Returning to an open branch is a `resume`; the current topic follows the last move; a promoted topic leaves its old parent.
 
 ### Budgets
-Cost is read in USD from each session's usage and from the engine's memory reflection runs for that persona, with tokens as the fallback. Weekly seeds by default (USD-equivalent): organization 100, role persona 25, head 15, chief secretary 10. A persona or organization created without a budget gets the seed of its kind. At 80% the head is told; at 100% no new launch of any kind starts for that persona and one budget proposal opens. Raising the cap resumes held work.
+Cost is read in USD from each session's usage and from the engine's memory reflection runs for that persona, with tokens as the fallback. Weekly seeds by default (USD-equivalent): organization 100, role persona 25, head 15, chief secretary 10. A persona or organization created without a budget gets the seed of its kind. The optional overall weekly cap covers all local usage, including the chief (`budget.set` with `id: "*"`, stored as `budget.overallUsd`; unset by default). At 80% the head is told for team and persona budgets. Reaching any applicable cap, including a cap of $0, stops all launches, including resumes, reopening in a tab, headless runs and onboarding. The stop opens a budget proposal; raising the binding cap lets held work resume.
 
 ### Goals and calendar
 Each organization has final goals and goals in `<org>/goals.json`; work is ranked by the goal it serves. One calendar holds every organization's items and flags overlaps as a conflict proposal; a slot without a title is named by its organization.

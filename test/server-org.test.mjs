@@ -155,8 +155,8 @@ async function initOrg(ctx, extra = {}) {
 	for (const persona of personas) fs.mkdirSync(path.join(ctx.tmp.home, "memory", "agents", persona.memoryId, "repo"), { recursive: true });
 }
 
-async function order(ctx) {
-	const { draft } = await ok(ctx, "work.draft", { to: "개발자", title: "README 고치기", body: "오타를 고쳐 주세요", doneWhen: ["오타 없음"], via: "voice" });
+async function order(ctx, { to = "개발자", title = "README 고치기" } = {}) {
+	const { draft } = await ok(ctx, "work.draft", { to, title, body: "오타를 고쳐 주세요", doneWhen: ["오타 없음"], via: "voice" });
 	const { token } = (await postJson(ctx, "/api/org/confirm", { subject: { type: "draft", id: draft.id }, revision: draft.revision, choice: "confirm" })).body;
 	const { workId } = await ok(ctx, "work.confirm", { draftId: draft.id }, { confirm: token });
 	return workId;
@@ -176,6 +176,35 @@ async function tickUntilLaunch(ctx, pattern) {
 function addSession(ctx, record) {
 	fs.appendFileSync(path.join(ctx.orgDir, "sessions.jsonl"), `${JSON.stringify({ at: ctx.clock.at, ...record })}\n`);
 }
+
+test("Bora's marker routes and launches for the second team's leader after its cap is restored", async (t) => {
+	const ctx = await withOrg(t);
+	await initOrg(ctx, { orgs: [...INIT.orgs, { id: "org-2", name: "사업", head: { id: "head-2", name: "서연" } }] });
+	seedPersona(ctx.orgDir, { id: "role-7", org: "org-2", name: "보라", role: "운영", mission: "운영", owns: ["운영"] });
+	const state = async () => (await getJson(ctx, "/api/org/state")).body;
+	const team = async () => (await state()).orgs.find(({ id }) => id === "org-2");
+	const { budget } = await team();
+	await ok(ctx, "budget.set", { id: "org-2", usd: 25 });
+	await ok(ctx, "budget.set", { id: "org-2", usd: budget.usd });
+	await ok(ctx, "budget.set", { id: INIT.orgs[0].id, usd: 0 });
+	assert.equal((await team()).usedUsd, 0);
+	assert.equal((await team()).budgetLevel, "ok");
+
+	const workId = await order(ctx, { to: "보라", title: "표시용 확인 가" });
+	await tick(ctx);
+	const { body: work } = await getJson(ctx, `/api/org/work/${workId}`);
+	assert.equal(work.state, "routed");
+	assert.equal(work.requested, "role-7");
+	assert.equal(work.head, "head-2");
+	const docketDir = path.join(ctx.orgDir, "dockets");
+	const docket = fs.readdirSync(docketDir).filter((name) => name.endsWith(".json"))
+		.map((name) => JSON.parse(fs.readFileSync(path.join(docketDir, name), "utf8")))
+		.find((entry) => entry.workId === workId && entry.kind === "route");
+	assert.equal(docket?.state, "launched");
+	const launch = jsonLines(path.join(ctx.orgDir, "sessions.jsonl")).find((entry) => entry.docketId === docket.id);
+	assert.equal(launch?.personaId, "head-2");
+	assert.equal(ctx.launches().filter(({ message }) => message === `org-docket ${docket.id}`).length, 1);
+});
 
 test("state is exists:false before init; an owner init answers exists:true and arms an immediate tick", async (t) => {
 	const ctx = await withOrg(t);

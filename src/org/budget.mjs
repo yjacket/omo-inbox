@@ -4,6 +4,7 @@
  */
 
 const DAY_MS = 86400000;
+export const OVERALL_BUDGET_ID = "*";
 
 export function periodStart(nowMs, tzOffsetMin) {
 	const offsetMs = tzOffsetMin * 60000;
@@ -27,14 +28,15 @@ export function usageOf(sessionIds, readUsage, usdPerMTok, { fromMs, toMs }) {
 }
 
 export function level(usage, cap) {
-	const ratio = cap > 0 ? usage / cap : usage > 0 ? Infinity : 0;
+	const ratio = cap === 0 ? Infinity : usage / cap;
 	if (ratio >= 1) return { ratio, level: "stop" };
 	if (ratio >= 0.8) return { ratio, level: "warn" };
 	return { ratio, level: "ok" };
 }
 
-export function canLaunch({ persona, org, personaUsage, orgUsage }) {
+export function canLaunch({ persona, org, personaUsage, orgUsage, overallCap, overallUsage }) {
 	if (level(personaUsage, persona.budget.usd).level === "stop") return { ok: false, code: "budget_persona" };
-	if (level(orgUsage, org.budget.usd).level === "stop") return { ok: false, code: "budget_org" };
+	if (org && level(orgUsage, org.budget.usd).level === "stop") return { ok: false, code: "budget_org" };
+	if (overallCap != null && level(overallUsage, overallCap).level === "stop") return { ok: false, code: "budget_overall" };
 	return { ok: true };
 }

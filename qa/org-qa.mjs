@@ -227,8 +227,22 @@ const MARKS = ["가", "나", "다", "라", "마"];
 let marks = 0;
 async function tickRan() {
 	const workId = await order("보라", `표시용 확인 ${MARKS[marks++]}`, "틱 표시용 지시입니다", ["끝남"]);
-	const docket = await until(() => dockets().find((entry) => entry.kind === "route" && entry.workId === workId && entry.state === "launched"), `the marker route docket of ${workId} launches`);
-	await until(() => launches().some((line) => line.message === `org-docket ${docket.id}`), `the marker launch line of ${workId}`);
+	try {
+		const docket = await until(() => dockets().find((entry) => entry.kind === "route" && entry.workId === workId && entry.state === "launched"), `the marker route docket of ${workId} launches`);
+		await until(() => launches().some((line) => line.message === `org-docket ${docket.id}`), `the marker launch line of ${workId}`);
+	} catch (error) {
+		const marker = await item(workId);
+		const state = await get("/api/org/state");
+		const { usedUsd, budget, budgetLevel } = state.orgs.find(({ id }) => id === marker.org) ?? {};
+		const leader = state.personas.find(({ id }) => id === marker.head);
+		const related = dockets().filter((entry) => entry.workId === workId);
+		console.error("Marker diagnosis", fmt({ workId, state: marker.state, requested: marker.requested, head: marker.head,
+			org: marker.org, usedUsd, budget, budgetLevel, paused: state.paused, related,
+			leader: leader && { usedUsd: leader.usedUsd, budget: leader.budget, budgetLevel: leader.budgetLevel, memoryReady: leader.memoryReady } }));
+		const log = path.join(main.dirs.home, "logs", "server.log");
+		if (fs.existsSync(log)) console.error(fs.readFileSync(log, "utf8").trimEnd().split("\n").slice(-12).join("\n"));
+		throw error;
+	}
 }
 
 const ask = (id, question, options, effectKind) => ({ id, question, options: options.map(([label, why, rec, value]) => ({ value, label, why, rec })), effectKind, reversible: "yes" });

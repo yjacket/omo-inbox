@@ -96,7 +96,7 @@ function run(input = {}) {
 		nowMs: NOW,
 		last: undefined,
 		...input,
-	});
+	}).finish(true);
 }
 
 const verbs = (result) => result.commands.map((command) => command.verb);
