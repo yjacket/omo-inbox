@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { sweep } from "./audit.mjs";
-import { canLaunch, level, periodStart, usageOf } from "./budget.mjs";
+import { canLaunch, level, OVERALL_BUDGET_ID, periodStart, usageOf } from "./budget.mjs";
 import { renderPersona, scaffold } from "./charter.mjs";
 import { checkActor, docketFacts, proxyDecision } from "./chief.mjs";
 import { buildDigest } from "./digest.mjs";
@@ -11,7 +11,7 @@ import { canChangeRetryBarrier, planDispatch } from "./dispatch.mjs";
 import { buildExport, toSlots, validateImport } from "./export.mjs";
 import { rank, removeGoal, setGoal } from "./goals.mjs";
 import { isDue as improveDue, rollback, runCycle } from "./improve.mjs";
-import { cancel as cancelDraft, confirm as confirmDraft, createDraft, revise as reviseDraft } from "./intake.mjs";
+import { cancel as cancelDraft, CHIEF_ORDER_CODE, confirm as confirmDraft, createDraft, revise as reviseDraft } from "./intake.mjs";
 import { isId, orgPaths } from "./paths.mjs";
 import { loadPolicy, needsTap, policyChangeEffect, policyFor, tappedChanges, tzOffsetMin, validatePolicy, validatePolicyChange } from "./policy.mjs";
 import { addRevision, addSignal, answer, answeredOption, escalate, isStructureDecision, isUnanswered, later, markShown, openProposal, optionsOf, reopenDue, REPORT_CHOICES, validateDecision, validateOptions } from "./proposals.mjs";
@@ -245,7 +245,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		const fromMs = periodStart(at, tzOffsetMin(policy.tz));
 		const byPersona = new Map();
 		for (const session of sessions) byPersona.set(session.personaId, new Set([...(byPersona.get(session.personaId) ?? []), session.sessionId]));
-		const usage = { personas: {}, orgs: {} };
+		const usage = { personas: {}, orgs: {}, overall: 0 };
 		for (const persona of registry.personas) {
 			const period = { fromMs, toMs: at };
 			const usd =
@@ -253,6 +253,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				usageOf([persona.memoryId], readMemoryUsage, policy.budget.usdPerMTok, period).usd;
 			usage.personas[persona.id] = usd;
 			usage.orgs[persona.org] = (usage.orgs[persona.org] ?? 0) + usd;
+			usage.overall += usd;
 		}
 		return usage;
 	}
@@ -378,7 +379,10 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				break;
 			case "budget":
 				if (value === "raise" && args?.id) {
-					if (registry.personas.some(({ id }) => id === args.id)) person(args.id, ["budget"]);
+					if (args.id === OVERALL_BUDGET_ID) {
+						const stored = tx ? tx.read(P.policy, {}) : readJson(P.policy, {});
+						add("budget", args.id, loadPolicy(stored).budget.overallUsd);
+					} else if (registry.personas.some(({ id }) => id === args.id)) person(args.id, ["budget"]);
 					else organization(args.id, ["budget"]);
 				}
 				break;
@@ -657,11 +661,20 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		const line = intent.session;
 		try {
 			if (sessionList().some((entry) => entry.commandId === line.commandId)) return {};
-			if (registryData()?.personas.some(({ id, state }) => id === line.personaId && state === "retired")) return { error: "persona_fired" };
+			const registry = registryData();
+			const persona = registry?.personas.find(({ id }) => id === line.personaId);
+			if (!persona || persona.state !== "active") return { error: "persona_fired" };
 			if (await launcher.isRunning(sessionId)) {
 				appendJsonl(P.sessions, line);
 				return {};
 			}
+			// Recovery can replay an intent from a different budget period or after more usage.
+			const policy = policyNow();
+			const usage = usageFor(registry, policy, now());
+			const org = registry.orgs.find((entry) => entry.id === persona.org);
+			const verdict = canLaunch({ persona, org, personaUsage: usage.personas[persona.id] ?? 0,
+				orgUsage: usage.orgs[persona.org] ?? 0, overallCap: policy.budget.overallUsd, overallUsage: usage.overall });
+			if (!verdict.ok) return { error: verdict.code };
 			const launched = await launcher.launch(intent.launch);
 			if (launched.error) return launched;
 			appendJsonl(P.sessions, line);
@@ -1052,6 +1065,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			}
 			case "budget": {
 				if (value !== "raise") break;
+				if (args.id === OVERALL_BUDGET_ID) break;
 				const persona = registry.personas.find(({ id }) => id === args.id);
 				if (persona) active(args.id, org);
 				else if (args.id !== org || !registry.orgs.some((entry) => entry.id === args.id && !entry.remote)) refused("budget scope is no longer eligible", "unknown_org");
@@ -1125,6 +1139,11 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				break;
 			case "budget":
 				if (choice === "raise") {
+					if (args.id === OVERALL_BUDGET_ID) {
+						allow(P.policy);
+						check(isDeepStrictEqual(tx.read(P.policy, {}), setAt(readJson(P.policy, {}), "budget.overallUsd", args.usd)));
+						break;
+					}
 					allow(P.registry);
 					const old = registryData();
 					const next = tx.read(P.registry, null);
@@ -1420,6 +1439,9 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (args.revision !== draft.revision) fail("stale_revision", `${draft.id} was revised`);
 			const confirmed = confirmDraft(draft, args);
 			if (!confirmed.ok) fail(confirmed.code, `the draft is not confirmed: ${confirmed.code}`);
+			if (confirmed.work && ctx.registry.personas.some(({ id, kind }) => kind === "chief" && id === confirmed.work.to.personaId)) {
+				fail(CHIEF_ORDER_CODE, "choose a team or leader before confirming");
+			}
 			const fired = confirmed.message
 				? personaForSession(confirmed.message.session, ctx.registry)?.state === "retired"
 				: ctx.registry.personas.some(({ id, state }) => state === "retired" && (id === draft.requested || id === draft.to.personaId));
@@ -1549,11 +1571,6 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (persona.state === "retired" || personaForSession(item.sessionId, registry)?.state === "retired") {
 				fail("persona_fired", "a fired persona's session cannot be reopened");
 			}
-			const org = registry.orgs.find((entry) => entry.id === persona.org) ?? persona;
-			const usage = usageFor(registry, ctx.policy, ctx.at);
-			const verdict = canLaunch({ persona, org, personaUsage: usage.personas[persona.id] ?? 0, orgUsage: usage.orgs[persona.org] ?? 0 });
-			if (!verdict.ok) fail(verdict.code, `${persona.id} is at its budget cap`);
-			if (await launcher.isRunning(item.sessionId)) fail("running", `${item.sessionId} is running`);
 			const spec = {
 				runtime: "tab",
 				cwd: persona.home,
@@ -1565,6 +1582,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				message: `org-order ${item.id}`,
 			};
 			launchIn(ctx, spec, persona.id, { workId: item.id });
+			if (await launcher.isRunning(item.sessionId)) fail("running", `${item.sessionId} is running`);
 			return { workId: item.id };
 		},
 		"reminder.heard"(ctx) {
@@ -1689,6 +1707,13 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		"budget.set"(ctx) {
 			const { id, usd } = ctx.args;
 			if (typeof usd !== "number" || !Number.isFinite(usd) || usd < 0) fail("bad_budget", "usd must be a number of at least 0");
+			if (id === OVERALL_BUDGET_ID) {
+				if (ctx.actor.kind !== "owner") fail("forbidden", "only the owner can set the overall cap");
+				if (ctx.tx.atomicAnswer && ctx.policy.budget.overallUsd === usd) fail("no_change");
+				ctx.tx.put(P.policy, setAt(ctx.tx.read(P.policy, {}), "budget.overallUsd", usd));
+				ctx.tx.definitions(`budget overall ${usd}`, ["policy.json"], false);
+				return { id, usd };
+			}
 			const budget = { period: "week", usd };
 			const before = ctx.registry.personas.find((persona) => persona.id === id) ?? ctx.registry.orgs.find((org) => org.id === id);
 			if (ctx.tx.atomicAnswer && isDeepStrictEqual(before?.budget, budget)) fail("no_change");
@@ -1939,7 +1964,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		const snap = { items: allItems(), events: allEvents(), dockets: allDockets(), proposals: allProposals(), sessions: sessionList() };
 		const usage = usageFor(registry, policy, at, snap.sessions);
 		const last = readJson(P.auditLast, null);
-		const swept = sweep({
+		const audit = sweep({
 			items: ownerView(snap.items, snap.proposals),
 			events: snap.events,
 			proposals: snap.proposals,
@@ -1953,10 +1978,18 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			nowMs: at,
 			last,
 		});
+		let delivered = false;
+		for (const notice of audit.notices) {
+			try {
+				delivered = await notify(notice);
+			} catch (error) {
+				log(`org kernel: notice ${notice.key} could not be delivered: ${error?.message ?? String(error)}`);
+			}
+		}
+		const swept = audit.finish(delivered);
 		for (const command of swept.commands) await runLogged(command);
 		for (const docket of swept.dockets) await runLogged({ commandId: `docket-${docket.id}`, actor: SYSTEM, verb: "docket.create", args: { docket } });
 		for (const reminder of swept.reminders) writeJsonIfChanged(P.reminderFile(reminder.key), reminder);
-		for (const notice of swept.notices) await notify(notice);
 		const levels = { ...last?.levels };
 		const lines = [...swept.telemetry];
 		for (const org of registry.orgs) {
@@ -1979,7 +2012,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		const state = readJson(P.improveState, null);
 		const chief = registry.personas.find((persona) => persona.kind === "chief");
 		const chiefLevel = level(usage.personas[chief.id] ?? 0, chief.budget.usd).level;
-		if (improveDue(state, at) && chiefLevel !== "stop") {
+		const overallCap = policy.budget.overallUsd;
+		if (improveDue(state, at) && chiefLevel !== "stop" && (overallCap == null || level(usage.overall, overallCap).level !== "stop")) {
 			// A held cycle writes nothing, so the tick asks only once enough new events exist.
 			const fresh = telemetry.read(-Infinity, at - 1).filter((line) => state?.lastRunAt == null || line.at > state.lastRunAt);
 			if (fresh.length >= policy.improve.minEvents) await runLogged({ commandId: `improve-${at}`, actor: SYSTEM, verb: "improve.run", args: {} });

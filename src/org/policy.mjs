@@ -42,7 +42,7 @@ export const DEFAULT_POLICY = {
 		},
 	},
 	export: { titles: false, pullMin: 30 },
-	budget: { usdPerMTok: 2, seeds: { org: 100, head: 15, role: 25, chief: 10 } },
+	budget: { usdPerMTok: 2, overallUsd: null, seeds: { org: 100, head: 15, role: 25, chief: 10 } },
 	model: { maxCallsPerHour: 120 },
 };
 
@@ -86,6 +86,8 @@ export function validatePolicy(policy) {
 		}
 	}
 	const seeds = policy?.budget?.seeds;
+	const overallUsd = policy?.budget?.overallUsd;
+	if (overallUsd != null && (!Number.isFinite(overallUsd) || overallUsd < 0)) errors.push({ code: "bad_budget", path: "budget.overallUsd" });
 	if (seeds !== undefined) {
 		if (!isPlain(seeds)) errors.push({ code: "bad_seed", path: "budget.seeds" });
 		else {

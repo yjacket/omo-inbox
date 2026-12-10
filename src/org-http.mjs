@@ -492,9 +492,10 @@ export function createOrgRuntime({
 		const checked = validateNotice(Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined && value !== null)));
 		if (!checked.ok) {
 			log(`notice ${notice.key} refused: ${checked.errors.join("; ")}`);
-			return;
+			return false;
 		}
 		addItem(NOTICES, noticeItemInput(checked.notice, now()));
+		return true;
 	}
 
 	async function closeSession(sessionId) {

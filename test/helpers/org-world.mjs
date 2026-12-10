@@ -52,7 +52,7 @@ export function mtimes(dir) {
  * does the same for the next n session stops; `w.launchRefuses = n` makes the next n launches answer an error.
  * `w.launchCalls` and `w.runningChecks` count every call of launch and isRunning.
  */
-export function world({ fetchImpl, model } = {}) {
+export function world({ fetchImpl, model, notify } = {}) {
 	const tmp = makeTmpHome("org-world-");
 	const home = path.join(tmp.home, "org");
 	let counter = 0;
@@ -162,9 +162,10 @@ export function world({ fetchImpl, model } = {}) {
 					return { ok: false, code: "no_model" };
 				},
 			},
-			notify: async (notice) => {
+			notify: notify ?? (async (notice) => {
 				w.notices.push(notice);
-			},
+				return true;
+			}),
 			speakable: (text) => text,
 			readUsage: (sessionId) => {
 				if (w.tokens.has(sessionId)) return { usd: 0, tokens: w.tokens.get(sessionId) };

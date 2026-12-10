@@ -208,9 +208,7 @@ const HANDLERS = {
 		requireState(item, ["check"]);
 		const report = item.report;
 		if (args.accept === true) {
-			if (!report || report.doneWhen.some((entry) => entry.met !== true || isEmptyEvidence(entry.evidence))) {
-				fail("no_evidence", "the report has a criterion without evidence");
-			}
+			requireEvidence(item, report);
 			const asks = Array.isArray(report.asks) ? report.asks : [];
 			const state = asks.length > 0 ? "decide" : "done";
 			const events = [["checked", { accept: true }]];
@@ -226,6 +224,7 @@ const HANDLERS = {
 		const proxied = (actor.kind === "chief" || actor.kind === "system") && mayProxy(ctx);
 		if (actor.kind !== "owner" && !proxied) fail("forbidden", `${actor.kind} may not decide for the owner`);
 		const rework = args.rework === true;
+		if (!rework) requireEvidence(item, item.report);
 		const events = [["decided", { rework }]];
 		if (!rework) events.push(["done", {}]);
 		return commit(item, actor, args.command ?? {}, ctx, events, { state: rework ? "assigned" : "done" });
@@ -398,29 +397,47 @@ function validateReport(item, report) {
 	if (typeof report.speakable !== "string" || report.speakable.trim().length === 0) {
 		fail("bad_report", "the report needs a speakable sentence");
 	}
-	const doneWhen = Array.isArray(report.doneWhen) ? report.doneWhen : null;
-	const criteria = item.doneWhen.map(criterionOf);
-	if (!doneWhen || doneWhen.length !== criteria.length) {
-		fail("bad_report", "the report needs one doneWhen entry per criterion");
-	}
-	const pending = doneWhen.map(criterionOf);
-	for (const criterion of criteria) {
-		const index = pending.indexOf(criterion);
-		if (index < 0) fail("bad_report", `the report has no entry for ${criterion}`);
-		pending.splice(index, 1);
-	}
+	const submitted = Array.isArray(report.doneWhen) ? report.doneWhen.slice() : [];
+	const doneWhen = item.doneWhen.map((condition) => {
+		const criterion = criterionOf(condition);
+		const index = submitted.findIndex((entry) => entry != null && criterionOf(entry) === criterion);
+		const entry = index < 0 ? null : submitted.splice(index, 1)[0];
+		const result = { criterion, met: entry?.met === true };
+		if (entry?.evidence !== undefined) result.evidence = entry.evidence;
+		if (!hasEvidence(result.evidence)) result.evidenceStatus = result.evidence == null ? "missing" : "invalid";
+		return result;
+	});
 	return {
 		summary: typeof report.summary === "string" ? report.summary : "",
 		speakable: report.speakable,
 		evidence: Array.isArray(report.evidence) ? report.evidence.slice() : [],
-		doneWhen: doneWhen.map((entry) => ({ ...entry })),
+		doneWhen,
 		asks: Array.isArray(report.asks) ? report.asks.slice() : [],
 	};
 }
 
-function isEmptyEvidence(evidence) {
-	if (evidence === undefined || evidence === null) return true;
-	if (typeof evidence === "string") return evidence.trim().length === 0;
-	if (Array.isArray(evidence)) return evidence.length === 0;
-	return false;
+function requireEvidence(item, report) {
+	const doneWhen = report?.doneWhen;
+	const criteria = item.doneWhen.map(criterionOf);
+	if (!Array.isArray(doneWhen) || doneWhen.length !== criteria.length) {
+		fail("no_evidence", "the report needs evidence for every criterion");
+	}
+	const pending = Array.from(doneWhen);
+	for (const criterion of criteria) {
+		const index = pending.findIndex((entry) => entry != null && criterionOf(entry) === criterion);
+		const entry = pending[index];
+		if (entry?.met !== true || !hasEvidence(entry.evidence)) {
+			fail("no_evidence", `the report does not substantiate ${criterion}`);
+		}
+		pending.splice(index, 1);
+	}
+}
+
+function isEvidenceRef(value) {
+	const ref = typeof value === "string" ? value : value?.ref;
+	return typeof ref === "string" && ref.trim().length > 0;
+}
+
+function hasEvidence(value) {
+	return Array.isArray(value) ? value.length > 0 && Array.from(value).every(isEvidenceRef) : isEvidenceRef(value);
 }

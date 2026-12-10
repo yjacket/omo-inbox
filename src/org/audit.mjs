@@ -34,6 +34,10 @@ export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, c
 	const personas = new Map(registry.personas.map((persona) => [persona.id, persona]));
 	const orgs = new Map(registry.orgs.map((org) => [org.id, org]));
 	const chief = registry.personas.find((persona) => persona.kind === "chief");
+	const headOf = (orgId) => {
+		const head = personas.get(orgs.get(orgId)?.headId);
+		return head?.state === "active" && head.kind === "head" && head.org === orgId ? head.id : null;
+	};
 	const itemById = new Map(items.map((item) => [item.id, item]));
 	const history = new Map(items.map((item) => [item.id, []]));
 	for (const event of events) history.get(event.workId)?.push(event);
@@ -102,17 +106,18 @@ export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, c
 		// The first reminder after a legacy veto showing must actually reach the owner.
 		let form = revision.shown.at(-1)?.form === "default-veto" ? "medium" : nextForm(proposal, guess);
 		if (REWRITTEN_FORMS.has(form)) {
-			if (proposal.family !== "conflict") {
+			const headId = headOf(proposal.org);
+			if (proposal.family !== "conflict" && headId) {
 				docket("revise", {
 					org: proposal.org,
 					subject: { type: "proposal", id: proposal.id },
 					workId: proposal.workId,
 					proposalId: proposal.id,
-					facts: demandFor(proposal, form, guess, orgs.get(proposal.org).headId),
+					facts: demandFor(proposal, form, guess, headId),
 				});
 				return;
 			}
-			// No head rewrites a conflict: its text and options name another organization's item.
+			// Conflicts and notices without a leader cannot be rewritten by a head.
 			form = revision.shown.at(-1).form === "timing" ? "medium" : "timing";
 		} else if (form === "medium" && revision.shown.at(-1).via === "push") {
 			out.reminders.push({
@@ -158,10 +163,10 @@ export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, c
 
 	for (const item of items) {
 		const list = history.get(item.id);
-		const head = orgs.get(item.org).headId;
+		const head = headOf(item.org);
 		const due = item.due == null ? null : Date.parse(item.due);
 
-		if (item.state === "active") {
+		if (head && item.state === "active") {
 			const since = list.findLast((event) => ACTIVITY.has(event.type))?.at ?? item.createdAt;
 			const key = `stale:${item.id}`;
 			if (nowMs - since >= staleMs && !(nowMs - issued[key] < staleMs)) {
@@ -183,7 +188,7 @@ export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, c
 			if (!issued[key]) {
 				issued[key] = nowMs;
 				command("work.overdue", { workId: item.id, to: head, due: item.due });
-				command("work.demand", { workId: item.id, to: head, defect: "overdue", want: "기한이 지났습니다. 회복 날짜와 대안을 내 주세요." });
+				if (head) command("work.demand", { workId: item.id, to: head, defect: "overdue", want: "기한이 지났습니다. 회복 날짜와 대안을 내 주세요." });
 			}
 		}
 
@@ -210,7 +215,7 @@ export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, c
 	];
 	for (const { type, id, org, used, cap } of scopes) {
 		// The chief's office and a remote organization have no head here to tell.
-		if (!orgs.get(org)?.headId) continue;
+		if (!headOf(org)) continue;
 		const { level: reached, ratio } = level(used ?? 0, cap);
 		const key = `budget:${type}:${id}`;
 		if (reached !== "warn" || issued[key] === period) continue;
@@ -247,7 +252,7 @@ export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, c
 	}
 
 	for (const org of registry.orgs) {
-		if (org.remote) continue;
+		if (!headOf(org.id)) continue;
 		const goals = (goalsByOrg[org.id] ?? []).filter((goal) => goal.state === "open");
 		const own = items.filter((item) => item.org === org.id);
 		if (goals.length === 0 || own.some((item) => BUSY.has(item.state))) continue;
@@ -295,13 +300,12 @@ export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, c
 	}
 
 	// One per sweep: never shown first, then urgent, then shown longest ago; the stable sort keeps the sweep's order.
+	let chosen;
 	if (!quietNow && candidates.length > 0 && pushesToday(pushes, nowMs, tzOffsetMin) < maxPerDay) {
 		const seen = (candidate) => Number(candidate.shownAt > 0);
 		const urgent = (candidate) => Number(candidate.notice.urgency === "now");
-		const [chosen] = candidates.sort((a, b) => seen(a) - seen(b) || urgent(b) - urgent(a) || a.shownAt - b.shownAt);
-		pushes.push(nowMs);
+		[chosen] = candidates.sort((a, b) => seen(a) - seen(b) || urgent(b) - urgent(a) || a.shownAt - b.shownAt);
 		out.notices.push(chosen.notice);
-		chosen.record();
 	}
 
 	// The owner has been waited on since a decision was first shown to him; a deferred one still waits.
@@ -325,7 +329,15 @@ export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, c
 		...clashes.map(conflictKey),
 		...nodes.map(({ id }) => `topic:${id}`),
 	]);
-	const kept = Object.fromEntries(Object.entries(issued).filter(([key]) => subjects.has(key)));
-
-	return { ...out, last: { issued: kept, pushes, blockedDay } };
+	return {
+		notices: out.notices,
+		finish(delivered) {
+			if (chosen && delivered === true) {
+				pushes.push(nowMs);
+				chosen.record();
+			}
+			const kept = Object.fromEntries(Object.entries(issued).filter(([key]) => subjects.has(key)));
+			return { ...out, last: { issued: kept, pushes, blockedDay } };
+		},
+	};
 }

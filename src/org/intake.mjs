@@ -3,6 +3,8 @@ import { OrgError } from "./store.mjs";
 /** Resolve an addressee, prepare and revise a draft, and confirm it only from its card. */
 
 const DRAFT_FIELDS = ["to", "title", "body", "why", "doneWhen", "due", "reversible", "effectKind"];
+export const CHIEF_ORDER_CODE = "chief_cannot_receive_work";
+const CHIEF_ORDER_READBACK = "총괄은 작업 지시를 받지 않습니다. 팀이나 리더를 골라 주세요.";
 
 function normalized(value) {
 	return String(value ?? "").trim().toLowerCase();
@@ -33,7 +35,7 @@ function candidate(persona) {
 }
 
 function selectable(registry) {
-	return registry.personas.filter((persona) => isActive(persona) && !orgById(registry, persona.org)?.remote).map(candidate);
+	return registry.personas.filter((persona) => persona.kind !== "chief" && isActive(persona) && !orgById(registry, persona.org)?.remote).map(candidate);
 }
 
 function refuseRemote(registry, orgId) {
@@ -42,6 +44,7 @@ function refuseRemote(registry, orgId) {
 }
 
 function addressee(persona, requested) {
+	if (persona.kind === "chief") return { missing: true, code: CHIEF_ORDER_CODE };
 	return { org: persona.org, personaId: persona.id, requested };
 }
 
@@ -79,19 +82,23 @@ export function resolveTo(to, registry) {
 }
 
 function resolveAddressee(to, registry) {
+	const chief = registry.personas.find((persona) => persona.kind === "chief");
+	if (chief && ((isPlain(to) && to.org === chief.org && to.personaId === chief.id) || normalized(to) === chief.id)) {
+		return { to: null, requested: null, refusal: CHIEF_ORDER_CODE };
+	}
 	if (isPlain(to) && typeof to.session === "string" && to.session !== "") {
-		return { to: { session: to.session, name: to.name ?? null }, requested: null };
+		return { to: { session: to.session, name: to.name ?? null }, requested: null, refusal: null };
 	}
 	if (isPlain(to) && typeof to.org === "string" && typeof to.personaId === "string") {
 		if (!orgById(registry, to.org)) throw new OrgError("unknown_org", `organization ${to.org} is unknown`);
 		refuseRemote(registry, to.org);
 		const persona = registry.personas.find((item) => item.id === to.personaId && item.org === to.org && isActive(item));
 		if (!persona) throw new OrgError("unknown_persona", `${to.personaId} is no active persona of ${to.org}`);
-		return { to: { org: to.org, personaId: persona.id }, requested: persona.id };
+		return { to: { org: to.org, personaId: persona.id }, requested: persona.id, refusal: null };
 	}
 	const found = resolveTo(to, registry);
-	if (found.missing) return { to: null, requested: null };
-	return { to: { org: found.org, personaId: found.personaId }, requested: found.requested };
+	if (found.missing) return { to: null, requested: null, refusal: found.code ?? null };
+	return { to: { org: found.org, personaId: found.personaId }, requested: found.requested, refusal: null };
 }
 
 function missingOf(draft) {
@@ -145,6 +152,7 @@ export function dueText(due, tz = "+09:00") {
 }
 
 export function readback(draft, registry, tz) {
+	if (draft.refusal === CHIEF_ORDER_CODE) return CHIEF_ORDER_READBACK;
 	// One sentence each, with no particle whose form depends on the last sound of a name, a title or a number.
 	// A session gets the body alone, so that is what is read back, whatever the draft's title.
 	if (typeof draft.to?.session === "string") return `${draft.to.name ?? draft.to.session}에게 보낼 말, "${draft.body}".`;
@@ -173,6 +181,7 @@ export function confirm(draft, { tap, via }) {
 	const fail = (code) => ({ ok: false, code });
 	if (via !== "screen" || tap !== true) return fail("needs_tap");
 	if (draft.state !== "draft") return fail("bad_state");
+	if (draft.refusal) return fail(draft.refusal);
 	if (draft.missing.length > 0) return fail("incomplete");
 	if (draft.to && typeof draft.to.session === "string") {
 		return { ok: true, message: { session: draft.to.session, text: draft.body } };
