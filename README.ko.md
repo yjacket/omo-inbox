@@ -250,6 +250,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
 - 2안부터 제목과 요약 사이에 `이 안이 나온 이유` 카드(보고 보드는 `이 갱신이 나온 이유`)가 나옵니다. 보고 있는 안이 나오게 된 과정을 차례대로 보여 줍니다: 앞 안에 보낸 내 의견, 세션 답, 그리고 고친 안의 메모. 줄 모양은 `대화` 와 같고, `대화` 는 아래에서 모든 이벤트를 그대로 보여 줍니다. 1안에는 카드가 없고, 앞에 의견, 답, 메모가 하나도 없는 안에도 없습니다.
 - `대화` 와 `이 안이 나온 이유` 카드는 하늘색 바탕의 대화처럼 보입니다: 내 의견(답, 의견, 네모)은 이름 없이 오른쪽 노란 말풍선, 세션 답은 `🤖 세션 답` 이름을 단 왼쪽 흰 말풍선, 제출·고친 안·끝남은 가운데 작은 줄과 회색 띠의 메모로 나옵니다.
 - `재요청` 은 답, 의견, 네모를 보내고 세션에 수정안을 요청합니다. 셋 중 하나는 있어야 합니다. `승인` 은 같은 내용을 보내면서 기획안을 승인합니다. 세션은 다시 보여 주지 않고 작업한 뒤 기획안을 닫습니다. 대화 기록에는 승인만 표시됩니다. 두 버튼은 처음 누를 때 잠기므로 한 번 누르면 한 번만 보냅니다. 보내지면 Inbox로 돌아가고, 실패하면 이유를 보이며 페이지에 남습니다. 닫기 버튼은 없습니다. 작업이 끝나면 세션이 `inbox close` 로 기획안을 닫습니다.
+- 초안. 네모(그림, 영역, 목록이나 뷰어에서 쓴 메모), 전체 의견, 고른 답은 쓰는 대로 저장됩니다. 이 탭의 `localStorage` 사본(`inbox.draft.<id>.<tab>`, 탭마다 하나, 서버가 확인하기 전까지만 둠)에는 바로, 서버(기획안 옆 `draft.json`)에는 마지막 변경 0.7초 뒤에 저장되므로, 같은 Review를 어느 기기에서 다시 열든 브라우저를 다시 켜든 `초안을 불러왔습니다.` 와 함께 돌아옵니다. 보내기 줄 아래 한 줄이 `저장 중…`, `저장됨`, `저장하지 못했습니다.`(5초마다 다시 시도)를 보이고, 서버가 확인하지 않은 변경이 있으면 페이지를 떠나기 전에 묻습니다. 저장할 때마다 어느 서버 버전 위에 쓰는지 밝힙니다. 그 사이 다른 탭이나 기기가 저장했으면 아무것도 덮어쓰지 않고 `다른 창에서 고친 초안이 있습니다.` 와 `불러오기`(저쪽 것 가져오기), `덮어쓰기`(이쪽 것 남기기)를 보입니다. 초안은 쓴 안 번호를 적고 네모마다 자기 안을 기억합니다. 새 안이 올라와도 초안은 그대로이고, 의견과 답은 새 안에서 돌아오며, 이전 안의 네모는 그 탭에 남습니다(`1안 · 표시 1`). 그 네모만 남았으면 `초안을 불러왔습니다.` 를 보이지 않습니다. 충돌 줄이 보이는 동안 `재요청`, `승인`, `확인` 은 꺼집니다. 보내기는 남은 변경을 먼저 저장하고 실어 보내는 초안 버전을 밝힙니다. 보내기가 확인되면 서버 초안이 아직 그 버전일 때만 의견, 답, 보낸 안의 네모를 지우므로, 다른 탭이나 기기가 더 새로 저장한 초안은 남습니다. 보내기가 실패하면 아무것도 지우지 않으며, 기획안이 닫히면 초안을 지웁니다.
 - 보고 보드(`kind: report`)는 `재요청` 과 `승인` 대신 `확인` 버튼 하나를 보입니다. 의견과 네모를 담아 verdict `ack` 를 보냅니다. 머리글에 `보고` 칩이 붙고, 안 탭, 이벤트 표시, 새 안 배너는 `n안` 대신 `갱신 n` 으로 읽으며, `정할 것` 카드는 질문 없이 `확인` 으로 보입니다. `kind` 가 없는 요약은 결정 보드로 그립니다.
 - Inbox는 보고 보드에 `보고` 칩과 `갱신 n` 을 보이고, `보고 N` 개수를 보이며, 열린 보고 보드를 결정 보드 다음에 따로 제목을 달아 묶습니다.
 - `닫기`, Esc, 휴대폰의 뒤로 가기 동작으로 닫습니다. 뷰어는 히스토리 항목 하나이므로 뒤로 가기는 뷰어만 닫고 페이지는 그 자리에 남습니다.
@@ -314,6 +315,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
     revs/<n>/...       안마다 복사한 보드 파일
     events/<seq6>-<type>.json
     crops/<seq6>-<n>.png
+    draft.json         { v, rev, at, comment, answers, marks: [{ rev, frame, x, y, w, h, comment }] }, 보내기 전 초안. 닫히면 지움
   data/threads/<sid>/  세션 대화마다 폴더 하나
     thread.json        { v: 1, session, cwd, product, feature, worktree, branch, title, titleSource, firstRequest, created, ended, sessionFile, hidden }
     events/<seq6>-<type>.json   item, summary, answer, delivered, bridge, state, pushed, closed, activity, cache, read, next, actions, handoff, deferred, undeferred
@@ -401,8 +403,9 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 | GET | `/api/health` | read | `{ ok, name: 'omo-inbox', version, pid, port }` |
 | GET | `/api/caps` | read | `{ access, open, targets }` |
 | GET | `/api/proposals?product=&feature=&status=` | read | `{ items, facets, counts }` (counts는 거르지 않은 전체 `{ mine, theirs, closed, reports }`, `reports` = 열린 보고 보드) |
-| GET | `/api/p/<id>?since=<seq>` | read | `{ proposal, summary, url, revs, events }` |
-| POST | `/api/p/<id>/feedback` | feedback | `{ ok, seq, status, routed, delivery }`. verdict는 `change`, `approve`, `ack`(데이터 구조 참고) |
+| GET | `/api/p/<id>?since=<seq>` | read | `{ proposal, summary, url, revs, events, draft }`. 첫 저장 전 `draft` 는 `{ v: 0 }` |
+| POST | `/api/p/<id>/feedback` | feedback | `{ ok, seq, status, routed, delivery, draft }`. verdict는 `change`, `approve`, `ack`(데이터 구조 참고). 본문 `draftBase` 는 페이지가 보낸 초안 버전이고, `draft` 는 `cleared` 또는 `kept` |
+| POST | `/api/p/<id>/draft` | feedback | 본문 `{ base, rev, comment, answers, marks: [{ rev, frame, x, y, w, h, comment }] }` → `{ v, at }`. `base` 가 저장된 `v` 와 다르면 409 `{ error: "conflict", draft }`. 답은 100개까지, id는 200자, 값은 1000자까지 |
 | GET | `/api/push/key` | read | `{ publicKey }` (VAPID, base64url) |
 | POST | `/api/push/subscribe` | feedback | `{ ok }`, 이어서 그 브라우저에 환영 푸시 |
 | POST | `/api/push/unsubscribe` | feedback | `{ ok }` |

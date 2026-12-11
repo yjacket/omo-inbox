@@ -26,6 +26,16 @@
 		"",
 	];
 	const PROMPT_LEAD = "\n\n[도식 원본 - 그림은 Review에 있고 여기는 글로 된 원본]";
+	// The draft is saved this long after the last change, and retried this long after a failed save.
+	const DRAFT_SAVE_MS = 700;
+	const DRAFT_RETRY_MS = 5000;
+	const DRAFT_TEXT = {
+		saving: "저장 중…",
+		saved: "저장됨",
+		restored: "초안을 불러왔습니다.",
+		failed: "저장하지 못했습니다.",
+		conflict: "다른 창에서 고친 초안이 있습니다.",
+	};
 
 	const $ = (id) => document.getElementById(id);
 	const el = {
@@ -58,6 +68,10 @@
 		approveBtn: $("approveBtn"),
 		ackBtn: $("ackBtn"),
 		status: $("status"),
+		draftState: $("draftState"),
+		draftText: $("draftText"),
+		draftLoad: $("draftLoad"),
+		draftKeep: $("draftKeep"),
 		thread: $("thread"),
 		fab: $("aiFab"),
 		stopFab: $("stopFab"),
@@ -100,6 +114,12 @@
 		outcome: null,
 		boards: {},
 		marks: [],
+		// Picked options by question id; kept across revision tabs and saved with the draft.
+		answers: {},
+		// v: the server draft version this page builds on; rev: the revision the form is written for; edits counts changes so a
+		// save knows whether the page moved on while it was in flight; remote: the newer draft a conflicting save got back.
+		draft: { v: 0, rev: 0, edits: 0, dirty: false, saving: false, pending: null, status: "", remote: null, timer: null },
+		sending: false,
 		caps: null,
 		prompt: null,
 		mermaid: null,
@@ -243,7 +263,9 @@
 			button.type = "button";
 			button.setAttribute("role", "tab");
 			button.setAttribute("aria-selected", String(r.n === state.rev));
-			button.textContent = revLabel(r.n);
+			// boxes kept from a draft on an older revision stay findable on its tab
+			const kept = r.n === state.latest ? 0 : state.marks.filter((mark) => mark.rev === r.n).length;
+			button.textContent = kept ? `${revLabel(r.n)} · 표시 ${kept}` : revLabel(r.n);
 			button.addEventListener("click", () => selectRev(r.n));
 			el.tabs.appendChild(button);
 		}
@@ -285,6 +307,7 @@
 		else el.ackBtn.remove();
 		el.marksCard.hidden = !inputsOn && marks.length === 0;
 		for (const node of el.marks.querySelectorAll("textarea,button")) node.disabled = !inputsOn;
+		showDraft(state.draft.status);
 		syncViewer();
 	}
 
@@ -526,7 +549,12 @@
 		wrap._redraw = redraw;
 		wrap._size = size;
 		wrap._frame = label;
+		wrap._img = img;
 		img.addEventListener("load", size);
+		// boxes restored from a draft get their crop once the picture is there
+		img.addEventListener("load", () => {
+			if (visibleMarks().some((mark) => mark.frame === label && !mark.crop)) renderMarks();
+		});
 		if (img.complete && img.naturalWidth) size();
 		canvas.addEventListener("pointerdown", (e) => {
 			tapped = false;
@@ -578,6 +606,7 @@
 			redrawAll();
 			renderMarks();
 			updateMode();
+			draftChanged();
 		});
 		canvas.addEventListener("pointercancel", () => {
 			down = null;
@@ -601,8 +630,16 @@
 		for (const wrap of document.querySelectorAll(".frame")) if (wrap._size) wrap._size();
 	}
 
+	// The picture a box was drawn on; a box restored from a draft, or one whose frame was rendered again, finds it by its label.
+	function frameImg(mark) {
+		if (mark.img && mark.img.isConnected) return mark.img;
+		for (const wrap of document.querySelectorAll(".frame")) if (wrap._frame === mark.frame && wrap._img) return wrap._img;
+		return null;
+	}
+
 	function cropOf(mark, n) {
-		const img = mark.img;
+		const img = frameImg(mark);
+		if (!img) return null;
 		const W = img.naturalWidth || img.width;
 		const H = img.naturalHeight || img.height;
 		if (!W || !H) return null;
@@ -633,6 +670,7 @@
 		redrawAll();
 		renderMarks();
 		updateMode();
+		draftChanged();
 	}
 
 	function renderMarks() {
@@ -657,6 +695,7 @@
 			mark.listNote = textarea;
 			textarea.addEventListener("input", () => {
 				mark.comment = textarea.value;
+				draftChanged();
 			});
 			item.querySelector(".del").addEventListener("click", () => removeMark(mark));
 			el.marks.appendChild(item);
@@ -886,6 +925,7 @@
 		redrawAll();
 		renderMarks();
 		updateMode();
+		draftChanged();
 		return mark;
 	}
 
@@ -980,6 +1020,7 @@
 		if (!mark) return;
 		mark.comment = el.vNote.value;
 		if (mark.listNote) mark.listNote.value = mark.comment;
+		draftChanged();
 	});
 	if (window.visualViewport) {
 		window.visualViewport.addEventListener("resize", vLift);
@@ -1183,7 +1224,12 @@
 			node.innerHTML = `<b>${esc(q.text)}</b>${q.help ? `<p class="qhelp">${esc(q.help)}</p>` : ""}<div class="opts">${options}</div>`;
 			el.questions.appendChild(node);
 		}
+		checkAnswers();
 		el.comment.placeholder = board.commentPlaceholder || "전체 의견";
+	}
+
+	function checkAnswers() {
+		for (const input of el.questions.querySelectorAll("input")) input.checked = state.answers[input.name.slice(2)] === input.value;
 	}
 
 	// ---------- conversation ----------
@@ -1318,6 +1364,7 @@
 			const fresh = absorb(data);
 			if (fresh.length) applyFresh(fresh);
 			else renderHeader();
+			syncDraft(data.draft);
 		} catch (error) {
 			console.error("poll", error);
 		}
@@ -1329,12 +1376,235 @@
 		pollTimer = setTimeout(poll, POLL_MS);
 	}
 
+	// ---------- draft ----------
+
+	// Unsent answers, comment and boxes are saved as you go: right away in this browser's localStorage, shortly after on the
+	// server, where any device opening the Review finds them. A save names the server version it builds on; when another
+	// tab or device saved in between, the server refuses and the page asks which one to keep instead of overwriting.
+	// One local copy per tab, so tabs never replace each other's unsaved changes; a reload or a reopened tab keeps its
+	// sessionStorage and finds its own copy again.
+	const tabId = (() => {
+		try {
+			let tab = sessionStorage.getItem("inbox.tab");
+			if (!tab) {
+				tab = Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0")).join("");
+				sessionStorage.setItem("inbox.tab", tab);
+			}
+			return tab;
+		} catch (error) {
+			console.error("draft tab", error);
+			return "tab";
+		}
+	})();
+	const draftKey = () => `inbox.draft.${id}.${tabId}`;
+
+	function draftNow() {
+		return {
+			rev: state.draft.rev || state.rev,
+			comment: el.comment.value,
+			answers: { ...state.answers },
+			marks: state.marks.map((m) => ({ rev: m.rev, frame: m.frame, x: m.x, y: m.y, w: m.w, h: m.h, comment: m.comment })),
+		};
+	}
+
+	// With rev, only boxes of that revision count: boxes left on an older revision alone are not news on open.
+	function hasContent(draft, rev) {
+		const marks = (draft && draft.marks) || [];
+		return Boolean(draft && ((rev ? marks.some((m) => m.rev === rev) : marks.length) || String(draft.comment || "").trim() || Object.keys(draft.answers || {}).length));
+	}
+
+	// Only changes the server has not confirmed are kept locally.
+	function keepLocal() {
+		try {
+			if (state.draft.dirty) localStorage.setItem(draftKey(), JSON.stringify({ base: state.draft.v, dirty: true, draft: draftNow() }));
+			else localStorage.removeItem(draftKey());
+		} catch (error) {
+			console.error("draft local", error);
+		}
+	}
+
+	function readLocal() {
+		try {
+			return JSON.parse(localStorage.getItem(draftKey()) || "null");
+		} catch (error) {
+			console.error("draft local", error);
+			return null;
+		}
+	}
+
+	function showDraft(kind) {
+		state.draft.status = kind;
+		el.draftState.hidden = !kind || !canMark();
+		el.draftState.dataset.state = kind;
+		el.draftText.textContent = DRAFT_TEXT[kind] || "";
+		el.draftLoad.hidden = kind !== "conflict";
+		el.draftKeep.hidden = kind !== "conflict";
+		syncSend();
+	}
+
+	function draftChanged() {
+		if (!canMark()) return;
+		const d = state.draft;
+		d.rev = state.rev;
+		d.dirty = true;
+		d.edits += 1;
+		keepLocal();
+		// a conflict waits for the owner's choice; until then nothing is sent
+		if (d.status === "conflict") return;
+		showDraft("saving");
+		clearTimeout(d.timer);
+		d.timer = setTimeout(saveDraft, DRAFT_SAVE_MS);
+	}
+
+	// One save in flight at a time; a caller that needs it finished awaits the returned promise.
+	function saveDraft({ keepalive = false } = {}) {
+		const d = state.draft;
+		clearTimeout(d.timer);
+		d.timer = null;
+		if (d.saving) return d.pending;
+		if (!d.dirty || d.status === "conflict") return Promise.resolve();
+		d.saving = true;
+		d.pending = writeDraft(keepalive).finally(() => {
+			d.saving = false;
+		});
+		return d.pending;
+	}
+
+	// Before a send: every change reaches the server first, so the send names the draft version it carries.
+	async function flushDraft() {
+		const d = state.draft;
+		for (let i = 0; i < 3 && (d.saving || d.dirty) && d.status !== "conflict"; i += 1) await saveDraft();
+	}
+
+	async function writeDraft(keepalive) {
+		const d = state.draft;
+		const edits = d.edits;
+		let res = null;
+		try {
+			res = await fetch(`/api/p/${encodeURIComponent(id)}/draft`, {
+				method: "POST",
+				headers: window.__vbSendHeaders || DEFAULT_HEADERS,
+				body: JSON.stringify({ base: d.v, ...draftNow() }),
+				keepalive,
+			});
+		} catch (error) {
+			console.error("draft save", error);
+		}
+		const data = res ? await res.json().catch(() => ({})) : {};
+		if (res && res.ok) {
+			d.v = data.v;
+			if (d.edits === edits) {
+				d.dirty = false;
+				keepLocal();
+				if (d.status !== "restored") showDraft("saved");
+			} else {
+				keepLocal();
+				d.timer = setTimeout(saveDraft, DRAFT_SAVE_MS);
+			}
+			return;
+		}
+		if (res && res.status === 409 && data.error === "conflict") {
+			d.remote = data.draft;
+			showDraft("conflict");
+			return;
+		}
+		if (res && res.status === 409) {
+			// the Review closed under the page: there is nothing left to save into
+			d.dirty = false;
+			showDraft("");
+			return;
+		}
+		showDraft("failed");
+		d.timer = setTimeout(saveDraft, DRAFT_RETRY_MS);
+	}
+
+	function applyDraft(draft) {
+		state.marks = (draft.marks || [])
+			.filter((m) => state.revs.some((r) => r.n === m.rev))
+			.map((m) => ({ rev: m.rev, frame: m.frame, x: m.x, y: m.y, w: m.w, h: m.h, comment: m.comment || "", img: null }));
+		state.answers = { ...(draft.answers || {}) };
+		el.comment.value = draft.comment || "";
+		state.draft.rev = draft.rev || 0;
+		checkAnswers();
+		vv.selected = null;
+		redrawAll();
+		renderTabs();
+		renderMarks();
+		updateMode();
+	}
+
+	// On open: the server draft, unless this browser holds changes it never got to save. Those come back too; they are
+	// sent when they build on the server's version, otherwise the page asks which one to keep.
+	function restoreDraft(remote) {
+		if (state.closed) return;
+		const d = state.draft;
+		const server = remote && remote.v ? remote : { v: 0 };
+		const local = readLocal();
+		d.v = server.v;
+		if (local && local.dirty && local.draft) {
+			applyDraft(local.draft);
+			d.dirty = true;
+			d.edits += 1;
+			if (local.base === server.v) {
+				showDraft("restored");
+				saveDraft();
+			} else {
+				// these changes still build on the version they were written on, so a later reload asks again
+				d.v = Number.isSafeInteger(local.base) ? local.base : 0;
+				d.remote = server;
+				showDraft("conflict");
+			}
+			return;
+		}
+		if (hasContent(server)) {
+			applyDraft(server);
+			showDraft(hasContent(server, state.latest) ? "restored" : "");
+		}
+	}
+
+	// A tab with nothing unsaved follows the draft another tab or device saved.
+	function syncDraft(remote) {
+		const d = state.draft;
+		if (!remote || state.closed || d.dirty || d.saving || d.status === "conflict" || !(remote.v > d.v)) return;
+		d.v = remote.v;
+		applyDraft(remote);
+		keepLocal();
+		showDraft(hasContent(remote) ? "saved" : "");
+	}
+
+	el.draftLoad.addEventListener("click", () => {
+		const d = state.draft;
+		const remote = d.remote || { v: d.v };
+		d.remote = null;
+		d.v = remote.v;
+		d.dirty = false;
+		applyDraft(remote);
+		keepLocal();
+		showDraft(hasContent(remote) ? "restored" : "");
+	});
+	el.draftKeep.addEventListener("click", () => {
+		const d = state.draft;
+		if (d.remote) d.v = d.remote.v;
+		d.remote = null;
+		d.dirty = true;
+		showDraft("saving");
+		saveDraft();
+	});
+
 	// ---------- sending ----------
 
 	function setBusy(busy) {
-		el.sendBtn.disabled = busy;
-		el.approveBtn.disabled = busy;
-		el.ackBtn.disabled = busy;
+		state.sending = busy;
+		syncSend();
+	}
+
+	// Locked while a send runs, and while a draft conflict waits for 불러오기 or 덮어쓰기: a send then would carry one
+	// side's draft and leave the other unsent.
+	function syncSend() {
+		const off = Boolean(state.sending) || state.draft.status === "conflict";
+		el.sendBtn.disabled = off;
+		el.approveBtn.disabled = off;
+		el.ackBtn.disabled = off;
 	}
 
 	// Both buttons lock before the first await, so a double tap sends once. A sent proposal is the session's from here on:
@@ -1356,15 +1626,29 @@
 			return;
 		}
 		setStatus("보내는 중…");
+		await flushDraft();
+		if (state.draft.status === "conflict") {
+			setStatus("");
+			setBusy(false);
+			return;
+		}
 		const headers = window.__vbSendHeaders || DEFAULT_HEADERS;
 		const route = `/api/p/${encodeURIComponent(id)}/feedback`;
 		try {
 			const res = await fetch(route, {
 				method: "POST",
 				headers,
-				body: JSON.stringify({ rev: state.rev, verdict, answers, comment: comment || null, marks }),
+				body: JSON.stringify({ rev: state.rev, verdict, answers, comment: comment || null, marks, draftBase: state.draft.v }),
 			});
 			if (res.ok) {
+				// the server cleared what this send carried from its draft, if no other tab or device saved since; this tab's copy goes
+				clearTimeout(state.draft.timer);
+				state.draft.dirty = false;
+				try {
+					localStorage.removeItem(draftKey());
+				} catch (error) {
+					console.error("draft local", error);
+				}
 				location.replace("/");
 				return;
 			}
@@ -1613,6 +1897,7 @@
 		renderThread();
 		const wanted = Number.parseInt(new URLSearchParams(location.search).get("rev") || "", 10);
 		await selectRev(Number.isFinite(wanted) ? wanted : state.latest, { replace: false });
+		restoreDraft(data.draft);
 		loadCaps();
 		schedule();
 	}
@@ -1629,6 +1914,20 @@
 	});
 	el.comment.addEventListener("input", () => {
 		if (state.closed) updateMode();
+		draftChanged();
+	});
+	el.questions.addEventListener("change", (e) => {
+		const input = e.target;
+		if (!input || input.type !== "radio") return;
+		state.answers[input.name.slice(2)] = input.value;
+		draftChanged();
+	});
+	// Leaving with changes the server has not confirmed: send them on the way out and let the browser ask.
+	window.addEventListener("beforeunload", (e) => {
+		if (!state.draft.dirty) return;
+		saveDraft({ keepalive: true });
+		e.preventDefault();
+		e.returnValue = "";
 	});
 	el.fab.addEventListener("click", () => {
 		el.panel.hidden = !el.panel.hidden;
@@ -1648,7 +1947,8 @@
 		// Back on the page after the engine dropped the speech (a phone does in the background): show 이어 듣기, not a dead 멈추기.
 		if (document.visibilityState === "visible" && reading && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) stopListening();
 		if (document.visibilityState === "visible") poll();
-		else if (pollTimer) {
+		else if (state.draft.dirty) saveDraft({ keepalive: true });
+		if (document.visibilityState !== "visible" && pollTimer) {
 			clearTimeout(pollTimer);
 			pollTimer = null;
 		}

@@ -692,3 +692,123 @@ test("activitySince finds a session's newest board (submit, revise) and reply at
 		cleanup();
 	}
 });
+
+test("a draft keeps its version, refuses a stale base with the current draft, and outlives a new revision", () => {
+	const { home, cleanup, store } = setup();
+	try {
+		const src = makeBoardDir(home, { frames: ["f1", "f2"], questions: QUESTIONS });
+		const id = store.create({ identity: ident(home), title: "B", srcDir: src, files: filesFor(["f1", "f2"]) }).summary.id;
+		assert.deepEqual(store.draft(id), { v: 0 }, "no draft before the first save");
+
+		const marks = [
+			{ rev: 1, frame: "f1", x: 0.1, y: 0.2, w: 0.3, h: 0.25, comment: "버튼이 작습니다" },
+			{ rev: 1, frame: "f2", x: 0.5, y: 0.5, w: 0.2, h: 0.1, comment: "" },
+		];
+		const first = store.saveDraft(id, { base: 0, rev: 1, comment: "전체 의견", answers: { q1: "b" }, marks });
+		assert.equal(first.v, 1);
+		assert.deepEqual(store.draft(id).marks, marks, "frame, region and note come back as saved");
+		assert.equal(store.draft(id).comment, "전체 의견");
+		assert.deepEqual(store.draft(id).answers, { q1: "b" });
+
+		const stale = codeOf(() => store.saveDraft(id, { base: 0, rev: 1, comment: "다른 탭", answers: {}, marks: [] }));
+		assert.equal(stale.code, "conflict");
+		assert.equal(stale.draft.v, 1, "the conflict carries the draft it would have overwritten");
+		assert.equal(store.draft(id).comment, "전체 의견", "a stale base never overwrites");
+
+		store.revise(id, { srcDir: makeBoardDir(home, { frames: ["f1"] }), files: filesFor(["f1"]), note: "n" });
+		const kept = store.draft(id);
+		assert.equal(kept.v, 1);
+		assert.equal(kept.rev, 1);
+		assert.deepEqual(kept.marks, marks, "a new revision leaves the draft and its revision alone");
+		assert.equal(store.saveDraft(id, { base: 1, rev: 2, comment: "전체 의견", answers: {}, marks }).v, 2);
+	} finally {
+		cleanup();
+	}
+});
+
+test("draft validation: unknown revision, unknown frame, bad region and closed proposals", () => {
+	const { home, cleanup, store } = setup();
+	try {
+		const src = makeBoardDir(home);
+		const id = store.create({ identity: ident(home), title: "B", srcDir: src, files: filesFor() }).summary.id;
+		const ok = { base: 0, rev: 1, comment: null, answers: {}, marks: [] };
+		assert.equal(codeOf(() => store.saveDraft(id, { ...ok, rev: 2 })).code, "bad_rev");
+		assert.equal(codeOf(() => store.saveDraft(id, { ...ok, marks: [{ rev: 1, frame: "nope", x: 0, y: 0, w: 0.1, h: 0.1 }] })).code, "bad_input");
+		assert.equal(codeOf(() => store.saveDraft(id, { ...ok, marks: [{ rev: 3, frame: "f1", x: 0, y: 0, w: 0.1, h: 0.1 }] })).code, "bad_input");
+		assert.equal(codeOf(() => store.saveDraft(id, { ...ok, marks: [{ rev: 1, frame: "f1", x: 0.95, y: 0, w: 0.1, h: 0.1 }] })).code, "bad_input");
+		assert.equal(codeOf(() => store.saveDraft(id, { ...ok, comment: 3 })).code, "bad_input");
+		assert.equal(codeOf(() => store.saveDraft(id, { ...ok, answers: { q1: 1 } })).code, "bad_input");
+		assert.equal(store.draft(id).v, 0, "nothing invalid was written");
+		store.close(id, {});
+		assert.equal(codeOf(() => store.saveDraft(id, ok)).code, "closed");
+	} finally {
+		cleanup();
+	}
+});
+
+test("feedback clears only what it sent from the draft, and close deletes it", () => {
+	const { home, cleanup, store } = setup();
+	try {
+		const src = makeBoardDir(home, { questions: QUESTIONS });
+		const id = store.create({ identity: ident(home), title: "B", srcDir: src, files: filesFor() }).summary.id;
+		store.revise(id, { srcDir: makeBoardDir(home, { questions: QUESTIONS }), files: filesFor(), note: "n" });
+		const old = { rev: 1, frame: "f1", x: 0.1, y: 0.1, w: 0.2, h: 0.2, comment: "1안 메모" };
+		const sent = { rev: 2, frame: "f1", x: 0.3, y: 0.3, w: 0.2, h: 0.2, comment: "2안 메모" };
+		store.saveDraft(id, { base: 0, rev: 2, comment: "전체", answers: { q1: "a" }, marks: [old, sent] });
+
+		const sentResult = store.feedback(id, { rev: 2, verdict: "change", comment: "전체", answers: { q1: "a" }, marks: [{ frame: "f1", x: 0.3, y: 0.3, w: 0.2, h: 0.2, comment: "2안 메모" }], draftBase: 1 });
+		assert.equal(sentResult.draftCleared, true);
+		const left = store.draft(id);
+		assert.equal(left.v, 2, "the version moves on, so a stale tab cannot save the sent draft back");
+		assert.deepEqual(left.marks, [old], "boxes of other revisions stay");
+		assert.equal(left.comment, null);
+		assert.deepEqual(left.answers, {});
+
+		store.close(id, {});
+		assert.deepEqual(store.draft(id), { v: 0 });
+		assert.equal(fs.existsSync(path.join(home, "data", "proposals", id, "draft.json")), false);
+	} finally {
+		cleanup();
+	}
+});
+
+test("a feedback leaves the draft alone when it was sent from an older draft version, or without one", () => {
+	const { home, cleanup, store } = setup();
+	try {
+		const src = makeBoardDir(home, { questions: QUESTIONS });
+		const id = store.create({ identity: ident(home), title: "B", srcDir: src, files: filesFor() }).summary.id;
+		store.saveDraft(id, { base: 0, rev: 1, comment: "A탭", answers: {}, marks: [] });
+		const other = { rev: 1, frame: "f1", x: 0.1, y: 0.1, w: 0.2, h: 0.2, comment: "B탭이 아직 안 보낸 메모" };
+		store.saveDraft(id, { base: 1, rev: 1, comment: "B탭 의견", answers: { q1: "b" }, marks: [other] });
+
+		const stale = store.feedback(id, { rev: 1, verdict: "change", comment: "A탭", answers: {}, marks: [], draftBase: 1 });
+		assert.equal(stale.draftCleared, false);
+		const kept = store.draft(id);
+		assert.equal(kept.v, 2, "the other tab's draft is untouched");
+		assert.equal(kept.comment, "B탭 의견");
+		assert.deepEqual(kept.marks, [other]);
+
+		const unknown = store.feedback(id, { rev: 1, verdict: "change", comment: "버전 없이", answers: {}, marks: [] });
+		assert.equal(unknown.draftCleared, false);
+		assert.equal(store.draft(id).comment, "B탭 의견", "a feedback that names no draft version clears nothing");
+	} finally {
+		cleanup();
+	}
+});
+
+test("draft answers are capped in count and length", () => {
+	const { home, cleanup, store } = setup();
+	try {
+		const src = makeBoardDir(home, { questions: QUESTIONS });
+		const id = store.create({ identity: ident(home), title: "B", srcDir: src, files: filesFor() }).summary.id;
+		const ok = { base: 0, rev: 1, comment: null, marks: [] };
+		const many = Object.fromEntries(Array.from({ length: 101 }, (_, i) => [`q${i}`, "a"]));
+		assert.equal(codeOf(() => store.saveDraft(id, { ...ok, answers: many })).code, "bad_input");
+		assert.equal(codeOf(() => store.saveDraft(id, { ...ok, answers: { q1: "x".repeat(1001) } })).code, "bad_input");
+		assert.equal(codeOf(() => store.saveDraft(id, { ...ok, answers: { ["k".repeat(201)]: "a" } })).code, "bad_input");
+		assert.equal(store.draft(id).v, 0);
+		assert.equal(store.saveDraft(id, { ...ok, answers: { q1: "x".repeat(1000) } }).v, 1);
+	} finally {
+		cleanup();
+	}
+});
