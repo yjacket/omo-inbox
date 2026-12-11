@@ -11,6 +11,9 @@ const MAX_CROP_BYTES = 5 * 1024 * 1024;
 const PNG_PREFIX = "data:image/png;base64,";
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MAX_DRAFT_TEXT = 100_000;
+const MAX_DRAFT_ANSWERS = 100;
+const MAX_ANSWER_ID = 200;
+const MAX_ANSWER_VALUE = 1000;
 
 function fail(code, message, extra) {
 	const error = new Error(message);
@@ -376,7 +379,9 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		return { n: index + 1, frame: mark.frame, x, y, w, h, comment: mark.comment ?? null, crop };
 	}
 
-	function feedback(id, { rev, verdict, answers = {}, comment = null, marks = [], via = "local", client = "127.0.0.1", ua = "" } = {}) {
+	// draftBase: the draft version the sending page was built on. The draft is cleared only when it still is that version;
+	// a newer one holds another tab's or device's unsent work and stays.
+	function feedback(id, { rev, verdict, answers = {}, comment = null, marks = [], draftBase, via = "local", client = "127.0.0.1", ua = "" } = {}) {
 		const entry = openEntry(id);
 		if (!existingRevs(entry).includes(rev)) throw fail("bad_rev", `no such revision: ${rev}`);
 		const board = readJson(path.join(entry.dir, "revs", String(rev), "board.json")) || {};
@@ -429,10 +434,9 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		if (nothingToDeliver) {
 			writeEvent(entry, { seq: entry.nextSeq, type: "closed", at: now().toISOString(), by: "user", summary: null, session: null });
 			fs.rmSync(draftFile(entry), { force: true });
-		} else {
-			clearSent(entry, rev);
 		}
-		return { summary: summaryOf(entry), event, owner: routed };
+		const draftCleared = !nothingToDeliver && clearSent(entry, rev, draftBase);
+		return { summary: summaryOf(entry), event, owner: routed, draftCleared };
 	}
 
 	// The owner's unsent answers, comment and boxes on the proposal page, one per proposal. Every save bumps `v`;
@@ -456,7 +460,10 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		if (!revs.includes(rev)) throw fail("bad_rev", `no such revision: ${rev}`);
 		if (comment !== null && (typeof comment !== "string" || comment.length > MAX_DRAFT_TEXT)) throw fail("bad_input", "comment");
 		if (!answers || typeof answers !== "object" || Array.isArray(answers)) throw fail("bad_input", "answers");
-		for (const [qid, value] of Object.entries(answers)) if (typeof value !== "string") throw fail("bad_input", `answers.${qid}`);
+		if (Object.keys(answers).length > MAX_DRAFT_ANSWERS) throw fail("bad_input", "answers");
+		for (const [qid, value] of Object.entries(answers)) {
+			if (qid.length > MAX_ANSWER_ID || typeof value !== "string" || value.length > MAX_ANSWER_VALUE) throw fail("bad_input", `answers.${qid.slice(0, MAX_ANSWER_ID)}`);
+		}
 		if (!Array.isArray(marks) || marks.length > MAX_MARKS) throw fail("bad_input", "marks");
 		const framesOf = new Map();
 		const kept = marks.map((mark, index) => {
@@ -475,11 +482,12 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 	}
 
 	// A sent feedback carried the answers, the comment and the boxes of its revision; boxes on other revisions stay.
-	function clearSent(entry, rev) {
+	function clearSent(entry, rev, base) {
 		const current = readDraft(entry);
-		if (!current.v) return;
+		if (!current.v || base !== current.v) return false;
 		const marks = (current.marks || []).filter((mark) => mark.rev !== rev);
 		writeJson(draftFile(entry), { ...current, v: current.v + 1, at: now().toISOString(), comment: null, answers: {}, marks });
+		return true;
 	}
 
 	function inboxPath(sessionId, proposalId, seq) {

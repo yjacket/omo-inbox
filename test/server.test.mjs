@@ -1105,6 +1105,10 @@ test("draft route: the page reads its draft, saves with a base, and a stale base
 	const tailnet = await postJson(ctx.base, `/api/p/${id}/draft`, { base: 1, rev: 1, comment: "폰", answers: {}, marks: [] }, { "x-forwarded-for": "100.64.0.9" });
 	assert.equal(tailnet.status, 200, "the phone saves drafts like it sends feedback");
 
-	await postJson(ctx.base, `/api/p/${id}/feedback`, { rev: 1, verdict: "change", comment: "폰" });
-	assert.equal((await read()).comment, null, "a confirmed send clears what it carried");
+	const behind = await (await postJson(ctx.base, `/api/p/${id}/feedback`, { rev: 1, verdict: "change", comment: "폰", draftBase: 1 })).json();
+	assert.equal(behind.draft, "kept", "a send from an older draft version leaves the newer draft");
+	assert.equal((await read()).comment, "폰");
+	const current = await (await postJson(ctx.base, `/api/p/${id}/feedback`, { rev: 1, verdict: "change", comment: "폰", draftBase: 2 })).json();
+	assert.equal(current.draft, "cleared");
+	assert.equal((await read()).comment, null, "a confirmed send from the current draft version clears what it carried");
 });

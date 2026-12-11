@@ -1908,9 +1908,11 @@ export function createServer({
 			answers: body.answers,
 			comment: body.comment ?? null,
 			marks: body.marks ?? [],
+			draftBase: body.draftBase,
 			...feedbackBody(access, req),
 		});
 		const { summary, event, owner } = result;
+		const draft = result.draftCleared ? "cleared" : "kept";
 		boardClosed(summary, "answered");
 		const deliverable = owner != null && event.delivery !== "none";
 		if (deliverable) {
@@ -1932,7 +1934,7 @@ export function createServer({
 					store.writeInbox(owner, payload);
 				} catch (again) {
 					appendLog(dir.logs, `inbox write failed: ${again && again.stack ? again.stack : again}`);
-					return sendJson(res, 200, { ok: true, seq: event.seq, status: summary.status, routed: owner, delivery: "none" });
+					return sendJson(res, 200, { ok: true, seq: event.seq, status: summary.status, routed: owner, delivery: "none", draft });
 				}
 			}
 		}
@@ -1942,6 +1944,7 @@ export function createServer({
 			status: summary.status,
 			routed: owner,
 			delivery: deliverable ? "pending" : "none",
+			draft,
 		});
 	}
 

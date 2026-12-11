@@ -106,10 +106,31 @@ const evIn = (v, expr) => v.evaluate(expr);
 const ev = (expr) => evIn(view, expr);
 const cdpIn = (v, m, p) => v.cdp(m, p || {});
 const cdp = (m, p) => cdpIn(view, m, p);
-const waitIn = (v, cond, ms, what) =>
-	evIn(v, `new Promise((resolve, reject) => { const t0 = performance.now(); const tick = () => { let ok = false; try { ok = Boolean(${cond}); } catch {} if (ok) resolve(true); else if (performance.now() - t0 > ${ms}) reject(new Error(${JSON.stringify(`timeout: ${what}`)})); else setTimeout(tick, 25); }; tick(); })`);
-const waitFor = (cond, ms, what) => waitIn(view, cond, ms, what);
-const settleIn = (v) => evIn(v, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 60))))");
+// Runs a function in the page with its arguments passed as values, so no page code is ever built from strings.
+const callIn = async (v, fn, ...args) => {
+	const { result: global } = await cdpIn(v, "Runtime.evaluate", { expression: "globalThis" });
+	const res = await cdpIn(v, "Runtime.callFunctionOn", { objectId: global.objectId, functionDeclaration: fn.toString(), arguments: args.map((value) => ({ value })), awaitPromise: true, returnByValue: true });
+	if (res.exceptionDetails) throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text);
+	return res.result.value;
+};
+const call = (fn, ...args) => callIn(view, fn, ...args);
+// Polls from here until check (a page function) returns true, within ms.
+const waitIn = async (v, check, args, ms, what) => {
+	const t0 = performance.now();
+	for (;;) {
+		try {
+			if ((await callIn(v, check, ...args)) === true) return true;
+		} catch {
+			// the page is between documents: ask again
+		}
+		if (performance.now() - t0 > ms) throw new Error(`timeout: ${what}`);
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+};
+const waitFor = (check, args, ms, what) => waitIn(view, check, args, ms, what);
+const textIs = (id, text, clean) => document.getElementById(id).textContent === text && (!clean || !window.__vb.draft.dirty);
+// two animation frames: the page has handled the input and painted
+const settleIn = (v) => evIn(v, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))");
 const settle = () => settleIn(view);
 const stable = () => ev("new Promise((resolve) => { let last = -1; let n = 0; const f = () => { if (scrollY === last) { if (++n >= 12) return resolve(true); } else { n = 0; last = scrollY; } requestAnimationFrame(f); }; f(); })");
 const clickIn = async (v, x, y) => {
@@ -130,18 +151,38 @@ const drag = async (from, to) => {
 	await cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: to.x, y: to.y, button: "left", buttons: 0, clickCount: 1 });
 	await settle();
 };
-const rectIn = (v, selector, index = 0) => evIn(v, `(() => { const r = document.querySelectorAll(${JSON.stringify(selector)})[${index}].getBoundingClientRect(); return { l: r.left, t: r.top, w: r.width, h: r.height, cx: r.left + r.width / 2, cy: r.top + r.height / 2 }; })()`);
+const rectIn = (v, selector, index = 0) =>
+	callIn(
+		v,
+		(sel, i) => {
+			const r = document.querySelectorAll(sel)[i].getBoundingClientRect();
+			return { l: r.left, t: r.top, w: r.width, h: r.height, cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
+		},
+		selector,
+		index,
+	);
 const rectOf = (selector, index) => rectIn(view, selector, index);
+const scrollTo = (sel, i) => document.querySelectorAll(sel)[i].scrollIntoView({ block: "center" });
 const bringIn = async (selector, index = 0) => {
-	await ev(`document.querySelectorAll(${JSON.stringify(selector)})[${index}].scrollIntoView({ block: "center" })`);
+	await call(scrollTo, selector, index);
 	await stable();
 };
 const typeInto = async (v, selector, text, index = 0) => {
-	await evIn(v, `document.querySelectorAll(${JSON.stringify(selector)})[${index}].scrollIntoView({ block: "center" })`);
+	await callIn(v, scrollTo, selector, index);
 	await settleIn(v);
 	const r = await rectIn(v, selector, index);
 	await clickIn(v, r.cx, r.cy);
-	await evIn(v, `(() => { const n = document.querySelectorAll(${JSON.stringify(selector)})[${index}]; n.focus(); n.setSelectionRange(n.value.length, n.value.length); return true; })()`);
+	await callIn(
+		v,
+		(sel, i) => {
+			const n = document.querySelectorAll(sel)[i];
+			n.focus();
+			n.setSelectionRange(n.value.length, n.value.length);
+			return true;
+		},
+		selector,
+		index,
+	);
 	await cdpIn(v, "Input.insertText", { text });
 	await settleIn(v);
 };
@@ -154,10 +195,10 @@ const shotIn = async (v, name) => {
 const shot = (name) => shotIn(view, name);
 const phone = (v = view) => cdpIn(v, "Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
 const desktop = (v = view) => cdpIn(v, "Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-const READY = "window.__vb && window.__vb.rev > 0 && document.querySelectorAll('.frame canvas').length === 2 && [...document.querySelectorAll('.frame canvas')].every((c) => c.width > 0) && !document.getElementById('sendRow').hidden";
+const READY = () => Boolean(window.__vb && window.__vb.rev > 0 && document.querySelectorAll(".frame canvas").length === 2 && [...document.querySelectorAll(".frame canvas")].every((c) => c.width > 0) && !document.getElementById("sendRow").hidden);
 const openIn = async (v, id) => {
 	await v.navigate(`${base}/p/${encodeURIComponent(id)}`);
-	await waitIn(v, READY, 30000, "proposal page ready");
+	await waitIn(v, READY, [], 30000, "proposal page ready");
 	await settleIn(v);
 };
 const open = (id) => openIn(view, id);
@@ -170,13 +211,13 @@ const reload = async ({ leave = false } = {}) => {
 	const t0 = performance.now();
 	while (performance.now() - t0 < 30000) {
 		try {
-			if ((await ev(`!window.__beforeReload && Boolean(${READY})`)) === true) break;
+			if ((await call(() => !window.__beforeReload)) === true && (await call(READY)) === true) break;
 		} catch {
 			// the old document went away mid-navigation: ask again
 		}
 		await new Promise((resolve) => setTimeout(resolve, 50));
 	}
-	await waitFor(READY, 5000, "reloaded page ready");
+	await waitFor(READY, [], 5000, "reloaded page ready");
 	await settle();
 };
 const waitPath = async (want, ms) => {
@@ -241,12 +282,12 @@ async function editEverything() {
 	await bringIn(".frame canvas", 1);
 	const second = await rectOf(".frame canvas", 1);
 	await click(second.l + second.w * 0.2, second.t + second.h * 0.2);
-	await waitFor("!document.getElementById('viewer').hidden", 5000, "viewer open");
+	await waitFor(() => !document.getElementById("viewer").hidden, [], 5000, "viewer open");
 	const draw = await rectOf("#vDraw");
 	await click(draw.cx, draw.cy);
 	const stage = await rectOf("#vStage");
 	await drag({ x: stage.l + stage.w * 0.3, y: stage.t + stage.h * 0.25 }, { x: stage.l + stage.w * 0.45, y: stage.t + stage.h * 0.4 });
-	await waitFor("!document.getElementById('vSheet').hidden", 5000, "viewer sheet");
+	await waitFor(() => !document.getElementById("vSheet").hidden, [], 5000, "viewer sheet");
 	await typeInto(view, "#vNote", "확대해서 쓴 메모");
 	await ev("document.getElementById('vClose').click()");
 	await settle();
@@ -265,7 +306,8 @@ try {
 	console.log(`server up: ${fmt(health)}`);
 	const idA = await submit("초안 QA");
 	const idB = await submit("초안 QA 개정");
-	console.log(`proposals ${idA} ${idB}`);
+	const idC = await submit("초안 QA 두 탭 전송");
+	console.log(`proposals ${idA} ${idB} ${idC}`);
 
 	// ===== desktop 1440: write everything, then reload =====
 	// a view has no CDP session before its first navigation
@@ -275,8 +317,8 @@ try {
 	const hasDraft = await withDraft();
 	console.log(`draft ui present: ${hasDraft}`);
 	await editEverything();
-	if (hasDraft) await waitFor(`document.getElementById('draftText').textContent === ${JSON.stringify(SAVED)} && !window.__vb.draft.dirty`, 10000, "saved").catch(() => {});
-	else await new Promise((resolve) => setTimeout(resolve, 1500));
+	// without the draft (the code before the fix) there is nothing to wait for: the page holds the edits only in memory
+	if (hasDraft) await waitFor(textIs, ["draftText", SAVED, true], 10000, "saved");
 	const written = await pageState();
 	check("(d1) three boxes on two frames with notes from the list and the viewer, the comment and option 나 are on the page", written.marks.length === 3 && new Set(written.marks.map((m) => m.frame)).size === 2 && written.marks[0].comment === "첫 메모: 버튼이 작습니다" && written.marks[2].comment === "확대해서 쓴 메모" && written.comment === "전체 의견 초안" && written.picked === "b", fmt(written));
 	check("(d1) the indicator says 저장됨 once the server has the draft", written.draftShown && written.draftText === SAVED, fmt({ text: written.draftText, shown: written.draftShown }));
@@ -320,7 +362,7 @@ try {
 	await openIn(other, idA);
 	check("(d4) fetch override in tab B", (await evIn(other, failDraftSaves)) === true);
 	await typeInto(other, "#comment", " / B탭");
-	await waitIn(other, `document.getElementById('draftText').textContent === ${JSON.stringify(FAILED)}`, 10000, "failed").catch(() => {});
+	await waitIn(other, textIs, ["draftText", FAILED, false], 10000, "failed");
 	const failed = await pageState(other);
 	check("(d4) a save that cannot reach the server says 저장하지 못했습니다., and leaving the page is warned", failed.draftText === FAILED && failed.dirty === true && (await leaveBlocked(other)) === true, fmt({ text: failed.draftText, dirty: failed.dirty }));
 	await evIn(other, "document.getElementById('decideCard').scrollIntoView({ block: 'center' })");
@@ -328,14 +370,14 @@ try {
 	await shotIn(other, "desktop-4-save-failed.png");
 
 	await typeInto(view, "#comment", " / A탭");
-	await waitFor(`document.getElementById('draftText').textContent === ${JSON.stringify(SAVED)} && !window.__vb.draft.dirty`, 10000, "A saved").catch(() => {});
+	await waitFor(textIs, ["draftText", SAVED, true], 10000, "A saved");
 	const aSaved = await serverDraft(idA);
 	check("(d5) tab A saves its comment", aSaved.comment === "전체 의견 초안 / A탭", fmt(aSaved.comment));
 	check("(d5) with everything saved, leaving tab A is not warned", (await leaveBlocked(view)) === false);
 
 	await evIn(other, RESTORE_FETCH);
 	await typeInto(other, "#comment", "!");
-	await waitIn(other, `document.getElementById('draftText').textContent === ${JSON.stringify(CONFLICT)}`, 10000, "conflict").catch(() => {});
+	await waitIn(other, textIs, ["draftText", CONFLICT, false], 10000, "conflict");
 	const conflict = await pageState(other);
 	const afterConflict = await serverDraft(idA);
 	check("(d6) tab B, behind tab A's save, shows the conflict with 불러오기 and 덮어쓰기 and keeps its own text on screen", conflict.draftText === CONFLICT && conflict.loadBtn && conflict.keepBtn && conflict.comment === "전체 의견 초안 / B탭!", fmt(conflict));
@@ -355,7 +397,7 @@ try {
 	await bringIn("#sendRow");
 	const send1 = await rectOf("#sendBtn");
 	await click(send1.cx, send1.cy);
-	await waitFor(`document.getElementById('status').textContent === ${JSON.stringify(SEND_FAILED)}`, 5000, "send failed").catch(() => {});
+	await waitFor(textIs, ["status", SEND_FAILED, false], 5000, "send failed");
 	const keptAfterFail = await serverDraft(idA);
 	check("(d7) a failed send stays on the page and the server draft keeps the comment and the three boxes", (await ev("location.pathname")) === `/p/${idA}` && keptAfterFail.comment === "전체 의견 초안 / A탭" && keptAfterFail.marks.length === 3, fmt({ comment: keptAfterFail.comment, marks: keptAfterFail.marks.length }));
 	await ev(RESTORE_FETCH);
@@ -365,8 +407,8 @@ try {
 	await cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: send2.cx, y: send2.cy, button: "left", buttons: 0, clickCount: 1 });
 	const atInbox = await waitPath("/", 5000);
 	const cleared = await serverDraft(idA);
-	const local = await ev(`localStorage.getItem(${JSON.stringify(`inbox.draft.${idA}`)})`);
-	check("(d7) a confirmed send goes to the inbox and clears what it carried: no comment, no answers, no boxes of revision 1, nothing left in localStorage", atInbox && cleared.comment === null && Object.keys(cleared.answers).length === 0 && cleared.marks.length === 0 && local === null, fmt({ atInbox, cleared, local }));
+	const local = await call((prefix) => Object.keys(localStorage).filter((key) => key.startsWith(prefix)), `inbox.draft.${idA}.`);
+	check("(d7) a confirmed send goes to the inbox and clears what it carried: no comment, no answers, no boxes of revision 1, nothing left in localStorage", atInbox && cleared.comment === null && Object.keys(cleared.answers).length === 0 && cleared.marks.length === 0 && local.length === 0, fmt({ atInbox, cleared, local }));
 
 	// ===== a new revision leaves the draft alone =====
 	await open(idB);
@@ -375,7 +417,7 @@ try {
 	await drag({ x: r0.l + r0.w * 0.2, y: r0.t + r0.h * 0.2 }, { x: r0.l + r0.w * 0.5, y: r0.t + r0.h * 0.6 });
 	await typeInto(view, "#marks textarea", "1안에 쓴 메모", 0);
 	await typeInto(view, "#comment", "개정 전에 쓴 의견");
-	await waitFor(`document.getElementById('draftText').textContent === ${JSON.stringify(SAVED)} && !window.__vb.draft.dirty`, 10000, "B saved").catch(() => {});
+	await waitFor(textIs, ["draftText", SAVED, true], 10000, "B saved");
 	const beforeRevise = await serverDraft(idB);
 	const revise = await fetch(`${base}/api/p/${encodeURIComponent(idB)}/revise`, { method: "POST", headers: POST, body: JSON.stringify({ srcDir: src, note: "2안", session: null }) });
 	const afterRevise = await serverDraft(idB);
@@ -390,7 +432,7 @@ try {
 	// ===== this browser kept changes it never saved, and the server moved on meanwhile =====
 	const serverNow = await serverDraft(idB);
 	const stale = { base: serverNow.v - 1, dirty: true, draft: { rev: 2, comment: "저장 못 한 의견", answers: {}, marks: serverNow.marks } };
-	await ev(`localStorage.setItem(${JSON.stringify(`inbox.draft.${idB}`)}, ${JSON.stringify(JSON.stringify(stale))})`);
+	await call((key, value) => localStorage.setItem(`${key}.${sessionStorage.getItem("inbox.tab")}`, value), `inbox.draft.${idB}`, JSON.stringify(stale));
 	await reload();
 	const openedStale = await pageState();
 	check("(d9) opening with unsaved changes behind the server shows them with the conflict choice, and the server keeps its draft", openedStale.comment === "저장 못 한 의견" && openedStale.draftText === CONFLICT && openedStale.loadBtn && (await serverDraft(idB)).comment === serverNow.comment, fmt({ openedStale, server: serverNow.comment }));
@@ -402,9 +444,61 @@ try {
 	await bringIn("#draftKeep");
 	const keepAt = await rectOf("#draftKeep");
 	await click(keepAt.cx, keepAt.cy);
-	await waitFor(`document.getElementById('draftText').textContent === ${JSON.stringify(SAVED)}`, 10000, "kept").catch(() => {});
+	await waitFor(textIs, ["draftText", SAVED, false], 10000, "kept");
 	const kept = await serverDraft(idB);
 	check("(d9) 덮어쓰기 saves this browser's text over the server draft", kept.comment === "저장 못 한 의견!" && kept.v === serverNow.v + 1, fmt({ comment: kept.comment, v: kept.v }));
+
+	// ===== a send never clears what another tab saved after this page's version =====
+	// Each page's poll is held, so it cannot pick up the other tab's save: the 3 s window the send must survive.
+	const holdPoll = () => {
+		window.__realFetch = window.__realFetch || window.fetch;
+		window.fetch = (url, init) => (String(url).includes("?since=") ? new Promise(() => {}) : window.__realFetch.call(window, url, init));
+		return true;
+	};
+	const feedbackCount = async (id) => ((await (await fetch(`${base}/api/p/${encodeURIComponent(id)}`)).json()).events || []).filter((e) => e.type === "feedback").length;
+	await open(idC);
+	await call(holdPoll);
+	await typeInto(view, "#comment", "A탭이 보내는 의견");
+	await waitFor(textIs, ["draftText", SAVED, true], 10000, "C saved by A");
+	const tabB = new Bun.WebView({ width: 1440, height: 900 });
+	views.push(tabB);
+	await tabB.navigate("about:blank");
+	await desktop(tabB);
+	await openIn(tabB, idC);
+	await callIn(tabB, holdPoll);
+	await typeInto(tabB, "#comment", " / B탭이 더 쓴 것");
+	await waitIn(tabB, textIs, ["draftText", SAVED, true], 10000, "C saved by B");
+	const bSaved = await serverDraft(idC);
+	await bringIn("#sendRow");
+	const sendA = await rectOf("#sendBtn");
+	await cdp("Input.dispatchMouseEvent", { type: "mousePressed", x: sendA.cx, y: sendA.cy, button: "left", buttons: 1, clickCount: 1 });
+	await cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: sendA.cx, y: sendA.cy, button: "left", buttons: 0, clickCount: 1 });
+	const aLeft = await waitPath("/", 5000);
+	const afterA = await serverDraft(idC);
+	check("(d10) tab A sends from the version before tab B's save: the send lands and tab B's saved draft stays whole", aLeft && (await feedbackCount(idC)) === 1 && afterA.v === bSaved.v && afterA.comment === "A탭이 보내는 의견 / B탭이 더 쓴 것", fmt({ aLeft, bSaved, afterA }));
+
+	await open(idC);
+	await call(holdPoll);
+	await typeInto(tabB, "#comment", "!");
+	await waitIn(tabB, textIs, ["draftText", SAVED, true], 10000, "C saved by B again");
+	await typeInto(view, "#comment", "?");
+	await waitFor(textIs, ["draftText", CONFLICT, false], 10000, "A conflict");
+	const locked = await call(() => ({ send: document.getElementById("sendBtn").disabled, approve: document.getElementById("approveBtn").disabled }));
+	await call(() => {
+		document.getElementById("sendBtn").click();
+		document.getElementById("approveBtn").click();
+		return true;
+	});
+	const stillOne = await feedbackCount(idC);
+	check("(d10) while the conflict notice is open, 재요청 and 승인 are off and pressing them sends nothing", locked.send && locked.approve && stillOne === 1 && (await call(() => location.pathname)) === `/p/${idC}`, fmt({ locked, stillOne }));
+	await bringIn("#decideCard");
+	await shot("desktop-7-conflict-send-off.png");
+	const loadC = await rectOf("#draftLoad");
+	await click(loadC.cx, loadC.cy);
+	const unlocked = await call(() => !document.getElementById("sendBtn").disabled);
+	check("(d10) after 불러오기 the send buttons are on again", unlocked === true);
+	views.splice(views.indexOf(tabB), 1);
+	await tabB.close();
 } catch (error) {
 	check("run completed", false, error && error.stack ? error.stack : String(error));
 } finally {

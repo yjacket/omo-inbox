@@ -118,7 +118,8 @@
 		answers: {},
 		// v: the server draft version this page builds on; rev: the revision the form is written for; edits counts changes so a
 		// save knows whether the page moved on while it was in flight; remote: the newer draft a conflicting save got back.
-		draft: { v: 0, rev: 0, edits: 0, dirty: false, saving: false, status: "", remote: null, timer: null },
+		draft: { v: 0, rev: 0, edits: 0, dirty: false, saving: false, pending: null, status: "", remote: null, timer: null },
+		sending: false,
 		caps: null,
 		prompt: null,
 		mermaid: null,
@@ -1380,7 +1381,22 @@
 	// Unsent answers, comment and boxes are saved as you go: right away in this browser's localStorage, shortly after on the
 	// server, where any device opening the Review finds them. A save names the server version it builds on; when another
 	// tab or device saved in between, the server refuses and the page asks which one to keep instead of overwriting.
-	const draftKey = () => `inbox.draft.${id}`;
+	// One local copy per tab, so tabs never replace each other's unsaved changes; a reload or a reopened tab keeps its
+	// sessionStorage and finds its own copy again.
+	const tabId = (() => {
+		try {
+			let tab = sessionStorage.getItem("inbox.tab");
+			if (!tab) {
+				tab = Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0")).join("");
+				sessionStorage.setItem("inbox.tab", tab);
+			}
+			return tab;
+		} catch (error) {
+			console.error("draft tab", error);
+			return "tab";
+		}
+	})();
+	const draftKey = () => `inbox.draft.${id}.${tabId}`;
 
 	function draftNow() {
 		return {
@@ -1391,13 +1407,17 @@
 		};
 	}
 
-	function hasContent(draft) {
-		return Boolean(draft && ((draft.marks || []).length || String(draft.comment || "").trim() || Object.keys(draft.answers || {}).length));
+	// With rev, only boxes of that revision count: boxes left on an older revision alone are not news on open.
+	function hasContent(draft, rev) {
+		const marks = (draft && draft.marks) || [];
+		return Boolean(draft && ((rev ? marks.some((m) => m.rev === rev) : marks.length) || String(draft.comment || "").trim() || Object.keys(draft.answers || {}).length));
 	}
 
+	// Only changes the server has not confirmed are kept locally.
 	function keepLocal() {
 		try {
-			localStorage.setItem(draftKey(), JSON.stringify({ base: state.draft.v, dirty: state.draft.dirty, draft: draftNow() }));
+			if (state.draft.dirty) localStorage.setItem(draftKey(), JSON.stringify({ base: state.draft.v, dirty: true, draft: draftNow() }));
+			else localStorage.removeItem(draftKey());
 		} catch (error) {
 			console.error("draft local", error);
 		}
@@ -1419,6 +1439,7 @@
 		el.draftText.textContent = DRAFT_TEXT[kind] || "";
 		el.draftLoad.hidden = kind !== "conflict";
 		el.draftKeep.hidden = kind !== "conflict";
+		syncSend();
 	}
 
 	function draftChanged() {
@@ -1435,12 +1456,28 @@
 		d.timer = setTimeout(saveDraft, DRAFT_SAVE_MS);
 	}
 
-	async function saveDraft({ keepalive = false } = {}) {
+	// One save in flight at a time; a caller that needs it finished awaits the returned promise.
+	function saveDraft({ keepalive = false } = {}) {
 		const d = state.draft;
 		clearTimeout(d.timer);
 		d.timer = null;
-		if (!d.dirty || d.saving || d.status === "conflict") return;
+		if (d.saving) return d.pending;
+		if (!d.dirty || d.status === "conflict") return Promise.resolve();
 		d.saving = true;
+		d.pending = writeDraft(keepalive).finally(() => {
+			d.saving = false;
+		});
+		return d.pending;
+	}
+
+	// Before a send: every change reaches the server first, so the send names the draft version it carries.
+	async function flushDraft() {
+		const d = state.draft;
+		for (let i = 0; i < 3 && (d.saving || d.dirty) && d.status !== "conflict"; i += 1) await saveDraft();
+	}
+
+	async function writeDraft(keepalive) {
+		const d = state.draft;
 		const edits = d.edits;
 		let res = null;
 		try {
@@ -1454,7 +1491,6 @@
 			console.error("draft save", error);
 		}
 		const data = res ? await res.json().catch(() => ({})) : {};
-		d.saving = false;
 		if (res && res.ok) {
 			d.v = data.v;
 			if (d.edits === edits) {
@@ -1505,7 +1541,7 @@
 		const server = remote && remote.v ? remote : { v: 0 };
 		const local = readLocal();
 		d.v = server.v;
-		if (local && local.dirty && local.draft && hasContent(local.draft)) {
+		if (local && local.dirty && local.draft) {
 			applyDraft(local.draft);
 			d.dirty = true;
 			d.edits += 1;
@@ -1522,7 +1558,7 @@
 		}
 		if (hasContent(server)) {
 			applyDraft(server);
-			showDraft("restored");
+			showDraft(hasContent(server, state.latest) ? "restored" : "");
 		}
 	}
 
@@ -1558,9 +1594,17 @@
 	// ---------- sending ----------
 
 	function setBusy(busy) {
-		el.sendBtn.disabled = busy;
-		el.approveBtn.disabled = busy;
-		el.ackBtn.disabled = busy;
+		state.sending = busy;
+		syncSend();
+	}
+
+	// Locked while a send runs, and while a draft conflict waits for 불러오기 or 덮어쓰기: a send then would carry one
+	// side's draft and leave the other unsent.
+	function syncSend() {
+		const off = Boolean(state.sending) || state.draft.status === "conflict";
+		el.sendBtn.disabled = off;
+		el.approveBtn.disabled = off;
+		el.ackBtn.disabled = off;
 	}
 
 	// Both buttons lock before the first await, so a double tap sends once. A sent proposal is the session's from here on:
@@ -1582,16 +1626,22 @@
 			return;
 		}
 		setStatus("보내는 중…");
+		await flushDraft();
+		if (state.draft.status === "conflict") {
+			setStatus("");
+			setBusy(false);
+			return;
+		}
 		const headers = window.__vbSendHeaders || DEFAULT_HEADERS;
 		const route = `/api/p/${encodeURIComponent(id)}/feedback`;
 		try {
 			const res = await fetch(route, {
 				method: "POST",
 				headers,
-				body: JSON.stringify({ rev: state.rev, verdict, answers, comment: comment || null, marks }),
+				body: JSON.stringify({ rev: state.rev, verdict, answers, comment: comment || null, marks, draftBase: state.draft.v }),
 			});
 			if (res.ok) {
-				// the server cleared what this send carried from its draft; this browser's copy goes with it
+				// the server cleared what this send carried from its draft, if no other tab or device saved since; this tab's copy goes
 				clearTimeout(state.draft.timer);
 				state.draft.dirty = false;
 				try {
