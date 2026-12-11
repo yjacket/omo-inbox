@@ -1078,3 +1078,33 @@ test("reported answers a session's newest board and reply times at or after sinc
 	assert.equal((await reported("session=sR")).status, 400);
 	assert.equal((await reported("since=0")).status, 400);
 });
+
+test("draft route: the page reads its draft, saves with a base, and a stale base is a 409 conflict", async (t) => {
+	const ctx = await withServer(t);
+	const dir = makeBoard(ctx.home, "draft");
+	const { body: sub } = await submit(ctx, { srcDir: dir, session: "owner-1", title: "초안" });
+	const id = sub.summary.id;
+	const read = async () => (await (await fetch(`${ctx.base}/api/p/${id}`)).json()).draft;
+	assert.deepEqual(await read(), { v: 0 });
+
+	const mark = { rev: 1, frame: "로그인 화면", x: 0.25, y: 0.1, w: 0.5, h: 0.2, comment: "여기" };
+	const saved = await postJson(ctx.base, `/api/p/${id}/draft`, { base: 0, rev: 1, comment: "의견", answers: { q1: "a" }, marks: [mark] });
+	assert.equal(saved.status, 200);
+	assert.equal((await saved.json()).v, 1);
+	const draft = await read();
+	assert.deepEqual(draft.marks, [mark]);
+	assert.equal(draft.comment, "의견");
+
+	const stale = await postJson(ctx.base, `/api/p/${id}/draft`, { base: 0, rev: 1, comment: "덮어쓰기", answers: {}, marks: [] });
+	assert.equal(stale.status, 409);
+	const body = await stale.json();
+	assert.equal(body.error, "conflict");
+	assert.equal(body.draft.comment, "의견");
+	assert.equal((await read()).comment, "의견");
+
+	const tailnet = await postJson(ctx.base, `/api/p/${id}/draft`, { base: 1, rev: 1, comment: "폰", answers: {}, marks: [] }, { "x-forwarded-for": "100.64.0.9" });
+	assert.equal(tailnet.status, 200, "the phone saves drafts like it sends feedback");
+
+	await postJson(ctx.base, `/api/p/${id}/feedback`, { rev: 1, verdict: "change", comment: "폰" });
+	assert.equal((await read()).comment, null, "a confirmed send clears what it carried");
+});

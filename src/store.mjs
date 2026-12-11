@@ -10,6 +10,7 @@ const MAX_MARKS = 50;
 const MAX_CROP_BYTES = 5 * 1024 * 1024;
 const PNG_PREFIX = "data:image/png;base64,";
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const MAX_DRAFT_TEXT = 100_000;
 
 function fail(code, message, extra) {
 	const error = new Error(message);
@@ -349,6 +350,7 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 	function close(id, { summary = null, by = "session", session = null } = {}) {
 		const entry = openEntry(id);
 		writeEvent(entry, { seq: entry.nextSeq, type: "closed", at: now().toISOString(), by, summary, session });
+		fs.rmSync(draftFile(entry), { force: true });
 		return summaryOf(entry);
 	}
 
@@ -426,8 +428,58 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		writeEvent(entry, event);
 		if (nothingToDeliver) {
 			writeEvent(entry, { seq: entry.nextSeq, type: "closed", at: now().toISOString(), by: "user", summary: null, session: null });
+			fs.rmSync(draftFile(entry), { force: true });
+		} else {
+			clearSent(entry, rev);
 		}
 		return { summary: summaryOf(entry), event, owner: routed };
+	}
+
+	// The owner's unsent answers, comment and boxes on the proposal page, one per proposal. Every save bumps `v`;
+	// a save names the `v` it started from, so a tab or device that missed a newer save gets a conflict, never an overwrite.
+	function draftFile(entry) {
+		return path.join(entry.dir, "draft.json");
+	}
+
+	function readDraft(entry) {
+		const saved = readJson(draftFile(entry));
+		return saved && typeof saved === "object" && Number.isSafeInteger(saved.v) ? saved : { v: 0 };
+	}
+
+	function draft(id) {
+		return readDraft(getEntry(id));
+	}
+
+	function saveDraft(id, { base, rev, comment = null, answers = {}, marks = [] } = {}) {
+		const entry = openEntry(id);
+		const revs = existingRevs(entry);
+		if (!revs.includes(rev)) throw fail("bad_rev", `no such revision: ${rev}`);
+		if (comment !== null && (typeof comment !== "string" || comment.length > MAX_DRAFT_TEXT)) throw fail("bad_input", "comment");
+		if (!answers || typeof answers !== "object" || Array.isArray(answers)) throw fail("bad_input", "answers");
+		for (const [qid, value] of Object.entries(answers)) if (typeof value !== "string") throw fail("bad_input", `answers.${qid}`);
+		if (!Array.isArray(marks) || marks.length > MAX_MARKS) throw fail("bad_input", "marks");
+		const framesOf = new Map();
+		const kept = marks.map((mark, index) => {
+			if (!mark || !revs.includes(mark.rev)) throw fail("bad_input", `marks[${index}].rev`);
+			if (!framesOf.has(mark.rev)) framesOf.set(mark.rev, boardFacts(readJson(path.join(entry.dir, "revs", String(mark.rev), "board.json")) || {}).frames);
+			const note = mark.comment ?? "";
+			if (typeof note !== "string" || note.length > MAX_DRAFT_TEXT) throw fail("bad_input", `marks[${index}].comment`);
+			const { frame, x, y, w, h } = prepareMark({ ...mark, crop: null }, index, framesOf.get(mark.rev));
+			return { rev: mark.rev, frame, x, y, w, h, comment: note };
+		});
+		const current = readDraft(entry);
+		if (base !== current.v) throw fail("conflict", "the draft changed since this save began", { draft: current });
+		const next = { v: current.v + 1, rev, at: now().toISOString(), comment, answers, marks: kept };
+		writeJson(draftFile(entry), next);
+		return next;
+	}
+
+	// A sent feedback carried the answers, the comment and the boxes of its revision; boxes on other revisions stay.
+	function clearSent(entry, rev) {
+		const current = readDraft(entry);
+		if (!current.v) return;
+		const marks = (current.marks || []).filter((mark) => mark.rev !== rev);
+		writeJson(draftFile(entry), { ...current, v: current.v + 1, at: now().toISOString(), comment: null, answers: {}, marks });
 	}
 
 	function inboxPath(sessionId, proposalId, seq) {
@@ -616,6 +668,8 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		reply,
 		feedback,
 		close,
+		draft,
+		saveDraft,
 		writeInbox,
 		get,
 		board,

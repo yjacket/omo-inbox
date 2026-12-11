@@ -437,6 +437,7 @@ export function createServer({
 		if (code === "not_found") return sendJson(res, 404, { error: "not_found" });
 		if (code === "closed") return sendJson(res, 409, error.reason === undefined ? { error: "closed" } : { error: "closed", reason: error.reason });
 		if (code === "duplicate") return sendJson(res, 409, { error: "duplicate", id: error.id, url: url(error.id) });
+		if (code === "conflict") return sendJson(res, 409, { error: "conflict", draft: error.draft });
 		if (code === "bad_rev") return sendJson(res, 400, { error: "bad_rev" });
 		if (code === "bad_input") return sendJson(res, 400, { error: "bad_input" });
 		if (code === "too_long") return sendJson(res, 413, { error: "too_long" });
@@ -1600,7 +1601,7 @@ export function createServer({
 				const id = decodeOnce(parts[3]);
 				const since = Number.parseInt(query.get("since") || "0", 10) || 0;
 				const data = store.get(id, { since });
-				return sendJson(res, 200, { ...data, url: url(id) });
+				return sendJson(res, 200, { ...data, draft: store.draft(id), url: url(id) });
 			}
 		}
 		return sendJson(res, 404, { error: "not_found" });
@@ -1808,6 +1809,11 @@ export function createServer({
 			if (action === "feedback") {
 				if (!guard(res, access, "feedback")) return;
 				return handleFeedback(res, req, id, body, access);
+			}
+			if (action === "draft") {
+				if (!guard(res, access, "feedback")) return;
+				const saved = store.saveDraft(id, { base: body.base, rev: body.rev, comment: body.comment ?? null, answers: body.answers ?? {}, marks: body.marks ?? [] });
+				return sendJson(res, 200, { v: saved.v, at: saved.at });
 			}
 			if (action === "revise") {
 				if (!guard(res, access, "session")) return;
