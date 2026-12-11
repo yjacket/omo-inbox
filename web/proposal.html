@@ -127,6 +127,9 @@
 	.send button.approve{background:var(--rec-ink)}
 	.send button:disabled{opacity:.5;cursor:default}
 	#status{color:var(--muted);font-size:var(--fs-md)}
+	.draft{display:flex;gap:var(--s-4);align-items:center;flex-wrap:wrap;margin:var(--s-3) 0 0;color:var(--muted);font-size:var(--fs-sm)}
+	.draft[data-state="failed"],.draft[data-state="conflict"]{color:var(--edit);font-weight:700}
+	.draft button{border:none;background:none;padding:0;color:var(--ink);font-size:inherit;font-weight:700;text-decoration:underline;cursor:pointer}
 
 	/* Conversation: a chat. Your feedback is a yellow bubble on the right, a session reply a white one on the left, the rest a centered line. */
 	.thread{list-style:none;margin:var(--s-3) 0 0;padding:var(--s-5) var(--s-4);display:grid;gap:var(--s-4);background:var(--chat-bg);border-radius:var(--r-lg)}
@@ -239,6 +242,7 @@
 			<button id="approveBtn" type="button" class="approve">승인</button>
 			<button id="ackBtn" type="button" hidden>확인</button>
 		</div>
+		<p class="draft" id="draftState" role="status" hidden><span id="draftText"></span><button type="button" id="draftLoad" hidden>불러오기</button><button type="button" id="draftKeep" hidden>덮어쓰기</button></p>
 		<p id="status"></p>
 	</section>
 	<section class="card" id="threadCard" data-user-content>
