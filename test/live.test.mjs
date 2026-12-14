@@ -1126,6 +1126,51 @@ test("D6 five queued turns of one conversation make one brain call that carries 
 	assert.deepEqual(owners, texts);
 });
 
+test("D6 a turn sent twice while it waits is one turn with one answer", async (t) => {
+	const requests = [];
+	const ctx = setup({ model: answering(requests) });
+	t.after(ctx.cleanup);
+	const sent = { convId: "c1", turnId: "d1", text: "첫 질문" };
+	const [first, again] = await Promise.all([ctx.live.turn(sent), ctx.live.turn(sent)]);
+	assert.deepEqual([first.merged, first.say], [undefined, "네."]);
+	assert.deepEqual(again, first);
+	assert.equal(requests.length, 1);
+});
+
+test("D6 a retry of an answered turn does not merge away the turn that waits before it", async (t) => {
+	const requests = [];
+	const ctx = setup({ model: answering(requests) });
+	t.after(ctx.cleanup);
+	const done = await ctx.live.turn({ convId: "c1", turnId: "a1", text: "하나" });
+	const [second, retry] = await Promise.all([ctx.live.turn({ convId: "c1", turnId: "a2", text: "둘" }), ctx.live.turn({ convId: "c1", turnId: "a1", text: "하나" })]);
+	assert.deepEqual([second.merged, second.say], [undefined, "네."]);
+	assert.deepEqual(retry, done);
+	assert.equal(requests.length, 2);
+});
+
+test("D6 the texts merged turns carry are answered by the retry when the answering turn fails", async (t) => {
+	const requests = [];
+	const answers = answering(requests);
+	let down = true;
+	const model = {
+		complete: async (request) => {
+			if (!down) return answers.complete(request);
+			down = false;
+			throw new Error("brain down");
+		},
+	};
+	const ctx = setup({ model });
+	t.after(ctx.cleanup);
+	const turns = ["가", "나", "다"].map((text, i) => ({ convId: "c1", turnId: `k${i}`, text }));
+	const settled = await Promise.allSettled(turns.map((turn) => ctx.live.turn(turn)));
+	assert.deepEqual(settled.map((result) => result.status), ["fulfilled", "fulfilled", "rejected"]);
+	const retry = await ctx.live.turn(turns[2]);
+	assert.equal(retry.say, "네.");
+	const { prompt } = requests.at(-1);
+	assert.ok(prompt.endsWith("owner: 가 나 다"), prompt.slice(-40));
+	assert.deepEqual(roleLines(resumeOf(prompt)), []);
+});
+
 test("D7 the resume block holds only turns of the last 30 minutes", async (t) => {
 	const ctx = setup();
 	t.after(ctx.cleanup);
@@ -1165,6 +1210,20 @@ test("D8 a talk that fell back keeps its browser-voice watch open", async (t) =>
 	assert.equal(await open(), "open");
 	ctx.live.close();
 	assert.deepEqual(await held, { vendorAllowed: true });
+});
+
+test("D8 a talk that fell back keeps its replacement past the 10 minutes, and its next choice tries the paid vendor again", async (t) => {
+	const ctx = setup({ keys: { openai: OPENAI_KEY }, fetchImpl: async () => ({ ok: false, status: 402, json: async () => ({}) }) });
+	t.after(ctx.cleanup);
+	await start(ctx, "c1", "openai-live", { sdp: "v=0" }).catch(() => {});
+	assert.equal((await ctx.live.choose({ convId: "c1" })).vendor, "webspeech");
+	ctx.clock.ms += 10 * MINUTE + 1;
+	assert.equal((await say(ctx.live, "c1", "owner", "계속 말한다")).vendorAllowed, true);
+	const held = ctx.live.watch({ convId: "c1", vendor: "webspeech" });
+	assert.equal(await Promise.race([held, Promise.resolve("open")]), "open");
+	ctx.live.close();
+	assert.deepEqual(await held, { vendorAllowed: true });
+	assert.deepEqual(await ctx.live.choose({ convId: "c1" }).then(({ vendor, fallback }) => [vendor, fallback]), ["openai-live", null]);
 });
 
 test("D8 the fallback reason follows the vendor's status", async (t) => {

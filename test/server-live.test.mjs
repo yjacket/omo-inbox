@@ -478,6 +478,8 @@ test("D8 a paid start refused for no credit makes the next choice fall back and 
 	assert.equal(JSON.stringify([refused.body, next]).includes("test-gemini-key"), false);
 	releaseWatches(ctx);
 	await paidWatch;
+	// The talk goes on with browser voice, also after the failed vendor's 10 minutes.
+	ctx.clock.at += 11 * 60 * 1000;
 	const kept = postJson(ctx, "/api/live/watch", { convId: "f1", vendor: "webspeech" });
 	assert.equal(await Promise.race([kept.then((answer) => answer.body), ctx.timers.armed().then(() => "held")]), "held");
 	releaseWatches(ctx);

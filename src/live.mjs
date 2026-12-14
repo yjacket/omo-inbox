@@ -33,7 +33,7 @@ const UNSEEN_MS = 90 * 1000;
 const RESUME_TURNS = 20;
 const RESUME_MS = 30 * MINUTE_MS;
 const GREET_QUIET_MS = 10 * MINUTE_MS;
-// A paid vendor whose start failed is left out of the choice for this long.
+// A paid vendor whose start failed is left out of its conversation until the first choice this long after.
 const FALLBACK_MS = 10 * MINUTE_MS;
 const MAX_HOPS = 2;
 const TITLE_CHARS = 40;
@@ -165,9 +165,11 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	const watchers = new Set();
 	const watchedAt = new Map();
 	const queues = new Map();
-	// turn() calls per conversation that wait for their work to start, and the owner texts merged turns carry on.
+	// Per conversation: the turn ids whose work has not started, in call order, and the owner texts merged turns carry
+	// on. `asked` holds every turn that is queued or being answered, so a second send of it is that same turn.
 	const waiting = new Map();
 	const carried = new Map();
+	const asked = new Map();
 
 	function convDir(convId) {
 		if (typeof convId !== "string" || !CONV_RE.test(convId)) throw new OrgError("bad_conv", "bad conversation id");
@@ -235,17 +237,15 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return readSessions().reduce((sum, entry) => sum + today(entry), 0) / MINUTE_MS;
 	}
 
-	function activeFallback(state) {
-		const fallback = state?.fallback;
-		return fallback && now() - fallback.at < FALLBACK_MS ? fallback : null;
-	}
-
-	/** The vendor for a conversation (its state, when given, leaves a recently failed paid vendor out). */
+	/**
+	 * The vendor for a conversation. Its state, when given, leaves out the paid vendor that failed to start there;
+	 * choose() forgets that failure after FALLBACK_MS, so a talk that runs on the replacement keeps it until then.
+	 */
 	function choice(state = null) {
 		const nowMs = now();
 		const voice = policy().voice;
 		const used = usedMinutes(nowMs);
-		const fallback = activeFallback(state);
+		const fallback = state?.fallback ?? null;
 		const usable = { ...keys() };
 		if (fallback) usable[KEY_OF[fallback.from]] = null;
 		return {
@@ -266,7 +266,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	function paidOf(state) {
 		const { allowed } = policy().voice;
 		const current = keys();
-		const fallback = activeFallback(state);
+		const { fallback } = state;
 		return PAID.map((kind) => {
 			if (fallback?.from === kind) return { kind, state: "failed", reason: fallback.reason };
 			if (state.vendor === kind) return { kind, state: "in_use", reason: null };
@@ -624,6 +624,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	function choose({ convId }) {
 		return serial(convId, () => {
 			const state = loadState(convId);
+			if (state.fallback && now() - state.fallback.at >= FALLBACK_MS) delete state.fallback;
 			const current = choice(state);
 			state.vendor = current.vendor;
 			writeJsonIfChanged(stateFile(convId), state);
@@ -721,22 +722,25 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	}
 
 	/**
-	 * One owner turn. A turn whose work starts while later turns of its conversation already wait is merged: it is
-	 * recorded, answers `merged` without a brain call, and its text is carried to the next turn, so the last waiting
+	 * One owner turn. A turn whose work starts while later turns of its conversation still wait for an answer is
+	 * merged: it is recorded, answers `merged` without a brain call, and its text is carried on, so the last waiting
 	 * turn answers everything once. Its timing is kept for the next turn's facts.
 	 */
 	function turn({ convId, turnId, text }) {
-		const calledAt = now();
 		convDir(convId);
-		waiting.set(convId, (waiting.get(convId) ?? 0) + 1);
-		return serial(convId, async () => {
-			const behind = waiting.get(convId) - 1;
-			if (behind > 0) waiting.set(convId, behind);
+		const key = `${convId}\n${turnId}`;
+		if (asked.has(key)) return asked.get(key);
+		const calledAt = now();
+		waiting.set(convId, [...(waiting.get(convId) ?? []), turnId]);
+		const work = serial(convId, async () => {
+			const behind = waiting.get(convId).filter((id) => id !== turnId);
+			if (behind.length) waiting.set(convId, behind);
 			else waiting.delete(convId);
 			const state = loadState(convId);
 			if (state.turns[turnId]) return state.turns[turnId];
 			const carry = carried.get(convId) ?? [];
-			if (behind > 0) {
+			// A turn sent again after its answer waits for nothing, so it merges no one.
+			if (behind.some((id) => !state.turns[id])) {
 				record(convId, { turnId, role: "owner", via: "text", text, final: true });
 				carried.set(convId, [...carry, { turnId, text }]);
 				const answer = { say: "", cards: [], merged: true, draft: state.draft };
@@ -744,9 +748,8 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 				writeJsonIfChanged(stateFile(convId), state);
 				return answer;
 			}
-			carried.delete(convId);
 			const timing = { waitMs: now() - calledAt, modelMs: 0, calls: 0 };
-			const block = await resumeBlock(convId, state, new Set(carry.map((entry) => entry.turnId)));
+			const block = await resumeBlock(convId, state, new Set([turnId, ...carry.map((entry) => entry.turnId)]));
 			// A talk that never chose a vendor came in as typed text.
 			const facts = await factsFor(state, state.vendor ?? "text");
 			record(convId, { turnId, role: "owner", via: "text", text, final: true });
@@ -755,8 +758,12 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			state.turns[turnId] = answer;
 			state.timing = timing;
 			writeJsonIfChanged(stateFile(convId), state);
+			// Let go only now: a turn whose answer failed still carries these texts when it is sent again.
+			carried.delete(convId);
 			return answer;
-		});
+		}).finally(() => asked.delete(key));
+		asked.set(key, work);
+		return work;
 	}
 
 	/** What the chief says first: nothing when the talk had a turn in the last GREET_QUIET_MS. */

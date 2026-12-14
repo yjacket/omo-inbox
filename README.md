@@ -761,7 +761,7 @@ Keep-awake: while a conversation runs the page holds a screen wake lock. Resume:
 
 The brain runs as one kept-alive `omo --mode rpc` process with no tools, started with the voice charter, the brain rules and the tool list as its system prompt. Every ask starts from an empty conversation. The process stops after 10 idle minutes, or when the model, thinking level or system prompt changes. When it fails or times out, the answer falls back to a one-shot call over `voice.brain.models`.
 
-When a paid vendor (openai-live, gemini-live) fails to start, the page shows one line, `<vendor> 시작 실패: <reason>` (`키가 맞지 않음` for 401 or 403, `크레딧 없음` for 402 or 429, else `연결 실패`), and starts the vendor choice again. That vendor is left out for the conversation for 10 minutes. Keys in `live-keys.json` are read at every vendor choice, so a key written while the server runs counts at the next choice.
+When a paid vendor (openai-live, gemini-live) fails to start, the page shows one line, `<vendor> 시작 실패: <reason>` (`키가 맞지 않음` for 401 or 403, `크레딧 없음` for 402 or 429, else `연결 실패`), and starts the vendor choice again. That vendor is left out of the conversation until its first vendor choice 10 minutes or more later, so a talk that already runs on another vendor keeps it. Keys in `live-keys.json` are read at every vendor choice, so a key written while the server runs counts at the next choice.
 
 ## Organization
 An organization of agent personas that takes the owner's instructions and does the work. Everything stays inert until `<org home>/registry.json` exists: `/org` shows a start panel and `/live` still works over the inbox data (brief, sessions).
@@ -929,6 +929,7 @@ Browser QA for live voice and the organization: `bun qa/live-qa.mjs` (port 4406)
 - The web can't keep the microphone after the screen is really off.
 - Chrome on Android has no continuous keyless recognition.
 - With GPT-Live or Gemini the chief's greeting is shown but not spoken.
+- Browser speech keeps one copy when a sentence begins with the whole sentence said just before it without a pause.
 - A real voice vendor needs the owner's key.
 - Keyless recognition sends audio to the browser vendor's speech service, and the Gemini free tier may use content to improve products.
 - A company PC uses its own keys.
