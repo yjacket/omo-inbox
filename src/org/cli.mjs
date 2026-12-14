@@ -1,6 +1,8 @@
 import path from "node:path";
 import { parseArgs } from "node:util";
+import { agentDir } from "../paths.mjs";
 import { renderPersona } from "./charter.mjs";
+import { runObserve } from "./observe.mjs";
 import { orgHome, orgPaths } from "./paths.mjs";
 import { DEFAULT_POLICY, loadPolicy, validatePolicy } from "./policy.mjs";
 import { createRegistry } from "./registry.mjs";
@@ -11,8 +13,15 @@ import { createRegistry } from "./registry.mjs";
  */
 
 export const ORG_USAGE = [
-	"org init --chief <id>:<name> --org <id>:<name>:<headId>:<headName> [--org ...] [--model id] [--thinking level] [--confidential] [--paused]",
+	"org init --chief <id>:<name> [--org <id>:<name>:<headId>:<headName> ...] [--model id] [--thinking level] [--confidential] [--paused]",
 	"org status | doctor | metrics | pause | resume",
+	"org owner observe",
+	"org survey report --file report.json",
+	"org consultant hire --name <name> [--mission <text>]",
+	"org plan propose --file plan.json",
+	"org team add --name <name> --head <name> [--id <id>] [--budget <usd>]",
+	"org team rename <orgId> <name> | remove <orgId>",
+	"org startup resume",
 	"org rename <id> <name> | update <personaId> --file patch.json",
 	"org hire --org <orgId> --name <name> --job <one line> [--model id] [--thinking level] [--budget USD/week]",
 	"org fire <personaId>",
@@ -41,8 +50,8 @@ class Refused extends Error {
 	constructor(res, json = false) {
 		super(res.status === 0 ? "server unreachable" : (res.json?.code ?? res.json?.error ?? `status ${res.status}`));
 		if (res.json?.code === "busy") {
-			const { workIds, sessionIds } = res.json;
-			this.message = json ? JSON.stringify(res.json) : `busy ${JSON.stringify({ workIds, sessionIds })}`;
+			const { workIds, sessionIds, personaIds, proposalIds } = res.json;
+			this.message = json ? JSON.stringify(res.json) : `busy ${JSON.stringify({ workIds, sessionIds, personaIds, proposalIds })}`;
 		}
 		this.exit = res.status === 0 ? 3 : 1;
 	}
@@ -76,6 +85,10 @@ async function status(c) {
 	if (!state.exists) throw new Refused({ status: 404, json: { code: "no_org" } });
 	if (c.opts.json) return c.out(JSON.stringify(state));
 	const open = (await c.get("/api/org/work")).items.filter((item) => !CLOSED_WORK.has(item.state));
+	if (state.startup) {
+		const { stage, held, round } = state.startup;
+		c.out(`startup\t${stage}\t${held ?? "-"}\tround ${round}`);
+	}
 	for (const org of state.orgs) {
 		const count = open.filter((item) => item.org === org.id).length;
 		const where = org.remote ? "remote" : state.paused ? "paused" : "running";
@@ -143,13 +156,13 @@ async function doctor(c) {
 // pos: positional count; need: flags with a value that must be given; may: optional ones; bool: switches.
 const VERBS = {
 	init: {
-		need: ["chief", "org"],
-		may: ["model", "thinking"],
+		need: ["chief"],
+		may: ["org", "model", "thinking"],
 		bool: ["confidential", "paused"],
 		many: "org",
 		run(c) {
 			const [chiefId, chiefName] = parts(c.opts.chief, 2, "chief");
-			const orgs = c.opts.org.map((text) => {
+			const orgs = (c.opts.org ?? []).map((text) => {
 				const [id, name, headId, headName] = parts(text, 4, "org");
 				return { id, name, head: { id: headId, name: headName } };
 			});
@@ -159,6 +172,45 @@ const VERBS = {
 	},
 	status: { run: status },
 	doctor: { run: doctor },
+	"owner observe": {
+		run(c) {
+			const summary = runObserve({ agentDir: agentDir(c.env), home: orgHome(c.env) });
+			const { sessions, ownerMessages, projects } = summary.recent;
+			c.out(c.opts.json ? JSON.stringify(summary) : `ok ${sessions} sessions ${ownerMessages} messages ${projects.length} projects`);
+		},
+	},
+	"survey report": {
+		need: ["file"],
+		run: async (c) => c.command("survey.report", { report: await c.file() }, (result) => `ok ${result.surveyId}`),
+	},
+	"consultant hire": {
+		need: ["name"],
+		may: ["mission"],
+		run: (c) => c.command("consultant.hire", given(c.opts, { name: "name", mission: "mission" }), (result) => `ok ${result.personaId}`),
+	},
+	"plan propose": {
+		need: ["file"],
+		run: async (c) => c.command("plan.propose", { plan: await c.file() }, (result) => `ok ${result.proposalId} ${result.revision}`),
+	},
+	"team add": {
+		need: ["name", "head"],
+		may: ["id", "budget"],
+		run(c) {
+			const budget = c.opts.budget === undefined ? undefined : Number(c.opts.budget);
+			if (budget !== undefined && (!Number.isFinite(budget) || budget < 0)) throw new Usage("--budget needs a non-negative USD amount");
+			const args = { ...given(c.opts, { name: "name", id: "id" }), head: { name: c.opts.head }, ...(budget === undefined ? {} : { budget }) };
+			return c.command("team.add", args, (result) => `ok ${result.orgId} ${result.headId}`);
+		},
+	},
+	"team rename": {
+		pos: 2,
+		run: (c) => c.command("team.rename", { org: c.pos[0], name: c.pos[1] }, (result) => `ok ${result.orgId}`),
+	},
+	"team remove": {
+		pos: 1,
+		run: (c) => c.command("team.remove", { org: c.pos[0] }, (result) => `ok ${result.orgId}`),
+	},
+	"startup resume": { run: (c) => c.command("startup.resume", {}, (result) => `ok ${result.epoch}`) },
 	hire: {
 		need: ["org", "name", "job"],
 		may: ["model", "thinking", "budget"],

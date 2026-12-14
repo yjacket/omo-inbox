@@ -238,6 +238,7 @@ async function tickRan() {
 		const related = dockets().filter((entry) => entry.workId === workId);
 		console.error("Marker diagnosis", fmt({ workId, state: marker.state, requested: marker.requested, head: marker.head,
 			org: marker.org, usedUsd, budget, budgetLevel, paused: state.paused, related,
+			launched: dockets().filter((entry) => entry.state === "launched").map((entry) => [entry.id, entry.kind, entry.personaId, entry.sessionId]),
 			leader: leader && { usedUsd: leader.usedUsd, budget: leader.budget, budgetLevel: leader.budgetLevel, memoryReady: leader.memoryReady } }));
 		const log = path.join(main.dirs.home, "logs", "server.log");
 		if (fs.existsSync(log)) console.error(fs.readFileSync(log, "utf8").trimEnd().split("\n").slice(-12).join("\n"));
@@ -246,6 +247,26 @@ async function tickRan() {
 }
 
 const ask = (id, question, options, effectKind) => ({ id, question, options: options.map(([label, why, rec, value]) => ({ value, label, why, rec })), effectKind, reversible: "yes" });
+const SURVEY = {
+	summary: "최근 한 달은 출시와 영업 준비", speakable: "출시와 영업 준비가 많았습니다.",
+	projects: [{ name: "app", what: "출시 준비" }],
+	findings: [{ claim: "출시 일정이 촉박함", evidence: [{ kind: "project", ref: "app" }] }],
+};
+// The plan makes the ids the rest of the run uses; 제품 gets only a year goal, so its 목표 설정 button still shows.
+const orgPlan = (weekTitle) => ({
+	v: 1, summary: "제품과 사업 두 팀",
+	teams: [
+		{ id: "org-1", name: "제품", budget: 100, finalGoals: ["첫 출시"], head: { id: "head-1", name: "지호" }, goals: [{ id: "y-1", period: "year", title: "정식 출시", weight: 5 }] },
+		{
+			id: "org-2", name: "사업", budget: 100, finalGoals: ["첫 계약"], head: { id: "head-2", name: "서연" },
+			goals: [
+				{ id: "q-2", period: "quarter", title: "파트너 계약", weight: 4 },
+				{ id: "m-2", period: "month", title: "제안서 보내기", weight: 3, parent: "q-2" },
+				{ id: "w-2", period: "week", title: weekTitle, weight: 2, parent: "m-2" },
+			],
+		},
+	],
+});
 const report = (summary, asks = []) => ({ summary, speakable: summary, evidence: [{ kind: "commit", ref: "a1b2c3d" }], doneWhen: [{ criterion: "끝남", met: true, evidence: "commit a1b2c3d" }], asks });
 
 // ===== the browser ====================================================================================
@@ -263,7 +284,8 @@ view.addEventListener("Log.entryAdded", (event) => {
 	if (entry?.level === "error") browserErrors.push({ source: entry.source, text: entry.text, url: entry.url ?? "" });
 });
 // The refusals the contract answers with 409 and the page shows in place; the browser logs each as a failed load.
-const REFUSALS = new Set(["banned_name", "duplicate_name", "needs_tap"]);
+const REFUSALS = new Set(["banned_name", "duplicate_name", "needs_tap", "busy", "stale_revision"]);
+const REFUSING = ["/api/org/cmd", "/api/org/confirm"];
 
 const waitFor = (cond, what, ms = 15000) =>
 	ev(`new Promise((resolve, reject) => { const t0 = performance.now(); const tick = () => { let ok = false; try { ok = Boolean(${cond}); } catch {} if (ok) resolve(true); else if (performance.now() - t0 > ${ms}) reject(new Error(${fmt(`timeout: ${what}`)})); else setTimeout(tick, 25); }; tick(); })`);
@@ -273,7 +295,7 @@ const posts = async (from = 0) => (await ev("window.__requests")).filter((entry)
 async function pageErrors() {
 	let excused = (await ev("window.__requests || []")).filter((entry) => entry.status === 409 && REFUSALS.has(entry.answer?.code)).length;
 	const logged = browserErrors.filter((entry) => {
-		const refusal = entry.source === "network" && entry.url.endsWith("/api/org/cmd") && entry.text.includes("status of 409");
+		const refusal = entry.source === "network" && REFUSING.some((route) => entry.url.endsWith(route)) && entry.text.includes("status of 409");
 		if (refusal && excused > 0) {
 			excused -= 1;
 			return false;
@@ -343,29 +365,224 @@ try {
 	await cdp("Log.enable");
 	await cdp("Page.addScriptToEvaluateOnNewDocument", { source: INJECT });
 
-	// ===== S1: the start form creates a chief and two organizations ==================================
-	console.log("\n== S1 start form");
+	// ===== S1: the start form creates the chief alone and the organization starts itself =============
+	console.log("\n== S1 start form and start-up");
 	for (const next of SIZES) {
 		await open(next);
 		await waitFor("!document.getElementById('startForm').hidden", "the start form");
+		const form = await ev("({ inputs: document.querySelectorAll('#startForm input[type=\"text\"]').length, rows: document.querySelector('#addOrg, #orgRows') !== null })");
+		check(`A02 ${next.width}: the start form has one text input and no team rows`, form.inputs === 1 && !form.rows, fmt(form));
 		await shot("s1-start");
 	}
 	await open(PHONE);
 	await waitFor("!document.getElementById('startForm').hidden", "the start form");
-	await click("#addOrg");
-	const rowInput = (index, name) => `(document.querySelectorAll('#orgRows [data-row]')[${index}].querySelector('input[name=${name}]'))`;
-	const fill = (index, name, value) => ev(`(() => { const el = ${rowInput(index, name)}; el.value = ${fmt(value)}; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
 	await setValue("#startForm input[name=chief]", "하늘");
-	await fill(0, "orgName", "제품");
-	await fill(0, "headName", "지호");
-	await fill(1, "orgName", "사업");
-	await fill(1, "headName", "서연");
 	await click("#startSubmit");
 	await boardDrawn();
-	const init = (await posts()).find((entry) => entry.body.verb === "registry.init");
-	check("S1: 만들기 posts one registry.init with the chief and two organizations and is accepted", init?.status === 200 && init.body.args.chief.name === "하늘" && init.body.args.orgs.length === 2 && init.body.args.orgs.every((org) => org.head.name), fmt(init && { status: init.status, args: init.body.args }));
+	const inits = (await posts()).filter((entry) => entry.body.verb === "registry.init");
+	const init = inits[0];
+	check("S1: 만들기 posts one registry.init with the chief's name and no team, and is accepted", inits.length === 1 && init.status === 200 && init.body.args.chief.name === "하늘" && !init.body.args.orgs?.length, fmt(init && { status: init.status, args: init.body.args }));
 	const created = await get("/api/org/state");
-	check("S1: the state holds the chief, two organizations and their heads", created.exists && fmt(created.orgs.map((org) => [org.id, org.name, org.headId])) === fmt([["org-1", "제품", "head-1"], ["org-2", "사업", "head-2"]]) && fmt(created.personas.map((persona) => persona.kind)) === fmt(["chief", "head", "head"]), fmt(created.personas.map((persona) => [persona.id, persona.kind])));
+	check("S1: the state holds the chief alone", created.exists && created.orgs.length === 0 && fmt(created.personas.map((persona) => persona.kind)) === fmt(["chief"]), fmt(created.personas.map((persona) => [persona.id, persona.kind])));
+
+	// Notices at any hour and as many a day as the run makes.
+	await ok(main, "policy.set", { key: "nudge.quiet", value: null });
+	await ok(main, "policy.set", { key: "nudge.maxPerDay", value: 1000 });
+	const startupNow = async () => (await get("/api/org/state")).startup;
+	const stageLine = () => ev(`(() => {
+		const line = document.getElementById("startup");
+		const stage = document.getElementById("startupStage");
+		return { hidden: line.hidden, stage: stage?.dataset.stage ?? null, text: stage?.textContent ?? null, held: line.dataset.held ?? null,
+			chip: line.querySelector("[data-held-chip]")?.textContent ?? null, resume: document.getElementById("startupResume")?.textContent ?? null };
+	})()`);
+	/** The stage line at both widths once the server is at that stage; ends at the desktop width. */
+	async function stageAt(stage, label, scenario) {
+		await until(async () => (await startupNow())?.stage === stage, `the ${stage} stage`);
+		const lines = [];
+		for (const next of SIZES) {
+			await open(next);
+			await boardDrawn();
+			await waitFor(`document.getElementById("startupStage")?.dataset.stage === ${fmt(stage)}`, `the ${stage} stage line`);
+			lines.push(await stageLine());
+			if (scenario) await shot(scenario);
+		}
+		check(`A07 ${stage}: at 390 and 1440 the stage line shows ${label} without 대기 or 다시 진행`, lines.every((line) => !line.hidden && line.stage === stage && line.text === label && line.held === null && line.chip === null && line.resume === null), fmt(lines));
+	}
+	await stageAt("survey", "조사");
+
+	// Held, as three fruitless rounds leave it: written once the tick has stored the state and sent the survey notice.
+	const startupFile = path.join(orgDir, "office", "startup.json");
+	await until(() => fs.existsSync(startupFile) && Object.keys(readJson(startupFile).noticed).length > 0, "the stored start-up state with its survey notice");
+	writeJson(startupFile, { ...readJson(startupFile), held: "stalled" });
+	await until(async () => (await startupNow())?.held === "stalled", "the held start-up");
+	const heldLines = [];
+	for (const next of SIZES) {
+		await open(next);
+		await boardDrawn();
+		heldLines.push(await stageLine());
+		await shot("s1-held");
+	}
+	check("A07 held: at 390 and 1440 the stage line shows 조사 with the 대기 chip and 다시 진행", heldLines.every((line) => !line.hidden && line.stage === "survey" && line.text === "조사" && line.held === "stalled" && line.chip === "대기" && line.resume === "다시 진행"), fmt(heldLines));
+	await open(PHONE);
+	await boardDrawn();
+	let mark = (await posts()).length;
+	await click("#startupResume");
+	await waitFor("document.getElementById('startupResume') === null", "다시 진행 leaves");
+	let made = await posts(mark);
+	const resumedStartup = await startupNow();
+	check("A07 held: 다시 진행 posts one startup.resume and the flow is no longer held", made.length === 1 && made[0].body.verb === "startup.resume" && made[0].status === 200 && resumedStartup.held === null && resumedStartup.epoch === 2 && (await stageLine()).text === "조사", fmt({ made: made.map((entry) => [entry.body.verb, entry.status]), resumedStartup }));
+
+	/** An onboarding docket launched before the persona's memory folder existed is finished from its own session. */
+	async function finishOnboarding(personaId) {
+		const onboard = dockets().find((entry) => entry.kind === "onboard" && entry.personaId === personaId && entry.state === "launched");
+		const onboardSession = onboard && sessions().findLast((entry) => entry.docketId === onboard.id)?.sessionId;
+		if (onboardSession) await ok(main, "docket.done", { docketId: onboard.id }, { sessionId: onboardSession });
+	}
+	/** The launched docket of this kind for the persona and its session, past its onboarding. */
+	async function docketSession(personaId, kind, what) {
+		memoryFor(personaId);
+		return until(async () => {
+			await finishOnboarding(personaId);
+			const docket = dockets().find((entry) => entry.kind === kind && entry.personaId === personaId && entry.state === "launched");
+			const session = docket && sessions().findLast((entry) => entry.docketId === docket.id)?.sessionId;
+			return session ? { docket, session } : null;
+		}, what);
+	}
+	const survey = await docketSession("chief", "survey", "the chief's survey docket launches");
+	check("S1: the chief's survey docket is launched with its launch line", launches().some((line) => line.message === `org-docket ${survey.docket.id}`), survey.docket.id);
+	await ok(main, "survey.report", { report: SURVEY }, { sessionId: survey.session });
+	const { personaId: consultantId } = await ok(main, "consultant.hire", { name: "윤슬" }, { sessionId: survey.session });
+	check("S1: the chief's consultant hire closes its survey docket", dockets().find((entry) => entry.id === survey.docket.id)?.state === "done");
+	await stageAt("consult", "컨설팅");
+	await open(PHONE);
+	await boardDrawn();
+	const consultantRow = await ev(`(() => {
+		const first = document.querySelector("#peopleBody > .rows");
+		const row = first?.querySelector(${fmt(`[data-id="${consultantId}"]`)});
+		return row ? { kind: row.querySelector(".chip")?.textContent ?? null, fire: row.querySelector(${fmt(`[data-fire="${consultantId}"]`)}) !== null, chief: first.querySelector('[data-id="chief"]') !== null } : null;
+	})()`);
+	check("S1: the consultant row stands in the first roster group with the chief, as 컨설턴트, with the fire control", consultantRow?.kind === "컨설턴트" && consultantRow.fire && consultantRow.chief, fmt(consultantRow));
+
+	const consult = await docketSession(consultantId, "consult", "the consultant's consult docket launches");
+	const { proposalId: planId } = await ok(main, "plan.propose", { plan: orgPlan("후보 목록") }, { sessionId: consult.session });
+	await stageAt("plan", "조직안");
+	const planCard = `#decideBody .decision[data-family="orgplan"]`;
+	const planWords = ["제품", "사업", "지호", "서연", "정식 출시", "파트너 계약", "제안서 보내기", "후보 목록"];
+	const planDrawn = [];
+	for (const next of SIZES) {
+		await open(next);
+		await boardDrawn();
+		await waitFor(`document.querySelector(${fmt(planCard)}) !== null`, "the organization plan card");
+		planDrawn.push(await ev(`(() => {
+			const card = document.querySelector(${fmt(planCard)});
+			const ids = (attr, key) => [...card.querySelectorAll("[" + attr + "]")].map((node) => node.dataset[key]);
+			return { width: innerWidth, text: card.textContent, teams: ids("data-plan-team", "planTeam"), people: ids("data-plan-person", "planPerson"),
+				goals: [...card.querySelectorAll("[data-plan-goal]")].map((node) => [node.dataset.planGoal, node.parentElement.closest("[data-plan-goal]")?.dataset.planGoal ?? null]),
+				placeholder: card.querySelector("[data-decision-text]").placeholder, overflow: document.documentElement.scrollWidth > innerWidth };
+		})()`));
+		await shot("s1-plan");
+	}
+	check("D03: at 390 and 1440 the plan card lists both teams, both heads and every goal, each goal under its parent", planDrawn.every((entry) => planWords.every((word) => entry.text.includes(word)) && fmt(entry.teams) === fmt(["org-1", "org-2"]) && fmt(entry.people) === fmt(["head-1", "head-2"]) && fmt(entry.goals) === fmt([["y-1", null], ["q-2", null], ["m-2", "q-2"], ["w-2", "m-2"]]) && entry.placeholder === "수정 요청 내용" && !entry.overflow), fmt(planDrawn.map(({ text, ...rest }) => rest)));
+	const direct = await cmd(main, "proposal.answer", { proposalId: planId, revision: 1, choice: "accept", via: "screen" });
+	check("D04: proposal.answer without a confirm token is needs_tap", direct.body.code === "needs_tap", fmt(direct.body));
+
+	await open(PHONE);
+	await boardDrawn();
+	mark = (await posts()).length;
+	await click(`${planCard} [data-choice="revise"]`);
+	const guard = await ev(`document.activeElement === document.querySelector(${fmt(`${planCard} [data-decision-text]`)})`);
+	check("revise guard: 수정 요청 with an empty field sends nothing and focuses the field", guard && (await posts(mark)).length === 0, fmt({ guard, made: (await posts(mark)).length }));
+	const ownerText = "사업팀 주간 목표를 더 구체적으로";
+	await setValue(`${planCard} [data-decision-text]`, ownerText);
+	await click(`${planCard} [data-choice="revise"]`);
+	await waitFor(`document.querySelector(${fmt(planCard)}) === null`, "the revised card leaves");
+	made = await posts(mark);
+	const revising = (await get("/api/org/proposals")).items.find((entry) => entry.id === planId);
+	check("revise: 수정 요청 with text grants and sends the text, and the plan goes back to the consultant", made.length === 2 && made[0].url === "/api/org/confirm" && made[0].body.choice === "revise" && made[0].body.text === ownerText && made[1].body.confirm === made[0].answer.token && made[1].status === 200 && revising.state === "revising", fmt({ made: made.map((entry) => [entry.url, entry.body.verb, entry.status]), state: revising.state }));
+	const revise = await docketSession(consultantId, "revise", "the consultant's revise docket launches");
+	await ok(main, "plan.propose", { plan: orgPlan("후보 열 곳 연락") }, { sessionId: revise.session });
+	await stageAt("plan", "조직안");
+
+	// A card still showing revision 1 is tapped after revision 2 arrived.
+	await open(PHONE);
+	await boardDrawn();
+	await waitFor(`document.querySelector(${fmt(planCard)})?.dataset.revision === "2"`, "revision 2 on the card");
+	await ev(`(() => { document.querySelector(${fmt(planCard)}).dataset.revision = "1"; return true; })()`);
+	mark = (await posts()).length;
+	await click(`${planCard} [data-choice="accept"]`);
+	await waitFor(`document.querySelector(${fmt(`${planCard} .status[data-code]`)}) !== null`, "the stale refusal on the card");
+	made = await posts(mark);
+	const staleLine = await ev(`document.querySelector(${fmt(`${planCard} .status[data-code]`)}).dataset.code`);
+	check("stale tap: accept on a card of revision 1 is refused stale_revision, nothing is answered and no team is made", made.length === 1 && made[0].url === "/api/org/confirm" && made[0].status === 409 && made[0].answer.code === "stale_revision" && staleLine === "stale_revision" && (await get("/api/org/state")).orgs.length === 0, fmt({ made: made.map((entry) => [entry.url, entry.status, entry.answer?.code]), staleLine }));
+
+	await open(PHONE);
+	await boardDrawn();
+	await waitFor(`document.querySelector(${fmt(planCard)})?.dataset.revision === "2" && document.querySelector(${fmt(planCard)}).textContent.includes("후보 열 곳 연락")`, "revision 2 drawn");
+	mark = (await posts()).length;
+	await click(`${planCard} [data-choice="accept"]`);
+	await waitFor(`document.querySelector(${fmt(planCard)}) === null`, "the accepted card leaves");
+	made = await posts(mark);
+	check("D05: 승인 posts one grant and one proposal.answer with its token, accepted", made.length === 2 && made[0].url === "/api/org/confirm" && made[0].body.revision === 2 && made[1].body.verb === "proposal.answer" && made[1].body.confirm === made[0].answer.token && made[1].status === 200, fmt(made.map((entry) => [entry.url, entry.body.verb, entry.status])));
+	// The heads the plan made get their memory, so no onboarding session of theirs holds a launch slot.
+	for (const id of ["head-1", "head-2"]) {
+		memoryFor(id);
+		await until(async () => {
+			await finishOnboarding(id);
+			return !dockets().some((entry) => entry.kind === "onboard" && entry.personaId === id && (entry.state === "queued" || entry.state === "launched"));
+		}, `no open onboarding of ${id}`);
+	}
+	const createdOrgs = await get("/api/org/state");
+	check("D05: the state holds both teams of the plan and their heads", fmt(createdOrgs.orgs.map((org) => [org.id, org.name, org.headId])) === fmt([["org-1", "제품", "head-1"], ["org-2", "사업", "head-2"]]) && fmt(createdOrgs.personas.map((persona) => persona.kind)) === fmt(["chief", "head", "head"]), fmt({ orgs: createdOrgs.orgs.map((org) => org.id), personas: createdOrgs.personas.map((persona) => [persona.id, persona.kind]) }));
+	await stageAt("done", "끝", "s1-done");
+
+	// ===== E05: a team block renames and removes its team ============================================
+	console.log("\n== E05 team block");
+	await ok(main, "team.add", { id: "org-3", name: "지원", head: { id: "head-3", name: "누리" } });
+	const sea = await ok(main, "persona.hire", { org: "org-3", name: "바다", job: "응대", budget: 25 });
+	const teamBlock = '#orgsBody [data-org="org-3"]';
+	for (const next of SIZES) {
+		await open(next);
+		await boardDrawn();
+		await shot("e5");
+	}
+	await open(PHONE);
+	await boardDrawn();
+	const teamButtons = await ev(`[...document.querySelectorAll(${fmt(`${teamBlock} [data-team-rename], ${teamBlock} [data-team-remove]`)})].map((node) => node.textContent)`);
+	check("E05: a local team block has 이름 바꾸기 and 없애기", fmt(teamButtons) === fmt(["이름 바꾸기", "없애기"]), fmt(teamButtons));
+	mark = (await posts()).length;
+	await click(`${teamBlock} [data-team-rename]`);
+	await waitFor("document.querySelector('dialog[open] [name=name]')?.value === '지원'", "the team rename sheet");
+	await setValue("dialog[open] [name=name]", "고객 지원");
+	await click("dialog[open] [type=submit]");
+	await waitFor(`!document.querySelector("dialog[open]") && document.querySelector(${fmt(`${teamBlock} h3`)}).textContent === "고객 지원"`, "the renamed team block");
+	const renames = (await posts(mark)).filter((entry) => entry.body.verb === "team.rename");
+	const teamCharter = path.join(orgDir, "org-3", "AGENTS.md");
+	await until(() => fs.readFileSync(teamCharter, "utf8").includes("고객 지원"), "the renamed team charter", 5000).catch(() => false);
+	check("E05: 이름 바꾸기 sends one team.rename and the block and the team charter show the new name", renames.length === 1 && renames[0].status === 200 && fmt(renames[0].body.args) === fmt({ org: "org-3", name: "고객 지원" }) && fs.readFileSync(teamCharter, "utf8").includes("고객 지원"), fmt(renames.map((entry) => [entry.status, entry.body.args])));
+	mark = (await posts()).length;
+	await click(`${teamBlock} [data-team-remove]`);
+	check("E05: 없애기 asks inside the block, not in a dialog", await ev(`document.querySelector(${fmt(`${teamBlock} [data-team-remove-confirm]`)})?.textContent === "없애기" && !document.querySelector("dialog[open]")`));
+	await click(`${teamBlock} [data-team-remove-confirm]`);
+	await waitFor(`document.querySelector(${fmt(`${teamBlock} [data-team-status][data-code]`)}) !== null`, "the busy line of the team");
+	const busyLine = await ev(`document.querySelector(${fmt(`${teamBlock} [data-team-status]`)}).textContent`);
+	made = await posts(mark);
+	check("E05: removing a team with an active role is refused busy and its status line names the role", made.length === 1 && made[0].body.verb === "team.remove" && made[0].status === 409 && made[0].answer.code === "busy" && busyLine.includes(sea.personaId) && (await get("/api/org/state")).orgs.length === 3, fmt({ made: made.map((entry) => [entry.body.verb, entry.status, entry.answer?.code]), busyLine }));
+	for (const next of SIZES) {
+		await resize(next);
+		await shot("e5-busy", teamBlock);
+	}
+	await resize(PHONE);
+	await ok(main, "persona.fire", { personaId: sea.personaId });
+	await open(PHONE);
+	await boardDrawn();
+	mark = (await posts()).length;
+	await click(`${teamBlock} [data-team-remove]`);
+	await click(`${teamBlock} [data-team-remove-confirm]`);
+	await waitFor(`document.querySelector(${fmt(teamBlock)}) === null`, "the removed team block leaves");
+	made = await posts(mark);
+	const afterRemove = await get("/api/org/state");
+	check("E05: confirming 없애기 sends one team.remove; the block is gone, two teams remain and the head is off the roster", made.length === 1 && made[0].body.verb === "team.remove" && fmt(made[0].body.args) === fmt({ org: "org-3" }) && made[0].status === 200 && afterRemove.orgs.length === 2 && !afterRemove.personas.some((persona) => persona.id === "head-3") && !(await exists('#peopleBody [data-id="head-3"]')), fmt({ made: made.map((entry) => [entry.body.verb, entry.status]), orgs: afterRemove.orgs.map((org) => org.id) }));
+
 	for (const next of SIZES) {
 		await open(next);
 		await boardDrawn();
@@ -374,9 +591,7 @@ try {
 		await shot("s1");
 	}
 
-	// Seed: notices at any hour and as many a day as the run makes; every seeded persona has its memory.
-	await ok(main, "policy.set", { key: "nudge.quiet", value: null });
-	await ok(main, "policy.set", { key: "nudge.maxPerDay", value: 1000 });
+	// Every seeded persona has its memory.
 	for (const id of ["chief", "head-1", "head-2"]) memoryFor(id);
 
 	// Empty teams can set a goal and the owner can add and remove a role.
@@ -462,7 +677,7 @@ try {
 		await shot("s10");
 	}
 	await resize(PHONE);
-	let mark = (await posts()).length;
+	mark = (await posts()).length;
 	await click(`#workBody [data-id="${typo.workId}"] > summary`);
 	await until(async () => (await item(typo.workId)).heardAt !== null, "the report is heard");
 	await waitFor(`!document.querySelector('#workBody [data-id="${typo.workId}"]').hasAttribute('data-unheard')`, "the new mark leaves");
@@ -501,7 +716,7 @@ try {
 	mark = (await posts()).length;
 	await click(`#decideBody [data-id="${plain.id}"] .opt[data-choice="continue"]`);
 	await waitFor(`document.getElementById(${fmt(plain.id)}) === null`, "the answered card leaves");
-	let made = await posts(mark);
+	made = await posts(mark);
 	const plainNow = (await get("/api/org/proposals")).items.find((proposal) => proposal.id === plain.id);
 	check("S4: every listed option obtains a grant for the shown revision and records exactly its value", made.length === 2 && made[0].url === "/api/org/confirm" && made[0].body.choice === "continue" && made[1].body.confirm === made[0].answer.token && made[1].body.args.revision === made[0].body.revision && made[1].status === 200 && plainNow.state === "accepted" && plainNow.answers.length === 1 && plainNow.answers[0].choice === "continue", fmt({ posts: made.map((entry) => [entry.url, entry.body.verb, entry.status]), answers: plainNow.answers }));
 	mark = (await posts()).length;

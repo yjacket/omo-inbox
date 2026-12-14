@@ -8,8 +8,10 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
+import { PLAN, REPORT } from "./helpers/org-world.mjs";
 import * as client from "../src/client.mjs";
 import { runOrg } from "../src/org/cli.mjs";
+import { planStartup } from "../src/org/startup.mjs";
 import { createServer } from "../src/server.mjs";
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "inbox.mjs");
@@ -398,4 +400,121 @@ test("`org` resolves its session as the CLI does: --session, then INBOX_SESSION,
 	assert.deepEqual(await pause([], { INBOX_SESSION: "sid-head", PI_SESSION_ID: "nobody" }), [1, "forbidden"]);
 	assert.deepEqual(await pause(["--session", "sid-head"], { INBOX_SESSION: "nobody" }), [1, "forbidden"]);
 	assert.deepEqual(await pause(["--owner"], { INBOX_SESSION: "nobody" }), [0, "ok paused"]);
+});
+
+async function runMapped(argv, { call = assert.fail, env = {}, readFile = assert.fail } = {}) {
+	const lines = [];
+	const errors = [];
+	const code = await runOrg(argv, { call, env, readFile, cwd: ".", uuid: () => "u", sessionOf: () => ({ id: null }),
+		out: (line) => lines.push(line), err: (line) => errors.push(line) });
+	return { code, lines, errors };
+}
+
+for (const [argv, verb, args, result, line, input] of [
+	[["init", "--chief", "chief:총괄"], "registry.init", { chief: { id: "chief", name: "총괄" }, orgs: [] }, { home: "org-home" }, "ok org-home"],
+	[["survey", "report", "--file", "report.json"], "survey.report", { report: REPORT }, { surveyId: "s-1" }, "ok s-1", REPORT],
+	[["consultant", "hire", "--name", "윤", "--mission", "계획"], "consultant.hire", { name: "윤", mission: "계획" }, { personaId: "c-1" }, "ok c-1"],
+	[["plan", "propose", "--file", "plan.json"], "plan.propose", { plan: PLAN }, { proposalId: "p-1", revision: 2 }, "ok p-1 2", PLAN],
+	[["team", "add", "--name", "제품", "--head", "윤", "--id", "product", "--budget", "45.5"], "team.add", { name: "제품", head: { name: "윤" }, id: "product", budget: 45.5 }, { orgId: "product", headId: "h-1" }, "ok product h-1"],
+	[["team", "add", "--name", "제품", "--head", "윤"], "team.add", { name: "제품", head: { name: "윤" } }, { orgId: "t-1", headId: "h-1" }, "ok t-1 h-1"],
+	[["team", "rename", "product", "개발"], "team.rename", { org: "product", name: "개발" }, { orgId: "product" }, "ok product"],
+	[["team", "remove", "product"], "team.remove", { org: "product" }, { orgId: "product", headId: "h-1" }, "ok product"],
+	[["startup", "resume"], "startup.resume", {}, { epoch: 2 }, "ok 2"],
+	[["fire", "c-1"], "persona.fire", { personaId: "c-1" }, { personaId: "c-1" }, "ok c-1"],
+]) {
+	test(`org ${argv.join(" ")} maps to ${verb} and prints its result`, async () => {
+		const sent = [];
+		const got = await runMapped(argv, {
+			call: async (...request) => {
+				sent.push(request);
+				return { status: 200, json: { ok: true, result } };
+			},
+			readFile: input === undefined ? assert.fail : (file) => {
+				assert.equal(file, path.resolve(argv.at(-1)));
+				return JSON.stringify(input);
+			},
+		});
+		assert.deepEqual(sent, [["POST", "/api/org/cmd", { commandId: "u", verb, args }]]);
+		assert.deepEqual(got, { code: 0, lines: [line], errors: [] });
+	});
+}
+
+test("org init without teams creates just the chief; status prints startup first", async (t) => {
+	const ctx = await setup(t);
+	assert.equal(await good(ctx, ["init", "--chief", "chief:총괄"]), `ok ${ctx.orgDir}`);
+	const state = JSON.parse(await good(ctx, ["status", "--json"]));
+	assert.deepEqual(state.orgs, []);
+	assert.deepEqual(state.personas.map(({ id, kind }) => [id, kind]), [["chief", "chief"]]);
+	const lines = (await good(ctx, ["status"])).split("\n");
+	assert.deepEqual(lines[0].split("\t"), ["startup", "survey", "-", "round 1"]);
+	assert.equal(lines[1].split("\t")[0], "chief");
+});
+
+test("org team remove includes all four busy lists in text and JSON", async () => {
+	const lists = { workIds: ["w-1"], sessionIds: ["sid-1"], personaIds: ["role-1"], proposalIds: ["p-1"] };
+	const json = { ok: false, code: "busy", ...lists };
+	const call = async () => ({ status: 409, json });
+	for (const flags of [[], ["--json"]]) {
+		const { code, lines, errors } = await runMapped(["team", "remove", "product", ...flags], { call });
+		assert.equal(code, 1);
+		assert.deepEqual(lines, []);
+		assert.match(errors[0], flags.length ? /^\{/ : /^busy \{/);
+		assert.deepEqual(JSON.parse(flags.length ? errors[0] : errors[0].slice(5)), flags.length ? json : lists);
+	}
+});
+
+test("org owner observe writes the summary and never calls the server", async (t) => {
+	const tmp = makeTmpHome("org-cli-observe-");
+	t.after(tmp.cleanup);
+	const env = { OMO_ORG_HOME: path.join(tmp.home, "org"), INBOX_AGENT_DIR: path.join(tmp.home, "agent") };
+	const sessionDir = path.join(env.INBOX_AGENT_DIR, "sessions", "fixture");
+	const timestamp = new Date().toISOString();
+	fs.mkdirSync(sessionDir, { recursive: true });
+	fs.writeFileSync(path.join(sessionDir, "s.jsonl"), [
+		{ type: "session", cwd: path.join(tmp.home, "project") },
+		{ type: "message", timestamp, inputSource: "interactive", message: { role: "user", content: "test request" } },
+	].map((row) => `${JSON.stringify(row)}\n`).join(""));
+	const summaryPath = path.join(env.OMO_ORG_HOME, "office", "owner", "observe.json");
+	const text = await runMapped(["owner", "observe"], { env });
+	assert.deepEqual(text, { code: 0, lines: ["ok 1 sessions 1 messages 1 projects"], errors: [] });
+	const json = await runMapped(["owner", "observe", "--json"], { env });
+	assert.equal(json.code, 0);
+	const summary = JSON.parse(json.lines[0]);
+	assert.deepEqual(summary, JSON.parse(fs.readFileSync(summaryPath, "utf8")));
+	assert.equal(summary.recent.projects[0].name, "project");
+});
+
+test("org survey report rejects a file missing any required section", async (t) => {
+	const ctx = await setup(t);
+	await post(ctx, "registry.init", { chief: { id: "chief", name: "총괄" } });
+	addSession(ctx, "survey-chief", "chief", null);
+	for (const key of Object.keys(REPORT)) {
+		await t.test(key, async () => {
+			const report = { ...REPORT };
+			delete report[key];
+			await refused(ctx, ["survey", "report", "--file", file(ctx, `${key}.json`, report)], "bad_survey", { session: "survey-chief" });
+		});
+	}
+});
+
+test("org docket show reads survey projects and its seven-by-24 routine", async (t) => {
+	const ctx = await setup(t);
+	await post(ctx, "registry.init", { chief: { id: "chief", name: "총괄" } });
+	remember(ctx);
+	const table = Array.from({ length: 7 }, () => Array(24).fill(0));
+	const project = { name: "owner-project", sessions: 1, ownerMessages: 1 };
+	const observe = path.join(ctx.orgDir, "office", "owner", "observe.json");
+	fs.mkdirSync(path.dirname(observe), { recursive: true });
+	fs.writeFileSync(observe, JSON.stringify({ at: START, recent: { projects: [project] }, routine: { table } }));
+	// Prequeue the survey, so a forced observer doesn't replace the test observation.
+	const registry = JSON.parse(fs.readFileSync(path.join(ctx.orgDir, "registry.json"), "utf8"));
+	const { dockets: [docket] } = planStartup({ registry, proposals: [], dockets: [], state: null, nowMs: START });
+	const dir = path.join(ctx.orgDir, "dockets");
+	fs.mkdirSync(dir, { recursive: true });
+	fs.writeFileSync(path.join(dir, `${docket.id}.json`), JSON.stringify(docket));
+	const { id, sessionId } = await tickUntilLaunch(ctx, "org-docket ");
+	const { kind, facts } = JSON.parse(await good(ctx, ["docket", "show", id, "--json"], { session: sessionId }));
+	assert.equal(kind, "survey");
+	assert.deepEqual(facts.recent.projects, [project]);
+	assert.deepEqual(facts.routine.table, table);
 });

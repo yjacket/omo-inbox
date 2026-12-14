@@ -160,3 +160,32 @@ test("overviewCard lines equal the organization lines of liveFacts", () => {
 	assert.deepEqual(card.lines, lines.slice(start, end));
 	assert.deepEqual(overviewCard(null).lines, ["팀이 아직 없습니다."]);
 });
+
+for (const [stage, label, held] of [
+	["survey", "조사", null], ["consult", "컨설팅", "stalled"], ["plan", "조직안", null], ["done", "끝", null],
+]) {
+	test(`liveFacts labels the ${stage} startup stage in the organization block`, () => {
+		const state = makeState({ startup: { stage, held } });
+		const text = liveFacts({ state, runtime: makeRuntime(), timing: null, nowMs: NOW, tz: TZ });
+		const lines = text.split("[조직]\n")[1].split("[실행]\n")[0].split("\n");
+		const line = lines.find((entry) => entry.startsWith("시작 단계:"));
+		assert.equal(line, `시작 단계: ${label}${held ? " (대기)" : ""}`);
+	});
+}
+
+test("liveFacts names the consultant on the roster", () => {
+	const state = makeState({ startup: { stage: "consult", held: null } });
+	state.personas.push({ id: "consultant-1", org: "office", kind: "consultant", name: "도윤" });
+	const text = liveFacts({ state, runtime: makeRuntime(), timing: null, nowMs: NOW, tz: TZ });
+	assert.match(text, /^컨설턴트: 도윤$/m);
+});
+
+test("greeting says the organization is being set up during survey and consult after higher-priority greetings", () => {
+	const greet = (stage, over) => greetingText({ state: makeState({ startup: { stage }, ...over }) });
+	for (const stage of ["survey", "consult"]) {
+		assert.match(greet(stage), /조직.*구성 중/);
+		assert.match(greet(stage, { paused: true, openProposals: 2 }), /멈춰/);
+		assert.match(greet(stage, { openProposals: 2 }), /결정 2건/);
+	}
+	for (const stage of ["plan", "done"]) assert.doesNotMatch(greet(stage), /구성 중/);
+});

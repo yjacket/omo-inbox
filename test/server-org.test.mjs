@@ -2,9 +2,12 @@ import { seedPersona } from "./helpers/org-persona.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
+import { PLAN } from "./helpers/org-world.mjs";
 import { createServer } from "../src/server.mjs";
 import { createPusher } from "../src/push.mjs";
 import { createScheduler } from "../src/policy.mjs";
@@ -728,4 +731,201 @@ test("HTTP removed structure verbs are unknown and do not publish anything", asy
 	}
 	assert.equal(fs.readFileSync(registryFile, "utf8"), before);
 	assert.deepEqual(snapshot(), receipts);
+});
+
+test("GET org state carries the startup survey view", async (t) => {
+	const ctx = await withOrg(t);
+	await ok(ctx, "registry.init", { chief: INIT.chief });
+	const { status, body } = await getJson(ctx, "/api/org/state");
+	assert.equal(status, 200);
+	assert.deepEqual(body.startup, { stage: "survey", held: null, epoch: 1, since: null, round: 1,
+		consultantId: null, proposalId: null, surveyId: null, observedAt: null });
+});
+
+function observation(ctx, at) {
+	const file = path.join(ctx.orgDir, "office", "owner", "observe.json");
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	fs.writeFileSync(file, JSON.stringify({ at }));
+}
+
+async function openOrgplan(t) {
+	const ctx = await withOrg(t);
+	await ok(ctx, "registry.init", { chief: INIT.chief });
+	observation(ctx, ctx.clock.at);
+	const { personaId } = await ok(ctx, "consultant.hire", { name: "현우" });
+	const { personas } = JSON.parse(fs.readFileSync(path.join(ctx.orgDir, "registry.json"), "utf8"));
+	for (const persona of personas) fs.mkdirSync(path.join(ctx.tmp.home, "memory", "agents", persona.memoryId, "repo"), { recursive: true });
+	const launch = await tickUntilLaunch(ctx, /^org-docket /);
+	const { proposalId } = await ok(ctx, "plan.propose", { plan: PLAN }, { sessionId: launch.sessionId });
+	const displayed = async () => {
+		const { body } = await getJson(ctx, "/api/org/proposals?family=orgplan");
+		assert.deepEqual(body.items.map(({ id }) => id), [proposalId]);
+		return body.items[0];
+	};
+	const grant = (choice, revision, cardEpoch, text) => postJson(ctx, "/api/org/confirm", {
+		subject: { type: "proposal", id: proposalId }, choice, revision, cardEpoch, text,
+	});
+	return { ctx, launch, personaId, proposalId, displayed, grant };
+}
+
+test("an orgplan answer requires the confirm token for the displayed card", async (t) => {
+	const { ctx, proposalId, displayed, grant } = await openOrgplan(t);
+	const card = await displayed();
+	assert.deepEqual(card.plan.teams.map(({ id }) => id), PLAN.teams.map(({ id }) => id));
+	assert.equal(typeof card.openedAt, "number");
+	const args = { proposalId, revision: 1, choice: "accept" };
+	const bare = await cmd(ctx, "proposal.answer", args);
+	assert.equal(bare.status, 409);
+	assert.equal(bare.body.code, "needs_tap");
+	const { status, body: { token } } = await grant("accept", 1, card.cardEpoch);
+	assert.equal(status, 200);
+	assert.equal((await ok(ctx, "proposal.answer", args, { confirm: token })).state, "accepted");
+});
+
+test("an orgplan confirm grant for revision one is stale after revision two", async (t) => {
+	const { ctx, proposalId, displayed, grant } = await openOrgplan(t);
+	const first = await displayed();
+	const text = "목표를 바꿔 주세요";
+	const { body: { token } } = await grant("revise", 1, first.cardEpoch, text);
+	const { effect: { docketId } } = await ok(ctx, "proposal.answer", { proposalId, revision: 1, choice: "revise", text }, { confirm: token });
+	const launch = await tickUntilLaunch(ctx, new RegExp(`^org-docket ${docketId}$`));
+	assert.equal((await ok(ctx, "plan.propose", { plan: PLAN }, { sessionId: launch.sessionId })).revision, 2);
+	const stale = await grant("accept", 1, (await displayed()).cardEpoch);
+	assert.equal(stale.status, 409);
+	assert.equal(stale.body.code, "stale_revision");
+});
+
+test("an active consultant session can file a plan but the retired session cannot act", async (t) => {
+	const { ctx, launch, personaId, proposalId, displayed, grant } = await openOrgplan(t);
+	const card = await displayed();
+	assert.equal(card.planBy, personaId);
+	const { body: { token } } = await grant("accept", 1, card.cardEpoch);
+	await ok(ctx, "proposal.answer", { proposalId, revision: 1, choice: "accept" }, { confirm: token });
+	const refused = await cmd(ctx, "docket.done", { docketId: launch.message.slice("org-docket ".length) }, { sessionId: launch.sessionId });
+	assert.equal(refused.status, 403);
+	assert.equal(refused.body.code, "forbidden");
+});
+
+function startupRuntime(t, { rows = [], spawnImpl = assert.fail } = {}) {
+	const tmp = makeTmpHome("org-startup-runtime-");
+	const orgDir = path.join(tmp.home, "org");
+	const agentDir = path.join(tmp.home, "agent");
+	const env = { OMO_ORG_HOME: orgDir, OMO_CODING_AGENT_DIR: agentDir,
+		INBOX_ORG_MEMORY_ROOT: path.join(tmp.home, "memory"), INBOX_ORG_LAUNCH_SINK: path.join(tmp.home, "launches.jsonl") };
+	const ctx = { orgDir, agentDir, env, clock: { at: START }, logs: [] };
+	let next;
+	let atMs;
+	let armed;
+	let commandId = 0;
+	let response;
+	const runtime = createOrgRuntime({
+		home: tmp.home, env, now: () => ctx.clock.at, homedir: () => tmp.home, spawnImpl,
+		setTimer: setTimeout, clearTimer: clearTimeout,
+		scheduler: {
+			schedule(_key, at, fn) {
+				next = fn;
+				atMs = at;
+				armed?.();
+			},
+			cancel() { next = undefined; },
+		},
+		threads: { list: () => rows }, store: { list: () => [] }, addItem: () => {},
+		isLive: () => false, cli: "inbox", config: {}, webDir: tmp.home,
+		sendJson: (_res, status, body) => { response = { status, body }; },
+		readBody: async (body) => body, allow: () => true, log: (line) => ctx.logs.push(line),
+	});
+	t.after(async () => {
+		await runtime.close();
+		tmp.cleanup();
+	});
+	return Object.assign(ctx, {
+		close: runtime.close,
+		armedAt: () => atMs,
+		async tick() {
+			assert.ok(next);
+			await new Promise((resolve) => { armed = resolve; next(); });
+			armed = undefined;
+		},
+		async cmd(verb, args) {
+			await runtime.http.handlePost(null, { verb, args, commandId: `rt${++commandId}` }, ["", "api", "org", "cmd"], "local");
+			assert.equal(response.status, 200, JSON.stringify(response.body));
+			return response.body.result;
+		},
+		async get(...route) {
+			await runtime.http.handleGet(null, ["", "api", "org", ...route], new URLSearchParams(), "local");
+			assert.equal(response.status, 200);
+			return response.body;
+		},
+	});
+}
+
+test("runtime projects only the first 30 visible non-persona threads into survey facts", async (t) => {
+	const eligible = Array.from({ length: 32 }, (_, i) => ({
+		session: `open-${i}`, title: `일 ${i}`, product: "제품", status: "working",
+		...(i === 1 ? {} : { newest: { at: START - i } }),
+	}));
+	const rows = [
+		{ session: "hidden", hidden: true }, { session: "ended", status: "ended" },
+		{ session: "_notices" }, { session: "sid-chief" }, ...eligible,
+	];
+	const ctx = startupRuntime(t, { rows, spawnImpl: () => Object.assign(new EventEmitter(), { kill() {} }) });
+	await ctx.cmd("registry.init", { chief: INIT.chief });
+	addSession(ctx, { sessionId: "sid-chief", personaId: "chief" });
+	await ctx.tick();
+	const dir = path.join(ctx.orgDir, "dockets");
+	const survey = fs.readdirSync(dir).map((name) => JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"))).find(({ kind }) => kind === "survey");
+	const { facts } = await ctx.get("dockets", survey.id);
+	assert.deepEqual(facts.threads, eligible.slice(0, 30).map(({ title, product, status, newest }) => ({ title, product, status, at: newest?.at ?? null })));
+});
+
+test("runtime spawns the checkout observer on a fresh survey and throttles from its start", async (t) => {
+	const DAY = 24 * 60 * MIN;
+	const calls = [];
+	const children = [];
+	let kills = 0;
+	const ctx = startupRuntime(t, {
+		spawnImpl: (...args) => {
+			calls.push(args);
+			const child = Object.assign(new EventEmitter(), { kill: () => { kills += 1; } });
+			children.push(child);
+			return child;
+		},
+	});
+	await ctx.cmd("registry.init", { chief: INIT.chief });
+	observation(ctx, START - MIN); // Force despite a fresh on-disk sample.
+	await ctx.tick();
+	assert.deepEqual(calls, [[process.execPath, [fileURLToPath(new URL("../bin/inbox.mjs", import.meta.url)), "org", "owner", "observe"], {
+		env: { ...ctx.env, OMO_ORG_HOME: ctx.orgDir, INBOX_AGENT_DIR: ctx.agentDir }, windowsHide: true, stdio: "ignore",
+	}]]);
+	ctx.clock.at = START + DAY;
+	await ctx.tick();
+	assert.equal(calls.length, 1, "no overlap even when another run is due");
+	children[0].emit("exit", 0, null);
+	assert.equal(ctx.armedAt(), ctx.clock.at);
+	assert.ok(ctx.logs.some((line) => line.includes("org owner observe") && line.includes("0")));
+	await ctx.tick();
+	assert.equal(calls.length, 2);
+	children[1].emit("exit", 0, null);
+	ctx.clock.at += DAY - 1;
+	await ctx.tick();
+	assert.equal(calls.length, 2, "less than a day since the second start");
+	ctx.clock.at += 1;
+	await ctx.tick();
+	assert.equal(calls.length, 3);
+	await ctx.close();
+	assert.equal(kills, 1);
+});
+
+test("runtime seeds the daily observer throttle from the observation file", async (t) => {
+	let calls = 0;
+	const ctx = startupRuntime(t, { spawnImpl: () => { calls += 1; throw new Error("spawn unavailable"); } });
+	await ctx.cmd("registry.init", INIT);
+	observation(ctx, START);
+	await ctx.tick();
+	assert.equal(calls, 0);
+	ctx.clock.at += 24 * 60 * MIN;
+	await ctx.tick();
+	assert.equal(calls, 1);
+	assert.ok(ctx.logs.some((line) => line.includes("spawn unavailable")));
+	assert.ok(!ctx.logs.some((line) => line.includes("tick failed")));
 });
