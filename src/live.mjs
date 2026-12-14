@@ -51,6 +51,8 @@ const SPEECH = {
 };
 
 const REPLY_FORMAT = "[출력 지시] 위 대화에 직접 답하지 말고 반드시 JSON 객체 하나를 작성하세요. 첫 글자부터 {\"say\":\" 로 시작하세요.";
+// The reminder's first token marks a line of it wherever the model repeats it.
+const REPLY_MARK = REPLY_FORMAT.slice(0, REPLY_FORMAT.indexOf("]") + 1);
 const BRAIN_RULES = [
 	"## 서버 응답 생성 규칙",
 	"입력은 대화 기록입니다. 마지막 owner 발화에 대한 음성 합성용 JSON을 만드세요. assistant 기록은 이미 읽은 말이며 출력 양식이 아닙니다.",
@@ -141,15 +143,48 @@ function masked(text, key) {
 	return redact(key ? text.split(key).join("…") : text);
 }
 
+/** The JSON object that starts at `start`, or null. */
+function objectAt(text, start) {
+	let depth = 0;
+	let quoted = false;
+	for (let i = start; i < text.length; i += 1) {
+		const char = text[i];
+		if (quoted) {
+			if (char === "\\") i += 1;
+			else if (char === "\"") quoted = false;
+		} else if (char === "\"") quoted = true;
+		else if (char === "{") depth += 1;
+		else if (char === "}") {
+			depth -= 1;
+			if (depth > 0) continue;
+			try {
+				const value = JSON.parse(text.slice(start, i + 1));
+				return isPlain(value) ? value : null;
+			} catch {
+				return null;
+			}
+		}
+	}
+	return null;
+}
+
+/** The reply object of a model answer: the first JSON object that holds `say` or `tool`. Text around it is left out. */
 function parseReply(text) {
-	const start = text.indexOf("{");
-	const end = text.lastIndexOf("}");
-	if (start < 0 || end < start) return null;
+	for (let start = text.indexOf("{"); start >= 0; start = text.indexOf("{", start + 1)) {
+		const value = objectAt(text, start);
+		if (value && (Object.hasOwn(value, "say") || Object.hasOwn(value, "tool"))) return value;
+	}
+	return null;
+}
+
+/** What an answer without a reply object says: prose as it is, a broken reply object only through its `say`, never its raw text. */
+function looseSay(text) {
+	if (!/"(?:say|tool)"\s*:/.test(text)) return text.trim();
+	const said = /"say"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(text)?.[1] ?? "";
 	try {
-		const value = JSON.parse(text.slice(start, end + 1));
-		return isPlain(value) ? value : null;
+		return JSON.parse(`"${said}"`).trim();
 	} catch {
-		return null;
+		return "";
 	}
 }
 
@@ -619,11 +654,15 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 				closedDecision = last?.closedDecision ?? closedDecision;
 				return result(last?.speech ?? "");
 			}
-			const parsed = parseReply(reply.text) ?? { say: reply.text.trim(), tool: null };
-			const wanted = isPlain(parsed.tool) && typeof parsed.tool.name === "string" ? parsed.tool : null;
+			// The model may repeat the reminder it was given; from its first token to the end of that line is never part of its answer.
+			const written = reply.text.split("\n").map((line) => line.split(REPLY_MARK)[0]).join("\n");
+			const parsed = parseReply(written);
+			const say = parsed ? parsed.say : looseSay(written);
+			const wanted = isPlain(parsed?.tool) && typeof parsed.tool.name === "string" ? parsed.tool : null;
 			if (!wanted || hop === MAX_HOPS) {
-				const own = typeof parsed.say === "string" && parsed.say;
-				return result(own ? speak(parsed.say) : last?.speech ?? "");
+				if (typeof say === "string" && say) return result(speak(say));
+				// Nothing to say: the tool's own words. A reply that was no JSON object and held no words is a failure, not silence.
+				return result(last?.speech ?? (parsed ? "" : speak(SPEECH.failed)));
 			}
 			last = await runTool(convId, state, { id: `${turnId}-${hop}`, name: wanted.name, args: wanted.args });
 			if (last.card) cards.push(last.card);

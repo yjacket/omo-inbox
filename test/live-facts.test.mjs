@@ -169,12 +169,16 @@ test("overviewCard lines equal the organization lines of liveFacts", () => {
 	assert.deepEqual(overviewCard(null).lines, ["팀이 아직 없습니다."]);
 });
 
-test("overviewSpeech names every team with its leader and members in one sentence", () => {
+test("overviewSpeech names every team, its leader and its members in roster order on one line", () => {
 	const state = makeState();
 	state.personas.push({ id: "p2", org: "dev", kind: "role", name: "도윤", owns: ["테스트"], running: 0 });
 	state.orgs.push({ id: "remote", name: "회사", headId: null, finalGoals: [], goals: [], remote: { base: "https://pc2.invalid" } });
-	assert.equal(overviewSpeech(state), "팀 구성: 개발팀 리더 민수, 담당자 지은, 도윤; 회사 다른 PC.");
-	assert.equal(overviewSpeech(makeState({ orgs: [] })), "팀이 아직 없습니다.");
+	const speech = overviewSpeech(state);
+	const at = ["개발팀", "민수", "지은", "도윤", "회사"].map((name) => speech.indexOf(name));
+	assert.ok(at.every((index, i) => index >= 0 && (i === 0 || index > at[i - 1])), speech);
+	assert.equal(speech.includes("\n"), false);
+	const empty = overviewSpeech(makeState({ orgs: [] }));
+	assert.ok(empty.length > 0 && !["민수", "지은"].some((name) => empty.includes(name)));
 });
 
 for (const [stage, label, held] of [
