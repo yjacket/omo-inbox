@@ -142,12 +142,11 @@ function masked(text, key) {
 	return redact(key ? text.split(key).join("…") : text);
 }
 
-/** The first JSON object of a reply, or null. Text before it and anything after it is left out. */
-function parseReply(text) {
-	const start = text.indexOf("{");
+/** The JSON object that starts at `start`, or null. */
+function objectAt(text, start) {
 	let depth = 0;
 	let quoted = false;
-	for (let i = start; i >= 0 && i < text.length; i += 1) {
+	for (let i = start; i < text.length; i += 1) {
 		const char = text[i];
 		if (quoted) {
 			if (char === "\\") i += 1;
@@ -168,9 +167,18 @@ function parseReply(text) {
 	return null;
 }
 
-/** What a reply that is no JSON object says: prose as it is, a broken object only through its `say`, never its raw text. */
+/** The reply object of a model answer: the first JSON object that holds `say` or `tool`. Text around it is left out. */
+function parseReply(text) {
+	for (let start = text.indexOf("{"); start >= 0; start = text.indexOf("{", start + 1)) {
+		const value = objectAt(text, start);
+		if (value && (Object.hasOwn(value, "say") || Object.hasOwn(value, "tool"))) return value;
+	}
+	return null;
+}
+
+/** What an answer without a reply object says: prose as it is, a broken reply object only through its `say`, never its raw text. */
 function looseSay(text) {
-	if (!text.includes("{")) return text.trim();
+	if (!/"(?:say|tool)"\s*:/.test(text)) return text.trim();
 	const said = /"say"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(text)?.[1] ?? "";
 	try {
 		return JSON.parse(`"${said}"`).trim();
@@ -645,8 +653,8 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 				closedDecision = last?.closedDecision ?? closedDecision;
 				return result(last?.speech ?? "");
 			}
-			// The model may repeat the reminder it was given; that line is never part of its answer.
-			const written = reply.text.split("\n").filter((line) => !line.trimStart().startsWith(REPLY_MARK)).join("\n");
+			// The model may repeat the reminder it was given; from its first token to the end of that line is never part of its answer.
+			const written = reply.text.split("\n").map((line) => line.split(REPLY_MARK)[0]).join("\n");
 			const parsed = parseReply(written);
 			const say = parsed ? parsed.say : looseSay(written);
 			const wanted = isPlain(parsed?.tool) && typeof parsed.tool.name === "string" ? parsed.tool : null;

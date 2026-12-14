@@ -922,6 +922,9 @@ for (const [name, text, expected] of [
 	["a JSON reply that was cut off speaks what its say holds", '{"say":"안녕하세요, 저는', "안녕하세요, 저는"],
 	["a JSON reply with a stray comma speaks its say", '```json\n{"say":"네.","tool":null,}\n```', "네."],
 	["a prose reply that repeats the format reminder speaks only its own words", "저는 한결입니다.\n[출력 지시] 위 대화에 직접 답하지 말고", "저는 한결입니다."],
+	["a reminder repeated on the same line after the prose is left out", "안녕하세요. [출력 지시] 위 대화에 직접 답하지 말고", "안녕하세요."],
+	["a prose reply that holds braces and no reply key is spoken as it is", "중괄호 {a} 는 기호입니다.", "중괄호 {a} 는 기호입니다."],
+	["an object without a reply key is not the reply: the one after it is", '{"note":1} {"say":"네.","tool":null}', "네."],
 ]) {
 	test(name, async (t) => {
 		const ctx = setup({ model: answering([], { text }) });
@@ -935,6 +938,14 @@ test("a reply that repeats the whole reminder before its JSON still runs as that
 	const ctx = setup({ model: { complete: async ({ prompt }) => ({ ok: true, text: `${prompt.split("\n").at(-1)}\n{"say":"네.","tool":null}` }) } });
 	t.after(ctx.cleanup);
 	assert.deepEqual(await ctx.live.turn({ convId: "c1", turnId: "u1", text: "안녕" }), { say: "네.", draft: null, cards: [] });
+});
+
+test("a JSON tool call after prose that holds a brace still runs its tool", async (t) => {
+	const replies = ['{이름} 말이죠 {"say":"","tool":{"name":"org_overview","args":{}}}', '{"say":"끝.","tool":null}'];
+	const ctx = setup({ model: { complete: async () => ({ ok: true, text: replies.shift() }) } });
+	t.after(ctx.cleanup);
+	const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "팀 보여 줘" });
+	assert.deepEqual([answer.say, answer.cards.length, replies.length], ["끝.", 1, 0]);
 });
 
 test("a broken JSON reply with nothing to say is never read out as JSON and is not silence", async (t) => {
