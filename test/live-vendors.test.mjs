@@ -671,6 +671,31 @@ test("webspeech joins three finals after 1500 ms without interim or final result
 	assert.deepEqual(events.filter((event) => event.type === "user_text"), [{ type: "user_text", text: "보고서 써 줘", final: true, needsSend: true }]);
 });
 
+const MODEL_QUESTION = "너는 어떤 모델이냐";
+const MODEL_STEPS = ["너는", "너는 어떤", MODEL_QUESTION];
+
+for (const [name, parts, growing, expected] of [
+	["growing result list", MODEL_STEPS, true, MODEL_QUESTION],
+	["single result per event", MODEL_STEPS, false, MODEL_QUESTION],
+	["separate pieces", ["너는", "어떤", "모델이냐"], false, MODEL_QUESTION],
+	["shorter repeat", [...MODEL_STEPS, "너는 어떤"], false, MODEL_QUESTION],
+	["organization question", ["현재", "현재 내", "현재 내 조직", "현재 내 조직 구성에 대해서 말해 줘 봐"], true, "현재 내 조직 구성에 대해서 말해 줘 봐"],
+	["name question", ["네", "네 이름이 뭐야"], false, "네 이름이 뭐야"],
+]) {
+	test(`webspeech flushes one transcript: ${name}`, async () => {
+		const { events, recognition, clock } = await startWebSpeech();
+		const results = parts.map((part) => speechResult(part).results[0]);
+		for (const [index, result] of results.entries()) {
+			recognition.onresult({ resultIndex: 0, results: growing ? results.slice(0, index + 1) : [result] });
+		}
+		clock.advance(1500);
+		const spoken = events.filter((event) => event.type === "user_text");
+		assert.deepEqual(spoken.map((event) => event.text), [expected]);
+		const words = spoken[0].text.split(" ");
+		assert.ok(words.every((word, i) => i === 0 || word !== words[i - 1]));
+	});
+}
+
 test("webspeech flushes on recognition end without a duplicate timer send", async () => {
 	const { events, recognition, clock } = await startWebSpeech();
 	recognition.onresult(speechResult("안녕"));
@@ -688,6 +713,28 @@ test("webspeech sendText posts the turnId to /api/live/turn and speaks the reply
 	assert.equal(synthesis.spoken[0].text, "네");
 	assert.equal(synthesis.spoken[0].voice.lang, "ko-KR");
 	assert.ok(events.some((event) => event.type === "assistant_text" && event.final && event.text === "네"));
+});
+
+test("webspeech say uses reply playback without posting a turn", async () => {
+	const { vendor, net, synthesis, recognition, events, clock } = await startWebSpeech();
+	let aborts = 0;
+	recognition.abort = () => {
+		aborts += 1;
+		recognition.onend();
+	};
+	vendor.say("말씀하세요.");
+	assert.equal(aborts, 1);
+	assert.equal(recognition.starts, 1);
+	assert.equal(synthesis.spoken.length, 1);
+	assert.equal(synthesis.spoken[0].text, "말씀하세요.");
+	assert.equal(synthesis.spoken[0].voice.lang, "ko-KR");
+	assert.deepEqual(events.slice(1), [{ type: "state", state: "speaking" }]);
+	recognition.onresult(speechResult("잔향"));
+	synthesis.spoken[0].onend();
+	clock.advance(1500);
+	assert.equal(recognition.starts, 2);
+	assert.deepEqual(events.slice(1), [{ type: "state", state: "speaking" }, { type: "state", state: "listening" }]);
+	assert.deepEqual(net.calls, []);
 });
 
 test("webspeech ignores its own speech and late finals until abort completes", async () => {
@@ -774,6 +821,30 @@ test("fake replays its script through the injected timer and records calls on __
 	vendor.interrupt();
 	assert.deepEqual(events.at(-1), { type: "interrupted" });
 });
+
+test("fake say emits the playback states without sending a turn", async () => {
+	const d = deps({ script: [{ at: 0, event: { type: "state", state: "listening" } }] });
+	const vendor = createVendor("fake", d);
+	const events = collect(vendor);
+	await vendor.start({ convId: "c6", limits: LIMITS });
+	d.clock.advance(0);
+	vendor.say("말씀하세요.");
+	d.clock.advance(0);
+	assert.deepEqual(events.slice(1), [{ type: "state", state: "speaking" }, { type: "state", state: "listening" }]);
+	assert.deepEqual(globalThis.__liveFake.sent, []);
+	assert.deepEqual(d.touched, []);
+});
+
+for (const kind of ["text", "openai-live", "gemini-live"]) {
+	test(`${kind} say is a no-op`, () => {
+		const d = deps();
+		const vendor = createVendor(kind, d);
+		const events = collect(vendor);
+		assert.doesNotThrow(() => vendor.say("말씀하세요."));
+		assert.deepEqual(events, []);
+		assert.deepEqual(d.touched, []);
+	});
+}
 
 test("fake counts interrupt calls on __liveFake", async () => {
 	const vendor = createVendor("fake", deps());
