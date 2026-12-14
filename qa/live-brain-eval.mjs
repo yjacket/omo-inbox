@@ -1,10 +1,11 @@
 // Checks the /live voice brain against the real model through the installed omo (checklist row F16).
 // Run by hand: node qa/live-brain-eval.mjs [model id] [--verbose]
-// Builds a temp organization, makes a paid start fail with 402 so the talk falls back, then sends 10 owner lines
-// through live.turn and checks each answer. Every answer must be the brain's own JSON reply, even though
-// live.mjs can also speak plain prose. The engine runs in the temp
-// directory, so a file it writes (a generated image) is counted there. Exits 0 when all 10 pass, the median wall time
-// is <= 2500 ms, the engine wrote no file and no child process is left.
+// Builds a temp organization and holds three talks. In each a paid start fails with 402 so the talk falls back, then
+// 10 owner lines go through live.turn and each answer is checked. Every answer must be the brain's own JSON reply,
+// even though live.mjs can also speak plain prose. The engine runs in the temp directory, so a file it writes (a
+// generated image) is counted there. Exits 0 when all 30 answers pass, the median wall time of the 30 turns is
+// <= 2500 ms, the engine wrote no file and no child process is left. Thirty turns, because the median of ten moves
+// by several hundred milliseconds from run to run with the provider's load.
 // --verbose prints the prompt (facts block, resume block, owner line) and the raw reply of every model call.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
@@ -23,7 +24,7 @@ const args = process.argv.slice(2);
 const VERBOSE = args.includes("--verbose");
 const MODEL = args.find((arg) => !arg.startsWith("--")) ?? null;
 const LIMIT_MS = 2500;
-const CONV = "eval";
+const CONVS = ["eval-1", "eval-2", "eval-3"];
 const OPENAI_SESSIONS_URL = "https://api.openai.com/v1/live/sessions";
 
 // --- the organization ---------------------------------------------------------
@@ -59,6 +60,20 @@ fs.mkdirSync(runDir, { recursive: true });
 process.chdir(runDir);
 
 const procs = [];
+let tidied = false;
+function tidy() {
+	if (tidied) return;
+	tidied = true;
+	for (const { proc } of procs) proc.kill();
+	process.chdir(startDir);
+	try {
+		w.cleanup();
+	} catch (error) {
+		console.log(`temp directory not removed (${error.code ?? error.message})`);
+	}
+}
+// A failed setup check or a thrown error still leaves no temp home and no changed working directory behind.
+process.once("exit", tidy);
 const spawnTracked = (...spawnArgs) => {
 	const proc = spawn(...spawnArgs);
 	procs.push({ proc, pid: proc.pid, below: null });
@@ -136,13 +151,18 @@ const live = createLive({
 	clearTimer: clearTimeout,
 });
 
-const held = live.watch({ convId: CONV, vendor: "openai-live" });
-const refused = await live.session({ convId: CONV, vendor: "openai-live", sdp: "v=0 eval" }).then(() => null, (error) => error);
-assert.equal(refused?.code, "vendor_refused", "the paid start is refused");
-const chosen = await live.choose({ convId: CONV });
-assert.equal(chosen.vendor, "webspeech", "the talk falls back to the keyless voice");
-assert.deepEqual(chosen.fallback, { from: "openai-live", reason: "크레딧 없음" });
-assert.deepEqual(fetches, [{ url: OPENAI_SESSIONS_URL, method: "POST" }], "the fake fetch is the only vendor call");
+// Each talk starts as the owner's did: the paid voice is refused for no credit and the talk goes on with the keyless one.
+const held = [];
+let chosen;
+for (const convId of CONVS) {
+	held.push(live.watch({ convId, vendor: "openai-live" }));
+	const refused = await live.session({ convId, vendor: "openai-live", sdp: "v=0 eval" }).then(() => null, (error) => error);
+	assert.equal(refused?.code, "vendor_refused", "the paid start is refused");
+	chosen = await live.choose({ convId });
+	assert.equal(chosen.vendor, "webspeech", "the talk falls back to the keyless voice");
+	assert.deepEqual(chosen.fallback, { from: "openai-live", reason: "크레딧 없음" });
+}
+assert.deepEqual(fetches, CONVS.map(() => ({ url: OPENAI_SESSIONS_URL, method: "POST" })), "the fake fetch is the only vendor call");
 console.log(`setup: org ${CHIEF} with ${ACTIVE_NAMES.length} active and 1 retired persona; openai-live start answered 402; choose -> ${chosen.vendor}, fallback ${JSON.stringify(chosen.fallback)}; brain ${brainModel}`);
 
 // --- the checks --------------------------------------------------------------------
@@ -245,39 +265,46 @@ function filesUnder(dir) {
 	return fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile());
 }
 
-await live.greet({ convId: CONV });
+const greetedAt = Date.now();
+await live.greet({ convId: CONVS[0] });
 await warming;
 await waitForRpc(procs[0]?.proc);
+console.log(`engine start ${Date.now() - greetedAt} ms after the greeting, before the first turn (not in the median)`);
 
 const results = [];
 let writtenBefore = 0;
-for (const [index, [label, text, check]] of LINES.entries()) {
-	const from = calls.length;
-	const startedAt = Date.now();
-	const answer = await live.turn({ convId: CONV, turnId: `u${index + 1}`, text });
-	const wallMs = Date.now() - startedAt;
-	scanChildren();
-	const mine = calls.slice(from);
-	const tools = mine.map((call) => call.tool).filter((tool) => tool !== null);
-	const written = filesUnder(runDir).length;
-	const say = answer.say ?? "";
-	if (say) await live.appendTurn({ convId: CONV, turnId: `a${index + 1}`, role: "assistant", via: "vendor", text: say, final: true });
-	const problems = check(say, tools);
-	results.push({ label, pass: problems.length === 0, wallMs });
-	const toolText = mine.length ? mine.map((call) => call.tool ?? "-").join(",") : "no call";
-	const wroteNow = written - writtenBefore;
-	writtenBefore = written;
-	console.log(`${problems.length ? "FAIL" : "PASS"} ${label} | ${text} | say: ${JSON.stringify(say)} | tools: ${toolText} | ${wallMs} ms (model ${mine.map((call) => `${call.ms} ${call.warm ? "warm" : "cold"}`).join("+")})${wroteNow ? ` | engine wrote ${wroteNow} file(s)` : ""}${problems.length ? ` | ${problems.join("; ")}` : ""}`);
-	if (VERBOSE) {
-		for (const [n, call] of mine.entries()) {
-			console.log(`  --- call ${n + 1} prompt ---\n${call.prompt.replace(/^/gmu, "  | ")}`);
-			console.log(`  --- call ${n + 1} raw reply (${call.model}) ---\n  | ${call.text ?? "(none)"}`);
+for (const [talk, CONV] of CONVS.entries()) {
+	// The page greets at the start of every talk; the first greeting above started the engine.
+	if (talk > 0) await live.greet({ convId: CONV });
+	for (const [index, [name, text, check]] of LINES.entries()) {
+		const label = `${talk + 1}${name}`;
+		const from = calls.length;
+		const startedAt = Date.now();
+		const answer = await live.turn({ convId: CONV, turnId: `u${index + 1}`, text });
+		const wallMs = Date.now() - startedAt;
+		scanChildren();
+		const mine = calls.slice(from);
+		const tools = mine.map((call) => call.tool).filter((tool) => tool !== null);
+		const written = filesUnder(runDir).length;
+		const say = answer.say ?? "";
+		if (say) await live.appendTurn({ convId: CONV, turnId: `a${index + 1}`, role: "assistant", via: "vendor", text: say, final: true });
+		const problems = check(say, tools);
+		results.push({ label, pass: problems.length === 0, wallMs });
+		const toolText = mine.length ? mine.map((call) => call.tool ?? "-").join(",") : "no call";
+		const wroteNow = written - writtenBefore;
+		writtenBefore = written;
+		console.log(`${problems.length ? "FAIL" : "PASS"} ${label} | ${text} | say: ${JSON.stringify(say)} | tools: ${toolText} | ${wallMs} ms (model ${mine.map((call) => `${call.ms} ${call.warm ? "warm" : "cold"}`).join("+")})${wroteNow ? ` | engine wrote ${wroteNow} file(s)` : ""}${problems.length ? ` | ${problems.join("; ")}` : ""}`);
+		if (VERBOSE) {
+			for (const [n, call] of mine.entries()) {
+				console.log(`  --- call ${n + 1} prompt ---\n${call.prompt.replace(/^/gmu, "  | ")}`);
+				console.log(`  --- call ${n + 1} raw reply (${call.model}) ---\n  | ${call.text ?? "(none)"}`);
+			}
 		}
 	}
 }
 
 const sorted = results.map((result) => result.wallMs).sort((a, b) => a - b);
-const median = Math.round((sorted[4] + sorted[5]) / 2);
+const median = Math.round((sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2);
 const passed = results.filter((result) => result.pass).length;
 console.log(`median ${median} ms over ${results.length} turns (limit ${LIMIT_MS} ms); ${passed}/${results.length} passed; model calls ${calls.length}`);
 const engineFiles = filesUnder(runDir).map((entry) => path.relative(runDir, path.join(entry.parentPath, entry.name)).split(path.sep).join("/").replace(/[^/]+$/u, "*"));
@@ -289,7 +316,7 @@ let leftover = false;
 const exits = procs.filter(({ proc }) => proc.exitCode === null && proc.signalCode === null).map(({ proc }) => new Promise((resolve) => proc.once("exit", resolve)));
 brain.close();
 live.close();
-await held;
+await Promise.all(held);
 await Promise.all(exits);
 // The engine under a shim sees its stdin close and exits on its own a moment later; wait up to 10 s for each pid.
 const closedAt = Date.now();
@@ -301,8 +328,7 @@ for (const pid of pids) {
 console.log(`processes: ${procs.length} spawned, ${pids.length} pids watched (with shim children); ${leftover ? "SOME STILL RUNNING after 10 s" : "all gone"}`);
 assert.deepEqual(strayFetches, [], "no other network call");
 
-process.chdir(startDir);
-w.cleanup();
+tidy();
 const tempGone = !fs.existsSync(home);
 console.log(`temp directory ${tempGone ? "removed" : "STILL PRESENT"}; network: ${fetches.length} fake vendor call, ${strayFetches.length} other`);
 
