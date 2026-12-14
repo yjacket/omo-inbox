@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { seedPersona } from "../test/helpers/org-persona.mjs";
+import { marker } from "../src/org/charter.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -17,7 +17,32 @@ const lab = "qa-lab";
 const headId = "qa-head";
 const firstId = "qa-first";
 const secondId = "qa-second";
+const chiefId = "qa-chief";
 const criteria = ["Prepare the fixture", "Record the result"];
+const reviseText = "Name the week goal after the release check.";
+const surveyReport = {
+	summary: "The owner is preparing the QA app release.", speakable: "QA 앱 출시를 준비 중입니다.",
+	projects: [{ name: "qa-app", what: "QA app release" }],
+	findings: [{ claim: "Release work needs a QA team", evidence: [{ kind: "project", ref: "qa-app" }] }],
+};
+// The plan builds the team and people the E checks already use.
+const planFor = (weekTitle) => ({
+	v: 1, summary: "One QA team runs the release fixtures.",
+	teams: [{
+		id: lab, name: "QA Lab", budget: 100, finalGoals: ["QA fixtures pass"],
+		head: { id: headId, name: "QA Head", model, thinking: "high", budget: 15 },
+		roles: [
+			{ id: firstId, name: "QA First", job: "Run QA fixtures", model, budget: 25 },
+			{ id: secondId, name: "QA Second", job: "Take coordinated QA fixtures", model, budget: 25 },
+		],
+		goals: [
+			{ id: "q1", period: "quarter", title: "QA release quarter", weight: 3 },
+			{ id: "m1", period: "month", title: "QA release month", weight: 3, parent: "q1" },
+			{ id: "w1", period: "week", title: weekTitle, weight: 2, parent: "m1" },
+		],
+	}],
+});
+const planTitles = (plan) => plan.teams.flatMap((team) => [team.name, team.head.name, ...team.roles.map(({ name }) => name), ...team.goals.map(({ title }) => title)]);
 const reflectionReply = "QA reflection complete.";
 const modelHosts = ["openai.com", "chatgpt.com", "anthropic.com", "claude.ai", "generativelanguage.googleapis.com",
 	"openrouter.ai", "api.x.ai", "api.mistral.ai", "groq.com", "api.deepseek.com", "api.cohere.ai"];
@@ -395,9 +420,10 @@ async function runQa({ root, paths, env }) {
 	const personaOf = (id) => readJson(path.join(org, "registry.json")).personas.find((item) => item.id === id);
 	const expectedReceipt = new Set();
 	const pass = (id, description) => {
-		assert(!expectedReceipt.has(id));
-		expectedReceipt.add(id);
-		console.log(`PASS E${id}: ${description}`);
+		const label = typeof id === "number" ? `E${id}` : id;
+		assert(!expectedReceipt.has(label));
+		expectedReceipt.add(label);
+		console.log(`PASS ${label}: ${description}`);
 	};
 	function reportFor(record, resumed) {
 		const file = path.join(root, `${record.id}-report.json`);
@@ -523,7 +549,8 @@ async function runQa({ root, paths, env }) {
 		});
 	}
 	async function onboard(id, { first = false } = {}) {
-		const spec = await check(`onboarding tab for ${id}`, () => readLines(tabsFile).find((entry) => path.basename(entry.cwd) === id));
+		const home = path.resolve(personaOf(id).home);
+		const spec = await check(`onboarding tab for ${id}`, () => readLines(tabsFile).find((entry) => path.resolve(entry.cwd) === home));
 		const docketId = spec.message.split(" ")[1];
 		assert.equal((await docketRecord(docketId)).kind, "onboard");
 		const tab = startTab(spec);
@@ -549,12 +576,6 @@ async function runQa({ root, paths, env }) {
 		assert.equal(exit.code, 0);
 		console.log(`Onboarding ${id}: memory written, docket done, close ${close.deliveryId} preceded tab ${tab.pid} exit`);
 		return spec;
-	}
-	async function seedRole(id, name) {
-		seedPersona(org, { id, org: lab, name, model }, { cli: `node "${cli}"` });
-		assert.equal(personaOf(id).state, "active");
-		const { items } = await api("/api/org/proposals");
-		assert.ok(!items.some(({ family }) => family === "hire"));
 	}
 	fs.mkdirSync(root);
 	try {
@@ -623,6 +644,21 @@ async function runQa({ root, paths, env }) {
 								action = "check";
 								const decision = unmet ? ["--rework", unmet.criterion] : ["--accept"];
 								tool = callCli([["check", work.id, ...decision], done], "Check report and close check docket");
+							} else if (record.kind === "survey") {
+								const file = path.join(root, `${record.id}-survey.json`);
+								json(file, surveyReport);
+								action = "survey";
+								tool = callCli([["owner", "observe"], ["survey", "report", "--file", file], ["consultant", "hire", "--name", "QA Consultant"], done],
+									"File the survey, hire the consultant and close the survey docket");
+							} else if (record.kind === "consult" || (record.kind === "revise" && record.facts.plan)) {
+								const file = path.join(root, `${record.id}-plan.json`);
+								json(file, planFor(record.kind === "consult" ? "QA release week" : "QA release check week"));
+								action = record.kind === "consult" ? "consult" : "revise-plan";
+								tool = callCli([["plan", "propose", "--file", file], done], "File the organization plan and close the docket");
+							} else if (record.kind === "demand") {
+								// The accepted plan gave the team goals, so its head is asked what the goals demand; the fixture asks nothing.
+								action = "demand";
+								tool = callCli([done], "Close the goal demand docket");
 							} else if (record.kind === "coord") {
 								const { work, personas } = record.facts;
 								const next = personas.find((persona) => persona.id !== record.personaId && persona.id !== work.assignee);
@@ -678,6 +714,14 @@ async function runQa({ root, paths, env }) {
 		});
 		const fake = engineServer.url.origin;
 		fs.mkdirSync(modelSink);
+		// One owner session outside the org home, so the observer's summary has a project for the chief's survey.
+		const ownerSession = path.join(agent, "sessions", "qa-app", "qa-owner.jsonl");
+		const seededAt = new Date().toISOString();
+		fs.mkdirSync(path.dirname(ownerSession), { recursive: true });
+		fs.writeFileSync(ownerSession, [
+			{ type: "session", version: 3, engineVersion: "qa", id: randomUUID(), timestamp: seededAt, cwd: path.join(root, "projects", "qa-app") },
+			{ type: "message", timestamp: seededAt, inputSource: "interactive", message: { role: "user", content: [{ type: "text", text: "Prepare the QA app release" }] } },
+		].map((line) => `${JSON.stringify(line)}\n`).join(""));
 		Object.assign(env, {
 			INBOX_ORG_TAB_SINK: tabsFile,
 			INBOX_ORG_MODEL_SINK: modelSink,
@@ -722,21 +766,154 @@ async function runQa({ root, paths, env }) {
 			for await (const chunk of server.stderr.pipeThrough(new TextDecoderStream())) serverTail = (serverTail + chunk).slice(-2000);
 		})().catch(fail);
 		await check("isolated server listening", () => serverRecords.find((r) => r.kind === "listening"));
-		await cmd("registry.init", { chief: { id: "qa-chief", name: "QA Chief" }, orgs: [
-			{ id: lab, name: "QA Lab", head: { id: headId, name: "QA Head" } },
-		], model });
-		await seedRole(firstId, "QA First");
-		await seedRole(secondId, "QA Second");
+		const git = Bun.which("git", { PATH: env.PATH });
+		assert(git, "Requires git on PATH");
+		const commits = async () => {
+			const result = await output([git, "-C", org, "rev-list", "--count", "HEAD"]);
+			assert.equal(result.code, 0, result.stderr);
+			return Number(result.stdout);
+		};
+		const registryNow = () => readJson(path.join(org, "registry.json"));
+		const dockets = () => list(path.join(org, "dockets")).filter((name) => name.endsWith(".json")).map((name) => readJson(path.join(org, "dockets", name)));
+		const orgplans = async () => (await api("/api/org/proposals?family=orgplan")).items;
+		const stage = async () => (await status()).startup?.stage;
+		async function post(route, body) {
+			const response = await fetch(endpoint + route, { method: "POST", headers: { "content-type": "application/json", "x-inbox": "1" },
+				body: JSON.stringify(body), signal: AbortSignal.timeout(10_000) });
+			return { status: response.status, body: await response.json() };
+		}
+		const noticeDir = path.join(inbox, "data", "threads", "_notices", "events");
+		const notices = (key) => list(noticeDir).filter((name) => name.endsWith(".json")).map((name) => readJson(path.join(noticeDir, name)))
+			.filter((event) => event?.type === "item" && event.dedupeKey === `omo-org:${key}`).length;
+		// The turn after a scripted CLI action carries that action's output; its CLI calls have all returned.
+		const followUp = (action) => requests.find(({ latest }) => latest.role === "tool" && calls.get(latest.tool_call_id)?.action === action);
+		const scopedRead = (docketId, sessionId) => serverRecords.some((record) => record.kind === "read" && record.status === 200 &&
+			record.url === `/api/org/dockets/${docketId}?session=${sessionId}`);
+
+		await cmd("registry.init", { chief: { id: chiefId, name: "QA Chief" }, model });
+		await cmd("policy.set", { key: "improve.models.decide", value: [model] });
+		await cmd("policy.set", { key: "nudge.quiet", value: null });
+		const initial = registryNow();
+		assert.deepEqual(initial.personas.map(({ id, kind }) => [id, kind]), [[chiefId, "chief"]]);
+		assert.equal(initial.orgs.length, 0);
+		assert.equal(await stage(), "survey");
+		pass("S1", "init with the chief alone stores one persona and no team; startup.stage is survey");
+
+		const surveyDocket = await check("survey docket for the chief", () => dockets().find(({ kind, personaId }) => kind === "survey" && personaId === chiefId));
+		const observers = () => serverRecords.filter(({ kind, args }) => kind === "spawn" && args?.at(-2) === "owner" && args.at(-1) === "observe");
+		const observerExit = await check("server observer child exits", () => {
+			const [child] = observers();
+			return child && serverRecords.find(({ kind, pid }) => kind === "exit" && pid === child.pid);
+		});
+		assert.equal(observers().length, 1);
+		assert.equal(observerExit.code, 0);
+		assert.equal(readJson(path.join(org, "office", "owner", "observe.json"))?.v, 1);
+		assert.equal(dockets().filter(({ kind }) => kind === "survey").length, 1);
+		pass("S2", `one survey docket ${surveyDocket.id} for the chief; observer PID ${observerExit.pid} exited 0 and wrote observe.json`);
+		const commitsAtSurvey = await commits();
+
+		await onboard(chiefId, { first: true });
+		pass("S3", "the chief's onboarding tab saved memory, finished its docket and exited via inbox close");
+
+		const surveyTurn = await check("chief files the survey and hires the consultant", () => followUp("survey"));
+		const surveyFacts = surveyTurn.record.facts;
+		assert(surveyFacts.recent?.projects?.some(({ name }) => name === "qa-app"), `S4: survey facts lack the seeded project: ${JSON.stringify(surveyFacts.recent)}`);
+		assert.equal(surveyFacts.routine?.table?.length, 7);
+		assert(scopedRead(surveyDocket.id, surveyTurn.record.sessionId), "S4: no scoped read of the survey docket by its session");
+		const surveyFiles = list(path.join(org, "office", "survey")).filter((name) => name.endsWith(".json"));
+		assert.equal(surveyFiles.length, 1);
+		const surveyRecord = readJson(path.join(org, "office", "survey", surveyFiles[0]));
+		assert.deepEqual([surveyRecord.by, surveyRecord.docketId, surveyRecord.report], [chiefId, surveyDocket.id, surveyReport]);
+		assert.equal(await commits(), commitsAtSurvey + 2, "S4: survey report and hire must add exactly two commits");
+		const consultants = registryNow().personas.filter(({ kind }) => kind === "consultant");
+		assert.equal(consultants.length, 1);
+		const consultant = consultants[0];
+		assert.deepEqual([consultant.state, consultant.org, consultant.model, consultant.thinking, path.resolve(consultant.home)],
+			["active", "office", model, "xhigh", path.resolve(org, "office", consultant.id)]);
+		assert.equal((await docketRecord(surveyDocket.id)).state, "done");
+		assert.equal(await stage(), "consult");
+		pass("S4", `the chief read recent work and the 7x24 routine, filed ${surveyRecord.id} and hired ${consultant.id} in two commits`);
+
+		await onboard(consultant.id);
+		pass("S5", "the consultant's onboarding tab saved memory, finished its docket and exited via inbox close");
+
+		const consultTurn = await check("consultant files the plan", () => followUp("consult"));
+		const consultDocket = consultTurn.record;
+		assert.deepEqual([consultDocket.kind, consultDocket.personaId, consultDocket.facts.survey?.id], ["consult", consultant.id, surveyRecord.id]);
+		assert(scopedRead(consultDocket.id, consultDocket.sessionId), "S6: no scoped read of the consult docket by its session");
+		const [opened, ...moreCards] = await orgplans();
+		assert(opened && moreCards.length === 0, "S6: expected exactly one orgplan proposal");
+		assert.deepEqual([opened.asked, opened.state, opened.planBy, opened.revisions.length], ["owner", "open", consultant.id, 1]);
+		for (const title of planTitles(planFor("QA release week"))) assert(opened.revisions[0].text.includes(title), `S6: card text lacks ${title}`);
+		assert.equal(await stage(), "plan");
+		const consultLaunch = serverRecords.find(({ kind, exe, args }) => kind === "spawn" && exe === engine && args.includes(`org-docket ${consultDocket.id}`));
+		assert.equal(consultLaunch?.args[consultLaunch.args.indexOf("--thinking") + 1], "xhigh");
+		pass("S6", `the consultant read the stored survey and opened one owner orgplan ${opened.id} listing every team, person and goal`);
+		await cmd("telemetry.record", { event: "qa.tick" });
+		const noticeKeys = [`startup:survey:1`, `startup:consultant:${consultant.id}`, `proposal:${opened.id}`];
+		await check("one notice each for survey, consultant and plan", () => noticeKeys.every((key) => notices(key) === 1));
+
+		const cardShape = ({ state, answers, revisions, plan, cardEpoch }) => ({ state, answers, revisions: revisions.length, plan, cardEpoch });
+		const reviseArgs = { proposalId: opened.id, revision: 1, choice: "revise", text: reviseText };
+		const untapped = await post("/api/org/cmd", { commandId: randomUUID(), verb: "proposal.answer", args: reviseArgs });
+		assert.deepEqual([untapped.status, untapped.body.code], [409, "needs_tap"]);
+		const [unchanged] = await orgplans();
+		assert.deepEqual(cardShape(unchanged), cardShape(opened));
+		pass("S7", "an owner answer without a confirm grant is 409 needs_tap and the card is unchanged");
+
+		const reviseGrant = await api("/api/org/confirm", { subject: { type: "proposal", id: opened.id }, revision: 1, choice: "revise", text: reviseText, cardEpoch: unchanged.cardEpoch });
+		const revising = await api("/api/org/cmd", { commandId: randomUUID(), verb: "proposal.answer", args: reviseArgs, confirm: reviseGrant.token });
+		assert.equal(revising.result.state, "revising");
+		const reviseDockets = dockets().filter(({ kind, personaId }) => kind === "revise" && personaId === consultant.id);
+		assert.equal(reviseDockets.length, 1);
+		const reviseTurn = await check("consultant files revision 2", () => followUp("revise-plan"));
+		assert.deepEqual([reviseTurn.record.id, reviseTurn.record.facts.ownerText], [reviseDockets[0].id, reviseText]);
+		const cards = await orgplans();
+		const second = cards[0];
+		assert.deepEqual([cards.length, second.id, second.state, second.revisions.length], [1, opened.id, "open", 2]);
+		pass("S8", `a tapped revise made the card revising with one revise docket ${reviseDockets[0].id}; the consultant read the owner text and reopened it as revision 2`);
+
+		const stale = await post("/api/org/confirm", { subject: { type: "proposal", id: opened.id }, revision: 1, choice: "accept", cardEpoch: second.cardEpoch });
+		assert.deepEqual([stale.status, stale.body.code], [409, "stale_revision"]);
+		pass("S9", "a grant request for revision 1 after revision 2 is 409 stale_revision");
+
+		const commitsBeforeAccept = await commits();
+		const acceptGrant = await api("/api/org/confirm", { subject: { type: "proposal", id: opened.id }, revision: 2, choice: "accept", cardEpoch: second.cardEpoch });
+		const acceptCommand = { commandId: randomUUID(), verb: "proposal.answer", args: { proposalId: opened.id, revision: 2, choice: "accept" } };
+		const accepted = await post("/api/org/cmd", { ...acceptCommand, confirm: acceptGrant.token });
+		assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+		assert.deepEqual([accepted.body.result.state, accepted.body.result.choice], ["accepted", "accept"]);
+		const built = registryNow();
+		assert.deepEqual(built.orgs.map(({ id, headId: head, remote }) => [id, head, remote]), [[lab, headId, null]]);
+		const stateOf = (id) => built.personas.find((persona) => persona.id === id);
+		assert.deepEqual([headId, firstId, secondId].map((id) => [stateOf(id)?.kind, stateOf(id)?.state]), [["head", "active"], ["role", "active"], ["role", "active"]]);
+		assert.equal(stateOf(consultant.id).state, "retired");
+		assert(fs.existsSync(consultant.home), "S10: the retired consultant's home must stay");
+		assert.equal(readJson(path.join(org, lab, "goals.json"))?.length, 3);
+		for (const dir of [lab, `${lab}/${headId}`, `${lab}/${firstId}`, `${lab}/${secondId}`]) {
+			assert(fs.existsSync(path.join(org, dir, "AGENTS.md")), `S10: missing charter ${dir}/AGENTS.md`);
+		}
+		assert.equal(await commits(), commitsBeforeAccept + 1, "S10: accept must add exactly one commit");
+		assert(!list(org).some((name) => name.startsWith(".plan-")), "S10: a .plan- stage folder remains");
+		assert.equal(await stage(), "done");
+		console.log(`Registry receipt ${JSON.stringify({ orgs: built.orgs.map(({ id, name, headId: head }) => ({ id, name, headId: head })), personas: built.personas.map(({ id, kind, org: team, state }) => ({ id, kind, org: team, state })) })}`);
+		// A tapped card command is used once: sent again it is refused and changes nothing.
+		const replay = await post("/api/org/cmd", acceptCommand);
+		assert.deepEqual([replay.status, replay.body.code], [409, "needs_tap"]);
+		assert.deepEqual(registryNow(), built, "S10: a repeated accept changed the registry");
+		assert.equal(await commits(), commitsBeforeAccept + 1, "S10: a repeated accept added a commit");
+		pass("S10", "tap accept built the team, head, roles, goals and charters in one commit, retired the consultant, stage done; the same command sent again is refused and changes nothing");
+
 		const workId = await openOrder("Engine fixture", firstId);
-		const headTab = await onboard(headId, { first: true });
+		const headTab = await onboard(headId);
 		const roleTab = await onboard(firstId);
 		const route = await check("route docket obtained through CLI", () => requests.find(({ record, action }) =>
 			action === "assign" && record.workId === workId));
 		const systemOf = (request) => request.messages.filter((message) => message.role === "system").map(textOf).join("\n");
 		const routeStart = requests.find(({ token }) => token === route.token);
 		const head = personaOf(headId);
-		for (const [layer, id] of [["global", "global"], ["org", lab], ["persona", headId]]) {
-			assert(systemOf(routeStart).includes(`<!-- omo-org layer=${layer} v=1 id=${id} -->`));
+		for (const [layer, id, kind] of [["global", "global"], ["org", lab], ["persona", headId, "head"]]) {
+			assert(systemOf(routeStart).includes(marker(layer, id, kind)), `E1: missing ${marker(layer, id, kind)}`);
 		}
 		assert(systemOf(routeStart).includes(`AGENT_ID: ${head.memoryId}`));
 		pass(1, "head route request contains all three charters and the head memory ID");
@@ -745,7 +922,7 @@ async function runQa({ root, paths, env }) {
 		const launched = await check("role order launch", () => serverRecords.find((record) =>
 			record.kind === "spawn" && record.args.includes(`org-order ${workId}`)));
 		assert.equal(path.resolve(launched.cwd), path.resolve(role.home));
-		assert(systemOf(ord).includes(`<!-- omo-org layer=persona v=1 id=${firstId} -->`));
+		assert(systemOf(ord).includes(marker("persona", firstId, "role")));
 		assert(systemOf(ord).includes(`AGENT_ID: ${role.memoryId}`));
 		pass(2, "headless role order ran in its home with its charter and memory ID");
 		const checked = await check("check docket reads reported order", () => requests.find(({ action, record }) =>
@@ -771,12 +948,12 @@ async function runQa({ root, paths, env }) {
 			return resume;
 		};
 		await waitDone(workId);
-		const marker = `QA charter change ${randomUUID()}`;
-		fs.appendFileSync(path.join(org, lab, "AGENTS.md"), `\n${marker}\n`);
+		const appended = `QA charter change ${randomUUID()}`;
+		fs.appendFileSync(path.join(org, lab, "AGENTS.md"), `\n${appended}\n`);
 		const memoId = await openOrder("memo: Durable fixture", firstId);
 		const nextStarted = await check("next engine request includes updated charter", () =>
 			requests.find(({ token }) => token === `org-order ${memoId}`));
-		assert(systemOf(nextStarted).includes(marker));
+		assert(systemOf(nextStarted).includes(appended));
 		pass(8, "next order request includes the appended organization charter line");
 		await waitDone(memoId);
 		assert(mentionsFile(path.join(memory, "agents", role.memoryId, "repo"), `order-${memoId}`), "Order sentinel is missing from durable memory");
@@ -905,19 +1082,20 @@ async function runQa({ root, paths, env }) {
 		const reflectionUsage = transcriptFiles(root).filter((file) => fs.readFileSync(file, "utf8").includes(reflectionReply))
 			.flatMap((file) => assistantTurns(file).filter(isReflection)
 				.map(({ message }) => ({ file: path.relative(root, file), tokens: message.usage.totalTokens })));
-		const identityFor = (identity) => state.personas.find(({ memoryId }) => memoryId === identity);
+		// The registry, not state.personas: the consultant is retired by now and still reflects on its sessions.
+		const identityFor = (identity) => registryNow().personas.find(({ memoryId }) => memoryId === identity);
 		for (const { identity, system } of reflections) {
 			const persona = identityFor(identity);
 			assert(persona && sessionLog().some(({ personaId }) => personaId === persona.id),
 				"Reflection does not identify an organization-launched persona");
 			const turns = [...usageOf(persona.id).turns.values()].flat();
 			console.log(`Reflection identity ${JSON.stringify({ persona: persona.id, memoryId: identity,
-				globalCharter: system.includes("<!-- omo-org layer=global v=1 id=global -->"),
-				orgCharter: system.includes(`<!-- omo-org layer=org v=1 id=${persona.org} -->`),
-				personaCharter: system.includes(`<!-- omo-org layer=persona v=1 id=${persona.id} -->`),
+				globalCharter: system.includes(marker("global", "global")),
+				orgCharter: system.includes(marker("org", persona.org)),
+				personaCharter: system.includes(marker("persona", persona.id, persona.kind)),
 				agentId: system.includes(`AGENT_ID: ${identity}`),
 				directReflectionTokens: tokensOf(turns.filter(isReflection)),
-				directTranscriptUsd: tokenUsd(tokensOf(turns)), usedUsd: charged(state, persona.id).usedUsd })}`);
+				directTranscriptUsd: tokenUsd(tokensOf(turns)), usedUsd: charged(state, persona.id)?.usedUsd ?? null })}`);
 		}
 		console.log(`Reflection usage files ${JSON.stringify(reflectionUsage)}`);
 
@@ -982,7 +1160,10 @@ async function runQa({ root, paths, env }) {
 		assert(!refusals().some(({ host }) => modelHost(host)));
 		assert(!fault, fault?.message);
 		pass(6, `${requests.length} fixed-token persona requests and ${reflections.length} engine reflections; no other request kind`);
-		assert.equal(expectedReceipt.size, 12);
+		// The plan card may be shown again for revision 2; the start-up notices are sent once per epoch and consultant.
+		assert.deepEqual(noticeKeys.slice(0, 2).map(notices), [1, 1], "S11: a second survey or consultant notice was sent");
+		pass("S11", `exactly one notice each for ${noticeKeys.join(", ")} after S6; still one survey and one consultant notice at the end`);
+		assert.equal(expectedReceipt.size, 23);
 	} catch (error) {
 		if (error instanceof InboxIsolationError) throw error;
 		console.error(`Recent fake turns: ${JSON.stringify(requests.slice(-5).map(({ token, action, latest }) =>
@@ -1023,7 +1204,7 @@ async function runQa({ root, paths, env }) {
 			console.log(`Process receipt ${JSON.stringify(processReceipt.map(({ pid, exe, stopped, code }) => ({ pid, exe: path.basename(exe), stopped, code })))}; run folder removed=${!fs.existsSync(root)}`);
 		}
 	}
-	console.log(`${expectedReceipt.size}/12 checks passed`);
+	console.log(`${expectedReceipt.size}/23 checks passed`);
 }
 
 try {

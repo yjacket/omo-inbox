@@ -18,9 +18,14 @@ const VENDORS = [
 	{ kind: "gemini-live", label: "Gemini", to: "Google로" },
 ];
 const PERIODS = new Map([["quarter", "분기 목표"], ["month", "월간 목표"], ["week", "주간 목표"]]);
+// An organization plan also names the year goals the team blocks leave out.
+const PLAN_PERIODS = new Map([["year", "연간 목표"], ...PERIODS]);
+const STAGES = [["survey", "조사"], ["consult", "컨설팅"], ["plan", "조직안"], ["done", "끝"]];
+// How long the finished start-up stays on the board.
+const DONE_SHOWN_MS = 24 * 60 * 60000;
 const GOAL_STATES = { met: "달성", missed: "미달", dropped: "접음" };
 const LEVELS = { ok: "정상", warn: "곧 한도", stop: "한도 도달" };
-const KINDS = { chief: "총괄", head: "리더" };
+const KINDS = { chief: "총괄", head: "리더", consultant: "컨설턴트" };
 const WORK_GROUPS = [
 	["decide", "결정 대기"],
 	["check", "점검 중"],
@@ -68,7 +73,6 @@ const REFUSALS = {
 	banned_name: "쓸 수 없는 이름입니다",
 	duplicate_name: "이미 있는 이름입니다",
 	bad_name: "이름을 적어 주세요",
-	no_names: "이름을 모두 적어 주세요",
 	bad_state: "이미 처리된 건입니다",
 	exists: "이미 만들어져 있습니다",
 	offline: "서버에 보내지 못했습니다",
@@ -81,6 +85,13 @@ const REFUSALS = {
 	home_exists: "담당자의 홈이 이미 있습니다",
 	not_fireable: "총괄과 리더는 해고할 수 없습니다",
 	busy: "남은 일과 세션을 먼저 끝내 주세요",
+	consultant_exists: "컨설턴트가 이미 있습니다",
+	stale_card: "내용이 바뀌었습니다",
+	stale_revision: "더 새 안이 있습니다",
+	over_budget: "리더 예산이 팀 예산보다 큽니다",
+	remote_org: "다른 PC의 팀입니다",
+	publication_failed: "만들지 못했습니다 · 바뀐 것은 없습니다",
+	bad_choice: "수정 요청 내용을 적어 주세요",
 };
 
 const URLS = {
@@ -100,6 +111,7 @@ const busy = new Set();
 const refused = new Map();
 const openPeople = new Set();
 const fireReceipts = new Map();
+const teamReceipts = new Map();
 const openWork = new Set();
 const openGroups = new Set();
 const records = new Map();
@@ -107,6 +119,7 @@ const hearing = new Set();
 let pendingHash = location.hash;
 let renaming = null;
 let firing = null;
+let removingTeam = null;
 let timer = null;
 let boardShown = false;
 // The stylesheet's breakpoint for the aside beside the main column.
@@ -278,6 +291,8 @@ function setStatus(el, code, receipt) {
 	const details = [
 		receipt?.workIds?.length ? `남은 업무: ${receipt.workIds.join(", ")}` : null,
 		receipt?.sessionIds?.length ? `남은 세션: ${receipt.sessionIds.join(", ")}` : null,
+		receipt?.personaIds?.length ? `남은 담당자: ${receipt.personaIds.join(", ")}` : null,
+		receipt?.proposalIds?.length ? `남은 결정: ${receipt.proposalIds.join(", ")}` : null,
 		receipt?.warnings?.length ? `완료 · 경고: ${receipt.warnings.join(", ")}` : null,
 	];
 	el.textContent = [code ? refusalText(code) : null, ...details].filter(Boolean).join(" · ");
@@ -494,6 +509,45 @@ function openGoalSetup(orgId) {
 	});
 }
 
+function openTeamRename(orgId) {
+	const org = data.state.orgs.find((entry) => entry.id === orgId && !entry.remote);
+	if (!org) return;
+	editSettings(`${org.name} 이름 바꾸기`, `team-rename:${org.id}`, [
+		["이름", h("input", { name: "name", required: true, autocomplete: "off", value: org.name })],
+	], (fields) => command("team.rename", { org: org.id, name: fields.name.value.trim() }));
+}
+
+/** 없애기 asks inside the block, as 해고 does in a roster row; a refusal and its id lists stay in the block's status line. */
+function teamControls(org, setup) {
+	const key = `team-remove:${org.id}`;
+	const attrs = { type: "button", class: "ctl", "aria-disabled": lock(key) };
+	const status = h("p", { class: "status is-error", role: "status", "data-team-status": org.id });
+	const receipt = teamReceipts.get(org.id);
+	if (receipt) setStatus(status, receipt.code, receipt);
+	return [
+		h("div", { class: "row-actions" }, ...(removingTeam !== org.id
+			? [
+				setup,
+				h("button", { type: "button", class: "ctl", "data-team-rename": org.id, "data-fk": `team-rename:${org.id}` }, "이름 바꾸기"),
+				h("button", { ...attrs, "data-team-remove": org.id, "data-fk": key }, "없애기"),
+			]
+			: [
+				h("span", null, `${org.name} 팀을 없앨까요?`),
+				h("button", { ...attrs, "data-team-remove-confirm": org.id, "data-fk": key }, "없애기"),
+				h("button", { ...attrs, "data-team-remove-cancel": org.id }, "취소"),
+			])),
+		status,
+	];
+}
+
+async function removeTeam(id) {
+	if (removingTeam !== id) return;
+	const receipt = await confirmed(`team-remove:${id}`, teamReceipts, id, () => command("team.remove", { org: id }));
+	if (!receipt) return;
+	if (removingTeam === id) removingTeam = null;
+	await refresh();
+}
+
 function drawOrgs() {
 	const { orgs } = data.state;
 	$("orgsSum").textContent = orgs.length ? `${orgs.length}개` : "";
@@ -504,15 +558,15 @@ function drawOrgs() {
 			facts.push(fact("리더", org.headId ? nameOf(org.headId) : none()));
 			facts.push(fact("예산", budgetOf(org)));
 		}
-		const goals = goalTree(org.goals) ?? (org.remote ? null : h("button", {
-			type: "button", class: "ctl", "data-goal-setup": org.id, "data-fk": `goals:${org.id}`,
-		}, "목표 설정"));
+		const goals = goalTree(org.goals);
+		const setup = goals ? null : h("button", { type: "button", class: "ctl", "data-goal-setup": org.id, "data-fk": `goals:${org.id}` }, "목표 설정");
 		return h(
 			"article",
 			{ class: "block", "data-org": org.id },
 			h("div", { class: "row-head" }, h("h3", null, org.name), org.remote ? h("span", { class: "chip chip-working" }, "다른 PC") : null),
 			facts.length ? h("dl", { class: "facts" }, ...facts) : null,
 			goals ? h("div", { class: "org-goals" }, goals) : null,
+			org.remote ? null : teamControls(org, setup),
 		);
 	});
 }
@@ -571,20 +625,25 @@ function fireControls(persona) {
 	];
 }
 
-async function firePersona(id) {
-	const key = `fire:${id}`;
-	if (busy.has(key) || firing !== id) return;
+/** The command of an inline confirm (해고, 없애기): sent once; a refusal is kept for the status line of its row. */
+async function confirmed(key, receipts, id, task) {
+	if (busy.has(key)) return null;
 	busy.add(key);
-	fireReceipts.delete(id);
-	setStatus($("peopleStatus"), null);
+	receipts.delete(id);
 	render();
-	const receipt = await command("persona.fire", { personaId: id });
+	const receipt = await task();
 	busy.delete(key);
-	if (!receipt.ok) {
-		fireReceipts.set(id, receipt);
-		render();
-		return;
-	}
+	if (receipt.ok) return receipt;
+	receipts.set(id, receipt);
+	render();
+	return null;
+}
+
+async function firePersona(id) {
+	if (firing !== id) return;
+	setStatus($("peopleStatus"), null);
+	const receipt = await confirmed(`fire:${id}`, fireReceipts, id, () => command("persona.fire", { personaId: id }));
+	if (!receipt) return;
 	if (firing === id) firing = null;
 	setStatus($("peopleStatus"), null, receipt);
 	await refresh();
@@ -626,7 +685,7 @@ function personRow(persona) {
 					? h("button", { type: "button", class: "ctl", "data-model": persona.id, "data-fk": `model:${persona.id}` }, "모델 설정")
 					: null,
 			),
-			persona.kind === "role" ? fireControls(persona) : null,
+			persona.kind === "role" || persona.kind === "consultant" ? fireControls(persona) : null,
 			noteLine(key),
 		),
 	);
@@ -639,7 +698,7 @@ function drawPeople() {
 	$("hire").disabled = !orgs.some(({ remote }) => !remote);
 	const place = (persona) => (persona.kind === "head" ? 0 : 1);
 	const rowsOf = (list) => h("div", { class: "rows" }, ...list.map(personRow));
-	const groups = [rowsOf(personas.filter((persona) => persona.kind === "chief"))];
+	const groups = [rowsOf(personas.filter((persona) => persona.kind === "chief" || persona.kind === "consultant"))];
 	for (const org of orgs) {
 		const members = personas.filter((persona) => persona.org === org.id).sort((left, right) => place(left) - place(right));
 		if (members.length) groups.push(h("div", { class: "group" }, h("div", { class: "group-head" }, h("h3", null, org.name)), rowsOf(members)));
@@ -653,22 +712,64 @@ function proposalTerms(question, revision) {
 	return [...new Set([revision?.text, revision?.speakable].filter((line) => line?.trim() && line !== question))];
 }
 
+/** A plan's goals, each under its parent; a goal whose parent is not in the plan stands at the top. */
+function planGoals(goals) {
+	const ids = new Set(goals.map((goal) => goal.id));
+	const children = new Map();
+	for (const goal of goals) {
+		const key = ids.has(goal.parent) ? goal.parent : null;
+		if (!children.has(key)) children.set(key, []);
+		children.get(key).push(goal);
+	}
+	const tree = (id) => children.has(id) ? h("ul", { class: "goal-tree" }, ...children.get(id).map((goal) =>
+		h("li", { "data-plan-goal": goal.id }, h("span", { class: "meta" }, PLAN_PERIODS.get(goal.period) ?? goal.period), " ", goal.title, tree(goal.id)),
+	)) : null;
+	return tree(null);
+}
+
+/** An organization plan as the teams it makes: who leads each, its weekly budget, its people and its goals. */
+function planView(plan) {
+	return h(
+		"div",
+		{ class: "plan" },
+		h("p", { class: "text" }, plan.summary),
+		...plan.teams.map((team) => h(
+			"section",
+			{ class: "plan-team", "data-plan-team": team.id },
+			h("h4", null, team.name),
+			h(
+				"dl",
+				{ class: "facts" },
+				fact("리더", h("span", { "data-plan-person": team.head.id }, team.head.name)),
+				fact("예산", `주 ${usd(team.budget)}`),
+				team.finalGoals.length ? fact("최종 목표", plainList(team.finalGoals)) : null,
+				team.roles.length
+					? fact("담당자", h("ul", { class: "plain" }, ...team.roles.map((role) => h("li", { "data-plan-person": role.id }, role.name, h("span", { class: "meta" }, ` · ${role.job}`)))))
+					: null,
+				fact("목표", planGoals(team.goals) ?? none()),
+			),
+		)),
+	);
+}
+
 function proposalCard(proposal, waitedMs) {
 	const key = `proposal:${proposal.id}`;
 	const revision = proposal.revisions.at(-1);
 	const choices = proposal.options;
-	const terms = proposalTerms(proposal.question, revision);
+	const plan = proposal.family === "orgplan" ? proposal.plan : null;
+	const terms = plan ? [] : proposalTerms(proposal.question, revision);
 	const item = proposal.workId ? data.work?.items.find((entry) => entry.id === proposal.workId) : null;
 	const meta = [
-		orgName(proposal.org),
+		proposal.org === "office" ? null : orgName(proposal.org),
 		item?.title,
 		waitedMs >= MINUTE_MS ? `${span(waitedMs)} 기다림` : null,
 		proposal.state === "parked" ? `${stamp(proposal.nextAt)}에 다시` : null,
 	].filter(Boolean);
 	const options = [...choices].sort((left, right) => Number(right.rec === true) - Number(left.rec === true));
 	const locked = lock(key) || proposal.state !== "open";
+	const label = plan ? "수정 요청 내용" : options.length ? "답변 메모" : "답변";
 	const input = h("textarea", { "data-decision-text": true, "data-fk": `text:${proposal.id}`, rows: "2", disabled: locked,
-		"aria-label": options.length ? "답변 메모" : "답변", placeholder: options.length ? "답변 메모 (선택)" : "답변" });
+		"aria-label": label, placeholder: plan || !options.length ? label : "답변 메모 (선택)" });
 	const dictate = locked ? null : cardDictation(input, {
 		allowed: () => data.state.policy.voice.allowed.includes("webspeech"),
 		vendorInput: () => cardVendorInput(data.state.inputVendors),
@@ -678,6 +779,7 @@ function proposalCard(proposal, waitedMs) {
 		{ class: "row decision", id: proposal.id, "data-id": proposal.id, "data-family": proposal.family, "data-state": proposal.state, "data-revision": revision.n, "data-card-epoch": proposal.cardEpoch ?? 0 },
 		h("h3", { class: "title" }, proposal.question),
 		...terms.filter(Boolean).map((text) => h("p", { class: "text" }, text)),
+		plan ? planView(plan) : null,
 		h("div", { class: "row-head" }, ...effectsOf(proposal.effect).map((label) => h("span", { class: "chip chip-working", "data-effect": true }, label)), h("span", { class: "meta" }, meta.join(" · "))),
 		h(
 			"div",
@@ -697,6 +799,19 @@ function proposalCard(proposal, waitedMs) {
 		h("div", { class: "row-actions" }, input, dictate),
 		noteLine(key),
 	);
+}
+
+/** The start-up as a line of its four stages; held, it waits for 다시 진행. */
+function drawStartup(startup) {
+	const now = STAGES.findIndex(([stage]) => stage === startup.stage);
+	return [
+		h("ol", { class: "steps" }, ...STAGES.map(([stage, label], index) =>
+			h("li", { "data-step": index < now ? "past" : index === now ? "now" : "next", "aria-current": index === now ? "step" : null },
+				index === now ? h("strong", { id: "startupStage", "data-stage": stage }, label) : label))),
+		startup.held ? h("span", { class: "chip chip-needs", "data-held-chip": true }, "대기") : null,
+		startup.held ? h("button", { type: "button", class: "btn", id: "startupResume", "data-fk": "startup", "aria-disabled": lock("startup") }, "다시 진행") : null,
+		noteLine("startup"),
+	].filter(Boolean);
 }
 
 function setCount(id, count) {
@@ -1010,11 +1125,16 @@ function render() {
 	$("board").hidden = !state.exists;
 	if (!state.exists) {
 		document.title = "팀";
-		if (orgRows().length === 0) addOrgRow();
 		return;
 	}
 	document.title = state.openProposals > 0 ? `(${state.openProposals}) 팀` : "팀";
 	$("paused").hidden = !state.paused;
+	const startup = state.startup ?? null;
+	const line = $("startup");
+	line.hidden = startup === null || (startup.stage === "done" && !(Date.now() - startup.since <= DONE_SHOWN_MS));
+	if (startup?.held) line.dataset.held = startup.held;
+	else delete line.dataset.held;
+	if (!line.hidden) paint("startup", drawStartup(startup));
 	paint("orgs", drawOrgs());
 	paint("people", drawPeople());
 	paint("settings", drawSettings());
@@ -1025,56 +1145,17 @@ function render() {
 
 // --- 팀 만들기 ----------------------------------------------------------------------------------------
 
-const orgRows = () => [...$("orgRows").querySelectorAll("[data-row]")];
-
-function labelOrgRows() {
-	const rows = orgRows();
-	rows.forEach((row, index) => {
-		const [org, head, remove] = row.children;
-		org.setAttribute("aria-label", `팀 ${index + 1} 이름`);
-		head.setAttribute("aria-label", `팀 ${index + 1} 리더 이름`);
-		remove.setAttribute("aria-label", `팀 ${index + 1} 빼기`);
-	});
-	$("orgRows").toggleAttribute("data-single", rows.length === 1);
-}
-
-function addOrgRow() {
-	const row = h(
-		"div",
-		{ class: "org-row", "data-row": true },
-		h("input", { type: "text", name: "orgName", autocomplete: "off" }),
-		h("input", { type: "text", name: "headName", autocomplete: "off" }),
-		h("button", { type: "button", class: "ctl", "data-remove": true }, "빼기"),
-	);
-	$("orgRows").append(row);
-	labelOrgRows();
-	return row;
-}
-
-$("addOrg").addEventListener("click", () => addOrgRow().firstElementChild.focus());
-
-$("orgRows").addEventListener("click", (event) => {
-	const remove = event.target.closest("[data-remove]");
-	if (!remove) return;
-	remove.closest("[data-row]").remove();
-	labelOrgRows();
-	$("addOrg").focus();
-});
-
+// A new organization holds the chief alone; its teams come from the plan the owner accepts.
 $("startForm").addEventListener("submit", async (event) => {
 	event.preventDefault();
 	const form = event.target;
-	const rows = orgRows().map((row) => [row.children[0], row.children[1]]);
-	const empty = [form.elements.chief, ...rows.flat()].find((input) => input.value.trim() === "");
-	if (empty) {
-		setStatus($("startStatus"), "no_names");
-		empty.focus();
+	const name = form.elements.chief.value.trim();
+	if (!name) {
+		setStatus($("startStatus"), "bad_name");
+		form.elements.chief.focus();
 		return;
 	}
-	const args = {
-		chief: { id: "chief", name: form.elements.chief.value.trim() },
-		orgs: rows.map(([org, head], index) => ({ id: `org-${index + 1}`, name: org.value.trim(), head: { id: `head-${index + 1}`, name: head.value.trim() } })),
-	};
+	const args = { chief: { id: "chief", name } };
 	if (form.elements.confidential.checked) args.confidential = true;
 	const result = await submit("start", $("startSubmit"), $("startStatus"), () => command("registry.init", args));
 	if (result?.ok) await refresh();
@@ -1122,13 +1203,27 @@ $("app").addEventListener("click", (event) => {
 		if (cancelFire) fireReceipts.delete(cancelFire.dataset.fireCancel);
 		return render();
 	}
+	const confirmRemove = hit("[data-team-remove-confirm]");
+	if (confirmRemove) return void removeTeam(confirmRemove.dataset.teamRemoveConfirm);
+	const remove = hit("[data-team-remove]");
+	const cancelRemove = hit("[data-team-remove-cancel]");
+	if (remove || cancelRemove) {
+		removingTeam = remove?.dataset.teamRemove ?? null;
+		if (cancelRemove) teamReceipts.delete(cancelRemove.dataset.teamRemoveCancel);
+		return render();
+	}
+	const teamRename = hit("[data-team-rename]");
+	if (teamRename) return openTeamRename(teamRename.dataset.teamRename);
+	if (hit("#startupResume")) return void run("startup", () => command("startup.resume", {}));
 	const setup = hit("[data-goal-setup]");
 	if (setup) return openGoalSetup(setup.dataset.goalSetup);
 	const option = hit(".opt, [data-text-answer]");
 	if (option) {
 		const card = option.closest("[data-id]");
 		const text = card.querySelector("[data-decision-text]");
-		if (option.matches("[data-text-answer]") && !text.value.trim()) return text.focus();
+		// An answer that is only text, and a revision request, need the text: an empty field takes the focus instead.
+		const needsText = option.matches("[data-text-answer]") || (option.dataset.choice === "revise" && card.dataset.family === "orgplan");
+		if (needsText && !text.value.trim()) return text.focus();
 		stopCardDictation(card);
 		return void answer(card.dataset.id, Number(card.dataset.revision), Number(card.dataset.cardEpoch), option.dataset.choice ?? null, text?.value);
 	}

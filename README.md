@@ -135,11 +135,19 @@ Overrides for tests and sandboxes: `INBOX_USER_HOME` (user home, default `os.hom
 | `takeover` | `<step>: <result>` lines (see Modes) | 0 switched; 1 skipped or failed |
 | `handback` | `<step>: <result>` lines | 0 switched; 1 skipped or failed |
 | `install [--from-package] [--no-tailscale] [--no-autostart]`, `uninstall`, `doctor` | `<step>: <result>` lines | 0 ok; 1 any failed |
-| `org init --chief <id>:<name> --org <id>:<name>:<headId>:<headName> [--org ...] [--model <id>] [--thinking <level>] [--confidential] [--paused]` | `ok` and the org home path | 0; 1 refused (code on stderr); 2 usage error |
-| `org status [--json]` | one line per organization and persona: id, state, open work, and budget as used/cap in USD with the level (`ok`, `warn`, `stop`) | 0; 1; 2 |
+| `org init --chief <id>:<name> [--org <id>:<name>:<headId>:<headName> ...] [--model <id>] [--thinking <level>] [--confidential] [--paused]` | `ok <home>`; without `--org` the home holds only the chief | 0; 1 refused (code on stderr); 2 usage error |
+| `org owner observe [--json]` | `ok <sessions> sessions <ownerMessages> messages <projects> projects`; with `--json` the summary. Runs here, never calls the server | 0; 1 |
+| `org survey report --file <report.json>` | `ok <surveyId>` | 0; 1; 2 |
+| `org consultant hire --name <name> [--mission <text>]` | `ok <personaId>` | 0; 1; 2 |
+| `org plan propose --file <plan.json>` | `ok <proposalId> <revision>` | 0; 1; 2 |
+| `org team add --name <name> --head <name> [--id <id>] [--budget <usd>]` | `ok <orgId> <headId>` | 0; 1; 2 |
+| `org team rename <orgId> <name>` | `ok <orgId>` | 0; 1; 2 |
+| `org team remove <orgId>` | `ok <orgId>`; `busy` prints work, persona, proposal and session IDs, as `org fire` does | 0; 1; 2 |
+| `org startup resume` | `ok <epoch>` | 0; 1; 2 |
+| `org status [--json]` | while a start-up runs, a first line `startup\t<stage>\t<held or ->\tround <n>`; then one line per organization and persona: id, state, open work, and budget as used/cap in USD with the level (`ok`, `warn`, `stop`) | 0; 1; 2 |
 | `org rename <id> <name>` | `ok <id>` | 0; 1; 2 |
 | `org hire --org <orgId> --name <name> --job <one line> [--model <id>] [--thinking <level>] [--budget <USD/week>]` | `ok <personaId>` | 0; 1; 2 |
-| `org fire <personaId>` | `ok <personaId>`; `busy` includes work and session IDs | 0; 1; 2 |
+| `org fire <personaId>` | `ok <personaId>` (a role or the consultant); `busy` includes work and session IDs | 0; 1; 2 |
 | `org order show <workId>`, `org order ack <workId>` | the order as JSON (also without `--json`), or `ok` | 0; 1; 2 |
 | `org order progress <workId> --text <text> [--next-check <ISO time>]`, `org order coord <workId> --need --reason`, `org order report <workId> --file <report.json>` | `ok <workId> <state>` | 0; 1; 2 |
 | `org docket show <id>`, `org docket done <id> [--note <text>] [--ask <question>]` | the docket as JSON (also without `--json`), or `ok`; the note is stored as the docket's result; a head can use `--ask` on an unassigned route to ask the owner | 0; 1; 2 |
@@ -287,7 +295,7 @@ One page for talking with the voice assistant. Tap the big button once to start.
 
 ### Organization (`/org`)
 
-The organization board starts with a form for the chief, the organizations and their heads, and a confidentiality switch. After setup it shows each head, budget and quarterly, monthly and weekly goals as a tree. When no such goals exist for an organization, use `설정` to add them. The persona list shows budgets and lets the owner change the model and thinking level. The board also shows open decisions (first on phones), open work, the calendar with conflicts, voice settings, and pause/resume.
+The organization board starts with a form that asks only the chief's name, plus a confidentiality switch. While the organization starts itself, a stage line above the columns shows `조사`, `컨설팅`, `조직안` or `끝`, with a `대기` chip and a `다시 진행` button when the flow is held. The organization-plan card lists every team with its head, weekly budget and final goals, every person with one line of work, and every goal under its parent. Each local team block has `이름 바꾸기` and `없애기` (with an inline confirm; a `busy` answer shows its IDs in the block). After setup it shows each head, budget and quarterly, monthly and weekly goals as a tree. When no such goals exist for an organization, use `설정` to add them. The persona list shows budgets and lets the owner change the model and thinking level. The board also shows open decisions (first on phones), open work, the calendar with conflicts, voice settings, and pause/resume.
 
 ## Brief
 The brief answers three things in a few short lines, written to be read on the phone or heard: where each session stands, what waits on your decision, and what was put off. `inbox brief`, `GET /api/brief` and the card on `/` show the same text.
@@ -373,6 +381,10 @@ The organization lives in its own home (see Organization, Org home):
 <org home>/                  a private local git repository
   registry.json  policy.json  voice.md  AGENTS.md          (AGENTS.md: layer 1, every persona)
   office/chief/AGENTS.md                                   the chief secretary's home
+  office/<consultantId>/AGENTS.md                          the consultant's home
+  office/survey/<id>.json                                  survey reports (tracked)
+  office/startup.json                                      start-up state (not tracked)
+  office/owner/observe.json  office/owner/observe-state.json   survey summary and observer state (not tracked)
   <org>/AGENTS.md  <org>/goals.json                        layer 2 and the goals
   <org>/<personaId>/AGENTS.md                              layer 3: the persona home and session cwd
   calendar.json
@@ -385,7 +397,7 @@ The organization lives in its own home (see Organization, Org home):
   paused                   present = no tick
   .gitignore
 ```
-Git tracks only the definition files (`registry.json`, `policy.json`, `voice.md`, every `AGENTS.md`, `goals.json`, `improve/`); `.gitignore` lists the record paths, and every commit names its paths.
+Git tracks only the definition files (`registry.json`, `policy.json`, `voice.md`, every `AGENTS.md`, `goals.json`, `improve/`) and the survey reports (`office/survey/`); `.gitignore` lists the record paths, and every commit names its paths.
 
 Each charter layer file carries a version marker. When a newer app ships a higher version, the file is rewritten with the new text, and git keeps the old text. With the same version only the facts are merged. The server runs this check once when the organization starts.
 
@@ -453,7 +465,7 @@ Server on `127.0.0.1:4387`. All POSTs need `content-type: application/json` and 
 | GET | `/api/threads/<sid>/episodes/<key>` | read | `{request, lines: [{id, at, text, headline}], final: {id, at, text} \| null}` in order; a last line equal to the final is not repeated |
 | GET | `/api/items/<itemId>` | read | the item with its status and delivered deliveryIds |
 | GET | `/live`, `/org` | read | live page, organization page |
-| GET | `/api/org/state` | read | `{exists, paused, policy, orgs, personas, personaSessions, counts, openProposals, oldestWaitMs, waiting}`: each organization with `goals`, `usedUsd` and `budgetLevel`, each persona with `usedUsd`, `budgetLevel`, `running` and `memoryReady` |
+| GET | `/api/org/state` | read | `{exists, paused, policy, orgs, personas, personaSessions, counts, openProposals, oldestWaitMs, waiting, startup}`: `startup` is `null` or `{stage, held, epoch, since, round, consultantId, proposalId, surveyId, observedAt}`; each organization with `goals`, `usedUsd` and `budgetLevel`, each persona with `usedUsd`, `budgetLevel`, `running` and `memoryReady` |
 | GET | `/api/org/work` | read | `{items}` in the server's rank order; `?state=`, `?org=`, `?assignee=` filter |
 | GET | `/api/org/work/<id>` | read | one work item; with `?session=<sid>` only for that record's session, else 403 |
 | GET | `/api/org/dockets/<id>` | read | the docket; `?session=<sid>` as above |
@@ -465,7 +477,7 @@ Server on `127.0.0.1:4387`. All POSTs need `content-type: application/json` and 
 | GET | `/api/org/metrics` | read | metrics; `?from=`, `?to=` in epoch ms |
 | GET | `/api/org/cycles` | read | `{items}`, the improvement cycles |
 | GET | `/api/live/conversation/<id>` | feedback | the conversation's events, for resume |
-| POST | `/api/org/cmd` | feedback | `{commandId, sessionId?, owner?, verb, args, confirm?}` -> `{ok: true, result}` or `{ok: false, code, message}`. A confirmed message to a session is sent by the server, once, and its result carries `delivered` |
+| POST | `/api/org/cmd` | feedback | `{commandId, sessionId?, owner?, verb, args, confirm?}` -> `{ok: true, result}` or `{ok: false, code, message}`. A confirmed message to a session is sent by the server, once, and its result carries `delivered`. Start-up verbs: `survey.report {report}` -> `{surveyId}`, `consultant.hire {name, mission?}` -> `{personaId}`, `plan.propose {plan}` -> `{proposalId, revision}`, `team.add {name, head: {name, id?, mission?, model?, thinking?, budget?}, id?, finalGoals?, budget?}` -> `{orgId, headId}`, `team.rename {org, name}` -> `{orgId}`, `team.remove {org}` -> `{orgId, headId}`, `startup.resume {}` -> `{epoch}`. An orgplan `proposal.answer` needs a confirm grant for the displayed `cardEpoch` |
 | POST | `/api/org/confirm` | feedback | `{subject: {type, id}, revision, choice}` -> `{token, expiresAt}`; refused with a session id |
 | POST | `/api/live/vendor` | feedback | `{convId}` -> `{vendor, limits, fallback}` (the choice only; no vendor is contacted; `fallback` is `{from, reason}` or `null`) |
 | POST | `/api/live/session` | feedback | `{convId, vendor, sdp?}`: openai-live gets the answer SDP, gemini-live gets `token`, `wsUrl` and `setup`; a vendor that isn't the current choice is refused with `vendor_changed`, and a paid vendor is refused with `no_watch` unless `/api/live/watch` was called for the conversation within the last 90 s |
@@ -739,7 +751,7 @@ pi.events.on("inbox:action", (event) => {
 - Typed text goes into the same conversation, and with no allowed voice vendor the page is a typed conversation.
 - Instructions and session messages are drafted in conversation. The exact draft appears on a card immediately and only its `보내기` button confirms it. You can revise or cancel it in conversation. A spoken or typed “yes” never confirms anything; the live `confirm_instruction` tool returns `needs_tap`.
 - With keyless fallback, only a whole-turn `취소`, `그만`, `됐어`, `cancel`, or `never mind` cancels a draft. A turn containing a negation or “instead” is a correction, not a cancellation.
-- In `/live`, `next_item` and `answer` show the decision itself. Both `/live` and `/org` show the current wording and the original options. A revision changes only the question, text, spoken wording or form. The options (unique non-blank values, labels and arguments), subject and work ID are fixed at creation. The general opener refuses `supersedes`. When speech input is available, `음성으로 답변` dictates into the card’s reply field. Review the text and tap Answer or a listed option to send it. Dictation never sends it. It can use browser speech or an allowed voice vendor; closing or answering the card ends dictation.
+- In `/live`, `next_item` and `answer` show the decision itself. Both `/live` and `/org` show the current wording and the original options. A revision changes only the question, text, spoken wording or form. The options (unique non-blank values, labels and arguments), subject and work ID are fixed at creation. One exception: a new revision of an organization plan replaces the plan, the accept option's digest and the subject, and raises the card epoch. The general opener refuses `supersedes`. When speech input is available, `음성으로 답변` dictates into the card’s reply field. Review the text and tap Answer or a listed option to send it. Dictation never sends it. It can use browser speech or an allowed voice vendor; closing or answering the card ends dictation.
 - Every owner answer on either screen needs a one-time grant for the proposal, displayed revision and exact option value or non-blank answer text. Registry decisions and decisions with effects require the displayed `cardEpoch` when requesting a grant; the server does not substitute the current epoch. Naming an option or entering text without tapping does not answer. After a server restart, resume restores all open decisions the conversation showed, at the current revisions read from stored proposals.
 - Effect-bearing decisions check the displayed fingerprint before publishing changes. A stale revision, changed target, or unmet precondition refuses settlement without changing records. Owner HTTP proposal and report settlement (including `proposal.answer`, `work.decide`, and settlement aliases) is refused without a valid grant.
 - Each answer comes from a facts block the server builds for every turn: who is speaking (name, role, mission), the organization (running or paused, teams with their head, members and open goals, open work and waiting decisions), the runtime (voice vendor, brain model and thinking, the state of GPT-Live and Gemini, the previous reply's wait time, model time and call count) and the local date and time. Anything not in the facts or in a tool result is unknown: the chief says it doesn't know and never invents a cause, number or name. It reads waiting items (`next_item`) only when the owner asks for news, reports or what's waiting.
@@ -764,10 +776,10 @@ The brain runs as one kept-alive `omo --mode rpc` process with no tools, started
 When a paid vendor (openai-live, gemini-live) fails to start, the page shows one line, `<vendor> 시작 실패: <reason>` (`키가 맞지 않음` for 401 or 403, `크레딧 없음` for 402 or 429, else `연결 실패`), and starts the vendor choice again. That vendor is left out of the conversation until its first vendor choice 10 minutes or more later, so a talk that already runs on another vendor keeps it. Keys in `live-keys.json` are read at every vendor choice, so a key written while the server runs counts at the next choice.
 
 ## Organization
-An organization of agent personas that takes the owner's instructions and does the work. Everything stays inert until `<org home>/registry.json` exists: `/org` shows a start panel and `/live` still works over the inbox data (brief, sessions).
+An organization of agent personas that takes the owner's instructions and does the work. Everything stays inert until `<org home>/registry.json` exists: `/org` shows a start panel and `/live` still works over the inbox data (brief, sessions). A new organization holds only the chief. With no local team, the organization starts itself (see Start-up).
 
 ### Org home
-`OMO_ORG_HOME`; else `~/.omo-org` when the inbox home is its default (`~/.omo-inbox`); else `<inbox home>/org`, so a server on a temp inbox home never touches the real org home. It's a private local git repository (see Data layout). `inbox org init` creates it. Ids: organization and persona `^[a-z][a-z0-9-]{1,30}$`; work `w-YYMMDD-xxxxxx`; topic `t-`, proposal `p-`, draft `d-`, docket `k-`. A `paused` file stops the tick: no launch, no sweep, no notice; the owner's commands still work and a persona's are refused with `paused`.
+`OMO_ORG_HOME`; else `~/.omo-org` when the inbox home is its default (`~/.omo-inbox`); else `<inbox home>/org`, so a server on a temp inbox home never touches the real org home. It's a private local git repository (see Data layout). `inbox org init` creates it. Ids: organization and persona `^[a-z][a-z0-9-]{1,30}$`; an organization can't take a name the org home keeps at its top level (`office`, `ledger`, `drafts`, `dockets`, `proposals`, `reminders`, `topics`, `telemetry`, `improve`, `imports`, `paused`); survey `s-YYMMDD-xxxxxx`; work `w-YYMMDD-xxxxxx`; topic `t-`, proposal `p-`, draft `d-`, docket `k-`. A `paused` file stops the tick: no launch, no sweep, no notice; the owner's commands still work and a persona's are refused with `paused`.
 
 `policy.json` defaults (`DEFAULT_POLICY`; a missing key takes its default):
 
@@ -800,17 +812,41 @@ An organization of agent personas that takes the owner's instructions and does t
 | `budget.seeds.org` | 100 | weekly USD of a new organization |
 | `budget.seeds.head` | 15 | weekly USD of a new head |
 | `budget.seeds.role` | 25 | weekly USD of a new role persona |
-| `budget.seeds.chief` | 10 | weekly USD of the chief secretary |
+| `budget.seeds.chief` | 30 | weekly USD of the chief secretary |
+| `budget.seeds.consultant` | 30 | weekly USD of the consultant |
 | `model.maxCallsPerHour` | 120 | model calls an hour |
 
-### Personas
-A persona has a stable `id` (its directory) and an editable `name`, a kind (`chief`, `head` or `role`), a role, a mission, what it owns and doesn't own, a model, a thinking level (`high`, `xhigh` or `max`; anything lower is refused), a runtime (`tab` or `headless`, default headless), a weekly budget. Its home `<org home>/<org>/<id>` is the session cwd, and its memory id is `<dirname>-<first 8 hex of sha256 of the absolute home>`, so a rename never loses memory. Three AGENTS.md layers apply: every persona, its organization, itself. Names on the banned list are refused. The owner can change the model and thinking level in `/org`. Changes apply to the next launch and do not affect running sessions. Model and thinking choices not in the list are refused.
+### Start-up
+A home with no local team starts itself. The stage comes from the registry, the proposals and the dockets:
 
-Only the owner can hire or fire, by direct command. In `/org`, `채용` under `담당자` opens a form with a local team, name, one line of work, model, thinking level and weekly budget (default $25). The same command is `persona.hire` at `POST /api/org/cmd`, with `{org, name, job, model?, thinking?, budget?}`. Hiring adds one active persona the team leader can assign work to. The registry entry with a new memory ID and the home with its generated `AGENTS.md` are published together by the kernel journal. An unknown or remote team, banned or already active name, unavailable model or thinking level, or an existing home path is refused without changing the roster or home.
+| Stage | What happens | Ends when |
+| --- | --- | --- |
+| `survey` | The chief gets a `survey` docket, files a survey report and hires one consultant. | A consultant is active. |
+| `consult` | The consultant gets a `consult` docket (or a `revise` docket after a revise answer) and files an organization plan. | The plan opens as a card. |
+| `plan` | The owner settles the card. | Accept, revise or reject. |
+| `done` | Every team of the plan exists. | |
+
+The survey docket's facts hold `epoch`, `round`, `observedAt`, `recent` and `routine` from the summary (or `null` when it's missing), up to 30 open inbox threads and the roster.
+
+The observer is `inbox org owner observe`. It runs outside the server, as its own process: at most once a day, and every time a survey docket is created. It reads the engine's session files. A line counts as an owner message only when it's a `user` message with `inputSource` `interactive` or `extension`, a timestamp and non-empty text. Injected text doesn't count: text starting with `<system-reminder`, `<omo-`, `[omo-inbox]`, `[REPORT]`, `[LEAD]`, `Tool result`, `[tool output]`, `Reply language:`, `<recalled-memory`, `<environment_context`, `[Answer to question`, `org-order ` or `org-docket `. Sessions inside the org home are skipped. The summary `office/owner/observe.json` covers 30 days: sessions and owner messages per project, the first request of up to 20 recent sessions (200 characters at most) and a 7 by 24 table of owner messages by weekday and hour. Nothing else is kept. Counts, project names and those first requests are all it stores. The file isn't committed.
+
+A survey report is `{summary, speakable, projects: [{name, what}], findings: [{claim, evidence: [{kind, ref, note?}]}]}`. Evidence kinds are `session`, `thread`, `project`, `count`, `file`, `commit` and `memory`. The report is refused with `bad_survey` when a field is missing or blank, a list is empty, a finding has no evidence, a key named `text`, `ocr` or `url` appears at any depth, or a limit is passed (30 projects, 40 findings). A valid report is stored as `office/survey/<id>.json` in one commit.
+
+A round that ends without progress counts. After three such rounds the flow is held (`held: "stalled"`); a rejected plan holds it too (`held: "rejected"`). While held no start-up docket is made. `inbox org startup resume` (or `다시 진행` on `/org`) clears the hold and starts a new epoch. Each stage change sends one notice: survey started, consultant hired, held. The plan card's own first notice tells the owner the plan arrived.
+
+### Personas
+A persona has a stable `id` (its directory) and an editable `name`, a kind (`chief`, `head`, `role` or `consultant`), a role, a mission, what it owns and doesn't own, a model, a thinking level (`high`, `xhigh` or `max`; anything lower is refused), a runtime (`tab` or `headless`, default headless), a weekly budget. Its home `<org home>/<org>/<id>` is the session cwd, and its memory id is `<dirname>-<first 8 hex of sha256 of the absolute home>`, so a rename never loses memory. Three AGENTS.md layers apply: every persona, its organization, itself. Names on the banned list are refused. The owner can change the model and thinking level in `/org`. Changes apply to the next launch and do not affect running sessions. Model and thinking choices not in the list are refused.
+
+Only the owner can hire or fire roles, by direct command. The chief may hire a consultant and nothing else; heads and roles hire nobody. In `/org`, `채용` under `담당자` opens a form with a local team, name, one line of work, model, thinking level and weekly budget (default $25). The same command is `persona.hire` at `POST /api/org/cmd`, with `{org, name, job, model?, thinking?, budget?}`. Hiring adds one active persona the team leader can assign work to. The registry entry with a new memory ID and the home with its generated `AGENTS.md` are published together by the kernel journal. An unknown or remote team, banned or already active name, unavailable model or thinking level, or an existing home path is refused without changing the roster or home.
 
 In an expanded `담당자` row, tap `해고`, then confirm with `해고` or back out with `취소`. The HTTP command is `persona.fire` with `{personaId}`. The chief and team leaders are refused with `not_fireable`. Unfinished assigned work or any session still running or lacking proof of exit yields `busy` with `workIds` and `sessionIds` in the response, CLI text and `--json`, and the row. Firing never stops, launches or reassigns anything. The persona leaves the roster, routing, briefings, `/org` and `/live`; the home and memory are untouched and memory is managed separately. A failed audit commit is a warning, not a failed fire.
 
 Past work and threads stay readable. Opening a fired persona's past work or reopening its session is refused with `persona_fired`. A draft still addressed to a fired persona cannot be confirmed until its recipient is changed. When `/live` refreshes the roster, it clears a selected persona who was fired, so the next draft has no explicit recipient override.
+
+A consultant is an advisory persona in `office`, with its home at `office/<id>`. It gets the first `improve.models.decide` model and thinking `xhigh`. Only one is active at a time (`consultant_exists`). The owner can hire one with `consultant.hire`, and the chief can during its survey after filing a report. It takes no work order (`consultant_cannot_receive_work`), belongs to no team and can only file a plan and finish its own docket. Accepting a plan retires it, and the owner can fire it. Its home and memory stay. Like any persona, its first launch is an onboarding tab.
+
+### Teams
+The owner manages teams with `inbox org team add`, `team rename` and `team remove`. Adding creates the team folder, its charter, the head and the head's charter in one step and one commit. Renaming changes the registry and the team charter's facts. Removing is `busy` while the team has open work, an active role, an unanswered proposal or a head session without proof of exit; the answer lists those IDs. A removal retires the head, fails the team's queued dockets and keeps every folder. Removing the last local team starts the survey again, as a new epoch with its own notice and round count.
 
 ### Work orders
 A report with missing or invalid evidence is still filed for review, with the evidence gaps marked per criterion. The head can return it for rework. Accepting the report or completing the work requires every criterion to be met and supported by non-blank text, a reference with a non-blank `ref`, or a non-empty list of those; otherwise it returns `no_evidence`.
@@ -824,6 +860,8 @@ An assignee that needs another persona's work sends `order coord`; the head gets
 A head routes, assigns, splits and checks the work of its own organization only. It sets goals through a proposal and divides its organization's budget among its personas within the organization's cap. If no existing persona fits an order, it leaves the order unassigned and asks the owner in its report. An item sent back more than 3 times (`audit.reworkRounds`) is held and opens a rework proposal.
 
 ### Chief secretary
+The chief starts the organization: it reads its survey docket, runs `inbox org owner observe` when the summary is missing, investigates with its own tools, files a survey report and hires one consultant. It decides no team or goal itself.
+
 The chief takes no work orders. An order addressed to the chief is refused with `chief_cannot_receive_work`, and the read-back card asks the owner to choose a team or leader. If an already accepted order has no team or active leader to route it, dispatch asks the owner instead of failing the tick.
 
 The chief secretary is the one the owner talks with in `/live`. Its reminders, relayed demands and after-reports reach the owner there and through notices. The chief secretary answers decisions in the owner's place only when the decision is class auto: reversible, inside an active goal and inside the budget. It tells the owner afterwards in one reminder. Spending beyond budget, irreversible or destructive effects, public or external sends, and goal or budget changes stay with the owner (`policy.decision.owner`). Spending, irreversible and public effects also need a tap on screen (`policy.decision.tap`), on every channel; without one the command returns `needs_tap` and changes nothing.
@@ -839,6 +877,7 @@ A push counts as shown and toward the daily limit only after the notifier confir
 | Budget `raise`, `wait` | Raise sets the named weekly cap to the exact displayed USD amount; Wait leaves it unchanged. Dispatch separately reevaluates budget holds. | A valid local budget target and amount are required. Reopen the current offer if the displayed grant is stale. |
 | Rework `again`, `reroute`, `cancel` | Resume the named held work with the same assignee, resume and reassign it as displayed, or cancel it, respectively. Launch is separate. | The work and hold must still match the displayed target. If handed over since display, use a fresh card. |
 | Stuck `again`, `stop`, `cancel` | Retry resets the named failures and stages one eligible docket, not a launch. Stop records a durable kind/subject barrier. Cancel closes the named work. | The named failures must still support the option; Retry also requires eligibility under current dispatch rules. A changed subject requires a fresh decision. |
+| Organization plan `accept`, `revise`, `reject` | Accept creates every team, head, role, goal and charter of the plan in one all-or-nothing step and one commit, and retires the consultant. Revise sends the owner's text to the consultant as a revise docket; its next plan is the next revision of the same card. Reject creates nothing, leaves a reminder from the chief and holds the start-up. | Only a tap with a grant settles it (`needs_tap` otherwise). Revise needs text (`bad_choice`). A failure leaves nothing behind (`publication_failed`, `home_exists`). An answer for an older revision is `stale_revision`; a changed registry or policy is `stale_card`. |
 | Calendar conflict `keep`, `drop` | Keep records the answer and leaves the calendar alone; Drop removes only the named slot. | A missing or changed slot refuses Drop, including different content under the same ID; refresh the calendar. |
 
 An effect-bearing card settles only if the records and fields the selected option depended on are unchanged since it was shown. Otherwise the server returns `stale_card` and names the changed record, without changing the card or business records. Show a fresh card to answer again if the operation is still eligible.
@@ -857,10 +896,10 @@ A decision the owner hasn't answered comes back, each time in a different form c
 The conversation keeps a topic tree: open, branch, merge, park, resume, close and promote. A closed topic records its conclusion and its effect (adopted, rejected, conditional, info, deferred); a parked one records when or on what condition it resumes. Returning to an open branch is a `resume`; the current topic follows the last move; a promoted topic leaves its old parent.
 
 ### Budgets
-Cost is read in USD from each session's usage and from the engine's memory reflection runs for that persona, with tokens as the fallback. Weekly seeds by default (USD-equivalent): organization 100, role persona 25, head 15, chief secretary 10. A persona or organization created without a budget gets the seed of its kind. The optional overall weekly cap covers all local usage, including the chief (`budget.set` with `id: "*"`, stored as `budget.overallUsd`; unset by default). At 80% the head is told for team and persona budgets. Reaching any applicable cap, including a cap of $0, stops all launches, including resumes, reopening in a tab, headless runs and onboarding. The stop opens a budget proposal; raising the binding cap lets held work resume.
+Cost is read in USD from each session's usage and from the engine's memory reflection runs for that persona, with tokens as the fallback. Weekly seeds by default (USD-equivalent): organization 100, role persona 25, head 15, chief secretary 30, consultant 30. A persona or organization created without a budget gets the seed of its kind. The optional overall weekly cap covers all local usage, including the chief (`budget.set` with `id: "*"`, stored as `budget.overallUsd`; unset by default). At 80% the head is told for team and persona budgets. Reaching any applicable cap, including a cap of $0, stops all launches, including resumes, reopening in a tab, headless runs and onboarding. The stop opens a budget proposal; raising the binding cap lets held work resume.
 
 ### Goals and calendar
-Each organization has final goals and goals in `<org>/goals.json`; work is ranked by the goal it serves. One calendar holds every organization's items and flags overlaps as a conflict proposal; a slot without a title is named by its organization.
+Each organization has final goals and goals in `<org>/goals.json`; work is ranked by the goal it serves. An accepted plan creates each team's goal tree: a week goal sits under a month goal, a month goal under a quarter goal, and a quarter goal may sit under a year goal. One calendar holds every organization's items and flags overlaps as a conflict proposal; a slot without a title is named by its organization.
 
 ### Telemetry
 `telemetry/<YYYY-MM>.jsonl` records ids and enums only, never the owner's text: one event per command, plus metric events such as `intake.confirmed`, `proposal.answered` and `budget.level`. `inbox org metrics` and `/api/org/metrics` read it.
@@ -897,7 +936,7 @@ Every push in tests and QA goes to an `INBOX_PUSH_SINK` file, and every reopen t
 
 Browser QA for the Inbox pages: `bun qa/inbox-qa.mjs` (port 4394), the same way.
 
-Browser QA for live voice and the organization: `bun qa/live-qa.mjs` (port 4406), `bun qa/org-qa.mjs` (ports 4407 and 4409) and `bun qa/org-engine-qa.mjs` (port 4408 plus a fake provider on an ephemeral port). They use the `fake` voice vendor, temp inbox and org homes, and never call a paid API.
+Browser QA for live voice and the organization: `bun qa/live-qa.mjs` (port 4406), `bun qa/org-qa.mjs` (ports 4407 and 4409) and `bun qa/org-engine-qa.mjs` (port 4408 plus a fake provider on an ephemeral port). They use the `fake` voice vendor, temp inbox and org homes, and never call a paid API. `org-engine-qa` builds its organization through the start-up flow: survey docket, survey report, consultant hire, plan, a revise round, a `stale_revision` check and accept. `org-qa` covers the chief-only start form, the stage line, the plan card and the team block buttons at phone and desktop widths.
 
 ## Development
 - Work in a git worktree on a branch and open a PR against `main`. Direct pushes, force pushes and branch deletion on `main` are blocked; a PR merges only when its `test` check passes (`.github/workflows/test.yml`, windows-latest, `npm test`).

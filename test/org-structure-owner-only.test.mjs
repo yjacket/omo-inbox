@@ -135,6 +135,15 @@ function seedOldPending(w, family, workId) {
 	fs.writeFileSync(path.join(w.home, "registry.json"), JSON.stringify(registry));
 }
 
+for (const actor of [OWNER, HEAD, DEV, CHIEF, SYSTEM]) {
+	test(`proposal.open refuses orgplan from ${actor.kind} without business writes`, async (t) => {
+		const { w } = await fixture(t);
+		const before = snapshot(w);
+		assert.equal((await w.exec(actor, "proposal.open", { family: "orgplan", org: "office", effect })).code, "structure_owner_only");
+		assert.deepEqual(snapshot(w), before);
+	});
+}
+
 for (const family of families) {
 	for (const actor of [OWNER, HEAD, DEV, CHIEF, SYSTEM]) {
 		test(`S1 proposal.open refuses ${family} from ${actor.kind} without business writes`, expected, async (t) => {

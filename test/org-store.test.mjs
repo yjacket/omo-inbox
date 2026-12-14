@@ -61,6 +61,11 @@ test("personaHome gives a role its org folder and the chief office/chief", () =>
 	assert.equal(personaHome("C:/org", "office", "someone"), path.join("C:/org", "office", "chief"));
 });
 
+test("personaHome separates a consultant's office home from the chief's", () => {
+	assert.equal(personaHome("C:/org", "office", "someone", "chief"), path.join("C:/org", "office", "chief"));
+	assert.equal(personaHome("C:/org", "office", "advisor", "consultant"), path.join("C:/org", "office", "advisor"));
+});
+
 test("memoryIdFor resolves the dir and appends eight hex digits of its sha256", () => {
 	assert.equal(memoryIdFor("C:\\dev\\omo\\omo-inbox", path.win32.resolve), "omo-inbox-e1215aaf");
 });

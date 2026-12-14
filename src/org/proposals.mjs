@@ -1,5 +1,6 @@
 import { classify, needsTap } from "./policy.mjs";
 import { normalizeGoal } from "./goals.mjs";
+import { planCounts } from "./orgplan.mjs";
 import { OrgError } from "./store.mjs";
 
 /**
@@ -96,6 +97,9 @@ function optionTarget(proposal, option) {
 		case "conflict":
 			if (value === "keep") return none();
 			return value === "drop" && exactArgs(args, ["id"]) ? target("calendar", args.id) : bad();
+		case "orgplan":
+			if (value === "accept") return exactArgs(args, ["digest"]) ? target("orgplan", args.digest) : bad();
+			return value === "revise" || value === "reject" ? none() : bad();
 		default: return none();
 	}
 }
@@ -118,8 +122,13 @@ export function answeredOption(proposal) {
 	return answer?.choice != null ? optionsOf(proposal).find((option) => option.value === answer.choice) : undefined;
 }
 
-export function decisionEffectLine({ family, reportCloses }, option = { value: null, args: null }) {
+export function decisionEffectLine({ family, reportCloses, plan }, option = { value: null, args: null }) {
 	const { value, args } = option;
+	if (family === "orgplan" && value === "accept") {
+		const counts = planCounts(plan);
+		return `팀 ${counts.teams}개 · ${counts.people}명 · 목표 ${counts.goals}개 생성`;
+	}
+	if (family === "orgplan" && value === "revise") return "새 조직안 요청";
 	if (!args) return value === null ? "답변만 기록" : "변경 없음";
 	switch (family) {
 		case "ask": return value === "answer-only" || reportCloses === false ? "답변만 기록" : `${args.workId} ${value === "finish" ? "작업 완료" : "작업 계속"}`;
@@ -177,7 +186,8 @@ function defaultChoice(proposal) {
 export function openProposal(input, { now, makeId, policy }) {
 	if (!input || typeof input !== "object") fail("bad_proposal", "a proposal input is required");
 	if (typeof input.family !== "string" || input.family.length === 0) fail("bad_proposal", "the proposal names no family");
-	if (isStructureDecision(input.family)) fail("structure_owner_only");
+	// An orgplan opens only through plan.propose (openOrgplan).
+	if (isStructureDecision(input.family) || input.family === "orgplan") fail("structure_owner_only");
 	if (typeof input.org !== "string" || input.org.length === 0) fail("bad_proposal", "the proposal names no organization");
 	if (!input.effect || typeof input.effect !== "object") fail("bad_proposal", "the proposal needs an effect");
 	const effect = {
@@ -221,6 +231,69 @@ export function openProposal(input, { now, makeId, policy }) {
 	};
 	validateDecision(proposal);
 	return proposal;
+}
+
+function orgplanOptions(digest) {
+	return [
+		{ value: "accept", label: "승인", why: "조직안대로 만듭니다", args: { digest } },
+		{ value: "revise", label: "수정 요청", why: "적은 글을 컨설턴트에게 보냅니다", args: null },
+		{ value: "reject", label: "거절", why: "아무것도 만들지 않습니다", args: null },
+	];
+}
+
+export function openOrgplan({ plan, digest, question, text, speakable, by, surveyId }, { now, makeId, policy }) {
+	// withinGoal false makes the class owner whatever the policy lists say.
+	const effect = { kind: "hire", reversible: "yes", withinGoal: false, withinBudget: true };
+	const proposal = {
+		v: 1,
+		id: makeId("p", now),
+		family: "orgplan",
+		org: "office",
+		workId: null,
+		subject: target("orgplan", digest),
+		question,
+		state: "open",
+		class: classify(effect, policy),
+		asked: "owner",
+		options: orgplanOptions(digest),
+		effect,
+		revisions: [{ n: 1, form: "full", text, speakable, shown: [] }],
+		silence: { guess: "unknown", signals: [] },
+		nextAt: null,
+		answers: [],
+		plan: structuredClone(plan),
+		planBy: by,
+		surveyId: surveyId ?? null,
+		openedAt: now,
+	};
+	validateDecision(proposal);
+	return proposal;
+}
+
+/** After the owner chose revise: the card waits for the consultant's next plan. */
+export function sendBack(proposal) {
+	if (proposal?.family !== "orgplan" || proposal.state !== "accepted" || proposal.answers?.at(-1)?.choice !== "revise") {
+		fail("bad_state", `${proposal?.id} was not sent back for a revision`);
+	}
+	return { ...proposal, state: "revising", nextAt: null };
+}
+
+export function nextPlanRevision(proposal, { plan, digest, question, text, speakable }) {
+	if (proposal?.family !== "orgplan" || proposal.state !== "revising") fail("bad_state", `${proposal?.id} is not waiting for a revision`);
+	const n = (latestRevision(proposal)?.n ?? 0) + 1;
+	const next = {
+		...proposal,
+		subject: target("orgplan", digest),
+		question,
+		state: "open",
+		options: optionsOf(proposal).map((option) => (option.value === "accept" ? { ...option, args: { digest } } : option)),
+		revisions: [...(proposal.revisions ?? []), { n, form: "full", text, speakable, shown: [] }],
+		nextAt: null,
+		plan: structuredClone(plan),
+		cardEpoch: (proposal.cardEpoch ?? 0) + 1,
+	};
+	validateDecision(next);
+	return next;
 }
 
 export function guessSilence(obs) {

@@ -13,9 +13,14 @@ import {
 	later,
 	markShown,
 	nextForm,
+	nextPlanRevision,
 	observations,
+	openOrgplan,
 	openProposal,
 	reopenDue,
+	sendBack,
+	validateDecision,
+	displayOptions,
 } from "../src/org/proposals.mjs";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 
@@ -315,6 +320,114 @@ test("a settled proposal takes no answer and no postponement", () => {
 	const parked = { ...proposal(), state: "parked" };
 	assert.deepEqual(answer(parked, { choice: "wait", via: "screen", tap: true }, DEPS), { ok: false, code: "bad_state" });
 	assert.equal(later(parked, {}, { nowMs: NOW, policy: DEFAULT_POLICY }).state, "parked");
+});
+
+const PLAN = {
+	v: 1,
+	summary: "한 팀으로 시작합니다",
+	teams: [{
+		id: "product", name: "제품", finalGoals: [], budget: 100,
+		head: { id: "product-head", name: "지호", mission: "", model: null, thinking: "high", budget: 15 },
+		roles: [{ id: "frontend", name: "민서", job: "화면 구현", mission: "", model: null, thinking: "high", budget: 25 }],
+		goals: [{ id: "q1", period: "quarter", title: "베타 공개", weight: 3, parent: null, target: null, due: null }],
+	}],
+};
+
+function orgplan(digest = "a".repeat(32)) {
+	return openOrgplan(
+		{ plan: PLAN, digest, question: "조직안", text: "lines", speakable: "speech", by: "advisor", surveyId: "s-1" },
+		{ now: NOW, makeId, policy: DEFAULT_POLICY },
+	);
+}
+
+const revising = () => sendBack(answer(orgplan(), { choice: "revise", text: "팀을 줄여 주세요", via: "screen", tap: true }, DEPS).proposal);
+
+test("openOrgplan: class owner, asked owner, three options, the digest as subject", () => {
+	const p = orgplan();
+	assert.equal(p.family, "orgplan");
+	assert.equal(p.org, "office");
+	assert.equal(p.workId, null);
+	assert.equal(p.class, "owner");
+	assert.equal(p.asked, "owner");
+	assert.equal(p.state, "open");
+	assert.deepEqual(p.subject, { type: "orgplan", id: "a".repeat(32) });
+	assert.deepEqual(p.options.map((option) => [option.value, option.args]), [["accept", { digest: "a".repeat(32) }], ["revise", null], ["reject", null]]);
+	assert.ok(p.options.every((option) => !Object.hasOwn(option, "rec")));
+	assert.deepEqual(p.effect, { kind: "hire", reversible: "yes", withinGoal: false, withinBudget: true });
+	assert.deepEqual(p.revisions, [{ n: 1, form: "full", text: "lines", speakable: "speech", shown: [] }]);
+	assert.deepEqual(p.plan, PLAN);
+	assert.notEqual(p.plan, PLAN);
+	assert.equal(p.planBy, "advisor");
+	assert.equal(p.surveyId, "s-1");
+	assert.equal(p.openedAt, NOW);
+	assert.equal(p.id, "p-test");
+	const lines = displayOptions(p).map((option) => option.effectLine);
+	assert.ok(lines.every((line) => typeof line === "string" && line.length > 0));
+	assert.ok(lines[0].includes("1"));
+});
+
+test("openProposal refuses family orgplan", () => {
+	assert.throws(() => proposal(OWNER_EFFECT, { family: "orgplan", org: "office", options: [] }), { code: "structure_owner_only" });
+});
+
+test("validateDecision refuses an accept option whose digest differs from the subject", () => {
+	const p = orgplan();
+	assert.doesNotThrow(() => validateDecision(p));
+	const moved = { ...p, options: p.options.map((option) => option.value === "accept" ? { ...option, args: { digest: "b".repeat(32) } } : option) };
+	assert.throws(() => validateDecision(moved), { code: "bad_options" });
+	const extra = { ...p, options: p.options.map((option) => option.value === "accept" ? { ...option, args: { digest: p.subject.id, more: 1 } } : option) };
+	assert.throws(() => validateDecision(extra), { code: "bad_options" });
+	const rejectArgs = { ...p, options: p.options.map((option) => option.value === "reject" ? { ...option, args: {} } : option) };
+	assert.throws(() => validateDecision(rejectArgs), { code: "bad_options" });
+	const unknown = { ...p, options: [...p.options, { value: "maybe", label: "m", args: null }] };
+	assert.throws(() => validateDecision(unknown), { code: "bad_options" });
+});
+
+test("sendBack sets revising and isUnanswered is false", () => {
+	const p = revising();
+	assert.equal(p.state, "revising");
+	assert.equal(p.nextAt, null);
+	assert.equal(isUnanswered(p), false);
+	assert.equal(p.answers.at(-1).choice, "revise");
+	assert.throws(() => sendBack(orgplan()), { code: "bad_state" });
+	const rejected = answer(orgplan(), { choice: "reject", via: "screen", tap: true }, DEPS).proposal;
+	assert.throws(() => sendBack(rejected), { code: "bad_state" });
+});
+
+test("nextPlanRevision reopens with revision n+1, the new digest and a higher cardEpoch", () => {
+	const before = revising();
+	const digest = "c".repeat(32);
+	const plan = { ...PLAN, summary: "고친 안" };
+	const next = nextPlanRevision(before, { plan, digest, question: "조직안 2", text: "lines 2", speakable: "speech 2" });
+	assert.equal(next.state, "open");
+	assert.equal(next.nextAt, null);
+	assert.equal(next.id, before.id);
+	assert.equal(next.question, "조직안 2");
+	assert.deepEqual(next.plan, plan);
+	assert.deepEqual(next.subject, { type: "orgplan", id: digest });
+	assert.deepEqual(next.options.find((option) => option.value === "accept").args, { digest });
+	assert.deepEqual(next.revisions.at(-1), { n: 2, form: "full", text: "lines 2", speakable: "speech 2", shown: [] });
+	assert.equal(next.cardEpoch, (before.cardEpoch ?? 0) + 1);
+	assert.equal(isUnanswered(next), true);
+	assert.equal(answer(next, { choice: "accept", via: "screen", tap: true }, DEPS).proposal.answers.at(-1).revision, 2);
+});
+
+test("nextPlanRevision refuses a proposal that is not revising", () => {
+	const wording = { plan: PLAN, digest: "c".repeat(32), question: "q", text: "t", speakable: "s" };
+	for (const p of [orgplan(), answer(orgplan(), { choice: "accept", via: "screen", tap: true }, DEPS).proposal]) {
+		assert.throws(() => nextPlanRevision(p, wording), { code: "bad_state" });
+	}
+});
+
+test("an answer by voice or keyboard is needs_tap for each of the three options", () => {
+	const p = orgplan();
+	for (const choice of ["accept", "revise", "reject"]) {
+		for (const via of ["voice", "keyboard"]) {
+			assert.deepEqual(answer(p, { choice, text: "네", via }, DEPS), { ok: false, code: "needs_tap" }, `${choice} ${via}`);
+		}
+		assert.deepEqual(answer(p, { choice, via: "screen" }, DEPS), { ok: false, code: "needs_tap" }, `${choice} untapped`);
+	}
+	assert.equal(p.state, "open");
 });
 
 function vetoProposal() {

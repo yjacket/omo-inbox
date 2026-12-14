@@ -12,6 +12,26 @@ import { appendJsonl, makeId } from "../src/org/store.mjs";
 import { CHIEF, DEV, HEAD, OWNER, SYSTEM, activate, order, setup, world } from "./helpers/org-world.mjs";
 
 const HIRE = { org: "vlay", name: "미래", job: "문서를 점검합니다" };
+
+test("heads and roles hire neither kind; chief cannot hire roles", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	for (const actor of [HEAD, DEV, SYSTEM]) {
+		for (const verb of ["consultant.hire", "persona.hire"]) assert.equal((await w.exec(actor, verb, HIRE)).code, "forbidden");
+	}
+	assert.equal((await w.exec(CHIEF, "persona.hire", HIRE)).code, "forbidden");
+});
+
+test("work.confirm refuses even a stored draft to the consultant", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const { personaId } = await w.ok(OWNER, "consultant.hire", { name: "나래" });
+	const { draft } = await w.ok(OWNER, "work.draft", { to: "개발자", title: "t", body: "b" });
+	fs.writeFileSync(path.join(w.home, "drafts", `${draft.id}.json`), JSON.stringify({ ...draft, to: { org: "office", personaId }, requested: personaId }));
+	const result = await w.exec(OWNER, "work.confirm", { draftId: draft.id, revision: draft.revision, via: "screen", tap: true });
+	assert.equal(result.code, "consultant_cannot_receive_work");
+	assert.deepEqual(w.items(), []);
+});
 const model = personaModelOptions().models[0];
 const modelAndThinking = { model, thinking: "xhigh" };
 const find = (w, id) => w.registry().personas.find((row) => row.id === id);

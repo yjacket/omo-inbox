@@ -4,7 +4,9 @@ import { OrgError } from "./store.mjs";
 
 const DRAFT_FIELDS = ["to", "title", "body", "why", "doneWhen", "due", "reversible", "effectKind"];
 export const CHIEF_ORDER_CODE = "chief_cannot_receive_work";
+export const CONSULTANT_ORDER_CODE = "consultant_cannot_receive_work";
 const CHIEF_ORDER_READBACK = "총괄은 작업 지시를 받지 않습니다. 팀이나 리더를 골라 주세요.";
+const CONSULTANT_ORDER_READBACK = "컨설턴트는 작업 지시를 받지 않습니다. 팀이나 리더를 골라 주세요.";
 
 function normalized(value) {
 	return String(value ?? "").trim().toLowerCase();
@@ -35,7 +37,7 @@ function candidate(persona) {
 }
 
 function selectable(registry) {
-	return registry.personas.filter((persona) => persona.kind !== "chief" && isActive(persona) && !orgById(registry, persona.org)?.remote).map(candidate);
+	return registry.personas.filter((persona) => persona.kind !== "chief" && persona.kind !== "consultant" && isActive(persona) && !orgById(registry, persona.org)?.remote).map(candidate);
 }
 
 function refuseRemote(registry, orgId) {
@@ -45,6 +47,7 @@ function refuseRemote(registry, orgId) {
 
 function addressee(persona, requested) {
 	if (persona.kind === "chief") return { missing: true, code: CHIEF_ORDER_CODE };
+	if (persona.kind === "consultant") return { missing: true, code: CONSULTANT_ORDER_CODE };
 	return { org: persona.org, personaId: persona.id, requested };
 }
 
@@ -59,18 +62,15 @@ export function resolveTo(to, registry) {
 		const candidates = orgs.map((org) => activeHead(registry, org)).filter((head) => head !== null).map(candidate);
 		return { missing: true, candidates };
 	}
-	const byName = registry.personas.filter((persona) => isActive(persona) && normalized(persona.name) === text);
-	if (byName.length === 1) {
-		refuseRemote(registry, byName[0].org);
-		return addressee(byName[0], byName[0].id);
+	for (const field of ["name", "role"]) {
+		const matches = registry.personas.filter((persona) => isActive(persona) && normalized(persona[field]) === text);
+		const eligible = matches.length > 1 ? matches.filter((persona) => persona.kind !== "consultant") : matches;
+		if (eligible.length === 1) {
+			refuseRemote(registry, eligible[0].org);
+			return addressee(eligible[0], eligible[0].id);
+		}
+		if (eligible.length > 1) return { missing: true, candidates: eligible.map(candidate) };
 	}
-	if (byName.length > 1) return { missing: true, candidates: byName.map(candidate) };
-	const byRole = registry.personas.filter((persona) => isActive(persona) && normalized(persona.role) === text);
-	if (byRole.length === 1) {
-		refuseRemote(registry, byRole[0].org);
-		return addressee(byRole[0], byRole[0].id);
-	}
-	if (byRole.length > 1) return { missing: true, candidates: byRole.map(candidate) };
 	const org = registry.orgs.find((item) => normalized(item.name) === text) ?? null;
 	if (org) {
 		if (org.remote) throw new OrgError("remote_org", `organization ${org.id} lives on another PC`);
@@ -85,6 +85,10 @@ function resolveAddressee(to, registry) {
 	const chief = registry.personas.find((persona) => persona.kind === "chief");
 	if (chief && ((isPlain(to) && to.org === chief.org && to.personaId === chief.id) || normalized(to) === chief.id)) {
 		return { to: null, requested: null, refusal: CHIEF_ORDER_CODE };
+	}
+	if (registry.personas.some((persona) => persona.kind === "consultant" &&
+		((isPlain(to) && to.org === "office" && to.personaId === persona.id) || normalized(to) === persona.id))) {
+		return { to: null, requested: null, refusal: CONSULTANT_ORDER_CODE };
 	}
 	if (isPlain(to) && typeof to.session === "string" && to.session !== "") {
 		return { to: { session: to.session, name: to.name ?? null }, requested: null, refusal: null };
@@ -153,6 +157,7 @@ export function dueText(due, tz = "+09:00") {
 
 export function readback(draft, registry, tz) {
 	if (draft.refusal === CHIEF_ORDER_CODE) return CHIEF_ORDER_READBACK;
+	if (draft.refusal === CONSULTANT_ORDER_CODE) return CONSULTANT_ORDER_READBACK;
 	// One sentence each, with no particle whose form depends on the last sound of a name, a title or a number.
 	// A session gets the body alone, so that is what is read back, whatever the draft's title.
 	if (typeof draft.to?.session === "string") return `${draft.to.name ?? draft.to.session}에게 보낼 말, "${draft.body}".`;

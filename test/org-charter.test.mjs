@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { renderGlobal, renderOrg, renderPersona, renderVoice, scaffold } from "../src/org/charter.mjs";
+import * as charter from "../src/org/charter.mjs";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 
 const cli = "node C:/tools/inbox-cli.mjs";
@@ -14,6 +14,8 @@ const persona = {
 };
 const head = { ...persona, id: "dev-head", kind: "head", name: "책임", owns: ["계획"] };
 const chief = { ...persona, id: "chief", org: "office", kind: "chief", name: "실장", owns: ["감사"] };
+const consultant = { ...chief, id: "advisor", kind: "consultant", role: "consultant", name: "자문", owns: ["조직안"] };
+const { FACTS_START, FACTS_END, renderGlobal, renderOrg, renderPersona, renderVoice, scaffold } = charter;
 
 function firstLine(text) {
 	return text.split("\n")[0];
@@ -21,9 +23,41 @@ function firstLine(text) {
 
 test("each render starts with its layer marker and id", () => {
 	assert.equal(firstLine(renderGlobal({ cli })), "<!-- omo-org layer=global v=1 id=global -->");
-	assert.equal(firstLine(renderOrg(org, { cli })), "<!-- omo-org layer=org v=1 id=dev -->");
+	assert.equal(firstLine(renderOrg(org, { cli })), "<!-- omo-org layer=org v=2 id=dev -->");
 	assert.equal(firstLine(renderPersona(persona, org, { cli })), "<!-- omo-org layer=persona v=1 id=writer -->");
 	assert.equal(firstLine(renderVoice()), "<!-- omo-org layer=voice v=2 id=voice -->");
+});
+
+test("the chief charter renders the survey and consultant hire commands from cli", () => {
+	const text = renderPersona(chief, null, { cli });
+	for (const command of ["docket show <id>", "owner observe", "survey report --file <file>", "consultant hire --name <name>", "docket done <id>"]) {
+		assert.ok(text.includes(`${cli} org ${command}`), command);
+	}
+	assert.equal(firstLine(text), "<!-- omo-org layer=persona v=2 id=chief -->");
+});
+
+test("the consultant charter renders the plan command and the consultant marker", () => {
+	const text = renderPersona(consultant, null, { cli });
+	assert.ok(text.includes(`${cli} org plan propose --file <file>`));
+	assert.ok(text.includes("ownerText"));
+	assert.equal(firstLine(text), "<!-- omo-org layer=persona v=1 id=advisor -->");
+	assert.equal(firstLine(text), charter.marker("persona", consultant.id, consultant.kind));
+});
+
+test("role and head charters carry no start-up command and still take orders", () => {
+	for (const p of [persona, head]) {
+		const text = renderPersona(p, org, { cli });
+		for (const command of ["org survey report", "org consultant hire", "org plan propose"]) assert.equal(text.includes(command), false, command);
+		assert.ok(text.includes(`${cli} org order show`));
+	}
+});
+
+test("a team's name is present only in the facts block", () => {
+	const text = renderOrg(org, { cli });
+	const start = text.indexOf(FACTS_START);
+	const end = text.indexOf(FACTS_END, start);
+	assert.ok(text.slice(start, end).includes(org.name));
+	assert.equal((text.slice(0, start) + text.slice(end)).includes(org.name), false);
 });
 
 test("persona text carries name, mission and every owns entry", () => {
@@ -56,6 +90,19 @@ function fsIo() {
 		},
 	};
 }
+
+test("scaffold creates the consultant charter under office and skips a retired consultant", (t) => {
+	const { home, cleanup } = makeTmpHome("org-charter-");
+	t.after(cleanup);
+	const active = { ...consultant, home: path.join(home, "office", consultant.id) };
+	const retired = { ...consultant, id: "retired-advisor", home: path.join(home, "office", "retired-advisor"), state: "retired" };
+	const io = fsIo();
+	scaffold({ home, registry: { orgs: [], personas: [chief, active, retired] }, cli, ...io });
+	const file = path.join(active.home, "AGENTS.md");
+	assert.equal(io.read(file), renderPersona({ ...active, predecessorMemory: [] }, null, { cli }));
+	assert.equal(firstLine(io.read(file)), "<!-- omo-org layer=persona v=1 id=advisor -->");
+	assert.equal(io.exists(path.join(retired.home, "AGENTS.md")), false);
+});
 
 test("scaffold writes missing files, updates only facts, keeps same facts untouched", (t) => {
 	const { home, cleanup } = makeTmpHome("org-charter-");
@@ -95,14 +142,20 @@ test("D11 a charter file with a lower layer version is rewritten whole, the same
 	scaffold({ home, registry, cli, ...fsIo() });
 	const voice = path.join(home, "voice.md");
 	const agents = path.join(home, "AGENTS.md");
+	const team = path.join(home, org.id, "AGENTS.md");
+	const chiefFile = path.join(home, "office", "chief", "AGENTS.md");
 	fs.writeFileSync(voice, "<!-- omo-org layer=voice v=1 id=voice -->\n# 옛 규칙\n");
+	fs.writeFileSync(team, `<!-- omo-org layer=org v=1 id=dev -->\n# ${org.name}\n`);
+	fs.writeFileSync(chiefFile, "<!-- omo-org layer=persona v=1 id=chief -->\n# 옛 규칙\n");
 	const ownerLine = "\n소유자가 덧붙인 줄\n";
 	fs.writeFileSync(agents, fs.readFileSync(agents, "utf8") + ownerLine);
 	const io = fsIo();
 	const results = scaffold({ home, registry, cli, ...io });
-	assert.deepEqual(io.writes, [voice]);
+	assert.deepEqual(io.writes, [voice, team, chiefFile]);
 	assert.equal(results[voice], "updated");
 	assert.equal(fs.readFileSync(voice, "utf8"), renderVoice());
+	assert.equal(fs.readFileSync(team, "utf8"), renderOrg(org, { cli }));
+	assert.equal(fs.readFileSync(chiefFile, "utf8"), renderPersona({ ...chief, predecessorMemory: [] }, null, { cli }));
 	assert.equal(results[agents], "kept");
 	assert.ok(fs.readFileSync(agents, "utf8").endsWith(ownerLine));
 	const again = fsIo();
