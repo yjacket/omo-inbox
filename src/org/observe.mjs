@@ -2,7 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { agentDir as defaultAgentDir } from "../paths.mjs";
 import { orgHome, orgPaths } from "./paths.mjs";
+import { buildRoutine } from "./owner.mjs";
 import { loadPolicy, tzOffsetMin } from "./policy.mjs";
+import { observeScreen, readSources, runCommand } from "./sources.mjs";
 import { readJson, writeJsonIfChanged } from "./store.mjs";
 
 const DAY = 86_400_000;
@@ -128,6 +130,7 @@ function summarize(files, home, from, to, offsetMin) {
 	const recent = {
 		sessions: 0, ownerMessages: 0, projects: [], otherProjects: 0,
 		requests: requests.sort((a, b) => b.at - a.at).slice(0, 20),
+		lastAt: projects.size ? Math.max(...[...projects.values()].map(({ lastAt }) => lastAt)) : null,
 	};
 	for (const { hours, ...project } of [...projects.values()].sort((a, b) => b.ownerMessages - a.ownerMessages)) {
 		if (recent.projects.length < 30) recent.projects.push(project);
@@ -139,7 +142,30 @@ function summarize(files, home, from, to, offsetMin) {
 	return { recent, routine: { ownerMessages: recent.ownerMessages, table } };
 }
 
-export function runObserve({ agentDir = defaultAgentDir(), home = orgHome(), nowMs = Date.now() } = {}) {
+function readText(file) {
+	try {
+		return fs.readFileSync(file, "utf8");
+	} catch (error) {
+		// A sources file that exists but cannot be read is a broken file (`bad_sources`), never a failed run.
+		return error.code === "ENOENT" ? null : "";
+	}
+}
+
+const isTable = (table) => Array.isArray(table) && table.length === 7 &&
+	table.every((row) => Array.isArray(row) && row.length === 24 && row.every((n) => Number.isFinite(n) && n >= 0));
+
+/** The stored last good read of a source, rebuilt field by field; anything else is no read. */
+function storedRead(entry) {
+	if (entry === null || typeof entry !== "object" || !isTable(entry.table) || !Number.isInteger(entry.days) ||
+		!Array.isArray(entry.apps) || !Number.isFinite(entry.at)) return null;
+	const apps = entry.apps.filter((app) => typeof app?.name === "string" && Number.isFinite(app.count)).map(({ name, count }) => ({ name, count }));
+	return { table: entry.table.map((row) => [...row]), days: entry.days, apps, at: entry.at };
+}
+
+export async function runObserve({
+	agentDir = defaultAgentDir(), home = orgHome(), nowMs = Date.now(),
+	env = process.env, fetchImpl = globalThis.fetch, runImpl = runCommand, log = () => {},
+} = {}) {
 	const paths = orgPaths(home);
 	const { tz } = loadPolicy(() => readJson(paths.policy, null));
 	const offsetMin = tzOffsetMin(tz);
@@ -167,9 +193,36 @@ export function runObserve({ agentDir = defaultAgentDir(), home = orgHome(), now
 			if (error.code !== "ENOENT") throw error;
 		}
 	}
-	const summary = { v: 1, at: nowMs, tz, windowDays: WINDOW_DAYS, from, to: nowMs, sources: [source],
-		...summarize(files, home, from, nowMs, offsetMin) };
-	writeJsonIfChanged(paths.observeState, { v: 1, files });
+
+	// Each source in turn, each bounded by its own deadline. A source that fails is a reason code; it keeps its last good read.
+	const { sources: configured, errors } = readSources({ text: readText(paths.sources) });
+	for (const { code, path: at } of errors) log(`owner sources: ${code} ${at}`);
+	const storedScreens = prior?.v === 1 && prior.screens !== null && typeof prior.screens === "object" ? prior.screens : {};
+	const screens = {};
+	const sources = [{ ...source, state: "ok", reason: null }];
+	for (const entry of configured) {
+		const read = await observeScreen(entry, { nowMs, tzOffsetMin: offsetMin, env, fetchImpl, runImpl });
+		if (read.state === "ok") {
+			screens[entry.id] = { table: read.table, days: read.days, apps: read.apps, at: nowMs };
+		} else {
+			const kept = Object.hasOwn(storedScreens, entry.id) ? storedRead(storedScreens[entry.id]) : null;
+			if (kept) screens[entry.id] = kept;
+			log(`owner source ${entry.id}: ${read.reason}`);
+		}
+		sources.push({ id: entry.id, kind: entry.kind, state: read.state, reason: read.reason, at: nowMs });
+	}
+
+	const here = Object.values(files).filter(({ cwd }) => cwd && !inside(home, cwd)).flatMap(({ hits }) => hits);
+	const channels = { here };
+	for (const [id, { table, days }] of Object.entries(screens)) channels[id] = { table, activeDays: days };
+	const routine = buildRoutine({ channels, nowMs, tz });
+	const summary = { v: 1, at: nowMs, tz, windowDays: WINDOW_DAYS, from, to: nowMs, sources,
+		...summarize(files, home, from, nowMs, offsetMin),
+		screens: Object.entries(screens).map(([id, { table, days, apps }]) => ({
+			id, apps, hours: Array.from({ length: 24 }, (_, hour) => table.reduce((sum, row) => sum + row[hour], 0)), days,
+		})) };
+	writeJsonIfChanged(paths.observeState, { v: 1, files, screens });
+	writeJsonIfChanged(paths.routine, routine);
 	writeJsonIfChanged(paths.observe, summary);
 	return summary;
 }

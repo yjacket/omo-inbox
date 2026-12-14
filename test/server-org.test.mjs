@@ -916,6 +916,31 @@ test("runtime spawns the checkout observer on a fresh survey and throttles from 
 	assert.equal(kills, 1);
 });
 
+test("the runtime answers and ticks while an observer child that never exits is running", async (t) => {
+	const calls = [];
+	const ctx = startupRuntime(t, {
+		spawnImpl: (...args) => {
+			calls.push(args);
+			return Object.assign(new EventEmitter(), { kill() {} });
+		},
+	});
+	await ctx.cmd("registry.init", { chief: INIT.chief });
+	observation(ctx, START - MIN);
+	await ctx.tick();
+	assert.equal(calls.length, 1);
+	assert.deepEqual(calls[0][1].slice(1), ["org", "owner", "observe"]);
+	// The bound only turns a blocked runtime into a failure; nothing here waits on it.
+	const bounded = (promise) => {
+		let timer;
+		return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("runtime blocked by the observer")), 1000); })])
+			.finally(() => clearTimeout(timer));
+	};
+	assert.equal((await bounded(ctx.get("state"))).exists, true);
+	ctx.clock.at += MIN;
+	await bounded(ctx.tick());
+	assert.equal(calls.length, 1);
+});
+
 test("runtime seeds the daily observer throttle from the observation file", async (t) => {
 	let calls = 0;
 	const ctx = startupRuntime(t, { spawnImpl: () => { calls += 1; throw new Error("spawn unavailable"); } });

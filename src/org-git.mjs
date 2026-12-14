@@ -10,7 +10,8 @@ const COMMAND_TIMEOUT_MS = 3000;
 function ignoreText(home) {
 	const paths = orgPaths(home);
 	const folders = ["ledger", "drafts", "dockets", "proposals", "reminders", "topics", "telemetry", "imports"];
-	const files = ["calendar", "auditLast", "sessions", "paused"];
+	// The owner's profile is tracked; the rest of office/owner and the start-up state are records.
+	const files = ["calendar", "auditLast", "sessions", "paused", "startup", "sources", "observe", "observeState", "routine", "duty", "weekplan"];
 	const line = (key) => `/${path.relative(home, paths[key]).replaceAll("\\", "/")}`;
 	return [...folders.map((key) => `${line(key)}/`), ...files.map(line)].join("\n") + "\n";
 }

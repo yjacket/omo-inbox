@@ -76,6 +76,17 @@ test("orgPaths locates startup state, survey reports, and owner observations", (
 	assert.equal(p.observeState, path.join(home, "office", "owner", "observe-state.json"));
 });
 
+test("orgPaths locates the owner's sources, profile, routine, duty and week plan under office/owner", () => {
+	const home = "C:/org";
+	const p = orgPaths(home);
+	const owner = path.join(home, "office", "owner");
+	assert.equal(p.sources, path.join(owner, "sources.json"));
+	assert.equal(p.profile, path.join(owner, "profile.json"));
+	assert.equal(p.routine, path.join(owner, "routine.json"));
+	assert.equal(p.duty, path.join(owner, "duty.json"));
+	assert.equal(p.weekplan, path.join(owner, "weekplan.json"));
+});
+
 test("memoryIdFor resolves the dir and appends eight hex digits of its sha256", () => {
 	assert.equal(memoryIdFor("C:\\dev\\omo\\omo-inbox", path.win32.resolve), "omo-inbox-e1215aaf");
 });
