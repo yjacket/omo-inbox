@@ -47,7 +47,7 @@ export function planStartup({ registry, proposals, dockets, state, nowMs }) {
 		if (!Object.hasOwn(state.noticed, key)) out.notices.push({ key, urgency, title, body, href: "/org#startup" });
 	};
 	if (stage === "survey") offer(`startup:survey:${epoch}`, "soon", "조사 시작", "총괄비서가 최근 일을 조사합니다.");
-	if (consultantId !== null) offer(`startup:consultant:${consultantId}`, "soon", "자문역 합류", "자문역이 조직안을 준비합니다.");
+	if (consultantId !== null) offer(`startup:consultant:${consultantId}`, "soon", "컨설턴트 합류", "컨설턴트가 조직안을 준비합니다.");
 
 	const kind = stageKind(stage, proposalId);
 	if (!view.held && kind !== null &&
