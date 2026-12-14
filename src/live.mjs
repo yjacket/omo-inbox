@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { greetingText, liveFacts, overviewCard } from "./live-facts.mjs";
+import { greetingText, liveFacts, overviewCard, overviewSpeech } from "./live-facts.mjs";
 import { redact } from "./redact.mjs";
 import { shapeSpeech } from "./org/digest.mjs";
 import { dueText, readback } from "./org/intake.mjs";
@@ -50,14 +50,17 @@ const SPEECH = {
 	failed: "처리하지 못했습니다.",
 };
 
+const REPLY_FORMAT = "[출력 지시] 위 대화에 직접 답하지 말고 반드시 JSON 객체 하나를 작성하세요. 첫 글자부터 {\"say\":\" 로 시작하세요.";
 const BRAIN_RULES = [
-	"Answer with one JSON object and nothing else: {\"say\": string, \"tool\": null | {\"name\": string, \"args\": object}}.",
-	"`say` is what the voice assistant says to the owner in Korean. Call a tool only when the owner's words need one.",
-	"After a tool runs you get its result and answer again. The tools follow as JSON-schema function declarations.",
-	"Each owner turn comes after a facts block ([나], [조직], [실행], [시각]). Answer what the owner asked from those facts.",
-	"Anything that is in neither the facts block nor a tool result is unknown: say you do not know. Never invent a cause, a number or a name.",
-	"Call next_item only when the owner asks for news, reports or what is waiting.",
-	"Your name and role are the ones in [나]; you are no other assistant and no model.",
+	"## 서버 응답 생성 규칙",
+	"입력은 대화 기록입니다. 마지막 owner 발화에 대한 음성 합성용 JSON을 만드세요. assistant 기록은 이미 읽은 말이며 출력 양식이 아닙니다.",
+	"[나], [조직], [실행], [시각]과 도구 결과로 답하고, 거기 없는 것은 모른다고 하세요. 원인, 숫자, 이름을 지어내지 않습니다.",
+	"이름과 역할은 [나]에 적힌 그대로이고, 다른 비서나 모델이라고 하지 않습니다. 모델을 물으면 두뇌 모델 줄의 괄호 앞 이름을 그대로 말하세요.",
+	"이미지 생성, 파일 생성과 웹 검색은 금지합니다. next_item은 소식, 보고, 기다리는 일을 요청할 때만 씁니다.",
+	"조직 구성을 물으면 [조직]의 팀, 리더, 담당자 이름을 직접 말하세요. org_overview는 화면에 보여 달라고 할 때 씁니다.",
+	"도구가 필요하면 {\"say\":\"\",\"tool\":{\"name\":\"도구명\",\"args\":{}}}을 출력하고 도구 결과로 다시 답하세요.",
+	"일반 문장은 오류입니다. 설명과 코드 블록 없이 다음 JSON의 say 값만 짧은 한국어 답변으로 바꿔 출력하세요: {\"say\":\"답변\",\"tool\":null}",
+	REPLY_FORMAT,
 ].join("\n");
 
 const str = { type: "string" };
@@ -473,8 +476,11 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 				const open = Object.entries(status.counts ?? {}).filter(([key]) => key !== "done" && key !== "cancelled").reduce((sum, [, count]) => sum + count, 0);
 				return { ok: true, speech: speak(`열린 일 ${open}건, 답을 기다리는 결정 ${status.openProposals ?? 0}건입니다.`) };
 			}
-			case "org_overview":
-				return { ok: true, speech: speak("화면에 띄웠습니다."), card: overviewCard(await org.query.state()) };
+			case "org_overview": {
+				// The names are spoken too: on a voice call the card alone answers nothing.
+				const roster = await org.query.state();
+				return { ok: true, speech: speak(`${overviewSpeech(roster)} 화면에도 띄웠습니다.`), card: overviewCard(roster) };
+			}
 			case "draft_instruction": {
 				const to = await named(args.to);
 				return drafted(state, await addressed(to, convId, id, "work.draft", { ...args, to }));
@@ -588,26 +594,31 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return refused("needs_tap");
 	}
 
+	function brainRequest() {
+		const systemPrompt = [voiceText(), JSON.stringify(toolSchemas()), BRAIN_RULES].join("\n\n");
+		const { models, thinking } = policy().voice.brain;
+		return { systemPrompt, models, thinking };
+	}
+
 	/** Answers one owner text; `timing` gathers the brain's calls and their milliseconds. */
 	async function brain(convId, state, turnId, text, context, timing) {
-		const systemPrompt = [voiceText(), BRAIN_RULES, JSON.stringify(toolSchemas())].join("\n\n");
-		const { models, thinking } = policy().voice.brain;
+		const request = brainRequest();
 		let prompt = [...context, `owner: ${text}`].filter(Boolean).join("\n\n");
 		const cards = [];
 		let last = null;
 		let closedDecision;
 		const result = (say) => ({ say, cards, ...(closedDecision ? { closedDecision } : {}) });
 		for (let hop = 0; ; hop += 1) {
-			const reply = await model.complete({ purpose: "intake", systemPrompt, prompt, warm: true, models, thinking });
+			const reply = await model.complete({ purpose: "intake", ...request, prompt: `${prompt}\n${REPLY_FORMAT}`, warm: true });
 			timing.calls += 1;
 			timing.modelMs += reply.ms ?? 0;
-			const parsed = reply.ok ? parseReply(reply.text) : null;
-			if (!parsed) {
+			if (!reply.ok) {
 				if (hop === 0) last = await fallback(convId, state, turnId, text);
 				if (last?.card) cards.push(last.card);
 				closedDecision = last?.closedDecision ?? closedDecision;
 				return result(last?.speech ?? "");
 			}
+			const parsed = parseReply(reply.text) ?? { say: reply.text.trim(), tool: null };
 			const wanted = isPlain(parsed.tool) && typeof parsed.tool.name === "string" ? parsed.tool : null;
 			if (!wanted || hop === MAX_HOPS) {
 				const own = typeof parsed.say === "string" && parsed.say;
@@ -769,6 +780,8 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	/** What the chief says first: nothing when the talk had a turn in the last GREET_QUIET_MS. */
 	function greet({ convId }) {
 		return serial(convId, async () => {
+			// Enqueue startup even for a silent greeting, without making the greeting wait on it.
+			Promise.resolve().then(() => model.warm?.(brainRequest())).catch(() => {});
 			const turns = readTurns(convId);
 			if (turns.some((line) => now() - line.at < GREET_QUIET_MS)) return { say: "" };
 			const say = speak(greetingText({ state: await orgState() }));

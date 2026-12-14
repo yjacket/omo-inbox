@@ -909,10 +909,19 @@ test("appended turns come back from conversation, and a repeated turnId is store
 	ctx.cleanup();
 });
 
+test("a successful prose reply is spoken without a draft or card", async (t) => {
+	const ctx = setup({ model: answering([], { text: "  저는 한결입니다.  " }) });
+	t.after(ctx.cleanup);
+	const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "네 이름이 뭐야" });
+	assert.deepEqual(answer, { say: "저는 한결입니다.", draft: null, cards: [] });
+	assert.deepEqual(ctx.org.commands, []);
+});
+
 test("turn with an unavailable model leaves the open draft on a yes", async () => {
 	const ctx = setup();
 	const opened = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "배포를 점검해" });
 	assert.ok(opened.draft.id.startsWith("d-"));
+	assert.ok(opened.say.includes("배포를 점검해"));
 	await ctx.live.appendTurn({ convId: "c1", turnId: "a1", role: "assistant", via: "vendor", text: opened.say, final: true });
 	const done = await ctx.live.turn({ convId: "c1", turnId: "u2", text: "네" });
 	assert.deepEqual(done.draft, opened.draft);
@@ -937,13 +946,14 @@ test("turn shapes a five-sentence model answer to at most two sentences", async 
 	ctx.cleanup();
 });
 
-test("turn runs at most two tool hops", async () => {
-	let calls = 0;
+test("turn runs at most two tool hops", async (t) => {
+	const requests = [];
 	const reply = JSON.stringify({ say: "", tool: { name: "next_item", args: {} } });
-	const ctx = setup({ model: { complete: async () => ((calls += 1), { ok: true, text: reply }) } });
+	const ctx = setup({ model: answering(requests, { text: reply }) });
+	t.after(ctx.cleanup);
 	await ctx.live.turn({ convId: "c1", turnId: "u1", text: "다음" });
-	assert.equal(calls, 3);
-	ctx.cleanup();
+	assert.equal(requests.length, 3);
+	for (const { prompt } of requests) assert.match(prompt.split("\n").at(-1), /\{"say":/);
 });
 
 test("fallback: a yes with a new number makes a new revision but does not confirm it", async () => {
@@ -1071,9 +1081,12 @@ test("D2 a turn asks the warm brain with the static system prompt, the policy mo
 	const { models, thinking } = DEFAULT_POLICY.voice.brain;
 	assert.deepEqual([request.purpose, request.warm, request.models, request.thinking, request.system], ["intake", true, models, thinking, undefined]);
 	assert.ok(request.systemPrompt.startsWith("음성 비서 규칙\n\n"));
-	assert.ok(request.systemPrompt.endsWith(JSON.stringify(toolSchemas())));
-	for (const name of ["단비", "한결", "새봄", "개발", models[0]]) assert.ok(request.prompt.includes(name), name);
-	assert.ok(request.prompt.endsWith("owner: 안녕"));
+	assert.ok(request.systemPrompt.startsWith(`음성 비서 규칙\n\n${JSON.stringify(toolSchemas())}\n\n`));
+	assert.match(request.systemPrompt.split("\n").at(-1), /\{"say":/);
+	const [provider, model] = models[0].split("/");
+	for (const name of ["단비", "한결", "새봄", "개발", `${model} (${provider})`]) assert.ok(request.prompt.includes(name), name);
+	assert.equal(request.prompt.split("\n").at(-2), "owner: 안녕");
+	assert.match(request.prompt.split("\n").at(-1), /\{"say":/);
 	assert.equal(request.systemPrompt.includes("단비"), false);
 });
 
@@ -1082,7 +1095,7 @@ test("D3 the brain rules point the model at the facts block by its headers", asy
 	const ctx = setup({ model: answering(requests) });
 	t.after(ctx.cleanup);
 	await ctx.live.turn({ convId: "c1", turnId: "u1", text: "너 이름이 뭐야" });
-	const rules = requests[0].systemPrompt.slice("음성 비서 규칙".length, requests[0].systemPrompt.indexOf("[{"));
+	const rules = requests[0].systemPrompt.split(JSON.stringify(toolSchemas())).at(-1);
 	for (const header of ["[나]", "[조직]", "[실행]", "next_item"]) assert.ok(rules.includes(header), header);
 });
 
@@ -1093,7 +1106,8 @@ test("D4 org_overview shows the roster card and is refused without an organizati
 	assert.equal(shown.ok, true);
 	assert.equal(shown.card.title, "팀");
 	assert.ok(shown.card.lines.some((line) => line.includes("한결") && line.includes("새봄")));
-	assert.ok(shown.speech.length > 0);
+	// The spoken result carries the names too: on a voice call the card alone answers nothing.
+	for (const name of ["한결", "새봄"]) assert.ok(shown.speech.includes(name), name);
 	const off = setup({ on: false });
 	t.after(off.cleanup);
 	assert.equal((await off.live.tool({ convId: "c1", id: "o1", name: "org_overview", args: {} })).code, "org_off");
@@ -1120,7 +1134,7 @@ test("D6 five queued turns of one conversation make one brain call that carries 
 	for (const answer of answers.slice(0, 4)) assert.deepEqual([answer.merged, answer.say, answer.cards], [true, "", []]);
 	assert.equal(answers[4].merged, undefined);
 	assert.equal(answers[4].say, "네.");
-	assert.ok(requests.at(-1).prompt.endsWith(`owner: ${texts.join(" ")}`));
+	assert.equal(requests.at(-1).prompt.split("\n").at(-2), `owner: ${texts.join(" ")}`);
 	assert.deepEqual(await ctx.live.turn({ convId: "c1", turnId: "m0", text: "첫째말" }), answers[0]);
 	const owners = (await ctx.live.conversation("c1")).turns.filter((turn) => turn.role === "owner").map((turn) => turn.text);
 	assert.deepEqual(owners, texts);
@@ -1167,7 +1181,7 @@ test("D6 the texts merged turns carry are answered by the retry when the answeri
 	const retry = await ctx.live.turn(turns[2]);
 	assert.equal(retry.say, "네.");
 	const { prompt } = requests.at(-1);
-	assert.ok(prompt.endsWith("owner: 가 나 다"), prompt.slice(-40));
+	assert.equal(prompt.split("\n").at(-2), "owner: 가 나 다");
 	assert.deepEqual(roleLines(resumeOf(prompt)), []);
 });
 
@@ -1279,3 +1293,54 @@ test("D10 paid vendor instructions hold the voice text, the facts and the resume
 	const at = ["단비", "새봄", "[이어지는 대화]", "이전 말"].map((part) => text.indexOf(part));
 	assert.ok(at.every((index, i) => index > 0 && (i === 0 || index > at[i - 1])), JSON.stringify(at));
 });
+
+test("greet warms once with the same system prompt, models and thinking as the next turn", async (t) => {
+	const warms = [];
+	const completes = [];
+	const ctx = setup({ model: { ...answering(completes), warm: (request) => warms.push(request) } });
+	t.after(ctx.cleanup);
+	await ctx.live.greet({ convId: "c1" });
+	assert.equal(warms.length, 1);
+	await ctx.live.turn({ convId: "c1", turnId: "u1", text: "안녕" });
+	assert.equal(completes.length, 1);
+	for (const field of ["systemPrompt", "models", "thinking"]) assert.deepEqual(warms[0][field], completes[0][field], field);
+});
+
+test("greet still warms when a recent turn makes it stay quiet", async (t) => {
+	const warms = [];
+	const ctx = setup({ model: { warm: (request) => warms.push(request) } });
+	t.after(ctx.cleanup);
+	await say(ctx.live, "c1", "owner", "안녕");
+	ctx.clock.ms += 9 * MINUTE;
+	assert.deepEqual(await ctx.live.greet({ convId: "c1" }), { say: "" });
+	assert.equal(warms.length, 1);
+});
+
+test("greet works when the model has no warm function", async (t) => {
+	const ctx = setup();
+	t.after(ctx.cleanup);
+	assert.match((await ctx.live.greet({ convId: "c1" })).say, /단비/);
+});
+
+test("greet answers without waiting for warm to settle", async (t) => {
+	let called = false;
+	const pending = new Promise(() => {});
+	const ctx = setup({ model: { warm: () => { called = true; return pending; } } });
+	t.after(ctx.cleanup);
+	assert.match((await ctx.live.greet({ convId: "c1" })).say, /단비/);
+	assert.equal(called, true);
+});
+
+for (const [kind, warm] of [
+	["a throw", () => { throw new Error("warm failed"); }],
+	["a rejection", () => Promise.reject(new Error("warm failed"))],
+]) {
+	test(`greet ignores ${kind} from warm`, async (t) => {
+		let called = false;
+		const ctx = setup({ model: { warm: () => { called = true; return warm(); } } });
+		t.after(ctx.cleanup);
+		assert.match((await ctx.live.greet({ convId: "c1" })).say, /단비/);
+		assert.equal(called, true);
+		assert.deepEqual(ctx.logs, []);
+	});
+}

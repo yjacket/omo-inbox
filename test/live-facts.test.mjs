@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { greetingText, liveFacts, overviewCard } from "../src/live-facts.mjs";
+import { greetingText, liveFacts, overviewCard, overviewSpeech } from "../src/live-facts.mjs";
 
 const NOW = Date.UTC(2026, 11, 14, 6, 4); // 2026-12-14 15:04 KST, Monday
 const TZ = "+09:00";
@@ -98,6 +98,14 @@ test("liveFacts counts open work leaving out done and cancelled", () => {
 	assert.ok(text.includes("열린 일 3건, 기다리는 결정 0건"));
 });
 
+test("liveFacts puts the model name before its optional provider", () => {
+	for (const [model, expected] of [["a/b/luna", "luna (a/b)"], ["luna", "luna"]]) {
+		const runtime = makeRuntime({ brain: { model, thinking: "off" } });
+		const text = liveFacts({ state: null, runtime, nowMs: NOW, tz: TZ });
+		assert.ok(text.split("\n").includes(`두뇌 모델: ${expected}, 생각 깊이 off`));
+	}
+});
+
 test("liveFacts renders each of the five paid states", () => {
 	const cases = [
 		["in_use", null, "GPT-Live: 사용 중"],
@@ -159,6 +167,14 @@ test("overviewCard lines equal the organization lines of liveFacts", () => {
 	assert.equal(card.title, "팀");
 	assert.deepEqual(card.lines, lines.slice(start, end));
 	assert.deepEqual(overviewCard(null).lines, ["팀이 아직 없습니다."]);
+});
+
+test("overviewSpeech names every team with its leader and members in one sentence", () => {
+	const state = makeState();
+	state.personas.push({ id: "p2", org: "dev", kind: "role", name: "도윤", owns: ["테스트"], running: 0 });
+	state.orgs.push({ id: "remote", name: "회사", headId: null, finalGoals: [], goals: [], remote: { base: "https://pc2.invalid" } });
+	assert.equal(overviewSpeech(state), "팀 구성: 개발팀 리더 민수, 담당자 지은, 도윤; 회사 다른 PC.");
+	assert.equal(overviewSpeech(makeState({ orgs: [] })), "팀이 아직 없습니다.");
 });
 
 for (const [stage, label, held] of [
