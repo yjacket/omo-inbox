@@ -81,6 +81,82 @@ function brain(fake, overrides = {}) {
 }
 
 const ask = (b, extra = {}) => b.ask({ systemPrompt: SYSTEM, prompt: PROMPT, model: MODEL, thinking: "off", timeoutMs: 20000, ...extra });
+const warm = (b, extra = {}) => b.warm({ systemPrompt: SYSTEM, model: MODEL, thinking: "off", ...extra });
+
+test("warm launches the same rpc child as an ask, without writing to stdin", async (t) => {
+	const fake = fakeOmo(autoReply);
+	const cold = fakeOmo(autoReply);
+	const b = brain(fake);
+	const other = brain(cold);
+	t.after(() => { b.close(); other.close(); });
+	await warm(b);
+	await ask(other);
+	assert.equal(fake.children.length, 1);
+	const { cmd, args, options, sent } = fake.children[0];
+	assert.deepEqual({ cmd, args, options }, { cmd: cold.children[0].cmd, args: cold.children[0].args, options: cold.children[0].options });
+	assert.deepEqual(sent, []);
+});
+
+test("the first ask after a warm reuses the child and answers warm", async (t) => {
+	const fake = fakeOmo(autoReply);
+	const b = brain(fake, { now: () => 0 });
+	t.after(b.close);
+	const starting = warm(b);
+	const answer = ask(b);
+	await starting;
+	assert.deepEqual(await answer, { ok: true, text: `answer: ${PROMPT}`, model: MODEL, ms: 0, warm: true });
+	assert.equal(fake.children.length, 1);
+});
+
+test("warm with a running child of the same key starts nothing", async (t) => {
+	const fake = fakeOmo(autoReply);
+	const b = brain(fake);
+	t.after(b.close);
+	await ask(b);
+	await warm(b);
+	assert.equal(fake.children.length, 1);
+	assert.equal(fake.children[0].killed, false);
+});
+
+test("warm with a different key replaces the running child", async (t) => {
+	const fake = fakeOmo(autoReply);
+	const b = brain(fake);
+	t.after(b.close);
+	await ask(b);
+	await warm(b, { model: OTHER });
+	assert.equal(fake.children.length, 2);
+	assert.equal(fake.children[0].killed, true);
+	assert.equal(fake.children[1].args[fake.children[1].args.indexOf("--model") + 1], OTHER);
+	assert.deepEqual(fake.children[1].sent, []);
+});
+
+test("warm arms the idle timer for an unused child", async (t) => {
+	const fake = fakeOmo();
+	const clock = fakeTimers();
+	const b = brain(fake, { idleMs: 5000, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+	t.after(b.close);
+	await warm(b);
+	const idle = clock.live(5000);
+	assert.equal(idle.length, 1);
+	assert.equal(fake.children[0].killed, false);
+	idle[0].fn();
+	assert.equal(fake.children[0].killed, true);
+});
+
+test("warm after close starts nothing", async () => {
+	const fake = fakeOmo();
+	const b = brain(fake);
+	b.close();
+	await warm(b);
+	assert.equal(fake.children.length, 0);
+});
+
+test("warm without omo on the path does not spawn or throw", async () => {
+	const fake = fakeOmo();
+	const b = brain(fake, { exists: () => false, env: { PATH: "" } });
+	await warm(b);
+	assert.equal(fake.children.length, 0);
+});
 
 test("the first ask launches one rpc child with the exact arguments and answers the joined deltas cold", async () => {
 	let clock = 100;
@@ -94,18 +170,20 @@ test("the first ask launches one rpc child with the exact arguments and answers 
 			child.line({ type: "agent_end" });
 		});
 	});
-	const b = brain(fake, { now: () => clock });
+	const b = brain(fake, { now: () => clock, env: { ...ENV, PI_OPENAI_IMAGE_GEN: "1" } });
 	const result = await ask(b);
+	b.close();
 	assert.deepEqual(result, { ok: true, text: "안녕하세요", model: MODEL, ms: 250, warm: false });
 	assert.equal(fake.children.length, 1);
 	const child = fake.children[0];
 	assert.equal(child.cmd, omoPathFor(ENV, EXISTS));
 	assert.deepEqual(child.args, ["--mode", "rpc", "--no-session", "-ne", "-ns", "-nc", "--no-tools", "--model", MODEL, "--thinking", "off", "--system-prompt", SYSTEM]);
-	assert.deepEqual(child.options, { windowsHide: true, stdio: ["pipe", "pipe", "ignore"], env: ENV });
+	assert.deepEqual(child.options, { windowsHide: true, stdio: ["pipe", "pipe", "ignore"], env: {
+		...ENV, PI_OPENAI_IMAGE_GEN: "0", PI_OPENAI_WEB_SEARCH: "0", PI_ANTHROPIC_WEB_SEARCH: "0", PI_WEBFETCH: "0",
+	} });
 	assert.deepEqual(child.sent.map((msg) => msg.type), ["prompt", "new_session"]);
 	assert.equal(child.sent[0].message, PROMPT);
 	assert.equal(typeof child.sent[0].id, "string");
-	b.close();
 });
 
 test("new_session goes out right after an answer and the next prompt waits for its success", async () => {

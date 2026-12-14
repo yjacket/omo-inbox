@@ -771,7 +771,9 @@ A vendor is contacted, and the microphone opened, only when it is on `policy.voi
 
 Keep-awake: while a conversation runs the page holds a screen wake lock. Resume: every turn is stored on the server, so a reload or a dropped connection continues the same conversation. Before it asks `/api/live/session` the page starts its `/api/live/watch` loop, and it ends every vendor run, a failed start included, with `POST /api/live/end {convId}`. Pocket guard: `주머니 잠금` blocks stray taps until a long press unlocks it.
 
-The brain runs as one kept-alive `omo --mode rpc` process with no tools, started with the voice charter, the brain rules and the tool list as its system prompt. Every ask starts from an empty conversation. The process stops after 10 idle minutes, or when the model, thinking level or system prompt changes. When it fails or times out, the answer falls back to a one-shot call over `voice.brain.models`.
+The brain runs as one kept-alive `omo --mode rpc` process with no tools, started with the voice charter, the tool list and the brain rules as its system prompt. It starts when a talk starts, without waiting for the first question. Every ask starts from an empty conversation. The process stops after 10 idle minutes, or when the model, thinking level or system prompt changes. When it fails or times out, the answer falls back to a one-shot call over `voice.brain.models`.
+
+Both processes disable the provider's own image generation, web search and web fetch tools. If the model replies in plain prose, the assistant speaks the reply as it is. A reply whose JSON is broken is spoken through its `say` text, never as raw JSON; with nothing to say, the assistant speaks the failure line.
 
 When a paid vendor (openai-live, gemini-live) fails to start, the page shows one line, `<vendor> 시작 실패: <reason>` (`키가 맞지 않음` for 401 or 403, `크레딧 없음` for 402 or 429, else `연결 실패`), and starts the vendor choice again. That vendor is left out of the conversation until its first vendor choice 10 minutes or more later, so a talk that already runs on another vendor keeps it. Keys in `live-keys.json` are read at every vendor choice, so a key written while the server runs counts at the next choice.
 
@@ -918,6 +920,8 @@ Each PC runs its own install and org home. An organization on the other PC is ad
 - The Orca mobile app reads a tapped link from the tapped screen row only, so a wrapped URL loses its tail (`:4388/...`). It opens whole only as a terminal hyperlink: set `"terminal": { "hyperlinks": true }` in `~/.omo/agent/settings.json` (senpi leaves hyperlinks off for Orca on Windows), and print the URL bare, not in backticks.
 
 ## Tests
+
+`node qa/live-brain-eval.mjs` uses the installed omo and a real model subscription to check thirty voice replies (three talks of the owner's ten questions), a median response time of at most 2500 ms over those thirty turns, and that the engine writes no files in its working directory and leaves no processes running. The engine start, which happens at the greeting, is printed apart from the median.
 ```
 node --test "test/**/*.test.mjs"
 ```

@@ -10,11 +10,18 @@ import { omoPathFor } from "./reopen.mjs";
  */
 
 export const GUARD_FLAGS = ["--no-session", "-ne", "-ns", "-nc", "--no-tools"];
+export const TOOLLESS_ENV = {
+	PI_OPENAI_IMAGE_GEN: "0",
+	PI_OPENAI_WEB_SEARCH: "0",
+	PI_ANTHROPIC_WEB_SEARCH: "0",
+	PI_WEBFETCH: "0",
+};
 
 export const DEFAULT_FAST = ["anthropic-subscription/claude-sonnet-5", "chatgpt-subscription/gpt-6-luna-fast", "anthropic-subscription/claude-haiku-4-5"];
 
 const INSTRUCTION = "Follow the attached file and answer with nothing else.";
 const WINDOW_MS = 60 * 60 * 1000;
+const modelOrder = (models) => Array.isArray(models) && models.length ? models : DEFAULT_FAST;
 
 export function createOrgModel({ env = {}, exists = fs.existsSync, spawnImpl, tmpDir, writeFile = fs.writeFileSync, removeFile = (file) => fs.rmSync(file, { force: true }), setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now, maxCallsPerHour = 120, brain = null, log = () => {} } = {}) {
 	let sequence = 0;
@@ -57,7 +64,7 @@ export function createOrgModel({ env = {}, exists = fs.existsSync, spawnImpl, tm
 			};
 			try {
 				const identity = systemPrompt ? ["--system-prompt", systemPrompt] : [];
-				child = spawnImpl(omo, ["-p", ...GUARD_FLAGS, "--model", model, "--thinking", thinking, ...identity, `@${file}`, INSTRUCTION], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"], env });
+				child = spawnImpl(omo, ["-p", ...GUARD_FLAGS, "--model", model, "--thinking", thinking, ...identity, `@${file}`, INSTRUCTION], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"], env: { ...env, ...TOOLLESS_ENV } });
 			} catch (error) {
 				log(`org-model ${model} spawn failed ${error?.message ?? error}`);
 				resolve({ ok: false });
@@ -85,7 +92,7 @@ export function createOrgModel({ env = {}, exists = fs.existsSync, spawnImpl, tm
 
 	async function complete(request = {}) {
 		const { purpose, thinking = "low", timeoutMs = 60000 } = request;
-		const models = Array.isArray(request.models) && request.models.length ? request.models : DEFAULT_FAST;
+		const models = modelOrder(request.models);
 		const at = now();
 		while (calls.length && calls[0] <= at - WINDOW_MS) calls.shift();
 		// The limit is the policy's at this call, so a changed policy.json counts at once.
@@ -125,5 +132,10 @@ export function createOrgModel({ env = {}, exists = fs.existsSync, spawnImpl, tm
 		}
 	}
 
-	return { complete };
+	function warm({ systemPrompt, models, thinking = "low" } = {}) {
+		if (env.INBOX_ORG_MODEL_SINK) return;
+		return brain?.warm?.({ systemPrompt, model: modelOrder(models)[0], thinking });
+	}
+
+	return { complete, warm };
 }

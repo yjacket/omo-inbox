@@ -59,7 +59,10 @@ export function liveFacts({ state, runtime, timing, nowMs, tz }) {
 		lines.push("역할: 소유자의 음성비서");
 	}
 	lines.push("[조직]", ...organizationLines(state));
-	lines.push("[실행]", `음성: ${VENDOR_LABEL[runtime.vendor]}`, `두뇌 모델: ${runtime.brain.model}, 생각 깊이 ${runtime.brain.thinking}`);
+	const { model, thinking } = runtime.brain;
+	const slash = model.lastIndexOf("/");
+	const name = slash < 0 ? model : `${model.slice(slash + 1)} (${model.slice(0, slash)})`;
+	lines.push("[실행]", `음성: ${VENDOR_LABEL[runtime.vendor]}`, `두뇌 모델: ${name}, 생각 깊이 ${thinking}`);
 	for (const { kind, state: paidState, reason } of runtime.paid) lines.push(`${VENDOR_LABEL[kind]}: ${PAID_STATE[paidState](reason)}`);
 	if (timing) {
 		const seconds = (ms) => (ms / 1000).toFixed(1);
@@ -82,4 +85,16 @@ export function greetingText({ state }) {
 /** The roster card for the screen. */
 export function overviewCard(state) {
 	return { title: "팀", lines: organizationLines(state) };
+}
+
+/** The roster as one spoken sentence: every team with its leader and its members by name. */
+export function overviewSpeech(state) {
+	if (state.orgs.length === 0) return "팀이 아직 없습니다.";
+	const teams = state.orgs.map((org) => {
+		if (org.remote) return `${org.name} 다른 PC`;
+		const head = state.personas.find((persona) => persona.id === org.headId);
+		const roles = state.personas.filter((persona) => persona.org === org.id && persona.kind === "role").map((persona) => persona.name);
+		return `${org.name} 리더 ${head.name}${roles.length ? `, 담당자 ${roles.join(", ")}` : ""}`;
+	});
+	return `팀 구성: ${teams.join("; ")}.`;
 }

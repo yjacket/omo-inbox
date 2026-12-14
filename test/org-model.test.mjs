@@ -63,12 +63,15 @@ test("complete runs one tool-less omo run on the attached file and returns its t
 	try {
 		const logs = [];
 		const spawn = fakeSpawn(() => ({ close: 0, out: "  hello from the model  " }));
-		const seam = model({ spawnImpl: spawn.impl, tmpDir: tmp.home, log: (line) => logs.push(line) });
+		const seam = model({ spawnImpl: spawn.impl, tmpDir: tmp.home, log: (line) => logs.push(line), env: { ...ENV, PI_WEBFETCH: "1" } });
 		const result = await seam.complete({ purpose: "intake", system: "SYSTEM TEXT", prompt: "PROMPT TEXT", models: [SONNET] });
 		assert.deepEqual(GUARD_FLAGS, FLAGS);
 		assert.deepEqual(result, { ok: true, text: "hello from the model", model: SONNET, ms: 0, warm: false });
 		assert.equal(spawn.calls.length, 1);
 		const call = spawn.calls[0];
+		assert.deepEqual(call.options.env, {
+			...ENV, PI_OPENAI_IMAGE_GEN: "0", PI_OPENAI_WEB_SEARCH: "0", PI_ANTHROPIC_WEB_SEARCH: "0", PI_WEBFETCH: "0",
+		});
 		for (const flag of FLAGS) assert.ok(call.args.includes(flag), `argv is missing ${flag}`);
 		assert.ok(call.args.includes("-p"));
 		assert.equal(call.args[call.args.indexOf("--model") + 1], SONNET);
@@ -229,6 +232,38 @@ function fakeBrain(answer) {
 }
 
 const WARM = { ok: true, text: "warm answer", model: LUNA, ms: 12, warm: true };
+
+test("warm passes the first requested model and its startup context to the brain", async () => {
+	const requests = [];
+	const seam = model({ brain: { warm: (request) => requests.push(request) } });
+	await seam.warm({ systemPrompt: "CHIEF", models: [LUNA, SONNET], thinking: "off" });
+	assert.deepEqual(requests, [{ systemPrompt: "CHIEF", model: LUNA, thinking: "off" }]);
+});
+
+test("warm without a brain does not spawn a one-shot", async () => {
+	const spawn = fakeSpawn(() => ({}));
+	const seam = model({ spawnImpl: spawn.impl });
+	await seam.warm({ models: [LUNA] });
+	assert.deepEqual(spawn.calls, []);
+});
+
+test("warm under the model sink does not contact the brain or write a request", async (t) => {
+	const sink = makeTmpHome("org-model-");
+	t.after(sink.cleanup);
+	const requests = [];
+	const seam = model({ env: { ...ENV, INBOX_ORG_MODEL_SINK: sink.home }, brain: { warm: (request) => requests.push(request) } });
+	await seam.warm({ models: [LUNA] });
+	assert.deepEqual(requests, []);
+	assert.deepEqual(fs.readdirSync(sink.home), []);
+});
+
+test("warm does not use the hourly call allowance", async () => {
+	const seam = model({ brain: { ...fakeBrain(WARM), warm: () => {} }, maxCallsPerHour: 1 });
+	const request = { models: [LUNA], warm: true };
+	await seam.warm(request);
+	assert.deepEqual(await seam.complete(request), WARM);
+	assert.deepEqual(await seam.complete(request), { ok: false, code: "rate" });
+});
 
 test("a systemPrompt goes before the attached file and is absent without one", async () => {
 	const tmp = makeTmpHome("org-model-");
