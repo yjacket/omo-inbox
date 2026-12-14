@@ -962,6 +962,7 @@ function decisionButtons({ id, revision, cardEpoch, textEffectLine, options }) {
 	const input = h("textarea", { rows: "2", "data-decision-text": true,
 		"aria-label": options.length ? "답변 메모" : "답변", placeholder: options.length ? "답변 메모 (선택)" : "답변" });
 	const dictate = cardDictation(input, {
+		playing: () => vendor?.playing?.() ?? state.phase === "speaking",
 		allowed: () => org.data?.policy?.voice?.allowed?.includes("webspeech"),
 		vendorInput: () => cardVendorInput(org.data?.inputVendors),
 		suspend: () => vendor?.suspendInput?.(),

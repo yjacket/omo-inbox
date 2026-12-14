@@ -53,8 +53,8 @@ function fakeFetch(answers) {
 }
 
 function makeStream() {
-	const tracks = [{ stopped: false, stop() { this.stopped = true; } }];
-	return { tracks, getTracks: () => tracks };
+	const tracks = [{ enabled: true, stopped: false, stop() { this.stopped = true; } }];
+	return { tracks, getTracks: () => tracks, getAudioTracks: () => tracks };
 }
 
 function deps(overrides = {}) {
@@ -214,6 +214,7 @@ test("openai-live start opens oai-events, posts the offer with convId and kind, 
 	assert.deepEqual(peer.channels.map((channel) => channel.label), ["oai-events"]);
 	assert.equal(microphone[0].audio.echoCancellation, true);
 	assert.equal(microphone[0].audio.noiseSuppression, true);
+	assert.equal(microphone[0].audio.autoGainControl, true);
 	assert.equal(net.calls.length, 1);
 	assert.equal(net.calls[0].url, "/api/live/session");
 	assert.deepEqual(net.calls[0].body, { convId: "c1", vendor: "openai-live", sdp: "offer-sdp" });
@@ -288,6 +289,24 @@ function finals(events) {
 function outputDelta(delta, startMs, endMs) {
 	return { type: "session.output_transcript.delta", delta, start_ms: startMs, end_ms: endMs };
 }
+
+test("openai-live keeps the microphone enabled and owner speech interrupts playback", async () => {
+	const { vendor, events, channel, peer } = await startOpenAi();
+	assert.deepEqual(vendor.capabilities, { fullDuplex: true, bargeIn: true });
+	channel.receive(outputDelta("Hello", 0, 4000));
+	assert.equal(vendor.playing(), true);
+	assert.equal(peer.tracks[0].enabled, true);
+	channel.receive({ type: "session.input_transcript.delta", delta: "wait", start_ms: 500, end_ms: 800 });
+	let state = reduce(initialState("c1"), { type: "start" }).state;
+	for (const event of events) {
+		const next = reduce(state, { type: "vendor", event });
+		state = next.state;
+		if (next.effects.some((effect) => effect.type === "speak_stop")) vendor.interrupt();
+	}
+	assert.equal(FakeAudio.last.muted, true);
+	assert.equal(vendor.playing(), false);
+	assert.equal(peer.tracks[0].enabled, true);
+});
 
 test("openai-live ends a reply once its audio has played and the deltas stopped, with one final and then listening", async () => {
 	const { events, channel, clock } = await startOpenAi();
@@ -425,6 +444,7 @@ class FakeAudioContext {
 
 class FakeWorkletNode {
 	constructor(context, name) {
+		context.node = this;
 		this.name = name;
 		this.port = {};
 	}
@@ -434,6 +454,7 @@ class FakeWorkletNode {
 
 async function startGemini() {
 	FakeSocket.all = [];
+	let microphone;
 	let n = 0;
 	const net = fakeFetch({
 		"/api/live/session": () => {
@@ -443,7 +464,10 @@ async function startGemini() {
 	});
 	const d = deps({
 		fetch: net.fetch,
-		getUserMedia: async () => makeStream(),
+		getUserMedia: async (constraints) => {
+			microphone = constraints.audio;
+			return makeStream();
+		},
 		AudioContext: FakeAudioContext,
 		AudioWorkletNode: FakeWorkletNode,
 		WebSocket: FakeSocket,
@@ -452,11 +476,12 @@ async function startGemini() {
 	const events = collect(vendor);
 	await vendor.start({ convId: "c2", instructions: "", tools: [], voice: null, limits: LIMITS });
 	FakeSocket.all[0].open();
-	return { vendor, events, net, clock: d.clock };
+	return { vendor, events, net, clock: d.clock, microphone };
 }
 
 test("gemini-live posts convId and kind, opens the socket with the token and sends setup first", async () => {
-	const { net } = await startGemini();
+	const { net, microphone } = await startGemini();
+	assert.deepEqual(microphone, { echoCancellation: true, noiseSuppression: true, autoGainControl: true });
 	assert.deepEqual(net.calls[0].body, { convId: "c2", vendor: "gemini-live" });
 	const socket = FakeSocket.all[0];
 	assert.match(socket.url, /^wss:\/\/example\.invalid\/live\?access_token=tok1$/);
@@ -485,6 +510,22 @@ test("gemini-live does not reconnect after stop", async () => {
 	assert.equal(net.calls.length, 1);
 	assert.equal(events.some((event) => event.state === "reconnecting"), false);
 	assert.deepEqual(events.at(-1), { type: "state", state: "ended", reason: "user" });
+});
+
+test("gemini-live sends no microphone frames until the last queued source ends", async () => {
+	const { vendor } = await startGemini();
+	assert.equal(vendor.capabilities.bargeIn, false);
+	const socket = FakeSocket.all[0];
+	const context = FakeAudioContext.last;
+	const frame = () => context.node.port.onmessage({ data: new Float32Array(480) });
+	const part = { inlineData: { data: "AAAAAA==" } };
+	socket.receive({ serverContent: { modelTurn: { parts: [part, part] } } });
+	context.sources[0].onended();
+	frame();
+	assert.equal(socket.sent.length, 1);
+	context.sources[1].onended();
+	frame();
+	assert.equal(socket.sent.length, 2);
 });
 
 test("gemini-live interrupted empties the playback queue and emits interrupted", async () => {
@@ -595,10 +636,11 @@ function fakeSynthesis() {
 async function startWebSpeech(answers = { "/api/live/turn": { status: 200, body: { say: "네", cards: [], draft: null } } }) {
 	const net = fakeFetch(answers);
 	const synthesis = fakeSynthesis();
-	const vendor = createVendor("webspeech", deps({ fetch: net.fetch, SpeechRecognition: FakeRecognition, speechSynthesis: synthesis, SpeechSynthesisUtterance: FakeUtterance }));
+	const d = deps({ fetch: net.fetch, SpeechRecognition: FakeRecognition, speechSynthesis: synthesis, SpeechSynthesisUtterance: FakeUtterance });
+	const vendor = createVendor("webspeech", d);
 	const events = collect(vendor);
 	await vendor.start({ convId: "c3", instructions: "", tools: [], voice: null, limits: LIMITS });
-	return { vendor, events, net, synthesis, recognition: FakeRecognition.last };
+	return { vendor, events, net, synthesis, recognition: FakeRecognition.last, clock: d.clock };
 }
 
 test("webspeech listens in Korean with interim results and restarts after end until stopped", async () => {
@@ -614,10 +656,28 @@ test("webspeech listens in Korean with interim results and restarts after end un
 	assert.equal(vendor.capabilities.fullDuplex, false);
 });
 
-test("webspeech emits a final result as user_text with needsSend", async () => {
-	const { events, recognition } = await startWebSpeech();
-	recognition.onresult({ resultIndex: 0, results: [Object.assign([{ transcript: "보고서 써 줘" }], { isFinal: true })] });
+test("webspeech joins three finals after 1500 ms without interim or final results", async () => {
+	const { events, recognition, clock } = await startWebSpeech();
+	recognition.onresult(speechResult("보고서"));
+	clock.advance(900);
+	recognition.onresult({ resultIndex: 0, results: [[{ transcript: "써" }]] });
+	clock.advance(900);
+	recognition.onresult(speechResult(" 써"));
+	clock.advance(900);
+	recognition.onresult(speechResult("줘"));
+	clock.advance(1499);
+	assert.equal(events.some((event) => event.needsSend), false);
+	clock.advance(1);
 	assert.deepEqual(events.filter((event) => event.type === "user_text"), [{ type: "user_text", text: "보고서 써 줘", final: true, needsSend: true }]);
+});
+
+test("webspeech flushes on recognition end without a duplicate timer send", async () => {
+	const { events, recognition, clock } = await startWebSpeech();
+	recognition.onresult(speechResult("안녕"));
+	recognition.onend();
+	assert.equal(events.at(-1).text, "안녕");
+	clock.advance(1500);
+	assert.equal(events.filter((event) => event.needsSend).length, 1);
 });
 
 test("webspeech sendText posts the turnId to /api/live/turn and speaks the reply in a Korean voice", async () => {
@@ -630,12 +690,32 @@ test("webspeech sendText posts the turnId to /api/live/turn and speaks the reply
 	assert.ok(events.some((event) => event.type === "assistant_text" && event.final && event.text === "네"));
 });
 
-test("webspeech cancels speech when recognition reports speech start", async () => {
-	const { vendor, synthesis, recognition, events } = await startWebSpeech();
+test("webspeech ignores its own speech and late finals until abort completes", async () => {
+	const { vendor, synthesis, recognition, events, clock } = await startWebSpeech();
+	recognition.abort = () => {};
 	await vendor.sendText("안녕", "t1");
-	recognition.onspeechstart();
-	assert.equal(synthesis.cancels, 1);
-	assert.ok(events.some((event) => event.type === "interrupted"));
+	recognition.onspeechstart?.();
+	recognition.onresult(speechResult("네"));
+	synthesis.spoken[0].onend();
+	recognition.onresult(speechResult("잔향"));
+	recognition.onend();
+	clock.advance(1500);
+	assert.equal(events.some((event) => event.type === "user_text"), false);
+	assert.equal(synthesis.cancels, 0);
+	assert.equal(vendor.capabilities.bargeIn, false);
+	assert.equal(recognition.starts, 2);
+});
+
+test("webspeech restarts only after speech ends, errors or is cancelled", async () => {
+	const { vendor, synthesis, recognition } = await startWebSpeech();
+	for (const finish of ["onend", "onerror", "interrupt"]) {
+		const before = recognition.starts;
+		await vendor.sendText("안녕", finish);
+		assert.equal(recognition.starts, before);
+		if (finish === "interrupt") vendor.interrupt();
+		else synthesis.spoken.at(-1)[finish]();
+		assert.equal(recognition.starts, before + 1);
+	}
 });
 
 test("webspeech interrupt cancels the speech and emits interrupted", async () => {
@@ -735,6 +815,27 @@ function dictationDom(t, Recognition) {
 
 const cardField = () => ({ value: "", disabled: false, isConnected: true });
 const speechResult = (transcript) => ({ resultIndex: 0, results: [Object.assign([{ transcript }], { isFinal: true })] });
+
+test("card dictation stops during playback and cannot restart or insert late speech", async (t) => {
+	dictationDom(t, FakeRecognition);
+	const { vendor, recognition, synthesis } = await startWebSpeech();
+	const input = cardField();
+	const button = cardDictation(input, { allowed: true, playing: vendor.playing, suspend: vendor.suspendInput });
+	vendor.on(button.refreshDictation);
+	button.click();
+	const card = FakeRecognition.last;
+	await vendor.sendText("안녕", "t1");
+	assert.equal(button.hidden, true);
+	assert.equal(button.textContent, "음성으로 답변");
+	card.onresult(speechResult("네"));
+	assert.equal(input.value, "");
+	button.click();
+	assert.equal(FakeRecognition.last, card);
+	assert.equal(recognition.starts, 1);
+	synthesis.spoken[0].onend();
+	assert.equal(recognition.starts, 2);
+	assert.equal(button.hidden, false);
+});
 
 test("re-review 12: card dictation discards late speech on permission loss or removal and releases input", (t) => {
 	const runs = [];
