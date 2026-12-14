@@ -1,5 +1,7 @@
 import { level } from "./budget.mjs";
+import { localIso } from "./ownerweek.mjs";
 import { classify } from "./policy.mjs";
+import { PROFILE_LIMITS } from "./proactive.mjs";
 import { isStructureDecision, optionsOf } from "./proposals.mjs";
 
 /**
@@ -80,6 +82,9 @@ export const VERBS_BY_ACTOR = {
 	"topic.move": OWNER,
 	"goal.set": OWNER_HEAD,
 	"goal.remove": OWNER_HEAD,
+	"owner.learn": { chief: always },
+	"owner.forget": OWNER,
+	"week.place": { chief: always, system: always },
 	"calendar.put": OWNER_HEAD,
 	"calendar.remove": OWNER_HEAD,
 	"calendar.import": SYSTEM,
@@ -160,7 +165,16 @@ function activePersonas({ docket, registry, usage, running }) {
 		}));
 }
 
-function consultFacts({ survey, registry, policy, modelOptions, limits, previous }) {
+const screenFacts = (summary) => (summary?.screens ?? []).map(({ id, apps, hours }) =>
+	({ id, apps: apps.map(({ name, count }) => ({ name, count })), hours }));
+const profileItems = (items) => (items ?? []).map(({ text, evidence }) => ({ text, evidence }));
+const profileTexts = (owner) => ({
+	preferences: (owner?.profile?.preferences ?? []).map(({ text }) => text),
+	corrections: (owner?.profile?.corrections ?? []).map(({ text }) => text),
+});
+const routineFacts = (owner) => ({ known: owner?.routine?.known === true, lines: owner?.routine?.lines ?? [] });
+
+function consultFacts({ survey, registry, policy, modelOptions, limits, previous, owner }) {
 	return {
 		survey: survey ?? null,
 		registry: {
@@ -175,18 +189,70 @@ function consultFacts({ survey, registry, policy, modelOptions, limits, previous
 		models: modelOptions,
 		limits,
 		previous: previous ?? null,
+		owner: {
+			routine: owner?.routine?.lines ?? [],
+			...profileTexts(owner),
+			channels: (owner?.routine?.channels ?? []).map(({ id }) => id),
+		},
 	};
 }
 
 const FACTS = {
-	survey({ docket, observe, threads, registry }) {
+	profile({ docket, summary, owner }) {
+		return {
+			day: docket.facts.day,
+			observedAt: summary?.at ?? null,
+			recent: summary?.recent ?? null,
+			screens: screenFacts(summary),
+			routine: {
+				...routineFacts(owner),
+				quiet: owner?.routine?.quiet ?? null,
+				channels: (owner?.routine?.channels ?? []).map(({ id, total, activeDays, hours, weekdays }) =>
+					({ id, total, activeDays, hours, weekdays })),
+			},
+			sources: (owner?.sources ?? []).map(({ id, kind, state, reason }) =>
+				({ id, kind, state: state ?? "ok", reason: reason ?? null })),
+			profile: {
+				preferences: profileItems(owner?.profile?.preferences),
+				corrections: profileItems(owner?.profile?.corrections),
+				forgotten: owner?.profile?.forgotten ?? [],
+			},
+			limits: PROFILE_LIMITS,
+		};
+	},
+	weekplan({ docket, registry, owner, week, goals, busy, proposal, current, limits, tz }) {
+		const iso = (at) => localIso(typeof at === "string" ? Date.parse(at) : at, tz);
+		const interval = ({ start, end }) => ({ start: iso(start), end: iso(end) });
+		const placement = ({ org, goalId, title, start, end }) => ({ org, goalId, title, ...interval({ start, end }) });
+		return {
+			week: { key: week.key, ...interval(week) },
+			reason: docket.facts.reason,
+			limits: { minutesPerDay: limits.minutesPerDay, slotMinutes: limits.slotMinutes },
+			goals: goals.map(({ org, id, title, ownerMinutes, channel, due, weight }) => ({
+				org, orgName: registry.orgs.find((team) => team.id === org)?.name ?? org,
+				id, title, ownerMinutes, channel, due: due == null ? null : iso(due), weight,
+			})),
+			routine: routineFacts(owner),
+			busy: busy.map(({ start, end, title }) => ({ ...interval({ start, end }), title })),
+			proposal: {
+				placements: proposal.placements.map(placement),
+				unplaced: proposal.unplaced.map(({ org, goalId, title, minutes, reason }) => ({ org, goalId, title, minutes, reason })),
+			},
+			current: current.map(placement),
+			...profileTexts(owner),
+		};
+	},
+	survey({ docket, observe, summary = observe, owner, threads, registry }) {
 		const { epoch, round } = docket.facts;
 		return {
 			epoch,
 			round,
-			observedAt: observe?.at ?? null,
-			recent: observe?.recent ?? null,
-			routine: observe?.routine ?? null,
+			observedAt: summary?.at ?? null,
+			recent: summary?.recent ?? null,
+			// This PC's own message counts by weekday and hour (checklist B02); a screen source gives only the rows of `screens`.
+			routine: summary?.routine ?? null,
+			screens: screenFacts(summary),
+			owner: { routine: owner?.routine?.lines ?? [] },
 			threads: threads ?? [],
 			roster: {
 				teams: registry.orgs.filter(({ remote }) => remote == null).length,

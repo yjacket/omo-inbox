@@ -61,7 +61,7 @@ test("survey facts read the latest observation and open threads", async (t) => {
 	fs.mkdirSync(dir);
 	fs.writeFileSync(path.join(dir, "observe.json"), JSON.stringify({ at: w.clock, recent, routine }));
 	w.threads.push({ title: "app", product: "app", status: "working", at: w.clock });
-	assert.deepEqual(await facts(), { recent, routine, observedAt: w.clock, threads: w.threads, epoch: 1, round: 1,
+	assert.deepEqual(await facts(), { recent, routine, screens: [], owner: { routine: [] }, observedAt: w.clock, threads: w.threads, epoch: 1, round: 1,
 		roster: { teams: 0, personas: [{ id: "chief", kind: "chief", name: "총괄" }] } });
 	assert.equal((await state(w)).observedAt, w.clock);
 });

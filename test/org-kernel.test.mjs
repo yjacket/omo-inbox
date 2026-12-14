@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { createOrgHttp } from "../src/org-http.mjs";
+import { marker } from "../src/org/charter.mjs";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import { ACTORS, BIZ_HEAD, CHIEF, CLI, DEV, GOAL, HEAD, MIN, OWNER, START, SYSTEM, activate, ask, chiefOnly, finishDockets, jsonDir, jsonLines, mtimes, order, report, setup, world } from "./helpers/org-world.mjs";
 
@@ -1195,7 +1196,7 @@ test("D11 refreshCharters rewrites an older voice.md with one commit and commits
 	await w.kernel.refreshCharters();
 	assert.equal(w.commits.length, 2);
 	assert.deepEqual(w.commits[1].paths, ["voice.md"]);
-	assert.ok(fs.readFileSync(path.join(w.home, "voice.md"), "utf8").startsWith("<!-- omo-org layer=voice v=2 "));
+	assert.ok(fs.readFileSync(path.join(w.home, "voice.md"), "utf8").startsWith(marker("voice", "voice")));
 	await w.kernel.refreshCharters();
 	assert.equal(w.commits.length, 2);
 });

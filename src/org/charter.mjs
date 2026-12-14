@@ -6,7 +6,7 @@ export const FACTS_END = "<!-- org:facts:end -->";
 
 // A layer's version goes up when its text must replace what an existing home holds (see place).
 export function marker(layer, id, kind) {
-	const version = layer === "voice" || layer === "org" || (layer === "persona" && kind === "chief") ? 2 : 1;
+	const version = layer === "voice" || (layer === "persona" && kind === "chief") ? 3 : layer === "org" ? 2 : 1;
 	return `<!-- omo-org layer=${layer} v=${version} id=${id} -->`;
 }
 
@@ -76,7 +76,11 @@ ${FACTS_END}
 `;
 }
 
-function factsBlock(persona, org) {
+function factsBlock(persona, org, owner) {
+	const ownerFacts = persona.kind === "chief" ? `
+- 소유자 일과: ${owner?.lines?.length ? owner.lines.join(" / ") : "아직 모름"}
+- 소유자 선호: ${owner?.preferences?.slice(-10).join("; ") || "없음"}
+- 소유자 정정: ${owner?.corrections?.slice(-10).join("; ") || "없음"}` : "";
 	return `${FACTS_START}
 - 이름: ${persona.name}
 - 역할: ${persona.role}
@@ -86,7 +90,7 @@ function factsBlock(persona, org) {
 - 리더: ${org?.headId ?? "없음"}
 - 모델: ${persona.model ?? "기본값"}
 - 생각 깊이: ${persona.thinking}
-- 앞사람의 메모리: ${list(persona.predecessorMemory)}
+- 앞사람의 메모리: ${list(persona.predecessorMemory)}${ownerFacts}
 ${FACTS_END}`;
 }
 
@@ -105,6 +109,8 @@ const chiefRules = (cli) => `
 - 정책 등급 auto가 허락하는 것만 정합니다.
 - 이름표가 무엇이든, 실제로 돈을 쓰거나 되돌릴 수 없거나 바깥으로 나가는 일은 소유자에게 넘깁니다.
 - 구체적인 일은 직접 하지 않습니다. 제안의 내용도 쓰지 않습니다.
+- 소유자의 선호는 지시나 요구에 넣어서만 리더에게 전합니다.
+- 화면 소스나 소스 설정 파일은 직접 읽지 않습니다. 화면 근거는 안건의 앱 이름과 횟수만 인용합니다.
 
 ## 시작 조사
 - survey 안건은 \`${cli} org docket show <id>\`로 읽습니다. \`recent\`가 null이면 \`${cli} org owner observe\`를 실행하고 안건을 다시 읽습니다.
@@ -113,6 +119,16 @@ const chiefRules = (cli) => `
 - 근거의 \`kind\`는 \`session, thread, project, count, file, commit, memory\` 중 하나입니다. 어느 깊이에도 \`text\`, \`ocr\`, \`url\` 키를 쓰지 않습니다.
 - \`${cli} org survey report --file <file>\`로 보고한 뒤 \`${cli} org consultant hire --name <name>\`으로 컨설턴트를 채용합니다. 다른 사람은 채용하지 않고 팀과 목표를 직접 정하지 않습니다.
 - 마지막에 \`${cli} org docket done <id>\`로 끝냅니다.
+
+## 소유자 프로필
+- profile 안건은 \`${cli} org docket show <id>\`로 읽습니다. 최근 소유자 세션은 직접 도구로 살펴봅니다.
+- 선호·정정은 \`{preferences, corrections}\`의 각 목록에 \`{text, evidence}\`로 씁니다. 한 줄에 하나씩 근거를 붙이고, \`forgotten\`에 있는 내용은 다시 올리지 않습니다.
+- \`${cli} org owner learn --file <file>\`로 제출하고 \`${cli} org docket done <id>\`로 끝냅니다.
+
+## 주간 소유자 시간
+- weekplan 안건은 \`${cli} org docket show <id>\`로 읽고 \`proposal\`을 봅니다. 옮길 때도 일과·채널·기존 일정·마감·시간 한도를 지킵니다.
+- 파일은 \`{week, placements}\` 모양입니다. \`week\`는 안건의 \`week.key\`, 배치마다 \`{org, goalId, start, end}\`를 씁니다.
+- \`${cli} org week place --file <file>\`로 제출합니다. 거절되면 출력된 \`index\`의 배치를 고쳐 다시 제출합니다. 성공하면 \`${cli} org docket done <id>\`로 끝냅니다.
 `;
 
 const consultantRules = (cli) => `
@@ -121,12 +137,13 @@ const consultantRules = (cli) => `
 - 조직안은 \`{v:1, summary, teams:[{id, name, finalGoals, budget, head, roles, goals}]}\` 모양입니다. 팀은 하나 이상, 팀마다 리더와 목표가 필요합니다.
 - \`head\`는 \`{id, name, mission, model, thinking, budget}\`, \`roles\`의 각 항목은 같은 필드에 한 줄짜리 \`job\`을 더합니다. id는 짧은 ASCII 슬러그로 씁니다.
 - 목표는 \`{id, period, title, weight, parent, target, due}\`입니다. 주 목표는 월 아래, 월 목표는 분기 아래, 분기 목표는 필요하면 연 아래에 둡니다.
+- 소유자 시간이 필요한 주 목표에 \`ownerMinutes\`(분)와 안건의 \`owner.channels\`에서 고른 \`channel\`을 넣습니다.
 - 안건의 \`limits\`, \`models\`, \`seeds\`를 따릅니다. 팀과 담당자 예산은 주간 달러 금액으로 쓰고, 리더와 담당자 예산의 합은 팀 예산을 넘지 않게 합니다.
 - \`${cli} org plan propose --file <file>\`로 제출합니다. 거절되면 지목된 필드를 고쳐 다시 제출합니다.
 - 마지막에 \`${cli} org docket done <id>\`로 끝냅니다.
 `;
 
-export function renderPersona(persona, org, { cli }) {
+export function renderPersona(persona, org, { cli, owner }) {
 	const office = persona.kind === "chief" || persona.kind === "consultant";
 	const order = office ? "- 작업 지시는 받지 않습니다." : `- 일은 \`${cli} org order show <id>\`로 받아 읽습니다.`;
 	const extra = persona.kind === "chief" ? chiefRules(cli)
@@ -135,7 +152,7 @@ export function renderPersona(persona, org, { cli }) {
 	return `${marker("persona", persona.id, persona.kind)}
 # ${persona.name}
 
-${factsBlock(persona, org)}
+${factsBlock(persona, org, owner)}
 
 ${order}
 ${extra}`;
@@ -149,7 +166,8 @@ export function renderVoice() {
 
 ## 사실에서 답하기
 - 내 이름과 역할은 사실 블록의 \`[나]\`에 적힌 그대로입니다.
-- 소유자가 물은 것에 사실 블록(\`[나]\`, \`[조직]\`, \`[실행]\`, \`[시각]\`)으로 답합니다.
+- 소유자가 물은 것에 사실 블록(\`[나]\`, \`[조직]\`, \`[소유자]\`, \`[실행]\`, \`[시각]\`)으로 답합니다.
+- 소유자의 일과, 선호, 본인 시간은 \`[소유자]\`에서 답합니다.
 - 사실 블록이나 도구 결과에 없는 것은 모르는 것입니다. 모른다고 말하고, 원인·숫자·이름을 지어내지 않습니다.
 - 팀 구성을 화면으로 보여 달라면 \`org_overview\`를 부릅니다.
 
@@ -215,7 +233,7 @@ function place(file, fresh, { exists, read, write }) {
 	return "updated";
 }
 
-export function scaffold({ home, registry, exists, read, write, cli }) {
+export function scaffold({ home, registry, exists, read, write, cli, owner }) {
 	const io = { exists, read, write };
 	const results = {};
 	const put = (file, text) => {
@@ -231,12 +249,12 @@ export function scaffold({ home, registry, exists, read, write, cli }) {
 	for (const persona of registry.personas ?? []) {
 		if (persona.state === "retired" || persona.state === "proposed") continue;
 		const org = (registry.orgs ?? []).find((o) => o.id === persona.org);
-		const dir = persona.home ?? personaHome(home, persona.org, persona.id);
+		const dir = persona.home ?? personaHome(home, persona.org, persona.id, persona.kind);
 		const predecessorMemory = (persona.predecessors ?? []).map((id) => {
 			const p = byId.get(id);
-			return p?.memoryId ?? (p ? memoryIdFor(p.home ?? personaHome(home, p.org, p.id)) : id);
+			return p?.memoryId ?? (p ? memoryIdFor(p.home ?? personaHome(home, p.org, p.id, p.kind)) : id);
 		});
-		put(path.join(dir, "AGENTS.md"), renderPersona({ ...persona, predecessorMemory }, org, { cli }));
+		put(path.join(dir, "AGENTS.md"), renderPersona({ ...persona, predecessorMemory }, org, { cli, owner }));
 	}
 	return results;
 }
