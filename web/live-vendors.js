@@ -399,6 +399,11 @@ function webSpeech(deps, out) {
 		async sendText(text, turnId) {
 			const reply = await postTurn(deps, out, convId, text, turnId);
 			if (!reply) return false;
+			// A turn the server merged into a later one has nothing to say: listening goes on.
+			if (!reply.say) {
+				out.emit(LISTENING);
+				return true;
+			}
 			out.emit({ type: "assistant_text", text: reply.say, final: true });
 			say(reply.say);
 			return true;

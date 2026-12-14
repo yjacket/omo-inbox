@@ -737,6 +737,14 @@ test("webspeech say uses reply playback without posting a turn", async () => {
 	assert.deepEqual(net.calls, []);
 });
 
+test("webspeech says nothing for a turn the server merged into a later one and goes on listening", async () => {
+	const { vendor, synthesis, recognition, events } = await startWebSpeech({ "/api/live/turn": { status: 200, body: { say: "", cards: [], merged: true, draft: null } } });
+	assert.equal(await vendor.sendText("지금", "t1"), true);
+	assert.equal(synthesis.spoken.length, 0);
+	assert.equal(recognition.starts, 1);
+	assert.deepEqual(events.slice(1), [{ type: "state", state: "thinking" }, { type: "state", state: "listening" }]);
+});
+
 test("webspeech ignores its own speech and late finals until abort completes", async () => {
 	const { vendor, synthesis, recognition, events, clock } = await startWebSpeech();
 	recognition.abort = () => {};
