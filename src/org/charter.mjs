@@ -137,6 +137,7 @@ const consultantRules = (cli) => `
 - 조직안은 \`{v:1, summary, teams:[{id, name, finalGoals, budget, head, roles, goals}]}\` 모양입니다. 팀은 하나 이상, 팀마다 리더와 목표가 필요합니다.
 - \`head\`는 \`{id, name, mission, model, thinking, budget}\`, \`roles\`의 각 항목은 같은 필드에 한 줄짜리 \`job\`을 더합니다. id는 짧은 ASCII 슬러그로 씁니다.
 - 목표는 \`{id, period, title, weight, parent, target, due}\`입니다. 주 목표는 월 아래, 월 목표는 분기 아래, 분기 목표는 필요하면 연 아래에 둡니다.
+- \`period\`는 \`year\`, \`quarter\`, \`month\`, \`week\` 중 하나입니다. \`weight\`는 1에서 5의 정수이고 5가 가장 중요합니다. \`parent\`는 같은 팀 목표의 id 또는 null, \`target\`은 글 또는 null, \`due\`는 \`YYYY-MM-DD\` 또는 null입니다.
 - 소유자 시간이 필요한 주 목표에 \`ownerMinutes\`(분)와 안건의 \`owner.channels\`에서 고른 \`channel\`을 넣습니다.
 - 안건의 \`limits\`, \`models\`, \`seeds\`를 따릅니다. 팀과 담당자 예산은 주간 달러 금액으로 쓰고, 리더와 담당자 예산의 합은 팀 예산을 넘지 않게 합니다.
 - \`${cli} org plan propose --file <file>\`로 제출합니다. 거절되면 지목된 필드를 고쳐 다시 제출합니다.
