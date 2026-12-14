@@ -326,3 +326,49 @@ test("scaffold over the result writes nothing", () => {
 	scaffold({ home: HOME, registry: result.registry, cli: CLI, ...io, write: (file) => written.push(file) });
 	assert.deepEqual(written, []);
 });
+
+function withOwnerTime(goalIndex = 3) {
+	const candidate = plan();
+	Object.assign(candidate.teams[0].goals[goalIndex], { ownerMinutes: 45, channel: "회사" });
+	return candidate;
+}
+
+test("validatePlan accepts owner time and a named channel on a week goal", () => {
+	assert.deepEqual(validatePlan(withOwnerTime(), ctx()), []);
+});
+
+test("validatePlan refuses owner time and channel on a month goal with bad_goal", () => {
+	assert.deepEqual(validatePlan(withOwnerTime(2), ctx())[0], { code: "bad_goal", path: "teams[0].goals[2]" });
+});
+
+test("normalizePlan retains the owner-time fields", () => {
+	const goal = normalizePlan(withOwnerTime(), { seeds: SEEDS }).teams[0].goals[3];
+	assert.equal(goal.ownerMinutes, 45);
+	assert.equal(goal.channel, "회사");
+});
+
+test("planLines shows the owner minute value beside its goal title", () => {
+	const candidate = normalizePlan(withOwnerTime(), { seeds: SEEDS });
+	const { title, ownerMinutes } = candidate.teams[0].goals[3];
+	const line = planLines(candidate).find((entry) => entry.includes(title));
+	assert.ok(line.endsWith(`${ownerMinutes ?? 45}분`));
+});
+
+test("planDigest changes independently with the owner minutes and channel", () => {
+	const candidate = withOwnerTime();
+	const digest = (value) => planDigest(normalizePlan(value, { seeds: SEEDS }));
+	const original = digest(candidate);
+	candidate.teams[0].goals[3].ownerMinutes = 60;
+	assert.notEqual(digest(candidate), original);
+	candidate.teams[0].goals[3].ownerMinutes = 45;
+	candidate.teams[0].goals[3].channel = "here";
+	assert.notEqual(digest(candidate), original);
+});
+
+test("accepting a normalized plan writes the owner-time fields into goals.json", () => {
+	const candidate = normalizePlan(withOwnerTime(), { seeds: SEEDS });
+	const { writes } = planChanges(candidate, { ...ctx(), at: AT, cli: CLI });
+	const { json } = writes.find(([key]) => key === "product/goals.json")[1];
+	assert.equal(json[3].ownerMinutes, 45);
+	assert.equal(json[3].channel, "회사");
+});

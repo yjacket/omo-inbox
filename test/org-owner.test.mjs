@@ -155,3 +155,62 @@ test("mergeProfile appends unique evidence and new items, updating time only on 
 		],
 	});
 });
+
+test("a table channel derives the same totals and activity as the original samples", () => {
+	const here = everyDay([9, 21, 21, 22]);
+	const result = routine({ here, office: { table: routineTable(here, tz), activeDays: 28 } });
+	const activity = ({ total, hours, weekdays }) => ({ total, hours, weekdays });
+	assert.deepEqual(activity(result.channels.office), activity(result.channels.here));
+});
+
+test("a table channel keeps its table and given distinct-day count outside the instant filter", () => {
+	const table = routineTable(everyDay([9]), tz);
+	const { here } = routine({ here: { table, activeDays: 22 } }, { days: 1 }).channels;
+	assert.strictEqual(here.table, table);
+	assert.equal(here.activeDays, 22);
+	assert.equal(here.total, 28);
+});
+
+const zeroTable = () => Array.from({ length: 7 }, () => Array(24).fill(0));
+for (const [name, corrupt] of [
+	["six rows", (table) => { table.pop(); }],
+	["negative count", (table) => { table[1][2] = -1; }],
+	["string count", (table) => { table[1][2] = "2"; }],
+	["missing cell", (table) => { delete table[1][2]; }],
+]) {
+	test(`a table with ${name} becomes an empty channel`, () => {
+		const table = zeroTable();
+		corrupt(table);
+		const result = routine({ here: { table, activeDays: 21 } });
+		assert.deepEqual(result, routine({ here: [] }));
+	});
+}
+
+function companyChannel() {
+	// The contract gives rounded marginals, not the individual counts. Reproduce the marginals.
+	const hourly = [7, 7, 7, 5, 1, 1, 1, 0, 0, 4, 3, 2, 5, 6, 6, 8, 6, 5, 8, 4, 4, 3, 5, 4];
+	return { table: [4, 6, 19, 21, 23, 21, 6].map((day) => hourly.map((hour) => hour * day)), activeDays: 26 };
+}
+
+test("the measured company's hour and weekday shares determine when its channel is active", () => {
+	const { office } = routine({ here: [], office: companyChannel() }).channels;
+	assert.deepEqual(marked(office.hours), [0, 1, 2, 3, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]);
+	assert.deepEqual(marked(office.weekdays), [2, 3, 4, 5]);
+});
+
+test("quiet time is the longest run inactive in both the instant and table channels", () => {
+	const here = everyDay([0, 1, 2, 3, 5, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]);
+	const result = routine({ here, office: companyChannel() });
+	assert.deepEqual(marked(result.quiet), [6, 7, 8]);
+});
+
+test("dominance compares each table's share of its own total, not the raw counts", () => {
+	const office = { table: zeroTable(), activeDays: 14 };
+	for (const row of office.table) {
+		row[21] = 100;
+		row[22] = 100;
+	}
+	const result = routine({ here: everyDay([21]), office });
+	assert.equal(isDominant(result, "here", at(0, 21)), true);
+	assert.equal(isDominant(result, "office", at(0, 21)), false);
+});

@@ -51,10 +51,21 @@ export function buildRoutine({ channels, nowMs, tz, days = 28, minDays = 7, hour
 	const offset = offsetMs(tz);
 	const from = nowMs - days * DAY_MS;
 	const byChannel = Object.fromEntries(Object.entries(channels).map(([id, samples]) => {
-		const recent = samples.filter((at) => from <= at && at <= nowMs);
-		const total = recent.length;
-		const activeDays = new Set(recent.map((at) => Math.floor((at + offset) / DAY_MS))).size;
-		const table = countTable(recent, offset);
+		let total, activeDays, table;
+		const input = samples?.table;
+		if (!Array.isArray(samples) && Array.isArray(input) && input.length === 7
+			&& Number.isInteger(samples.activeDays) && samples.activeDays >= 0
+			&& [...input].every((row) => Array.isArray(row) && row.length === 24
+				&& [...row].every((count) => Number.isFinite(count) && count >= 0))) {
+			table = input;
+			total = sum(table.map(sum));
+			activeDays = samples.activeDays;
+		} else {
+			const recent = Array.isArray(samples) ? samples.filter((at) => from <= at && at <= nowMs) : [];
+			total = recent.length;
+			activeDays = new Set(recent.map((at) => Math.floor((at + offset) / DAY_MS))).size;
+			table = countTable(recent, offset);
+		}
 		const hourly = Array.from({ length: 24 }, (_, hour) => hourlyCount(table, hour));
 		const hourlyThreshold = hourShare * Math.max(...hourly);
 		const dailyThreshold = dayShare * (total / 7);
