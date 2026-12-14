@@ -1,7 +1,12 @@
+import { tzOffsetMin as offsetOfTz } from "./policy.mjs";
 import { OrgError } from "./store.mjs";
 
-const DAY_MS = 24 * 60 * 60 * 1000;
-const SOURCES = new Set(["owner", "head", "import"]);
+const MINUTE_MS = 60000;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+const SOURCES = new Set(["owner", "head", "import", "chief"]);
+
+export const FIXED_QUIET = Object.freeze({ from: "23:00", to: "08:00" });
 
 function fail(code, message) {
 	throw new OrgError(code, message);
@@ -43,6 +48,24 @@ function minuteOfDay(value) {
 	return Number(match[1]) * 60 + Number(match[2]);
 }
 
+function resolveQuiet(quiet, routine, urgency) {
+	if (quiet == null || quiet === false) return null;
+	if (quiet === "auto") {
+		const here = routine?.channels?.here;
+		if (routine?.known === true && here) {
+			const mask = urgency === "now" ? routine.quiet : here.hours?.map((active) => !active);
+			if (mask?.length === 24 && !mask.every(Boolean)) return mask;
+		}
+		quiet = FIXED_QUIET;
+	}
+	if (typeof quiet !== "object") fail("bad_quiet", "quiet must be auto or a fixed window");
+	return { from: minuteOfDay(quiet.from), to: minuteOfDay(quiet.to) };
+}
+
+function hourOf(local) {
+	return new Date(local).getUTCHours();
+}
+
 function isQuiet(minute, quiet) {
 	if (quiet.from === quiet.to) return false;
 	if (quiet.from < quiet.to) return minute >= quiet.from && minute < quiet.to;
@@ -50,12 +73,16 @@ function isQuiet(minute, quiet) {
 }
 
 function leaveQuiet(at, quiet, offset) {
-	const local = at + offset * 60000;
+	let local = at + offset;
+	if (Array.isArray(quiet)) {
+		while (quiet[hourOf(local)]) local = (Math.floor(local / HOUR_MS) + 1) * HOUR_MS;
+		return local - offset;
+	}
 	const dayStart = Math.floor(local / DAY_MS) * DAY_MS;
-	if (!isQuiet((local - dayStart) / 60000, quiet)) return at;
-	let end = dayStart + quiet.to * 60000;
+	if (!isQuiet((local - dayStart) / MINUTE_MS, quiet)) return at;
+	let end = dayStart + quiet.to * MINUTE_MS;
 	if (end <= local) end += DAY_MS;
-	return end - offset * 60000;
+	return end - offset;
 }
 
 /** The calendar is `{v:1, items:[{id, org, start, end, title, source}]}`; instants are ISO strings. */
@@ -105,12 +132,12 @@ export function importSlots(calendar, org, slots) {
  * The earliest instant at or after now that is minGapMin after the last nudge and outside
  * the quiet hours and every busy slot. Returned as epoch milliseconds.
  */
-export function nextNudgeAt({ nowMs, lastNudgeAt, minGapMin, quiet, tzOffsetMin, busy }) {
-	const offset = zone(tzOffsetMin);
-	const gapMs = Math.max(0, Number(minGapMin ?? 0) || 0) * 60000;
+export function nextNudgeAt({ nowMs, lastNudgeAt, minGapMin, quiet, tzOffsetMin, busy, routine, urgency = "now" }) {
+	const hours = resolveQuiet(quiet, routine, urgency);
+	const offset = (Array.isArray(hours) ? offsetOfTz(routine.tz) : zone(tzOffsetMin)) * MINUTE_MS;
+	const gapMs = Math.max(0, Number(minGapMin ?? 0) || 0) * MINUTE_MS;
 	let at = toMs(nowMs, "nowMs");
 	if (lastNudgeAt != null) at = Math.max(at, toMs(lastNudgeAt, "lastNudgeAt") + gapMs);
-	const hours = quiet ? { from: minuteOfDay(quiet.from), to: minuteOfDay(quiet.to) } : null;
 	const slots = (busy ?? []).map((slot) => ({
 		start: toMs(slot.start, "busy start"),
 		end: toMs(slot.end, "busy end"),
@@ -123,6 +150,31 @@ export function nextNudgeAt({ nowMs, lastNudgeAt, minGapMin, quiet, tzOffsetMin,
 		}
 		if (at === before) return at;
 	}
+}
+
+/** The most recent owner day and the first non-urgent notice time in it. */
+export function ownerDay({ nowMs, quiet, routine, tzOffsetMin }) {
+	const hours = resolveQuiet(quiet, routine, "now");
+	const mask = Array.isArray(hours);
+	const offset = (mask ? offsetOfTz(routine.tz) : zone(tzOffsetMin)) * MINUTE_MS;
+	const local = toMs(nowMs, "nowMs") + offset;
+	let start = Math.floor(local / DAY_MS) * DAY_MS;
+	if (mask && hours.some(Boolean)) {
+		const boundary = Math.floor(local / HOUR_MS) * HOUR_MS;
+		for (let at = boundary; at >= boundary - 48 * HOUR_MS; at -= HOUR_MS) {
+			if (hours[hourOf(at - HOUR_MS)] && !hours[hourOf(at)]) {
+				start = at;
+				break;
+			}
+		}
+	} else if (!mask && hours && hours.from !== hours.to) {
+		start += hours.to * MINUTE_MS;
+		if (start > local) start -= DAY_MS;
+	}
+	const key = new Date(start).toISOString().slice(0, 10);
+	start -= offset;
+	const due = nextNudgeAt({ nowMs: start, quiet, tzOffsetMin, routine, urgency: "soon" });
+	return { key, start, due };
 }
 
 /** How many of the shown times fall on the local day of nowMs. */

@@ -525,3 +525,42 @@ test("the same sweep twice on unchanged input returns equal output and leaves th
 	assert.deepEqual(run(input), run(input));
 	assert.deepEqual(input, before);
 });
+
+const AUTO_POLICY = { ...DEFAULT_POLICY, nudge: { ...DEFAULT_POLICY.nudge, quiet: "auto" } };
+const ROUTINE = {
+	known: true,
+	tz: "+09:00",
+	quiet: Array.from({ length: 24 }, (_, hour) => hour >= 6 && hour < 9),
+	channels: { here: { hours: Array.from({ length: 24 }, (_, hour) => hour === 4 || hour === 5 || hour >= 13) } },
+};
+
+test("a quiet routine hour holds a decision until the first sweep outside quiet", () => {
+	const fresh = proposal();
+	const input = { proposals: [fresh], policy: AUTO_POLICY, routine: ROUTINE };
+	const end = NOW - 3 * HOUR;
+	const held = run({ ...input, nowMs: end - 1 });
+	assert.deepEqual([keys(held), only(held, "proposal.shown"), held.last.pushes], [[], [], []]);
+	assert.deepEqual(keys(run({ ...input, nowMs: end, last: held.last })), [`proposal:${fresh.id}`]);
+});
+
+test("an active 04:00 allows a decision through the sweep", () => {
+	const fresh = proposal();
+	const result = run({ proposals: [fresh], policy: AUTO_POLICY, routine: ROUTINE, nowMs: NOW - 8 * HOUR });
+	assert.deepEqual(keys(result), [`proposal:${fresh.id}`]);
+});
+
+test("an inactive nonquiet hour holds a finished report while allowing a decision", () => {
+	const fresh = proposal();
+	const items = [work({ state: "done", report: { speakable: "finished" } })];
+	const input = { items, policy: AUTO_POLICY, routine: ROUTINE };
+	const first = run({ ...input, proposals: [fresh] });
+	assert.deepEqual(keys(first), [`proposal:${fresh.id}`]);
+	const held = run({ ...input, last: first.last });
+	assert.deepEqual(keys(held), []);
+	assert.deepEqual(keys(run({ ...input, nowMs: NOW + HOUR, last: held.last })), [`report:${items[0].id}`]);
+});
+
+test("showing a card at 05:30 sets its next time after the routine quiet hours", () => {
+	const result = run({ proposals: [proposal()], policy: AUTO_POLICY, routine: ROUTINE, nowMs: NOW - 6.5 * HOUR });
+	assert.deepEqual(only(result, "proposal.shown").map(({ args }) => args.nextAt), [NOW - 3 * HOUR]);
+});

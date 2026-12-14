@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { conflicts, importSlots, nextNudgeAt, pushesToday, putItem, removeItem } from "../src/org/schedule.mjs";
+import * as schedule from "../src/org/schedule.mjs";
 
 const TZ = 540;
 const QUIET = { from: "23:00", to: "08:00" };
@@ -100,4 +101,106 @@ test("pushesToday counts the local day of tzOffsetMin, not the machine day", () 
 		TZ,
 	);
 	assert.equal(count, 1);
+});
+
+const local = (time, day = "02") => Date.parse(`2026-03-${day}T${time}:00+09:00`);
+const mask = (isSet) => Array.from({ length: 24 }, (_, hour) => isSet(hour));
+const routine = {
+	known: true,
+	tz: "+09:00",
+	quiet: mask((hour) => hour >= 6 && hour < 13),
+	channels: { here: { hours: mask((hour) => hour === 4 || hour >= 13), weekdays: Array(7).fill(false) } },
+};
+const auto = (time, options = {}) => nextNudgeAt({ nowMs: local(time), quiet: "auto", tzOffsetMin: TZ, ...options });
+
+test("auto without a routine keeps the fixed quiet window", () => {
+	assert.equal(auto("23:30"), local("08:00", "03"));
+	assert.deepEqual(schedule.FIXED_QUIET, QUIET);
+});
+
+test("an urgent notice waits for the end of the routine quiet run", () => {
+	assert.equal(auto("06:35", { routine }), local("13:00"));
+});
+
+test("an urgent notice at an active 04:00 stays put", () => {
+	assert.equal(auto("04:00", { routine }), local("04:00"));
+});
+
+test("an inactive nonquiet hour holds a soon notice but not an urgent one", () => {
+	assert.equal(auto("05:30", { routine, urgency: "soon" }), local("13:00"));
+	assert.equal(auto("05:30", { routine, urgency: "now" }), local("05:30"));
+});
+
+test("a soon notice can go in an active hour on an inactive weekday", () => {
+	assert.equal(auto("14:30", { routine, urgency: "soon" }), local("14:30"));
+});
+
+test("a fixed quiet window wins over a known routine", () => {
+	assert.equal(auto("04:00", { quiet: QUIET, routine }), local("08:00"));
+});
+
+test("null quiet never holds a notice even in a quiet routine hour", () => {
+	assert.equal(auto("06:30", { quiet: null, routine, urgency: "soon" }), local("06:30"));
+});
+
+test("a soon notice falls back to fixed quiet when here has no active hours", () => {
+	const inactive = { ...routine, channels: { here: { hours: mask(() => false) } } };
+	assert.equal(auto("04:00", { routine: inactive, urgency: "soon" }), local("08:00"));
+});
+
+test("auto with no here channel falls back to fixed quiet", () => {
+	assert.equal(auto("04:00", { routine: { ...routine, channels: {} } }), local("08:00"));
+});
+
+test("auto falls back rather than looping on an all-quiet routine", () => {
+	assert.equal(auto("04:00", { routine: { ...routine, quiet: mask(() => true) } }), local("08:00"));
+});
+
+test("a quiet setting other than auto, a window or no quiet is bad_quiet", () => {
+	assert.throws(() => auto("12:00", { quiet: "night" }), { code: "bad_quiet" });
+	assert.throws(() => auto("12:00", { quiet: 0 }), { code: "bad_quiet" });
+});
+
+test("a busy slot is rechecked against routine hours in the routine zone", () => {
+	const zoned = { ...routine, tz: "+08:30", quiet: mask((hour) => hour === 6 || hour === 7) };
+	const busy = [{ start: local("06:00"), end: local("07:20") }];
+	assert.equal(auto("06:00", { routine: zoned, busy }), local("08:30"));
+});
+
+test("ownerDay belongs to the latest end of the 06–12 quiet run", () => {
+	const day = (time) => schedule.ownerDay({ nowMs: local(time), quiet: "auto", routine, tzOffsetMin: TZ });
+	const start = local("13:00");
+	const yesterday = local("13:00", "01");
+	assert.deepEqual(day("15:00"), { key: "2026-03-02", start, due: start });
+	assert.deepEqual(day("02:00"), { key: "2026-03-01", start: yesterday, due: yesterday });
+});
+
+test("ownerDay can begin before the first active hour here", () => {
+	const twoChannels = { ...routine, quiet: mask((hour) => hour >= 6 && hour < 9) };
+	const day = schedule.ownerDay({ nowMs: local("15:00"), quiet: "auto", routine: twoChannels, tzOffsetMin: TZ });
+	assert.deepEqual(day, { key: "2026-03-02", start: local("09:00"), due: local("13:00") });
+});
+
+test("ownerDay with a fixed window begins at the latest end of the window", () => {
+	const day = schedule.ownerDay({ nowMs: local("07:00"), quiet: QUIET, routine, tzOffsetMin: TZ });
+	const start = local("08:00", "01");
+	assert.deepEqual(day, { key: "2026-03-01", start, due: start });
+});
+
+test("ownerDay with no quiet time begins at local midnight", () => {
+	for (const quiet of [null, { from: "08:30", to: "08:30" }]) {
+		const day = schedule.ownerDay({ nowMs: local("07:00"), quiet, routine, tzOffsetMin: TZ });
+		const start = local("00:00");
+		assert.deepEqual(day, { key: "2026-03-02", start, due: start });
+	}
+});
+
+test("putItem accepts a chief placement", () => {
+	const slot = item("a", "acme", "2026-03-02T00:00:00Z", "2026-03-02T01:00:00Z", "chief");
+	assert.deepEqual(putItem(EMPTY, slot).items, [slot]);
+});
+
+test("putItem still refuses unknown sources", () => {
+	const slot = item("a", "acme", "2026-03-02T00:00:00Z", "2026-03-02T01:00:00Z", "boss");
+	assert.throws(() => putItem(EMPTY, slot), { code: "bad_source" });
 });
