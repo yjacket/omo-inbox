@@ -6,6 +6,7 @@ import { omoPathFor } from "./reopen.mjs";
  * The organization's fast model seam (plan todo 25). Every call is one tool-less `omo -p` run against a temp file
  * that holds the system text and the prompt, so a model answers from an attached file and nothing in the prompt
  * reaches argv or a log line. Models are tried in order; a timeout or a non-zero exit moves to the next one.
+ * A `warm` request first asks the kept-alive `brain` (src/org-brain.mjs) and falls back to the one-shot runs.
  */
 
 export const GUARD_FLAGS = ["--no-session", "-ne", "-ns", "-nc", "--no-tools"];
@@ -15,7 +16,7 @@ export const DEFAULT_FAST = ["anthropic-subscription/claude-sonnet-5", "chatgpt-
 const INSTRUCTION = "Follow the attached file and answer with nothing else.";
 const WINDOW_MS = 60 * 60 * 1000;
 
-export function createOrgModel({ env = {}, exists = fs.existsSync, spawnImpl, tmpDir, writeFile = fs.writeFileSync, removeFile = (file) => fs.rmSync(file, { force: true }), setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now, maxCallsPerHour = 120, log = () => {} } = {}) {
+export function createOrgModel({ env = {}, exists = fs.existsSync, spawnImpl, tmpDir, writeFile = fs.writeFileSync, removeFile = (file) => fs.rmSync(file, { force: true }), setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now, maxCallsPerHour = 120, brain = null, log = () => {} } = {}) {
 	let sequence = 0;
 	const calls = [];
 	const sinks = new Map();
@@ -34,12 +35,12 @@ export function createOrgModel({ env = {}, exists = fs.existsSync, spawnImpl, tm
 		const entry = Array.isArray(answers) ? answers[state.next] : undefined;
 		if (entry === undefined || entry === null) return { ok: false, code: "unavailable" };
 		state.next += 1;
-		if (typeof entry === "string") return { ok: true, text: entry, model: request.models[0] ?? null };
+		if (typeof entry === "string") return { ok: true, text: entry, model: request.models[0] ?? null, ms: 0, warm: false };
 		if (entry.ok === false) return { ok: false, code: entry.code ?? "unavailable" };
-		return { ok: true, text: String(entry.text ?? ""), model: entry.model ?? request.models[0] ?? null };
+		return { ok: true, text: String(entry.text ?? ""), model: entry.model ?? request.models[0] ?? null, ms: 0, warm: false };
 	}
 
-	function attempt(omo, { model, file, thinking, timeoutMs }) {
+	function attempt(omo, { model, file, thinking, timeoutMs, systemPrompt }) {
 		return new Promise((resolve) => {
 			const startedAt = now();
 			let settled = false;
@@ -55,7 +56,8 @@ export function createOrgModel({ env = {}, exists = fs.existsSync, spawnImpl, tm
 				resolve(result);
 			};
 			try {
-				child = spawnImpl(omo, ["-p", ...GUARD_FLAGS, "--model", model, "--thinking", thinking, `@${file}`, INSTRUCTION], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"], env });
+				const identity = systemPrompt ? ["--system-prompt", systemPrompt] : [];
+				child = spawnImpl(omo, ["-p", ...GUARD_FLAGS, "--model", model, "--thinking", thinking, ...identity, `@${file}`, INSTRUCTION], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"], env });
 			} catch (error) {
 				log(`org-model ${model} spawn failed ${error?.message ?? error}`);
 				resolve({ ok: false });
@@ -93,7 +95,13 @@ export function createOrgModel({ env = {}, exists = fs.existsSync, spawnImpl, tm
 			return { ok: false, code: "rate" };
 		}
 		calls.push(at);
-		if (env.INBOX_ORG_MODEL_SINK) return sinkAnswer(env.INBOX_ORG_MODEL_SINK, { purpose, system: request.system, prompt: request.prompt, models, thinking, timeoutMs });
+		const { systemPrompt } = request;
+		const warm = request.warm === true;
+		if (env.INBOX_ORG_MODEL_SINK) return sinkAnswer(env.INBOX_ORG_MODEL_SINK, { purpose, systemPrompt, system: request.system, prompt: request.prompt, models, thinking, timeoutMs, warm });
+		if (warm && brain) {
+			const answer = await brain.ask({ systemPrompt, prompt: [request.system, request.prompt].filter(Boolean).join("\n\n"), model: models[0], thinking, timeoutMs });
+			if (answer.ok) return answer;
+		}
 		const omo = omoPathFor(env, exists);
 		if (!omo) {
 			log(`org-model unavailable ${purpose ?? ""}`);
@@ -108,8 +116,8 @@ export function createOrgModel({ env = {}, exists = fs.existsSync, spawnImpl, tm
 		}
 		try {
 			for (const model of models) {
-				const result = await attempt(omo, { model, file, thinking, timeoutMs });
-				if (result.ok) return result;
+				const result = await attempt(omo, { model, file, thinking, timeoutMs, systemPrompt });
+				if (result.ok) return { ...result, ms: now() - at, warm: false };
 			}
 			return { ok: false, code: "unavailable" };
 		} finally {
