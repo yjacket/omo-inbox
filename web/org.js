@@ -874,7 +874,27 @@ function pauseGroup() {
 
 function drawSettings() {
 	const key = "policy:voice.allowed";
-	const allowed = data.state.policy.voice.allowed;
+	const modelKey = "voice.brain.models";
+	const modelAction = `policy:${modelKey}`;
+	const { policy, modelOptions } = data.state;
+	const { allowed, brain } = policy.voice;
+	const [primary] = brain.models;
+	const model = selectOf("voice-model", modelOptions.models.map((id) => [id, id]), primary);
+	if (!modelOptions.models.includes(primary)) {
+		model.prepend(h("option", { value: primary, disabled: true }, `${primary} (사용할 수 없음)`));
+		model.value = primary;
+	}
+	// paint compares markup, so the policy selection must be an attribute as well as a value.
+	model.selectedOptions[0].defaultSelected = true;
+	model.dataset.fk = modelAction;
+	if (busy.has(modelAction)) model.setAttribute("aria-disabled", "true");
+	model.addEventListener("change", () => {
+		const selected = model.value;
+		model.value = primary;
+		if (selected === primary || !modelOptions.models.includes(selected)) return;
+		const value = [...new Set([selected, ...brain.models])];
+		void run(modelAction, () => command("policy.set", { key: modelKey, value }));
+	});
 	return [
 		h(
 			"div",
@@ -901,6 +921,9 @@ function drawSettings() {
 			),
 		),
 		noteLine(key),
+		h("div", { class: "rows" },
+			h("label", { class: "row" }, h("span", { class: "title" }, "대화 모델"), model)),
+		noteLine(modelAction),
 		...pauseGroup(),
 	];
 }

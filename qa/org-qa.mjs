@@ -311,11 +311,16 @@ async function open(next, hash = "") {
 	await waitFor("Array.isArray(window.__requests) && document.getElementById('app') !== null", "the page script");
 }
 
-async function shot(scenario) {
+async function shot(scenario, selector) {
 	if (!SCREENS) return;
 	await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
-	const page = await ev("({ w: document.documentElement.scrollWidth, h: document.documentElement.scrollHeight })");
-	const res = await cdp("Page.captureScreenshot", { format: "png", captureBeyondViewport: true, clip: { x: 0, y: 0, width: page.w, height: page.h, scale: 1 } });
+	const clip = selector
+		? await ev(`(() => {
+			const { left, top, width, height } = document.querySelector(${fmt(selector)}).getBoundingClientRect();
+			return { x: left + scrollX, y: top + scrollY, width, height };
+		})()`)
+		: await ev("({ x: 0, y: 0, width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight })");
+	const res = await cdp("Page.captureScreenshot", { format: "png", captureBeyondViewport: true, clip: { ...clip, scale: 1 } });
 	fs.writeFileSync(path.join(SCREENS, `35-${scenario}-${size.width}.png`), Buffer.from(res.data, "base64"));
 }
 
@@ -660,6 +665,39 @@ try {
 	await waitFor("!document.getElementById('confirmSheet').open && document.querySelector('#settingsBody input[data-vendor=\"openai-live\"]').checked === false", "the switch follows the policy");
 	made = await posts(mark);
 	check("S11: once the sheet is accepted policy.voice.allowed no longer holds the vendor", fmt(allowed()) === fmt(["webspeech", "gemini-live"]) && made.some((entry) => entry.url === "/api/org/confirm") && made.at(-1).status === 200, fmt(made.map((entry) => [entry.url, entry.status])));
+
+	console.log("\n== S12 conversation model");
+	const voiceModel = "#settingsBody select[name=voice-model]";
+	const voiceModelNode = `document.querySelector(${fmt(voiceModel)})`;
+	const voiceModels = [];
+	for (const next of SIZES) {
+		await open(next, "#settings");
+		await boardDrawn();
+		const { modelOptions, policy } = await get("/api/org/state");
+		const before = policy.voice.brain.models;
+		const chosen = modelOptions.models.find((id) => id !== before[0]);
+		const selected = await ev(`${voiceModelNode}?.value ?? null`);
+		if (!chosen || selected !== before[0]) {
+			voiceModels.push({ width: next.width, before: before[0], selected, chosen, ok: false });
+			continue;
+		}
+
+		await ev(`(() => {
+			const select = ${voiceModelNode};
+			select.value = ${fmt(chosen)};
+			select.dispatchEvent(new Event("change", { bubbles: true }));
+			return true;
+		})()`);
+		await waitFor("window.__requests.some((entry) => entry.body?.args?.key === 'voice.brain.models' && entry.answer !== null)", "the conversation model command answers");
+		const stored = readJson(path.join(orgDir, "policy.json")).voice.brain.models;
+		await open(next, "#settings");
+		await boardDrawn();
+		const reloaded = await ev(`${voiceModelNode}?.value ?? null`);
+		const expected = [chosen, ...new Set(before.filter((id) => id !== chosen))];
+		voiceModels.push({ width: next.width, chosen, stored, reloaded, ok: fmt(stored) === fmt(expected) && reloaded === chosen });
+		await shot("s12-settings", "#settings");
+	}
+	check("S12: choosing a conversation model changes the primary in policy.json and survives reload at both widths", voiceModels.every((entry) => entry.ok), fmt(voiceModels));
 
 	// ===== S13 and S14: a stale item, a paused organization and 재개 ===================================
 	console.log("\n== S13 stale item, S14 pause");
