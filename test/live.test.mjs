@@ -32,7 +32,7 @@ test("a card voice session uses an allowed vendor without conversation tools or 
 	}
 });
 
-const LIVE_TOOLS = ["get_brief", "org_status", "draft_instruction", "revise_instruction", "confirm_instruction", "cancel_instruction", "next_item", "answer", "later", "topic", "where_are_we", "say_to_session", "show", "proposal_signal"];
+const LIVE_TOOLS = ["get_brief", "org_status", "org_overview", "draft_instruction", "revise_instruction", "confirm_instruction", "cancel_instruction", "next_item", "answer", "later", "topic", "where_are_we", "say_to_session", "show", "proposal_signal"];
 const START = Date.UTC(2026, 11, 8, 1, 0, 0);
 const MINUTE = 60 * 1000;
 const OPENAI_KEY = "sk-test-openai-0123456789abcdefXYZ";
@@ -42,6 +42,18 @@ const REGISTRY = {
 	orgs: [{ id: "dev", name: "개발", headId: "lead", finalGoals: [], budget: { period: "week", usd: 100 }, remote: null }],
 	personas: [{ id: "lead", org: "dev", kind: "head", name: "한결", role: "개발 팀장", state: "active" }],
 	bannedNames: [],
+};
+/** What org.query.state() answers: a chief, a head and one role persona. */
+const ORG_STATE = {
+	paused: false,
+	orgs: [{ id: "dev", name: "개발", headId: "lead", finalGoals: [], goals: [{ id: "g-1", title: "출시", state: "open" }] }],
+	personas: [
+		{ id: "chief", org: "office", kind: "chief", name: "단비", mission: "소유자를 돕는다", owns: [], running: false },
+		{ id: "lead", org: "dev", kind: "head", name: "한결", mission: "", owns: [], running: false },
+		{ id: "ui", org: "dev", kind: "role", name: "새봄", mission: "", owns: ["화면"], running: false },
+	],
+	counts: { active: 2, done: 1 },
+	openProposals: 1,
 };
 
 /** `deliver` stands for the server's facade, which sends a confirmed session message itself. */
@@ -98,7 +110,7 @@ function fakeOrg({ on = true, deliver = () => true } = {}) {
 		},
 		query: {
 			proposals: ({ id }) => [proposals.get(id)].filter(Boolean),
-			state: () => ({ orgs: REGISTRY.orgs, personas: REGISTRY.personas, counts: { active: 2, done: 1 }, openProposals: 1 }),
+			state: () => ORG_STATE,
 			digest: () => digest.slice(0, 1),
 			actorForSession: (sessionId) => (personaSessions.has(sessionId) ? { kind: "head", personaId: "lead" } : null),
 			whereAreWe: () => ({ current: { title: "출시" }, open: [], parked: [] }),
@@ -115,6 +127,8 @@ function setup({ keys = {}, env = {}, voice = {}, config = {}, model, fetchImpl,
 	const completes = [];
 	const logs = [];
 	const box = { policy: { ...DEFAULT_POLICY, voice: { ...DEFAULT_POLICY.voice, ...voice } } };
+	// The key file as the server reads it at every call: a test changes it in place.
+	const keyFile = { openai: null, gemini: null, ...keys };
 	const org = fakeOrg({ on, deliver: (message) => (sends.push(message), true) });
 	const fetchFake = fetchImpl ?? (async (url, init) => {
 		fetches.push({ url, init, body: JSON.parse(init.body) });
@@ -125,7 +139,7 @@ function setup({ keys = {}, env = {}, voice = {}, config = {}, model, fetchImpl,
 		home,
 		now: () => clock.ms,
 		fetchImpl: fetchFake,
-		keys: { openai: null, gemini: null, ...keys },
+		keys: () => keyFile,
 		config,
 		env,
 		policy: () => box.policy,
@@ -144,7 +158,7 @@ function setup({ keys = {}, env = {}, voice = {}, config = {}, model, fetchImpl,
 			timer.cleared = true;
 		},
 	});
-	return { live, home, cleanup, clock, timers, fetches, sends, completes, logs, box, org };
+	return { live, home, cleanup, clock, timers, fetches, sends, completes, logs, box, org, keyFile };
 }
 
 let turnNo = 0;
@@ -196,7 +210,7 @@ test("vendorFor picks by key, allow list, fake flag and metered minutes", () => 
 
 test("choose answers the vendor and the limits and contacts nobody", async () => {
 	const none = setup();
-	assert.deepEqual(await none.live.choose({ convId: "c1" }), { vendor: "webspeech", limits: { idleEndMin: 5, rate: 1, maxSessionMin: 120 } });
+	assert.deepEqual(await none.live.choose({ convId: "c1" }), { vendor: "webspeech", limits: { idleEndMin: 5, rate: 1, maxSessionMin: 120 }, fallback: null });
 	none.cleanup();
 	const empty = setup({ keys: { openai: OPENAI_KEY, gemini: GEMINI_KEY }, voice: { allowed: [] } });
 	assert.equal((await empty.live.choose({ convId: "c1" })).vendor, "text");
@@ -363,7 +377,7 @@ test("a start after a pause counts the two streams and not the pause", async () 
 		stream(ctx, "c1", "gemini-live", 10 * MINUTE);
 		ctx.clock.ms += pause * MINUTE;
 		ctx.live.watch({ convId: "c1", vendor: "gemini-live" });
-		assert.deepEqual(await ctx.live.choose({ convId: "c1" }), { vendor: "gemini-live", limits: { idleEndMin: 5, rate: 1, maxSessionMin: 110 } }, String(pause));
+		assert.deepEqual(await ctx.live.choose({ convId: "c1" }), { vendor: "gemini-live", limits: { idleEndMin: 5, rate: 1, maxSessionMin: 110 }, fallback: null }, String(pause));
 		await ctx.live.session({ convId: "c1", vendor: "gemini-live" });
 		stream(ctx, "c1", "gemini-live", 5 * MINUTE);
 		assert.equal((await ctx.live.choose({ convId: "c2" })).limits.maxSessionMin, 105, String(pause));
@@ -1030,4 +1044,226 @@ test("close answers every held watch with the current choice and clears its time
 	assert.deepEqual(await other, { vendorAllowed: false });
 	assert.deepEqual(ctx.timers.map((timer) => timer.cleared), [true, true]);
 	ctx.cleanup();
+});
+
+// --- contract G2 section D -------------------------------------------------------------------------------
+
+const answering = (requests, extra = {}) => ({ complete: async (request) => (requests.push(request), { ok: true, text: JSON.stringify({ say: "네.", tool: null }), model: "m", ms: 0, warm: true, ...extra }) });
+const roleLines = (block) => block.split("\n").filter((line) => /^(?:owner|assistant): /.test(line));
+const resumeOf = (prompt) => prompt.slice(prompt.indexOf("[이어지는 대화]")).split("\n\n")[0];
+
+test("D1 a key written after the start changes the next choose", async (t) => {
+	const ctx = setup();
+	t.after(ctx.cleanup);
+	assert.equal((await ctx.live.choose({ convId: "c1" })).vendor, "webspeech");
+	ctx.keyFile.openai = OPENAI_KEY;
+	assert.equal((await ctx.live.choose({ convId: "c1" })).vendor, "openai-live");
+	assert.deepEqual(ctx.live.inputVendors(), ["openai-live"]);
+});
+
+test("D2 a turn asks the warm brain with the static system prompt, the policy models and the facts", async (t) => {
+	const requests = [];
+	const ctx = setup({ model: answering(requests) });
+	t.after(ctx.cleanup);
+	await ctx.live.turn({ convId: "c1", turnId: "u1", text: "안녕" });
+	assert.equal(requests.length, 1);
+	const [request] = requests;
+	const { models, thinking } = DEFAULT_POLICY.voice.brain;
+	assert.deepEqual([request.purpose, request.warm, request.models, request.thinking, request.system], ["intake", true, models, thinking, undefined]);
+	assert.ok(request.systemPrompt.startsWith("음성 비서 규칙\n\n"));
+	assert.ok(request.systemPrompt.endsWith(JSON.stringify(toolSchemas())));
+	for (const name of ["단비", "한결", "새봄", "개발", models[0]]) assert.ok(request.prompt.includes(name), name);
+	assert.ok(request.prompt.endsWith("owner: 안녕"));
+	assert.equal(request.systemPrompt.includes("단비"), false);
+});
+
+test("D3 the brain rules point the model at the facts block by its headers", async (t) => {
+	const requests = [];
+	const ctx = setup({ model: answering(requests) });
+	t.after(ctx.cleanup);
+	await ctx.live.turn({ convId: "c1", turnId: "u1", text: "너 이름이 뭐야" });
+	const rules = requests[0].systemPrompt.slice("음성 비서 규칙".length, requests[0].systemPrompt.indexOf("[{"));
+	for (const header of ["[나]", "[조직]", "[실행]", "next_item"]) assert.ok(rules.includes(header), header);
+});
+
+test("D4 org_overview shows the roster card and is refused without an organization", async (t) => {
+	const ctx = setup();
+	t.after(ctx.cleanup);
+	const shown = await ctx.live.tool({ convId: "c1", id: "o1", name: "org_overview", args: {} });
+	assert.equal(shown.ok, true);
+	assert.equal(shown.card.title, "팀");
+	assert.ok(shown.card.lines.some((line) => line.includes("한결") && line.includes("새봄")));
+	assert.ok(shown.speech.length > 0);
+	const off = setup({ on: false });
+	t.after(off.cleanup);
+	assert.equal((await off.live.tool({ convId: "c1", id: "o1", name: "org_overview", args: {} })).code, "org_off");
+});
+
+test("D5 the second turn's facts hold the first turn's wait, model time and call count", async (t) => {
+	const requests = [];
+	const ctx = setup({ model: answering(requests, { ms: 1500 }) });
+	t.after(ctx.cleanup);
+	await ctx.live.turn({ convId: "c1", turnId: "u1", text: "하나" });
+	assert.equal(requests[0].prompt.includes("1.5"), false);
+	await ctx.live.turn({ convId: "c1", turnId: "u2", text: "둘" });
+	assert.ok(requests[1].prompt.includes("1.5"), requests[1].prompt);
+	assert.match(requests[1].prompt, /0\.0[^\n]*1\.5[^\n]*1/);
+});
+
+test("D6 five queued turns of one conversation make one brain call that carries every text", async (t) => {
+	const requests = [];
+	const ctx = setup({ model: answering(requests) });
+	t.after(ctx.cleanup);
+	const texts = ["첫째말", "둘째말", "셋째말", "넷째말", "다섯째말"];
+	const answers = await Promise.all(texts.map((text, i) => ctx.live.turn({ convId: "c1", turnId: `m${i}`, text })));
+	assert.ok(requests.length <= 2, String(requests.length));
+	for (const answer of answers.slice(0, 4)) assert.deepEqual([answer.merged, answer.say, answer.cards], [true, "", []]);
+	assert.equal(answers[4].merged, undefined);
+	assert.equal(answers[4].say, "네.");
+	assert.ok(requests.at(-1).prompt.endsWith(`owner: ${texts.join(" ")}`));
+	assert.deepEqual(await ctx.live.turn({ convId: "c1", turnId: "m0", text: "첫째말" }), answers[0]);
+	const owners = (await ctx.live.conversation("c1")).turns.filter((turn) => turn.role === "owner").map((turn) => turn.text);
+	assert.deepEqual(owners, texts);
+});
+
+test("D6 a turn sent twice while it waits is one turn with one answer", async (t) => {
+	const requests = [];
+	const ctx = setup({ model: answering(requests) });
+	t.after(ctx.cleanup);
+	const sent = { convId: "c1", turnId: "d1", text: "첫 질문" };
+	const [first, again] = await Promise.all([ctx.live.turn(sent), ctx.live.turn(sent)]);
+	assert.deepEqual([first.merged, first.say], [undefined, "네."]);
+	assert.deepEqual(again, first);
+	assert.equal(requests.length, 1);
+});
+
+test("D6 a retry of an answered turn does not merge away the turn that waits before it", async (t) => {
+	const requests = [];
+	const ctx = setup({ model: answering(requests) });
+	t.after(ctx.cleanup);
+	const done = await ctx.live.turn({ convId: "c1", turnId: "a1", text: "하나" });
+	const [second, retry] = await Promise.all([ctx.live.turn({ convId: "c1", turnId: "a2", text: "둘" }), ctx.live.turn({ convId: "c1", turnId: "a1", text: "하나" })]);
+	assert.deepEqual([second.merged, second.say], [undefined, "네."]);
+	assert.deepEqual(retry, done);
+	assert.equal(requests.length, 2);
+});
+
+test("D6 the texts merged turns carry are answered by the retry when the answering turn fails", async (t) => {
+	const requests = [];
+	const answers = answering(requests);
+	let down = true;
+	const model = {
+		complete: async (request) => {
+			if (!down) return answers.complete(request);
+			down = false;
+			throw new Error("brain down");
+		},
+	};
+	const ctx = setup({ model });
+	t.after(ctx.cleanup);
+	const turns = ["가", "나", "다"].map((text, i) => ({ convId: "c1", turnId: `k${i}`, text }));
+	const settled = await Promise.allSettled(turns.map((turn) => ctx.live.turn(turn)));
+	assert.deepEqual(settled.map((result) => result.status), ["fulfilled", "fulfilled", "rejected"]);
+	const retry = await ctx.live.turn(turns[2]);
+	assert.equal(retry.say, "네.");
+	const { prompt } = requests.at(-1);
+	assert.ok(prompt.endsWith("owner: 가 나 다"), prompt.slice(-40));
+	assert.deepEqual(roleLines(resumeOf(prompt)), []);
+});
+
+test("D7 the resume block holds only turns of the last 30 minutes", async (t) => {
+	const ctx = setup();
+	t.after(ctx.cleanup);
+	for (const text of ["옛말1", "옛말2", "옛말3"]) await say(ctx.live, "c1", "owner", text);
+	ctx.clock.ms += 31 * MINUTE;
+	await say(ctx.live, "c1", "owner", "새말");
+	await ctx.live.turn({ convId: "c1", turnId: "r1", text: "지금" });
+	assert.deepEqual(roleLines(resumeOf(ctx.completes[0].prompt)), ["owner: 새말"]);
+});
+
+test("D8 a paid start answered 402 records the fallback, leaves the vendor out for 10 minutes and never shows the key", async (t) => {
+	const ctx = setup({ keys: { openai: OPENAI_KEY }, fetchImpl: async () => ({ ok: false, status: 402, json: async () => ({ error: `no credit on ${OPENAI_KEY}` }) }) });
+	t.after(ctx.cleanup);
+	const error = await start(ctx, "c1", "openai-live", { sdp: "v=0" }).catch((caught) => caught);
+	assert.equal(error.code, "vendor_refused");
+	assert.equal(error.message.includes(OPENAI_KEY), false);
+	const chosen = await ctx.live.choose({ convId: "c1" });
+	assert.deepEqual([chosen.vendor, chosen.fallback], ["webspeech", { from: "openai-live", reason: "크레딧 없음" }]);
+	assert.deepEqual((await ctx.live.choose({ convId: "c2" })).fallback, null);
+	assert.equal((await ctx.live.choose({ convId: "c2" })).vendor, "openai-live");
+	await ctx.live.turn({ convId: "c1", turnId: "u1", text: "왜 안 돼" });
+	assert.ok(ctx.completes[0].prompt.includes("크레딧 없음"));
+	ctx.clock.ms += 10 * MINUTE + 1;
+	assert.deepEqual(await ctx.live.choose({ convId: "c1" }).then(({ vendor, fallback }) => [vendor, fallback]), ["openai-live", null]);
+	assert.equal(ctx.logs.some((line) => line.includes(OPENAI_KEY)), false);
+});
+
+test("D8 a talk that fell back keeps its browser-voice watch open", async (t) => {
+	const ctx = setup({ keys: { openai: OPENAI_KEY }, fetchImpl: async () => ({ ok: false, status: 402, json: async () => ({}) }) });
+	t.after(ctx.cleanup);
+	await start(ctx, "c1", "openai-live", { sdp: "v=0" }).catch(() => {});
+	assert.equal((await ctx.live.choose({ convId: "c1" })).vendor, "webspeech");
+	const held = ctx.live.watch({ convId: "c1", vendor: "webspeech" });
+	const open = () => Promise.race([held, Promise.resolve("open")]);
+	assert.equal(await open(), "open");
+	ctx.live.policyChanged();
+	assert.equal(await open(), "open");
+	ctx.live.close();
+	assert.deepEqual(await held, { vendorAllowed: true });
+});
+
+test("D8 a talk that fell back keeps its replacement past the 10 minutes, and its next choice tries the paid vendor again", async (t) => {
+	const ctx = setup({ keys: { openai: OPENAI_KEY }, fetchImpl: async () => ({ ok: false, status: 402, json: async () => ({}) }) });
+	t.after(ctx.cleanup);
+	await start(ctx, "c1", "openai-live", { sdp: "v=0" }).catch(() => {});
+	assert.equal((await ctx.live.choose({ convId: "c1" })).vendor, "webspeech");
+	ctx.clock.ms += 10 * MINUTE + 1;
+	assert.equal((await say(ctx.live, "c1", "owner", "계속 말한다")).vendorAllowed, true);
+	const held = ctx.live.watch({ convId: "c1", vendor: "webspeech" });
+	assert.equal(await Promise.race([held, Promise.resolve("open")]), "open");
+	ctx.live.close();
+	assert.deepEqual(await held, { vendorAllowed: true });
+	assert.deepEqual(await ctx.live.choose({ convId: "c1" }).then(({ vendor, fallback }) => [vendor, fallback]), ["openai-live", null]);
+});
+
+test("D8 the fallback reason follows the vendor's status", async (t) => {
+	const answers = { 401: "키가 맞지 않음", 403: "키가 맞지 않음", 429: "크레딧 없음", 500: "연결 실패", none: "연결 실패" };
+	for (const [status, reason] of Object.entries(answers)) {
+		const fetchImpl = async () => {
+			if (status === "none") throw new Error(`down ${GEMINI_KEY}`);
+			return { ok: false, status: Number(status), json: async () => ({}) };
+		};
+		const ctx = setup({ keys: { gemini: GEMINI_KEY }, fetchImpl });
+		t.after(ctx.cleanup);
+		await start(ctx, "c1", "gemini-live").catch(() => {});
+		assert.deepEqual((await ctx.live.choose({ convId: "c1" })).fallback, { from: "gemini-live", reason }, status);
+		assert.equal(ctx.logs.some((line) => line.includes(GEMINI_KEY)), false);
+	}
+});
+
+test("D9 greet speaks the chief's greeting once and stays quiet after a recent turn", async (t) => {
+	const ctx = setup();
+	t.after(ctx.cleanup);
+	const first = await ctx.live.greet({ convId: "c1" });
+	assert.ok(first.say.includes("단비"));
+	assert.deepEqual(await ctx.live.greet({ convId: "c1" }), { say: "" });
+	ctx.clock.ms += 11 * MINUTE;
+	const again = await ctx.live.greet({ convId: "c1" });
+	assert.equal(again.say, first.say);
+	const turns = (await ctx.live.conversation("c1")).turns.map((turn) => [turn.turnId, turn.role, turn.via, turn.text]);
+	assert.deepEqual(turns, [["c1-g1", "assistant", "greet", first.say], ["c1-g2", "assistant", "greet", first.say]]);
+	const off = setup({ on: false });
+	t.after(off.cleanup);
+	assert.ok((await off.live.greet({ convId: "c1" })).say.length > 0);
+});
+
+test("D10 paid vendor instructions hold the voice text, the facts and the resume block in that order", async (t) => {
+	const ctx = setup({ keys: { gemini: GEMINI_KEY } });
+	t.after(ctx.cleanup);
+	await say(ctx.live, "c1", "owner", "이전 말");
+	const session = await start(ctx, "c1", "gemini-live");
+	const text = session.setup.setup.systemInstruction.parts[0].text;
+	assert.ok(text.startsWith("음성 비서 규칙\n\n"));
+	const at = ["단비", "새봄", "[이어지는 대화]", "이전 말"].map((part) => text.indexOf(part));
+	assert.ok(at.every((index, i) => index > 0 && (i === 0 || index > at[i - 1])), JSON.stringify(at));
 });

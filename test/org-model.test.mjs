@@ -55,7 +55,7 @@ function fakeTimers() {
 }
 
 function model(overrides = {}) {
-	return createOrgModel({ env: ENV, exists: EXISTS, tmpDir: "", log: () => {}, ...overrides });
+	return createOrgModel({ env: ENV, exists: EXISTS, tmpDir: "", now: () => 0, log: () => {}, ...overrides });
 }
 
 test("complete runs one tool-less omo run on the attached file and returns its text", async () => {
@@ -66,7 +66,7 @@ test("complete runs one tool-less omo run on the attached file and returns its t
 		const seam = model({ spawnImpl: spawn.impl, tmpDir: tmp.home, log: (line) => logs.push(line) });
 		const result = await seam.complete({ purpose: "intake", system: "SYSTEM TEXT", prompt: "PROMPT TEXT", models: [SONNET] });
 		assert.deepEqual(GUARD_FLAGS, FLAGS);
-		assert.deepEqual(result, { ok: true, text: "hello from the model", model: SONNET });
+		assert.deepEqual(result, { ok: true, text: "hello from the model", model: SONNET, ms: 0, warm: false });
 		assert.equal(spawn.calls.length, 1);
 		const call = spawn.calls[0];
 		for (const flag of FLAGS) assert.ok(call.args.includes(flag), `argv is missing ${flag}`);
@@ -97,7 +97,7 @@ test("a failing model falls through to the next one and its text wins", async ()
 		const spawn = fakeSpawn((call, n) => (n === 1 ? { close: 1, out: "ignored garbage" } : { close: 0, out: "second answer" }));
 		const seam = model({ spawnImpl: spawn.impl, tmpDir: tmp.home });
 		const result = await seam.complete({ purpose: "intake", system: "s", prompt: "p", models: [SONNET, LUNA] });
-		assert.deepEqual(result, { ok: true, text: "second answer", model: LUNA });
+		assert.deepEqual(result, { ok: true, text: "second answer", model: LUNA, ms: 0, warm: false });
 		assert.equal(spawn.calls.length, 2);
 		assert.equal(spawn.calls[0].args[spawn.calls[0].args.indexOf("--model") + 1], SONNET);
 		assert.equal(spawn.calls[1].args[spawn.calls[1].args.indexOf("--model") + 1], LUNA);
@@ -130,7 +130,7 @@ test("a timer firing kills the child, removes the temp file and tries the next m
 		assert.equal(clock.timers[0].ms, 60000);
 		clock.timers[0].fn();
 		const result = await pending;
-		assert.deepEqual(result, { ok: true, text: "after the timeout", model: LUNA });
+		assert.deepEqual(result, { ok: true, text: "after the timeout", model: LUNA, ms: 0, warm: false });
 		assert.equal(spawn.calls[0].killed, true);
 		assert.equal(spawn.calls.length, 2);
 		assert.equal(clock.timers[0].cleared, true);
@@ -185,7 +185,7 @@ test("the 121st call inside one hour answers rate without a spawn, and the hour 
 		assert.equal(spawn.calls.length, 120);
 		clock += 60 * 60 * 1000;
 		const later = await seam.complete({ purpose: "intake", system: "s", prompt: "p", models: [SONNET] });
-		assert.deepEqual(later, { ok: true, text: "ok", model: SONNET });
+		assert.deepEqual(later, { ok: true, text: "ok", model: SONNET, ms: 0, warm: false });
 		assert.equal(spawn.calls.length, 121);
 	} finally {
 		tmp.cleanup();
@@ -201,9 +201,9 @@ test("the model sink records each request and answers from answers.json in order
 		const spawn = fakeSpawn(() => ({ close: 0, out: "never spawned" }));
 		const seam = model({ env: { ...ENV, INBOX_ORG_MODEL_SINK: sink }, spawnImpl: spawn.impl, tmpDir: path.join(tmp.home, "tmp") });
 		const first = await seam.complete({ purpose: "intake", system: "SYS", prompt: "PROMPT ONE", models: [SONNET] });
-		assert.deepEqual(first, { ok: true, text: "first answer", model: SONNET });
+		assert.deepEqual(first, { ok: true, text: "first answer", model: SONNET, ms: 0, warm: false });
 		const second = await seam.complete({ purpose: "intake", system: "SYS", prompt: "PROMPT TWO", models: [LUNA] });
-		assert.deepEqual(second, { ok: true, text: "second answer", model: LUNA });
+		assert.deepEqual(second, { ok: true, text: "second answer", model: LUNA, ms: 0, warm: false });
 		const third = await seam.complete({ purpose: "intake", system: "SYS", prompt: "PROMPT THREE", models: [SONNET] });
 		assert.deepEqual(third, { ok: false, code: "unavailable" });
 		assert.equal(spawn.calls.length, 0);
@@ -212,6 +212,136 @@ test("the model sink records each request and answers from answers.json in order
 		assert.equal(one.prompt, "PROMPT ONE");
 		assert.equal(two.prompt, "PROMPT TWO");
 		assert.ok(fs.existsSync(path.join(sink, "3.json")));
+	} finally {
+		tmp.cleanup();
+	}
+});
+
+function fakeBrain(answer) {
+	const asks = [];
+	return {
+		asks,
+		async ask(request) {
+			asks.push(request);
+			return answer;
+		},
+	};
+}
+
+const WARM = { ok: true, text: "warm answer", model: LUNA, ms: 12, warm: true };
+
+test("a systemPrompt goes before the attached file and is absent without one", async () => {
+	const tmp = makeTmpHome("org-model-");
+	try {
+		const spawn = fakeSpawn(() => ({ close: 0, out: "ok" }));
+		const seam = model({ spawnImpl: spawn.impl, tmpDir: tmp.home });
+		await seam.complete({ purpose: "intake", systemPrompt: "CHIEF", system: "s", prompt: "p", models: [SONNET] });
+		await seam.complete({ purpose: "intake", system: "s", prompt: "p", models: [SONNET] });
+		const [withPrompt, without] = spawn.calls.map((call) => call.args);
+		const at = withPrompt.indexOf("--system-prompt");
+		assert.ok(at >= 0);
+		assert.equal(withPrompt[at + 1], "CHIEF");
+		assert.ok(at + 1 < withPrompt.findIndex((arg) => arg.startsWith("@")));
+		assert.equal(without.includes("--system-prompt"), false);
+	} finally {
+		tmp.cleanup();
+	}
+});
+
+test("warm with a brain that answers returns that answer without a one-shot run", async () => {
+	const spawn = fakeSpawn(() => ({ close: 0, out: "one-shot" }));
+	const brain = fakeBrain(WARM);
+	const seam = model({ spawnImpl: spawn.impl, brain });
+	const result = await seam.complete({ purpose: "intake", warm: true, systemPrompt: "CHIEF", system: "S", prompt: "P", models: [LUNA, SONNET], thinking: "off", timeoutMs: 9000 });
+	assert.deepEqual(result, WARM);
+	assert.equal(spawn.calls.length, 0);
+	assert.deepEqual(brain.asks, [{ systemPrompt: "CHIEF", prompt: "S\n\nP", model: LUNA, thinking: "off", timeoutMs: 9000 }]);
+});
+
+test("warm with a failing brain falls through to the one-shot loop", async () => {
+	const tmp = makeTmpHome("org-model-");
+	try {
+		const spawn = fakeSpawn(() => ({ close: 0, out: "one-shot" }));
+		const brain = fakeBrain({ ok: false, code: "unavailable" });
+		const seam = model({ spawnImpl: spawn.impl, tmpDir: tmp.home, brain });
+		const result = await seam.complete({ purpose: "intake", warm: true, systemPrompt: "CHIEF", system: "S", prompt: "P", models: [LUNA] });
+		assert.deepEqual(result, { ok: true, text: "one-shot", model: LUNA, ms: 0, warm: false });
+		assert.equal(brain.asks.length, 1);
+		assert.equal(spawn.calls.length, 1);
+	} finally {
+		tmp.cleanup();
+	}
+});
+
+test("without warm the brain is never asked", async () => {
+	const tmp = makeTmpHome("org-model-");
+	try {
+		const spawn = fakeSpawn(() => ({ close: 0, out: "one-shot" }));
+		const brain = fakeBrain(WARM);
+		const seam = model({ spawnImpl: spawn.impl, tmpDir: tmp.home, brain });
+		const result = await seam.complete({ purpose: "intake", system: "S", prompt: "P", models: [LUNA] });
+		assert.equal(result.warm, false);
+		assert.equal(brain.asks.length, 0);
+		assert.equal(spawn.calls.length, 1);
+	} finally {
+		tmp.cleanup();
+	}
+});
+
+test("one-shot ms is the time from the call to the answer", async () => {
+	const tmp = makeTmpHome("org-model-");
+	try {
+		let clock = 1000;
+		const spawn = fakeSpawn(() => {
+			clock = 1800;
+			return { close: 0, out: "ok" };
+		});
+		const seam = model({ spawnImpl: spawn.impl, tmpDir: tmp.home, now: () => clock });
+		const result = await seam.complete({ purpose: "intake", system: "S", prompt: "P", models: [SONNET] });
+		assert.equal(result.ms, 800);
+		assert.equal(result.warm, false);
+	} finally {
+		tmp.cleanup();
+	}
+});
+
+test("the rate limit counts one per complete call, brain or one-shot", async () => {
+	const tmp = makeTmpHome("org-model-");
+	try {
+		const spawn = fakeSpawn(() => ({ close: 0, out: "one-shot" }));
+		let answer = WARM;
+		const brain = { asks: 0, async ask() {
+			this.asks += 1;
+			return answer;
+		} };
+		const seam = model({ spawnImpl: spawn.impl, tmpDir: tmp.home, brain, now: () => 1_000_000, maxCallsPerHour: 2 });
+		const request = { purpose: "intake", warm: true, system: "S", prompt: "P", models: [LUNA] };
+		assert.equal((await seam.complete(request)).ok, true);
+		answer = { ok: false, code: "unavailable" };
+		assert.equal((await seam.complete(request)).ok, true);
+		assert.deepEqual(await seam.complete(request), { ok: false, code: "rate" });
+		assert.equal(brain.asks, 2);
+		assert.equal(spawn.calls.length, 1);
+	} finally {
+		tmp.cleanup();
+	}
+});
+
+test("the sink records systemPrompt and warm", async () => {
+	const tmp = makeTmpHome("org-model-");
+	try {
+		const sink = path.join(tmp.home, "sink");
+		fs.mkdirSync(sink);
+		fs.writeFileSync(path.join(sink, "answers.json"), JSON.stringify(["a", "b"]));
+		const seam = model({ env: { ...ENV, INBOX_ORG_MODEL_SINK: sink }, spawnImpl: fakeSpawn(() => ({})).impl, brain: fakeBrain(WARM) });
+		await seam.complete({ purpose: "intake", warm: true, systemPrompt: "CHIEF", system: "S", prompt: "P", models: [LUNA] });
+		await seam.complete({ purpose: "intake", system: "S", prompt: "P", models: [LUNA] });
+		const one = JSON.parse(fs.readFileSync(path.join(sink, "1.json"), "utf8"));
+		const two = JSON.parse(fs.readFileSync(path.join(sink, "2.json"), "utf8"));
+		assert.equal(one.systemPrompt, "CHIEF");
+		assert.equal(one.warm, true);
+		assert.equal(two.systemPrompt, undefined);
+		assert.equal(two.warm, false);
 	} finally {
 		tmp.cleanup();
 	}

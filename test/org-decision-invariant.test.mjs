@@ -16,7 +16,7 @@ async function fixture(t) {
 	t.after(w.cleanup);
 	const home = path.dirname(w.home);
 	const live = createLive({
-		home, now: () => w.clock, org: w.kernel, policy: () => DEFAULT_POLICY,
+		home, now: () => w.clock, org: w.kernel, policy: () => DEFAULT_POLICY, keys: () => ({ openai: null, gemini: null }),
 		model: { complete: async () => ({ ok: false, code: "offline" }) },
 		speakable: (text) => text, inbox: {}, voiceText: () => "", log: () => {},
 	});

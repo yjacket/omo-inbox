@@ -496,6 +496,65 @@ test("the show tool's card comes from its result, once; the topic tool no longer
 	assert.equal(topic.state.topic, null);
 });
 
+const T0 = 1_000_000;
+const MIN = 60_000;
+
+/** Three owner sentences heard while the vendor was not ready, each still waiting to be sent. */
+function queuedSpeech(count, atMs) {
+	let state = reduce(initialState("conv-s"), { type: "tick", nowMs: atMs }).state;
+	state = reduce(state, { type: "start" }).state;
+	for (let i = 0; i < count; i += 1) {
+		state = reduce(state, { type: "vendor", event: { type: "user_text", text: `old ${i}`, final: true, needsSend: true } }).state;
+	}
+	return state;
+}
+
+function speechEntry(turnId, at) {
+	return { turn: { turnId, role: "owner", via: "speech", text: turnId, final: true, interrupted: false, at }, stored: false, handled: false };
+}
+
+test("three speech entries 5 minutes old are marked handled, never sent, and one new utterance sends once", () => {
+	const queued = queuedSpeech(3, T0);
+	assert.equal(queued.outbox.filter((entry) => !entry.handled).length, 3);
+	const live = reduce(queued, { type: "vendor", event: { type: "state", state: "listening" }, nowMs: T0 + 5 * MIN });
+	const spoken = reduce(live.state, { type: "vendor", event: { type: "user_text", text: "new one", final: true, needsSend: true }, nowMs: T0 + 5 * MIN });
+	const sends = [...only(live.effects, "send_text"), ...only(spoken.effects, "send_text")];
+	assert.equal(sends.length, 1);
+	assert.equal(sends[0].text, "new one");
+	assert.deepEqual(spoken.state.outbox.filter((entry) => entry.turn.text.startsWith("old")).map((entry) => entry.handled), [true, true, true]);
+	assert.ok(types(live.effects).includes("persist_outbox"));
+});
+
+test("a speech entry 59 s old is still sent", () => {
+	const queued = queuedSpeech(1, T0);
+	const live = reduce(queued, { type: "vendor", event: { type: "state", state: "listening" }, nowMs: T0 + 59_000 });
+	const sends = only(live.effects, "send_text");
+	assert.equal(sends.length, 1);
+	assert.equal(sends[0].text, "old 0");
+});
+
+test("a restored outbox with three speech entries 5 minutes old sends only the new utterance", () => {
+	const outbox = [speechEntry("conv-o-t1", T0), speechEntry("conv-o-t2", T0), speechEntry("conv-o-t3", T0)];
+	const restored = initialState("conv-o", { outbox, nowMs: T0 + 5 * MIN });
+	assert.deepEqual(restored.outbox.map((entry) => entry.handled), [true, true, true]);
+	const started = reduce(restored, { type: "start" });
+	const live = reduce(started.state, { type: "vendor", event: { type: "state", state: "listening" }, nowMs: T0 + 5 * MIN });
+	const spoken = reduce(live.state, { type: "vendor", event: { type: "user_text", text: "new one", final: true, needsSend: true }, nowMs: T0 + 5 * MIN });
+	const sends = [...only(started.effects, "send_text"), ...only(live.effects, "send_text"), ...only(spoken.effects, "send_text")];
+	assert.equal(sends.length, 1);
+	assert.equal(sends[0].text, "new one");
+	const fresh = initialState("conv-o", { outbox: [speechEntry("conv-o-t4", T0)], nowMs: T0 + 59_000 });
+	assert.equal(only(reduce(reduce(fresh, { type: "start" }).state, { type: "vendor", event: { type: "state", state: "listening" }, nowMs: T0 + 59_000 }).effects, "send_text").length, 1);
+});
+
+test("a greeting adds one final assistant turn under the given id and is not in the outbox", () => {
+	const { state, effects } = reduce(listening(), { type: "greeting", text: "총괄비서입니다. 말씀하세요.", turnId: "conv-1-greet" });
+	assert.deepEqual(state.turns.map((turn) => [turn.role, turn.via, turn.final, turn.turnId]), [["assistant", "greet", true, "conv-1-greet"]]);
+	assert.equal(state.outbox.length, 0);
+	assert.deepEqual(types(effects), []);
+	assert.equal(reduce(listening(), { type: "greeting", text: "" }).state.turns.length, 0);
+});
+
 test("a vendor never sends tool_result, so the vendor handler ignores one", () => {
 	const { state, effects } = reduce(started(), {
 		type: "vendor",

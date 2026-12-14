@@ -161,6 +161,50 @@ test("keyless cancel recognizes negation without treating a yes as a cancellatio
 	for (const text of ["go ahead", "yes", "notebook", "응"]) assert.equal(hasNegation(text), false);
 });
 
+test("voice.brain default holds the conversation models and thinking off", () => {
+	assert.deepEqual(DEFAULT_POLICY.voice.brain, {
+		models: ["chatgpt-subscription/gpt-6-luna-fast", "anthropic-subscription/claude-sonnet-5", "anthropic-subscription/claude-haiku-4-5"],
+		thinking: "off",
+	});
+});
+
+test("loadPolicy keeps a stored voice.brain and fills the default when absent", () => {
+	const kept = loadPolicy({ voice: { brain: { models: ["anthropic-subscription/claude-sonnet-5"], thinking: "low" } } });
+	assert.deepEqual(kept.voice.brain, { models: ["anthropic-subscription/claude-sonnet-5"], thinking: "low" });
+	const partial = loadPolicy({ voice: { brain: { thinking: "low" } } });
+	assert.deepEqual(partial.voice.brain.models, DEFAULT_POLICY.voice.brain.models);
+	assert.equal(partial.voice.brain.thinking, "low");
+	const absent = loadPolicy({ voice: { allowed: [] } });
+	assert.deepEqual(absent.voice.brain, DEFAULT_POLICY.voice.brain);
+});
+
+test("validatePolicy checks voice.brain models and thinking", () => {
+	assert.deepEqual(validatePolicy(loadPolicy({ voice: { brain: { models: ["a/b", "c/d"], thinking: "off" } } })), []);
+	assert.deepEqual(validatePolicy(loadPolicy({ voice: { brain: { thinking: "low" } } })), []);
+	for (const thinking of ["off", "minimal", "low", "medium", "high"]) {
+		assert.deepEqual(validatePolicy(loadPolicy({ voice: { brain: { thinking } } })), [], thinking);
+	}
+	for (const models of [[], "a/b", 7, ["a/b", ""], [""], [1]]) {
+		const errors = validatePolicy(loadPolicy({ voice: { brain: { models } } }));
+		assert.equal(errors.length, 1, JSON.stringify(models));
+		assert.equal(errors[0].code, "bad_models");
+		assert.equal(errors[0].path, "voice.brain.models");
+	}
+	const bad = validatePolicy(loadPolicy({ voice: { brain: { thinking: "banana" } } }));
+	assert.equal(bad.length, 1);
+	assert.equal(bad[0].path, "voice.brain.thinking");
+});
+
+test("voice.brain keys need no tap", () => {
+	const policy = loadPolicy({});
+	for (const key of ["voice.brain.models", "voice.brain.thinking"]) {
+		assert.equal(policyChangeEffect(policy, key).kind, "plain", key);
+		assert.equal(needsTap(policyChangeEffect(policy, key), policy), false, key);
+	}
+	const changed = loadPolicy({ voice: { brain: { models: ["a/b"], thinking: "low" } } });
+	assert.deepEqual(tappedChanges(policy, changed), []);
+});
+
 test("tzOffsetMin reads a signed offset and refuses anything else", () => {
 	assert.equal(tzOffsetMin("+09:00"), 540);
 	assert.equal(tzOffsetMin("-05:30"), -330);

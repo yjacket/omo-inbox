@@ -387,6 +387,8 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
 ```
 git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.md`, `goals.json`, `improve/`)만 추적합니다. `.gitignore`에 기록 경로가 들어 있고, 커밋마다 경로를 명시합니다.
 
+헌장 층 파일마다 버전 표시가 있습니다. 새 앱의 버전이 더 높으면 파일을 새 글로 다시 쓰고, 옛 글은 git에 남습니다. 버전이 같으면 사실만 합칩니다. 서버는 조직이 시작될 때 한 번 이 점검을 합니다.
+
 `config.json` 키 `live`에는 음성 페이지 설정이 들어갑니다: `vendor`, `openaiModel`(기본값 `gpt-live-1.1`), `openaiVoice`(기본값 `noeul`), `openaiBackendModel`, `geminiModel`(기본값 `gemini-4-live`). 음성 업체의 키는 `config.json`에 넣지 않습니다.
 
 ## HTTP API
@@ -465,11 +467,12 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 | GET | `/api/live/conversation/<id>` | feedback | 이어 가기용 대화 이벤트 |
 | POST | `/api/org/cmd` | feedback | `{commandId, sessionId?, owner?, verb, args, confirm?}` -> `{ok: true, result}` or `{ok: false, code, message}`. 확정된 세션 메시지는 서버가 한 번 보내며 결과에 `delivered`가 들어 있습니다 |
 | POST | `/api/org/confirm` | feedback | `{subject: {type, id}, revision, choice}` -> `{token, expiresAt}`; 세션 id가 있으면 거부 |
-| POST | `/api/live/vendor` | feedback | `{convId}` -> `{vendor, limits}` (선택만 알려 주며 업체에 연결하지 않음) |
+| POST | `/api/live/vendor` | feedback | `{convId}` -> `{vendor, limits, fallback}` (선택만 알려 주며 업체에 연결하지 않음; `fallback`은 `{from, reason}` 또는 `null`) |
 | POST | `/api/live/session` | feedback | `{convId, vendor, sdp?}`: openai-live는 answer SDP, gemini-live는 `token`, `wsUrl`, `setup`을 받습니다; 현재 선택이 아닌 업체는 `vendor_changed`로 거부하고, 유료 업체는 그 대화에 대해 최근 90초 안에 `/api/live/watch`가 호출되지 않았으면 `no_watch`로 거부합니다 |
 | POST | `/api/live/tool` | feedback | `{convId, id, name, args}` -> 도구 결과 |
 | POST | `/api/live/turns` | feedback | `{convId, turnId, role, via, text, final}` -> `{seq, vendorAllowed}` |
 | POST | `/api/live/turn` | feedback | `{convId, turnId, text}` -> 답; 같은 `turnId`는 저장된 답을 받고 아무것도 두 번 실행하지 않음 |
+| POST | `/api/live/greet` | feedback | `{convId}` -> `{say}`: 총괄의 인사이며 비서 턴으로 기록됨; 최근 10분 안에 턴이 있던 대화는 `say`가 빈 값 |
 | POST | `/api/live/watch` | feedback | `{convId, vendor}` -> `{vendorAllowed}`, 허용 목록이 바뀔 때까지 열어 두고, 아니면 25초 뒤 답합니다. 화면은 `/api/live/session`보다 먼저 이 요청을 열고, 업체가 도는 동안 하나를 열어 둡니다. 서버는 이 호출로 유료 세션의 사용 시간을 잽니다 |
 | POST | `/api/live/end` | feedback | `{convId}` -> `{ok, ended}`: 그 대화의 음성 세션 사용 시간 측정을 끝냅니다. 팀이 없어도 동작합니다 |
 
@@ -730,7 +733,7 @@ pi.events.on("inbox:action", (event) => {
 ```
 
 ## Live voice
-`/live`는 음성비서와의 음성 대화입니다. 손에 든 폰이나 주머니 속 폰을 염두에 두고 만들었습니다. 음성비서는 따로 있는 역할입니다: 주인이 말한 지시를 정리해 넘기고, 결과를 듣기 쉬운 형태로 되읽어 줍니다.
+`/live`는 총괄비서와의 음성 대화입니다. 손에 든 폰이나 주머니 속 폰을 염두에 두고 만들었습니다. 총괄비서는 레지스트리의 이름으로 말합니다. 팀이 없으면 이름 없는 음성비서입니다. 주인이 말한 지시를 정리해 넘기고, 결과를 듣기 쉬운 형태로 되읽어 줍니다.
 
 - 한 번 누르면 대화가 시작됩니다. 브라우저 음성(`webspeech`)은 약 1.5초 동안 새 인식 결과가 없거나 인식이 끝나면 확정된 구절을 한 메시지로 묶어 보냅니다. 답하는 동안에는 듣지 않고 답이 끝나면 다시 듣습니다. Gemini는 답을 재생하는 동안 마이크 소리를 보내지 않습니다. 브라우저 음성이나 Gemini의 답을 끊으려면 상태 칩을 누르세요. OpenAI는 WebRTC로 계속 듣기 때문에 말로도 답을 끊을 수 있습니다. OpenAI와 Gemini는 모두 에코 제거, 잡음 억제, 자동 음량 조절을 요청합니다. 카드 받아쓰기는 답이 시작되면 멈추고 재생 중에는 쓸 수 없습니다.
 - 입력한 글도 같은 대화로 들어갑니다. 허용된 음성 업체가 없으면 페이지는 글 대화가 됩니다.
@@ -739,7 +742,12 @@ pi.events.on("inbox:action", (event) => {
 - `/live`의 `next_item`과 `answer`는 결정 자체를 보여 줍니다. `/live`와 `/org` 모두 현재 문구와 최초 선택지를 표시합니다. 리비전은 질문, 본문, 음성 문구 또는 형식만 바꿉니다. 선택지(고유한 공백 아닌 값, 표시 이름과 실행 인자), 대상, 작업 ID는 처음 정한 뒤 바뀌지 않습니다. 일반 열기 명령은 `supersedes`를 거부합니다. 카드에서 `음성으로 답변`을 눌러 입력란에 받아쓸 수 있습니다. 음성 입력을 쓸 수 없으면 이 버튼은 표시되지 않습니다. 받아쓴 내용을 검토한 뒤 답변 또는 선택 버튼을 눌러야 전송합니다. 브라우저 음성 또는 허용된 음성 업체를 쓰며, 카드를 닫거나 전송하면 녹음이 끝납니다.
 - 주인이 답하려면 제안, 표시된 리비전, 정확한 선택지 또는 답변에 묶인 일회용 토큰이 필요합니다. 효과가 있는 결정은 화면에서 받은 `cardEpoch`를 요청에 포함해야 하며, 서버가 현재 값으로 대신하지 않습니다. 서버를 재시작한 뒤 대화를 이어 가면, 그 대화에서 표시했고 아직 열린 결정을 저장된 제안의 현재 리비전으로 복원합니다.
 - 효과가 있는 결정은 변경을 기록하기 전에 표시 당시의 지문을 확인합니다. 리비전이나 대상이 바뀌거나 전제 조건이 맞지 않으면 기록을 바꾸지 않고 거부합니다. 주인의 HTTP 제안·보고 확정(`proposal.answer`, `work.decide` 및 확정 별칭)은 유효한 토큰 없이 실행할 수 없습니다.
-- 이 버전에서는 팀 구조를 바꿀 수 없습니다.
+- 답은 서버가 턴마다 만드는 사실 블록에서 나옵니다: 말하는 이(이름, 역할, 임무), 조직(가동 중이나 멈춤, 팀별 리더와 담당자와 열린 목표, 열린 일과 기다리는 결정), 실행 상태(음성 업체, 두뇌 모델과 생각 깊이, GPT-Live와 Gemini의 상태, 직전 답의 대기 시간, 모델 시간, 호출 수), 현지 날짜와 시각입니다. 사실이나 도구 결과에 없는 것은 모르는 것입니다: 총괄은 모른다고 말하고 원인, 숫자, 이름을 지어내지 않습니다. 기다리는 항목(`next_item`)은 주인이 소식, 보고, 기다리는 일을 물을 때만 읽습니다.
+- `org_overview` 도구는 명단이 담긴 `팀` 카드를 화면에 띄웁니다.
+- 대화가 시작되면 총괄이 먼저 인사합니다: 이름과 함께, 조직이 멈췄거나 결정이 기다리면 그것을 말합니다. 최근 10분 안에 턴이 있던 대화에는 인사하지 않습니다.
+- 답하는 동안 쌓인 턴은 합칩니다: 앞의 턴은 답을 받지 않고(`merged: true`), 마지막 턴이 모든 글을 모아 한 번 답을 받습니다.
+- 60초 안에 보내지 못한 말 턴은 보내지 않습니다.
+- 두뇌에 주는 이어 가기 블록에는 최근 30분의 턴만 들어갑니다.
 - 주제 목록은 열린 주제, 세워 둔 주제, 닫힌 주제를 보여 줘서 "어디까지 했지"에 답이 있습니다. 상태 띠는 상태와 업체를, 카드는 말한 내용(보고, 결정, `show` 카드)을 보여 줍니다.
 - 비서는 초안을 한 번 되읽고 카드를 눌러 달라고 합니다. 되읽기와 카드는 부호와 소수점이 있는 수량, 완료 조건, 기한의 날짜와 현지 시각을 보존하며, 정책의 시간대와 다르면 시차도 표시합니다. `policy.voice.maxChars`보다 길거나 음성 정리가 뜻을 바꿀 내용(URL, `#`, `*`, 경로, 긴 해시 등)이 있으면 정확한 내용은 카드에 그대로 두고 음성은 카드로 안내합니다. 세션에 보낼 말을 되읽을 때는 말할 수 있는 세션 제목도 함께 읽습니다. 확정된 말은 서버가 한 번 전달합니다.
 - 주제 이동에는 지금 이야기가 어디 있는지 이름으로 답합니다.
@@ -750,6 +758,10 @@ pi.events.on("inbox:action", (event) => {
 업체에 연결하고 마이크를 여는 건 그 업체가 `policy.voice.allowed`(기본값 `["webspeech", "openai-live", "gemini-live"]`)에 있을 때뿐입니다. 이 목록을 바꾸는 건 외부 효과라서 탭이 필요하고, `voice.allowed` 키 자체의 `policy.set`으로만 바꿀 수 있습니다: 다른 키의 쓰기가 실제 목록을 바꾸게 되면(`voice` 통째로) `protected_leaf`로 거절되고 아무것도 바뀌지 않습니다. `export.titles`와 두 결정 목록 `decision.tap`, `decision.owner`도 같아서, 탭이 필요한 범위를 음성으로 낮출 수 없습니다. `inbox org init --confidential`로 만든 홈은 빈 목록으로 시작합니다: 주인이 하나를 켜기 전까지 어떤 음성 업체도 허용되지 않고 `/live`는 글 대화로 남습니다.
 
 화면 유지: 대화 중에는 화면 wake lock을 잡습니다. 이어 가기: 모든 턴이 서버에 저장되어, 새로고침이나 끊긴 연결 뒤에도 같은 대화가 이어집니다. 페이지는 `/api/live/session`을 묻기 전에 `/api/live/watch` 반복을 시작하고, 업체 실행이 끝날 때마다(시작 실패 포함) `POST /api/live/end {convId}`를 보냅니다. 주머니 보호: `주머니 잠금`이 길게 눌러 풀 때까지 잘못된 탭을 막습니다.
+
+두뇌는 도구 없이 살려 둔 `omo --mode rpc` 프로세스 하나입니다. 음성 헌장, 두뇌 규칙, 도구 목록이 시스템 프롬프트입니다. 매 질문은 빈 대화에서 시작합니다. 10분 동안 쓰지 않거나 모델, 생각 깊이, 시스템 프롬프트가 바뀌면 프로세스를 끝냅니다. 실패하거나 시간이 넘으면 `voice.brain.models`로 한 번씩 부르는 방식으로 답합니다.
+
+유료 업체(openai-live, gemini-live)가 시작하지 못하면 화면에 한 줄 `<업체> 시작 실패: <이유>`가 보이고(401, 403은 `키가 맞지 않음`, 402, 429는 `크레딧 없음`, 그 밖은 `연결 실패`) 업체를 다시 고릅니다. 그 업체는 10분이 지난 뒤 그 대화가 업체를 다시 고를 때까지 빠지므로, 이미 다른 업체로 이어 가던 대화는 그대로 갑니다. `live-keys.json`의 키는 업체를 고를 때마다 읽으므로, 서버가 도는 중에 넣은 키는 다음 선택부터 쓰입니다.
 
 ## Organization
 주인의 지시를 받아 일하는 에이전트 페르소나 팀입니다. `<org home>/registry.json`이 생기기 전에는 아무것도 하지 않습니다: `/org`는 시작 패널을 보여 주고 `/live`는 inbox 데이터(브리핑, 세션)로 계속 동작합니다.
@@ -773,6 +785,8 @@ pi.events.on("inbox:action", (event) => {
 | `voice.rate` | 1 | 말 속도 |
 | `voice.idleEndMin` | 5 | 유료 음성 세션이 끝나기까지 말 없는 분 |
 | `voice.maxMinutesPerDay` | 120 | 하루 유료 음성 분 |
+| `voice.brain.models` | `chatgpt-subscription/gpt-6-luna-fast`, `anthropic-subscription/claude-sonnet-5`, `anthropic-subscription/claude-haiku-4-5` | `/live` 두뇌 모델, 첫 항목을 씀; `/org`의 `대화 모델`에서 바꿈 |
+| `voice.brain.thinking` | `off` | `/live` 두뇌의 생각 깊이(`off`, `minimal`, `low`, `medium`, `high`) |
 | `audit.sweepMin` | 15 | 점검 사이 분 |
 | `audit.ackTimeoutMin` | 10 | 전달된 지시서나 실행된 도켓이 답 없이 지나도 되는 분, 넘으면 다시 이어 감 |
 | `audit.staleHours` | 24 | 진행이 없으면 요구가 나가기까지 시간 |
@@ -812,7 +826,7 @@ pi.events.on("inbox:action", (event) => {
 ### Chief secretary
 총괄은 작업 지시를 받지 않습니다. 총괄에게 보낸 지시는 `chief_cannot_receive_work`로 거부하고, 되읽기 카드에서 팀이나 리더를 고르라고 안내합니다. 이미 받은 지시를 맡길 팀이나 활동 중인 리더가 없다면 점검을 실패시키지 않고 주인에게 묻습니다.
 
-총괄는 `/live`에서 말하지 않습니다. 주인은 거기서 음성비서와 이야기합니다. 총괄의 알림, 전달하는 요구, 사후 보고는 음성비서가 넘겨주는 항목과 알림으로 주인에게 닿습니다. 총괄는 결정이 auto 등급일 때만 주인 대신 답합니다: 되돌릴 수 있고, 활성 목표 안이고, 예산 안일 때입니다. 그 뒤 알림 하나로 주인에게 알립니다. 예산을 넘는 지출, 되돌릴 수 없거나 파괴적인 효과, 공개나 외부 전송, 목표나 예산 변경은 주인 몫입니다(`policy.decision.owner`). 지출, 되돌릴 수 없는 효과, 공개 효과는 모든 경로에서 화면 탭도 필요합니다(`policy.decision.tap`). 탭이 없으면 명령은 `needs_tap`을 돌려주고 아무것도 바꾸지 않습니다.
+주인은 `/live`에서 총괄과 이야기합니다. 총괄의 알림, 전달하는 요구, 사후 보고는 그곳과 알림으로 주인에게 닿습니다. 총괄는 결정이 auto 등급일 때만 주인 대신 답합니다: 되돌릴 수 있고, 활성 목표 안이고, 예산 안일 때입니다. 그 뒤 알림 하나로 주인에게 알립니다. 예산을 넘는 지출, 되돌릴 수 없거나 파괴적인 효과, 공개나 외부 전송, 목표나 예산 변경은 주인 몫입니다(`policy.decision.owner`). 지출, 되돌릴 수 없는 효과, 공개 효과는 모든 경로에서 화면 탭도 필요합니다(`policy.decision.tap`). 탭이 없으면 명령은 `needs_tap`을 돌려주고 아무것도 바꾸지 않습니다.
 
 ### Proposals and nudges
 푸시는 알림 발송기가 전달을 확인한 뒤에만 표시 기록과 하루 한도에 반영됩니다. 전달에 실패하면 다음 점검에서 다시 보낼 수 있습니다.
@@ -914,6 +928,8 @@ Inbox 페이지 브라우저 QA: `bun qa/inbox-qa.mjs`(포트 4394)도 같은 �
 - GitHub 본문 속 그림은 그 저장소에 접근할 수 있는 사람에게만 보입니다.
 - 화면이 정말 꺼지면 웹은 마이크를 유지할 수 없습니다.
 - Android Chrome에는 키 없는 연속 인식이 없습니다.
+- GPT-Live나 Gemini에서는 총괄의 인사가 글자로만 보이고 소리로 나오지 않습니다.
+- 브라우저 음성은 쉬지 않고 이어 말한 문장이 바로 앞 문장 전체로 시작하면 앞 문장을 한 번만 남깁니다. 인식기가 고친 문장을 두 번째 결과로 보내면 둘 다 남습니다.
 - 실제 음성 업체는 주인의 키가 필요합니다.
 - 키 없는 인식은 소리를 브라우저 업체의 음성 서비스로 보내고, Gemini 무료 등급은 내용을 제품 개선에 쓸 수 있습니다.
 - 회사 PC는 자기 키를 씁니다.

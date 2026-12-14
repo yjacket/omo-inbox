@@ -2172,6 +2172,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				return run(command);
 			}),
 		query,
+		/** Brings the charter files of an existing home up to this version's text; a scaffold that changes nothing commits nothing. */
+		refreshCharters: () => serial(() => runEffect({ kind: "definitions", message: "charters refreshed", paths: [], scaffold: true })),
 		tick: () =>
 			serial(async () => {
 				await recover();

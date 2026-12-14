@@ -29,6 +29,10 @@ export const DEFAULT_POLICY = {
 		idleEndMin: 5,
 		maxMinutesPerDay: 120,
 		allowed: ["webspeech", "openai-live", "gemini-live"],
+		brain: {
+			models: ["chatgpt-subscription/gpt-6-luna-fast", "anthropic-subscription/claude-sonnet-5", "anthropic-subscription/claude-haiku-4-5"],
+			thinking: "off",
+		},
 	},
 	audit: { sweepMin: 15, ackTimeoutMin: 10, staleHours: 24, reworkRounds: 3 },
 	dispatch: { maxRunning: 3 },
@@ -85,6 +89,12 @@ export function validatePolicy(policy) {
 			errors.push({ code: "bad_models", path: `improve.models.${key}` });
 		}
 	}
+	const brain = policy?.voice?.brain;
+	const brainModels = brain?.models;
+	if (!Array.isArray(brainModels) || brainModels.length === 0 || brainModels.some((id) => typeof id !== "string" || id.trim() === "" || id !== id.trim())) {
+		errors.push({ code: "bad_models", path: "voice.brain.models" });
+	}
+	if (!["off", "minimal", "low", "medium", "high"].includes(brain?.thinking)) errors.push({ code: "bad_thinking", path: "voice.brain.thinking" });
 	const seeds = policy?.budget?.seeds;
 	const overallUsd = policy?.budget?.overallUsd;
 	if (overallUsd != null && (!Number.isFinite(overallUsd) || overallUsd < 0)) errors.push({ code: "bad_budget", path: "budget.overallUsd" });

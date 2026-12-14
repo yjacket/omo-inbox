@@ -5,6 +5,8 @@
 
 const INTERIM_FINAL_MS = 1500;
 const SENDABLE = new Set(["listening", "speaking", "thinking"]);
+// A sentence heard this long ago is not answered any more: the owner has moved on.
+const STALE_SPEECH_MS = 60000;
 
 function textOf(value) {
 	return typeof value === "string" ? value : value == null ? "" : String(value);
@@ -28,6 +30,7 @@ function normalizeTurn(turn) {
 		final: Boolean(source.final),
 		interrupted: Boolean(source.interrupted),
 		turnId: textOf(source.turnId),
+		at: Number.isFinite(source.at) ? source.at : null,
 	};
 }
 
@@ -41,6 +44,22 @@ function normalizeOutbox(outbox) {
 	return out;
 }
 
+/** Marks the speech entries older than STALE_SPEECH_MS handled, so they are never sent; true when one changed. */
+function expireStale(state) {
+	if (!(state.nowMs > 0)) return false;
+	let changed = false;
+	for (const entry of state.outbox) {
+		if (entry.handled || entry.turn.via !== "speech") continue;
+		// An entry without a time was saved before this rule: it belongs to the backlog that used to be sent again.
+		const at = entry.turn.at;
+		if (Number.isFinite(at) && state.nowMs - at <= STALE_SPEECH_MS) continue;
+		entry.handled = true;
+		changed = true;
+	}
+	if (changed) state.outbox = state.outbox.filter((entry) => !(entry.stored && entry.handled));
+	return changed;
+}
+
 export function initialState(convId, options = {}) {
 	const id = textOf(convId);
 	const outbox = normalizeOutbox(options && options.outbox);
@@ -52,7 +71,7 @@ export function initialState(convId, options = {}) {
 		byId.set(turn.turnId, turn);
 		turns.push(turn);
 	}
-	return {
+	const state = {
 		convId: id,
 		phase: "idle",
 		turns,
@@ -69,8 +88,10 @@ export function initialState(convId, options = {}) {
 		speech: null,
 		sendTried: [],
 		turnCount: turns.length,
-		nowMs: 0,
+		nowMs: Number(options && options.nowMs) || 0,
 	};
+	expireStale(state);
+	return state;
 }
 
 function cloneState(state) {
@@ -160,6 +181,7 @@ function sendTurn(state, effects, entry) {
 
 function emitSends(state, effects) {
 	if (!canSend(state)) return;
+	if (expireStale(state)) emitPersist(state, effects);
 	for (const entry of state.outbox) {
 		if (entry.handled) continue;
 		sendTurn(state, effects, entry);
@@ -183,6 +205,7 @@ function appendOwnerTurn(state, effects, options) {
 		final: true,
 		interrupted: false,
 		turnId: nextTurnId(state, options.turnId),
+		at: state.nowMs,
 	};
 	state.turns.push(turn);
 	const entry = { turn, stored: false, handled: options.via === "speech" && !options.needsSend };
@@ -388,6 +411,13 @@ function handleSendResult(state, effects, event) {
 	emitPersist(state, effects);
 }
 
+// The server's greeting is already stored there, so it is a turn on the screen only, never in the outbox.
+function handleGreeting(state, event) {
+	const text = textOf(event.text);
+	if (!text) return;
+	state.turns.push({ seq: null, role: "assistant", via: "greet", text, final: true, interrupted: false, turnId: nextTurnId(state, event.turnId) });
+}
+
 function applyToolResult(state, effects, event) {
 	const result = event.result && typeof event.result === "object" ? event.result : {};
 	effects.push({ type: "tool_reply", id: event.id, result: event.result });
@@ -422,6 +452,8 @@ export function reduce(state, event) {
 	const next = cloneState(state);
 	const effects = [];
 	const type = event && event.type;
+	// Any event may carry the page's clock; the reducer reads no clock of its own.
+	if (event && Number.isFinite(event.nowMs)) next.nowMs = event.nowMs;
 	switch (type) {
 		case "start":
 			next.stopped = false;
@@ -460,6 +492,9 @@ export function reduce(state, event) {
 			break;
 		case "send_result":
 			handleSendResult(next, effects, event);
+			break;
+		case "greeting":
+			handleGreeting(next, event);
 			break;
 		case "stop":
 			next.stopped = true;

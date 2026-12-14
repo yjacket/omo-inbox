@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
@@ -37,9 +38,21 @@ async function withServer(t, { keys } = {}) {
 	const home = path.join(tmp.home, "inbox");
 	fs.mkdirSync(home, { recursive: true });
 	if (keys) fs.writeFileSync(path.join(home, "live-keys.json"), JSON.stringify(keys));
+	const ctx = await boot(tmp, home);
+	t.after(async () => {
+		await ctx.server.close();
+		tmp.cleanup();
+	});
+	return ctx;
+}
+
+/** A server over an existing temp home; the caller closes it. */
+async function boot(tmp, home) {
 	const clock = { at: START };
 	const timers = fakeTimers(clock);
 	const fetches = [];
+	// What the voice vendor answers; a test sets another status to play a refusal.
+	const vendor = { status: 200 };
 	const server = createServer({
 		home,
 		webDir: path.join(tmp.home, "web"),
@@ -52,16 +65,12 @@ async function withServer(t, { keys } = {}) {
 		env: { OMO_ORG_HOME: path.join(tmp.home, "org"), INBOX_ORG_MODEL_SINK: tmp.home, INBOX_ORG_LAUNCH_SINK: path.join(tmp.home, "launches.jsonl") },
 		fetchImpl: async (url, init = {}) => {
 			fetches.push({ url, method: init.method ?? "GET" });
-			return new Response(JSON.stringify({ name: "auth_tokens/eph-1" }), { status: 200, headers: { "content-type": "application/json" } });
+			return new Response(JSON.stringify({ name: "auth_tokens/eph-1" }), { status: vendor.status, headers: { "content-type": "application/json" } });
 		},
 	});
 	const { port } = await server.listen();
-	t.after(async () => {
-		await server.close();
-		tmp.cleanup();
-	});
 	const base = `http://127.0.0.1:${port}`;
-	return { tmp, home, clock, timers, server, fetches, base, n: 0 };
+	return { tmp, home, clock, timers, server, fetches, vendor, base, n: 0 };
 }
 
 async function postJson(ctx, p, body) {
@@ -425,4 +434,115 @@ test("the gemini-live adapter reaches the vendor only through the server's fetch
 	await vendor.stop();
 	releaseWatches(ctx);
 	assert.deepEqual((await watch).body, { vendorAllowed: true });
+});
+
+// --- contract G2 section D -------------------------------------------------------------------------------
+
+/** How many lines of the server's own logs under home hold the text. */
+function logCount(home, text) {
+	const files = fs.readdirSync(home, { recursive: true }).map((name) => path.join(home, String(name))).filter((file) => /log/i.test(file) && fs.statSync(file).isFile());
+	return files.reduce((sum, file) => sum + fs.readFileSync(file, "utf8").split("\n").filter((line) => line.includes(text)).length, 0);
+}
+
+test("D1 the keys file is read at every vendor choice and a bad file is logged once per change", async (t) => {
+	const ctx = await withServer(t);
+	const vendor = async () => {
+		const out = await postJson(ctx, "/api/live/vendor", { convId: "k1" });
+		assert.equal(out.status, 200);
+		return out.body.vendor;
+	};
+	assert.equal(await vendor(), "webspeech");
+	const file = path.join(ctx.home, "live-keys.json");
+	fs.writeFileSync(file, JSON.stringify({ gemini: "test-gemini-key" }));
+	assert.equal(await vendor(), "gemini-live");
+	fs.writeFileSync(file, "{ not json");
+	for (let i = 0; i < 3; i += 1) assert.equal(await vendor(), "webspeech");
+	assert.equal(logCount(ctx.home, "live keys not loaded"), 1);
+	fs.writeFileSync(file, "{ still not json");
+	assert.equal(await vendor(), "webspeech");
+	assert.equal(logCount(ctx.home, "live keys not loaded"), 2);
+	assert.deepEqual(ctx.fetches, []);
+});
+
+test("D8 a paid start refused for no credit makes the next choice fall back and that talk keeps its browser-voice watch", async (t) => {
+	const ctx = await withServer(t, { keys: { gemini: "test-gemini-key" } });
+	ctx.vendor.status = 402;
+	const choose = async () => (await postJson(ctx, "/api/live/vendor", { convId: "f1" })).body;
+	assert.equal((await choose()).vendor, "gemini-live");
+	const paidWatch = postJson(ctx, "/api/live/watch", { convId: "f1", vendor: "gemini-live" });
+	await watchHeld(ctx);
+	const refused = await postJson(ctx, "/api/live/session", { convId: "f1", vendor: "gemini-live" });
+	assert.deepEqual([refused.status, refused.body.code], [502, "vendor_refused"]);
+	const next = await choose();
+	assert.deepEqual([next.vendor, next.fallback], ["webspeech", { from: "gemini-live", reason: "크레딧 없음" }]);
+	assert.equal(JSON.stringify([refused.body, next]).includes("test-gemini-key"), false);
+	releaseWatches(ctx);
+	await paidWatch;
+	// The talk goes on with browser voice, also after the failed vendor's 10 minutes.
+	ctx.clock.at += 11 * 60 * 1000;
+	const kept = postJson(ctx, "/api/live/watch", { convId: "f1", vendor: "webspeech" });
+	assert.equal(await Promise.race([kept.then((answer) => answer.body), ctx.timers.armed().then(() => "held")]), "held");
+	releaseWatches(ctx);
+	assert.deepEqual((await kept).body, { vendorAllowed: true });
+});
+
+test("D2 a typed turn reaches the model as the chief: own system prompt, warm, the roster in the prompt", async (t) => {
+	const ctx = await withServer(t);
+	await initOrg(ctx);
+	assert.equal((await postJson(ctx, "/api/live/turn", { convId: "id1", turnId: "u1", text: "우리 팀은 어떻게 구성돼 있어" })).status, 200);
+	const requests = fs.readdirSync(ctx.tmp.home).filter((name) => /^\d+\.json$/.test(name)).map((name) => JSON.parse(fs.readFileSync(path.join(ctx.tmp.home, name), "utf8")));
+	const intake = requests.filter((request) => request.purpose === "intake");
+	assert.equal(intake.length, 1);
+	const [request] = intake;
+	assert.equal(request.warm, true);
+	assert.equal(request.systemPrompt.includes("OmO"), false);
+	for (const name of ["총괄", "조직장", "브이레이"]) assert.ok(request.prompt.includes(name), name);
+	assert.deepEqual(request.models, DEFAULT_POLICY.voice.brain.models);
+});
+
+test("D9 POST /api/live/greet answers the chief's greeting once and a bad conversation id with 400", async (t) => {
+	const ctx = await withServer(t);
+	await initOrg(ctx);
+	const first = await postJson(ctx, "/api/live/greet", { convId: "gr1" });
+	assert.equal(first.status, 200);
+	assert.ok(first.body.say.includes("총괄"), first.body.say);
+	assert.deepEqual((await postJson(ctx, "/api/live/greet", { convId: "gr1" })).body, { say: "" });
+	const conversation = await (await fetch(`${ctx.base}/api/live/conversation/gr1`)).json();
+	assert.deepEqual(conversation.turns.map((turn) => [turn.turnId, turn.role, turn.via]), [["gr1-g1", "assistant", "greet"]]);
+	const bad = await postJson(ctx, "/api/live/greet", { convId: "../x" });
+	assert.deepEqual([bad.status, bad.body.code], [400, "bad_conv"]);
+});
+
+test("D11 the runtime start rewrites an older voice.md with one commit and a start with nothing to change commits nothing", async (t) => {
+	const tmp = makeTmpHome("server-live-");
+	const home = path.join(tmp.home, "inbox");
+	fs.mkdirSync(home, { recursive: true });
+	let ctx = null;
+	t.after(async () => {
+		await ctx?.server.close();
+		tmp.cleanup();
+	});
+	const orgDir = path.join(tmp.home, "org");
+	const voice = path.join(orgDir, "voice.md");
+	const commits = () => Number(execFileSync("git", ["-C", orgDir, "rev-list", "--count", "HEAD"], { encoding: "utf8" }).trim());
+	// Kernel commands run one at a time, so a refused command answers after the start's scaffold.
+	const settled = async () => {
+		ctx.n += 1;
+		assert.equal((await postJson(ctx, "/api/org/cmd", { commandId: `x${ctx.n}`, verb: "no.such.verb", args: {} })).body.code, "bad_verb");
+	};
+	ctx = await boot(tmp, home);
+	await initOrg(ctx);
+	await ctx.server.close();
+	// The home as an older version left it: its voice.md at layer version 1, committed.
+	fs.writeFileSync(voice, "<!-- omo-org layer=voice v=1 id=voice -->\n# 옛 규칙\n");
+	execFileSync("git", ["-C", orgDir, "-c", "core.autocrlf=false", "-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "--quiet", "-m", "old voice", "--", "voice.md"]);
+	const made = commits();
+	ctx = await boot(tmp, home);
+	await settled();
+	assert.equal(fs.readFileSync(voice, "utf8").split("\n")[0], "<!-- omo-org layer=voice v=2 id=voice -->");
+	assert.equal(commits(), made + 1);
+	await ctx.server.close();
+	ctx = await boot(tmp, home);
+	await settled();
+	assert.equal(commits(), made + 1);
 });

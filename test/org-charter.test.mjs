@@ -23,7 +23,7 @@ test("each render starts with its layer marker and id", () => {
 	assert.equal(firstLine(renderGlobal({ cli })), "<!-- omo-org layer=global v=1 id=global -->");
 	assert.equal(firstLine(renderOrg(org, { cli })), "<!-- omo-org layer=org v=1 id=dev -->");
 	assert.equal(firstLine(renderPersona(persona, org, { cli })), "<!-- omo-org layer=persona v=1 id=writer -->");
-	assert.equal(firstLine(renderVoice()), "<!-- omo-org layer=voice v=1 id=voice -->");
+	assert.equal(firstLine(renderVoice()), "<!-- omo-org layer=voice v=2 id=voice -->");
 });
 
 test("persona text carries name, mission and every owns entry", () => {
@@ -86,4 +86,26 @@ test("scaffold writes missing files, updates only facts, keeps same facts untouc
 	assert.ok(after.endsWith("\n소유자가 덧붙인 줄\n"));
 	const start = after.indexOf("<!-- org:facts:start -->");
 	assert.equal(after.slice(0, start), edited.slice(0, start));
+});
+
+test("D11 a charter file with a lower layer version is rewritten whole, the same version keeps the facts-only merge", (t) => {
+	const { home, cleanup } = makeTmpHome("org-charter-");
+	t.after(cleanup);
+	const registry = { v: 1, orgs: [org], personas: [chief, head, persona], bannedNames: [] };
+	scaffold({ home, registry, cli, ...fsIo() });
+	const voice = path.join(home, "voice.md");
+	const agents = path.join(home, "AGENTS.md");
+	fs.writeFileSync(voice, "<!-- omo-org layer=voice v=1 id=voice -->\n# 옛 규칙\n");
+	const ownerLine = "\n소유자가 덧붙인 줄\n";
+	fs.writeFileSync(agents, fs.readFileSync(agents, "utf8") + ownerLine);
+	const io = fsIo();
+	const results = scaffold({ home, registry, cli, ...io });
+	assert.deepEqual(io.writes, [voice]);
+	assert.equal(results[voice], "updated");
+	assert.equal(fs.readFileSync(voice, "utf8"), renderVoice());
+	assert.equal(results[agents], "kept");
+	assert.ok(fs.readFileSync(agents, "utf8").endsWith(ownerLine));
+	const again = fsIo();
+	scaffold({ home, registry, cli, ...again });
+	assert.deepEqual(again.writes, []);
 });

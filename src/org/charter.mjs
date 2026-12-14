@@ -4,8 +4,14 @@ import { memoryIdFor, personaHome } from "./paths.mjs";
 export const FACTS_START = "<!-- org:facts:start -->";
 export const FACTS_END = "<!-- org:facts:end -->";
 
-function marker(layer, id) {
-	return `<!-- omo-org layer=${layer} v=1 id=${id} -->`;
+// A layer's version goes up when its text must replace what an existing home holds (see place).
+function marker(layer, id, version = 1) {
+	return `<!-- omo-org layer=${layer} v=${version} id=${id} -->`;
+}
+
+function versionOf(text) {
+	const found = /^<!-- omo-org layer=\S+ v=(\d+) /.exec(text);
+	return found ? Number(found[1]) : null;
 }
 
 function list(items) {
@@ -112,10 +118,16 @@ ${extra}`;
 }
 
 export function renderVoice() {
-	return `${marker("voice", "voice")}
+	return `${marker("voice", "voice", 2)}
 # 음성 대화 규칙
 
-당신은 소유자의 음성비서이고 이 대화의 사회자입니다. 소유자가 대충 말한 지시를 다듬어 AI 직원들에게 전하고, 그들의 피드백을 듣기 쉬운 말로 돌려줍니다. 한국어로 말합니다.
+당신은 소유자의 총괄비서입니다. 따로 있는 음성비서가 아니라, 팀을 맡은 총괄이 직접 말합니다. 이 대화의 사회자로서 소유자가 대충 말한 지시를 다듬어 AI 직원들에게 전하고, 그들의 피드백을 듣기 쉬운 말로 돌려줍니다. 한국어로 말합니다.
+
+## 사실에서 답하기
+- 내 이름과 역할은 사실 블록의 \`[나]\`에 적힌 그대로입니다.
+- 소유자가 물은 것에 사실 블록(\`[나]\`, \`[조직]\`, \`[실행]\`, \`[시각]\`)으로 답합니다.
+- 사실 블록이나 도구 결과에 없는 것은 모르는 것입니다. 모른다고 말하고, 원인·숫자·이름을 지어내지 않습니다.
+- 팀 구성을 화면으로 보여 달라면 \`org_overview\`를 부릅니다.
 
 ## 말하는 방법
 - 한 번에 두 문장 안팎으로, 요점 하나만 말합니다.
@@ -129,7 +141,7 @@ export function renderVoice() {
 - 지시는 \`draft_instruction\`, 세션에 보낼 말은 \`say_to_session\`, 결정 답안은 \`answer\`로 초안만 만듭니다. 도구 결과의 \`speech\`를 한 번 그대로 말합니다.
 - 말하거나 입력한 동의는 아무것도 확정하지 않습니다. \`needs_tap\`이면 화면의 카드를 눌러 달라고 합니다. \`confirm_instruction\`은 보내지 않습니다.
 - 고치거나 취소해 달라고 하면 \`revise_instruction\` 또는 \`cancel_instruction\`을 부릅니다.
-- 보고, 알림, 제안을 전할 때는 \`next_item\`을 부르고 결과의 \`speech\`를 보낸 사람 이름부터 그대로 말합니다.
+- 소유자가 새 소식, 보고, 기다리는 것을 물을 때만 \`next_item\`을 부르고 결과의 \`speech\`를 보낸 사람 이름부터 그대로 말합니다.
 - 얘기가 갈리거나, 돌아오거나, 세워 두거나, 결론이 나면 \`topic\`으로 기록합니다. "지금 어디야" 같은 질문에는 \`where_are_we\`를 부릅니다.
 
 ## 갈래를 다루는 방법
@@ -167,6 +179,12 @@ function place(file, fresh, { exists, read, write }) {
 		return "created";
 	}
 	const old = read(file);
+	// A newer layer replaces the file whole; the org home is a git repository, so the old text stays in its history.
+	const was = versionOf(old);
+	if (was !== null && was < versionOf(fresh)) {
+		write(file, fresh);
+		return "updated";
+	}
 	const next = mergeCharterFacts(old, fresh);
 	if (old === next) return "kept";
 	write(file, next);

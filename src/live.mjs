@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { greetingText, liveFacts, overviewCard } from "./live-facts.mjs";
 import { redact } from "./redact.mjs";
 import { shapeSpeech } from "./org/digest.mjs";
 import { dueText, readback } from "./org/intake.mjs";
@@ -20,6 +21,7 @@ const GEMINI_WS_URL = "wss://generativelanguage.googleapis.com/ws/google.ai.gene
 // Responses delegation: "Start with gpt-6-luna" (developers.openai.com/api/docs/guides/live-delegation).
 const OPENAI_BACKEND_MODEL = "gpt-6-luna";
 const PAID = ["openai-live", "gemini-live"];
+const KEY_OF = { "openai-live": "openai", "gemini-live": "gemini" };
 const ORDER = ["openai-live", "gemini-live", "webspeech"];
 const WATCH_MS = 25 * 1000;
 const TOKEN_START_MS = 60 * 1000;
@@ -29,6 +31,10 @@ const DAY_MS = 24 * 60 * MINUTE_MS;
 // A page that is still there calls watch every WATCH_MS.
 const UNSEEN_MS = 90 * 1000;
 const RESUME_TURNS = 20;
+const RESUME_MS = 30 * MINUTE_MS;
+const GREET_QUIET_MS = 10 * MINUTE_MS;
+// A paid vendor whose start failed is left out of its conversation until the first choice this long after.
+const FALLBACK_MS = 10 * MINUTE_MS;
 const MAX_HOPS = 2;
 const TITLE_CHARS = 40;
 const CONV_RE = /^[A-Za-z0-9_-]{1,80}$/;
@@ -48,12 +54,17 @@ const BRAIN_RULES = [
 	"Answer with one JSON object and nothing else: {\"say\": string, \"tool\": null | {\"name\": string, \"args\": object}}.",
 	"`say` is what the voice assistant says to the owner in Korean. Call a tool only when the owner's words need one.",
 	"After a tool runs you get its result and answer again. The tools follow as JSON-schema function declarations.",
+	"Each owner turn comes after a facts block ([나], [조직], [실행], [시각]). Answer what the owner asked from those facts.",
+	"Anything that is in neither the facts block nor a tool result is unknown: say you do not know. Never invent a cause, a number or a name.",
+	"Call next_item only when the owner asks for news, reports or what is waiting.",
+	"Your name and role are the ones in [나]; you are no other assistant and no model.",
 ].join("\n");
 
 const str = { type: "string" };
 const TOOLS = [
 	["get_brief", "The inbox brief: sessions, waiting decisions and deferred work.", {}],
 	["org_status", "The organization's state: open work and waiting decisions.", { org: str }],
+	["org_overview", "Show the teams, their leaders, members and goals on the screen.", {}],
 	["draft_instruction", "Draft an instruction for a persona; the result is read back to the owner.", {
 		to: str, title: str, body: str, why: str, doneWhen: { type: "array", items: str }, due: str,
 		reversible: { type: "string", enum: ["yes", "no", "unknown"] }, effectKind: str,
@@ -115,6 +126,13 @@ function isPlain(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+// What the owner is told when a paid vendor did not start, by the vendor's HTTP status.
+function fallbackReason(status) {
+	if (status === 401 || status === 403) return "키가 맞지 않음";
+	if (status === 402 || status === 429) return "크레딧 없음";
+	return "연결 실패";
+}
+
 function masked(text, key) {
 	return redact(key ? text.split(key).join("…") : text);
 }
@@ -147,6 +165,11 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	const watchers = new Set();
 	const watchedAt = new Map();
 	const queues = new Map();
+	// Per conversation: the turn ids whose work has not started, in call order, and the owner texts merged turns carry
+	// on. `asked` holds every turn that is queued or being answered, so a second send of it is that same turn.
+	const waiting = new Map();
+	const carried = new Map();
+	const asked = new Map();
 
 	function convDir(convId) {
 		if (typeof convId !== "string" || !CONV_RE.test(convId)) throw new OrgError("bad_conv", "bad conversation id");
@@ -214,20 +237,52 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return readSessions().reduce((sum, entry) => sum + today(entry), 0) / MINUTE_MS;
 	}
 
-	function choice() {
+	/**
+	 * The vendor for a conversation. Its state, when given, leaves out the paid vendor that failed to start there;
+	 * choose() forgets that failure after FALLBACK_MS, so a talk that runs on the replacement keeps it until then.
+	 */
+	function choice(state = null) {
 		const nowMs = now();
 		const voice = policy().voice;
 		const used = usedMinutes(nowMs);
+		const fallback = state?.fallback ?? null;
+		const usable = { ...keys() };
+		if (fallback) usable[KEY_OF[fallback.from]] = null;
 		return {
-			vendor: vendorFor(config, keys, env, policy(), used),
+			vendor: vendorFor(config, usable, env, policy(), used),
 			limits: { idleEndMin: voice.idleEndMin, rate: voice.rate, maxSessionMin: Math.max(0, Math.floor(voice.maxMinutesPerDay - used)) },
+			fallback: fallback ? { from: fallback.from, reason: fallback.reason } : null,
 		};
 	}
 
 	function inputVendors() {
 		if (env.INBOX_LIVE_FAKE === "1" || usedMinutes(now()) >= policy().voice.maxMinutesPerDay) return [];
 		const { allowed } = policy().voice;
-		return PAID.filter((kind) => allowed.includes(kind) && Boolean(kind === "openai-live" ? keys.openai : keys.gemini));
+		const current = keys();
+		return PAID.filter((kind) => allowed.includes(kind) && Boolean(current[KEY_OF[kind]]));
+	}
+
+	/** How each paid vendor stands for this conversation, for the facts block. */
+	function paidOf(state) {
+		const { allowed } = policy().voice;
+		const current = keys();
+		const { fallback } = state;
+		return PAID.map((kind) => {
+			if (fallback?.from === kind) return { kind, state: "failed", reason: fallback.reason };
+			if (state.vendor === kind) return { kind, state: "in_use", reason: null };
+			if (!allowed.includes(kind)) return { kind, state: "off", reason: null };
+			return { kind, state: current[KEY_OF[kind]] ? "ready" : "no_key", reason: null };
+		});
+	}
+
+	async function orgState() {
+		return org.exists() ? org.query.state() : null;
+	}
+
+	async function factsFor(state, vendor) {
+		const { voice, tz } = policy();
+		const runtime = { vendor, brain: { model: voice.brain.models[0], thinking: voice.brain.thinking }, paid: paidOf(state) };
+		return liveFacts({ state: await orgState(), runtime, timing: state.timing ?? null, nowMs: now(), tz });
 	}
 
 	function newEntry(convId, vendor, maxSessionMin) {
@@ -292,7 +347,8 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			log(`live vendor request failed: ${message}`);
 			throw new OrgError("vendor_unreachable", message);
 		}
-		if (!response.ok) throw new OrgError("vendor_refused", `vendor answered ${response.status}`);
+		// The status stays on the error so the fallback reason can be told; the key is in neither.
+		if (!response.ok) throw Object.assign(new OrgError("vendor_refused", `vendor answered ${response.status}`), { status: response.status });
 		return response.json();
 	}
 
@@ -320,8 +376,10 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		}
 	}
 
-	async function resumeBlock(convId, state) {
-		const turns = readTurns(convId).filter((turn) => turn.final).slice(-RESUME_TURNS);
+	// Only the last RESUME_MS of talk is carried; `skip` leaves out turns the owner line already holds.
+	async function resumeBlock(convId, state, skip = new Set()) {
+		const from = now() - RESUME_MS;
+		const turns = readTurns(convId).filter((turn) => turn.final && turn.at >= from && !skip.has(turn.turnId)).slice(-RESUME_TURNS);
 		if (!turns.length && !state.draft) return "";
 		const lines = ["[이어지는 대화]", ...turns.map((turn) => `${turn.role}: ${turn.text}`)];
 		if (state.draft) {
@@ -415,6 +473,8 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 				const open = Object.entries(status.counts ?? {}).filter(([key]) => key !== "done" && key !== "cancelled").reduce((sum, [, count]) => sum + count, 0);
 				return { ok: true, speech: speak(`열린 일 ${open}건, 답을 기다리는 결정 ${status.openProposals ?? 0}건입니다.`) };
 			}
+			case "org_overview":
+				return { ok: true, speech: speak("화면에 띄웠습니다."), card: overviewCard(await org.query.state()) };
 			case "draft_instruction": {
 				const to = await named(args.to);
 				return drafted(state, await addressed(to, convId, id, "work.draft", { ...args, to }));
@@ -486,8 +546,8 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return line.seq;
 	}
 
-	function vendorAllowed(vendor) {
-		return vendor === null || choice().vendor === vendor;
+	function vendorAllowed(vendor, state = null) {
+		return vendor === null || choice(state).vendor === vendor;
 	}
 
 	async function renumber(convId, state, turnId, said) {
@@ -528,15 +588,19 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return refused("needs_tap");
 	}
 
-	async function brain(convId, state, turnId, text, block) {
-		const system = [voiceText(), BRAIN_RULES, JSON.stringify(toolSchemas())].join("\n\n");
-		let prompt = [block, `owner: ${text}`].filter(Boolean).join("\n\n");
+	/** Answers one owner text; `timing` gathers the brain's calls and their milliseconds. */
+	async function brain(convId, state, turnId, text, context, timing) {
+		const systemPrompt = [voiceText(), BRAIN_RULES, JSON.stringify(toolSchemas())].join("\n\n");
+		const { models, thinking } = policy().voice.brain;
+		let prompt = [...context, `owner: ${text}`].filter(Boolean).join("\n\n");
 		const cards = [];
 		let last = null;
 		let closedDecision;
 		const result = (say) => ({ say, cards, ...(closedDecision ? { closedDecision } : {}) });
 		for (let hop = 0; ; hop += 1) {
-			const reply = await model.complete({ purpose: "intake", system, prompt });
+			const reply = await model.complete({ purpose: "intake", systemPrompt, prompt, warm: true, models, thinking });
+			timing.calls += 1;
+			timing.modelMs += reply.ms ?? 0;
 			const parsed = reply.ok ? parseReply(reply.text) : null;
 			if (!parsed) {
 				if (hop === 0) last = await fallback(convId, state, turnId, text);
@@ -560,7 +624,8 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	function choose({ convId }) {
 		return serial(convId, () => {
 			const state = loadState(convId);
-			const current = choice();
+			if (state.fallback && now() - state.fallback.at >= FALLBACK_MS) delete state.fallback;
+			const current = choice(state);
 			state.vendor = current.vendor;
 			writeJsonIfChanged(stateFile(convId), state);
 			return current;
@@ -575,48 +640,25 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 				if (!(now() - watchedAt.get(convId) <= UNSEEN_MS)) throw new OrgError("no_watch", "a paid session needs a live watch");
 				closePaused(convId);
 			}
-			const current = choice();
+			const current = choice(state);
 			if (dictation === true ? !inputVendors().includes(vendor) : vendor !== current.vendor) throw new OrgError("vendor_changed", "the vendor is no longer the current choice");
 			if (vendor === "openai-live" && (typeof sdp !== "string" || sdp === "")) throw new OrgError("need_sdp", "openai-live needs an SDP offer");
 			state.vendor = vendor;
 			writeJsonIfChanged(stateFile(convId), state);
 			const { limits } = current;
 			if (!PAID.includes(vendor)) return { vendor, limits };
-			const instructions = dictation === true ? "Listen and transcribe only. Do not answer or call any tools." : [voiceText(), await resumeBlock(convId, state)].filter(Boolean).join("\n\n");
+			const instructions = dictation === true ? "Listen and transcribe only. Do not answer or call any tools." : [voiceText(), await factsFor(state, vendor), await resumeBlock(convId, state)].filter(Boolean).join("\n\n");
 			const live = config.live ?? {};
+			const key = keys()[KEY_OF[vendor]];
 			let answer;
-			if (vendor === "openai-live") {
-				const tools = dictation === true ? [] : toolSchemas().map((tool) => ({ type: "function", ...tool }));
-				const result = await post(OPENAI_SESSIONS_URL, { authorization: `Bearer ${keys.openai}` }, {
-					session: {
-						model: live.openaiModel ?? "gpt-live-1.1",
-						instructions,
-						audio: { output: { voice: live.openaiVoice ?? "noeul" } },
-						delegation: { type: "responses", responses: { model: live.openaiBackendModel ?? OPENAI_BACKEND_MODEL, instructions, tools, tool_choice: "auto" } },
-					},
-					transport: { type: "webrtc", sdp },
-				}, keys.openai);
-				answer = { vendor, sdp: result.transport.sdp, limits };
-			} else {
-				const nowMs = now();
-				const result = await post(GEMINI_TOKENS_URL, { "x-goog-api-key": keys.gemini }, {
-					uses: 1,
-					expireTime: new Date(nowMs + TOKEN_LIFE_MS).toISOString(),
-					newSessionExpireTime: new Date(nowMs + TOKEN_START_MS).toISOString(),
-				}, keys.gemini);
-				const setup = {
-					setup: {
-						model: `models/${live.geminiModel ?? "gemini-4-live"}`,
-						generationConfig: { responseModalities: ["AUDIO"] },
-						systemInstruction: { parts: [{ text: instructions }] },
-						...(dictation === true ? {} : { tools: [{ functionDeclarations: toolSchemas() }] }),
-						inputAudioTranscription: {},
-						outputAudioTranscription: {},
-						sessionResumption: {},
-						contextWindowCompression: { slidingWindow: {} },
-					},
-				};
-				answer = { vendor, token: result.name, wsUrl: GEMINI_WS_URL, setup, limits };
+			try {
+				answer = await paidStart(vendor, { instructions, sdp, dictation, live, key, limits });
+			} catch (error) {
+				if (error.code === "vendor_refused" || error.code === "vendor_unreachable") {
+					state.fallback = { from: vendor, reason: fallbackReason(error.status), at: now() };
+					writeJsonIfChanged(stateFile(convId), state);
+				}
+				throw error;
 			}
 			if (dictation === true && (!watchedAt.has(convId) || !inputVendors().includes(vendor))) {
 				throw new OrgError("vendor_changed", "card voice input ended during setup");
@@ -624,6 +666,42 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			mint(convId, vendor, limits.maxSessionMin);
 			return answer;
 		});
+	}
+
+	/** Mints the paid vendor's short-lived session; the key goes to the vendor and nowhere else. */
+	async function paidStart(vendor, { instructions, sdp, dictation, live, key, limits }) {
+		if (vendor === "openai-live") {
+			const tools = dictation === true ? [] : toolSchemas().map((tool) => ({ type: "function", ...tool }));
+			const result = await post(OPENAI_SESSIONS_URL, { authorization: `Bearer ${key}` }, {
+				session: {
+					model: live.openaiModel ?? "gpt-live-1.1",
+					instructions,
+					audio: { output: { voice: live.openaiVoice ?? "noeul" } },
+					delegation: { type: "responses", responses: { model: live.openaiBackendModel ?? OPENAI_BACKEND_MODEL, instructions, tools, tool_choice: "auto" } },
+				},
+				transport: { type: "webrtc", sdp },
+			}, key);
+			return { vendor, sdp: result.transport.sdp, limits };
+		}
+		const nowMs = now();
+		const result = await post(GEMINI_TOKENS_URL, { "x-goog-api-key": key }, {
+			uses: 1,
+			expireTime: new Date(nowMs + TOKEN_LIFE_MS).toISOString(),
+			newSessionExpireTime: new Date(nowMs + TOKEN_START_MS).toISOString(),
+		}, key);
+		const setup = {
+			setup: {
+				model: `models/${live.geminiModel ?? "gemini-4-live"}`,
+				generationConfig: { responseModalities: ["AUDIO"] },
+				systemInstruction: { parts: [{ text: instructions }] },
+				...(dictation === true ? {} : { tools: [{ functionDeclarations: toolSchemas() }] }),
+				inputAudioTranscription: {},
+				outputAudioTranscription: {},
+				sessionResumption: {},
+				contextWindowCompression: { slidingWindow: {} },
+			},
+		};
+		return { vendor, token: result.name, wsUrl: GEMINI_WS_URL, setup, limits };
 	}
 
 	function tool({ convId, id, name, args }) {
@@ -639,20 +717,64 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return serial(turn.convId, async () => {
 			const state = loadState(turn.convId);
 			const seq = record(turn.convId, turn);
-			return { seq, vendorAllowed: vendorAllowed(state.vendor) };
+			return { seq, vendorAllowed: vendorAllowed(state.vendor, state) };
 		});
 	}
 
+	/**
+	 * One owner turn. A turn whose work starts while later turns of its conversation still wait for an answer is
+	 * merged: it is recorded, answers `merged` without a brain call, and its text is carried on, so the last waiting
+	 * turn answers everything once. Its timing is kept for the next turn's facts.
+	 */
 	function turn({ convId, turnId, text }) {
-		return serial(convId, async () => {
+		convDir(convId);
+		const key = `${convId}\n${turnId}`;
+		if (asked.has(key)) return asked.get(key);
+		const calledAt = now();
+		waiting.set(convId, [...(waiting.get(convId) ?? []), turnId]);
+		const work = serial(convId, async () => {
+			const behind = waiting.get(convId).filter((id) => id !== turnId);
+			if (behind.length) waiting.set(convId, behind);
+			else waiting.delete(convId);
 			const state = loadState(convId);
 			if (state.turns[turnId]) return state.turns[turnId];
-			const block = await resumeBlock(convId, state);
+			const carry = carried.get(convId) ?? [];
+			// A turn sent again after its answer waits for nothing, so it merges no one.
+			if (behind.some((id) => !state.turns[id])) {
+				record(convId, { turnId, role: "owner", via: "text", text, final: true });
+				carried.set(convId, [...carry, { turnId, text }]);
+				const answer = { say: "", cards: [], merged: true, draft: state.draft };
+				state.turns[turnId] = answer;
+				writeJsonIfChanged(stateFile(convId), state);
+				return answer;
+			}
+			const timing = { waitMs: now() - calledAt, modelMs: 0, calls: 0 };
+			const block = await resumeBlock(convId, state, new Set([turnId, ...carry.map((entry) => entry.turnId)]));
+			// A talk that never chose a vendor came in as typed text.
+			const facts = await factsFor(state, state.vendor ?? "text");
 			record(convId, { turnId, role: "owner", via: "text", text, final: true });
-			const answer = { ...await brain(convId, state, turnId, text, block), draft: state.draft };
+			const said = [...carry.map((entry) => entry.text), text].join(" ");
+			const answer = { ...await brain(convId, state, turnId, said, [facts, block], timing), draft: state.draft };
 			state.turns[turnId] = answer;
+			state.timing = timing;
 			writeJsonIfChanged(stateFile(convId), state);
+			// Let go only now: a turn whose answer failed still carries these texts when it is sent again.
+			carried.delete(convId);
 			return answer;
+		}).finally(() => asked.delete(key));
+		asked.set(key, work);
+		return work;
+	}
+
+	/** What the chief says first: nothing when the talk had a turn in the last GREET_QUIET_MS. */
+	function greet({ convId }) {
+		return serial(convId, async () => {
+			const turns = readTurns(convId);
+			if (turns.some((line) => now() - line.at < GREET_QUIET_MS)) return { say: "" };
+			const say = speak(greetingText({ state: await orgState() }));
+			const n = turns.filter((line) => line.via === "greet").length + 1;
+			record(convId, { turnId: `${convId}-g${n}`, role: "assistant", via: "greet", text: say, final: true });
+			return { say };
 		});
 	}
 
@@ -663,9 +785,9 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		watchedAt.set(convId, now());
 		if (!card || ready !== true) markSeen(convId, vendor);
 		if (card && ready === true) return Promise.resolve({ vendorAllowed: true });
-		if (!card && !vendorAllowed(vendor)) return Promise.resolve({ vendorAllowed: false });
+		if (!card && !vendorAllowed(vendor, loadState(convId))) return Promise.resolve({ vendorAllowed: false });
 		return new Promise((resolve) => {
-			const entry = { vendor, card, settle: null };
+			const entry = { convId, vendor, card, settle: null };
 			const timer = setTimer(() => {
 				watchers.delete(entry);
 				resolve({ vendorAllowed: true });
@@ -679,16 +801,18 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		});
 	}
 
+	// A held watch is judged by its own conversation: one that fell back from a paid vendor keeps its browser voice.
+	const stillAllowed = (entry) => (entry.card ? inputVendors().includes(entry.vendor) : vendorAllowed(entry.vendor, loadState(entry.convId)));
+
 	function policyChanged() {
-		const current = choice().vendor;
 		for (const entry of [...watchers]) {
-			if (entry.card ? !inputVendors().includes(entry.vendor) : entry.vendor !== current) entry.settle({ vendorAllowed: false });
+			if (!stillAllowed(entry)) entry.settle({ vendorAllowed: false });
 		}
 	}
 
 	// A server that stops answers every held watch at once, so none keeps its connection open.
 	function close() {
-		for (const entry of [...watchers]) entry.settle({ vendorAllowed: entry.card ? inputVendors().includes(entry.vendor) : vendorAllowed(entry.vendor) });
+		for (const entry of [...watchers]) entry.settle({ vendorAllowed: stillAllowed(entry) });
 	}
 
 	/** A draft confirmed or cancelled outside the conversation is no longer the open draft of any conversation. */
@@ -721,5 +845,5 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return { turns: readTurns(convId), draft: state.draft, topic: await topicOf(), decisions, decision: decisions.at(-1) ?? null };
 	}
 
-	return { choose, inputVendors, session, sessionEnded, tool, appendTurn, turn, watch, policyChanged, draftClosed, conversation, close };
+	return { choose, inputVendors, session, sessionEnded, tool, appendTurn, turn, greet, watch, policyChanged, draftClosed, conversation, close };
 }

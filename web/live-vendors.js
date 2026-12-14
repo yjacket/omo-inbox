@@ -129,6 +129,10 @@ function fake(deps, out) {
 			record.sent.push({ text, turnId });
 			return true;
 		},
+		say() {
+			out.emit(SPEAKING);
+			out.emit(LISTENING);
+		},
 		toolResult(id, result) {
 			record.toolResults.push({ id, result });
 		},
@@ -152,7 +156,8 @@ function typedOnly(deps, out) {
 		async sendText(text, turnId) {
 			const reply = await postTurn(deps, out, convId, text, turnId);
 			if (!reply) return false;
-			out.emit({ type: "assistant_text", text: reply.say, final: true });
+			// A turn the server merged into a later one has no reply of its own.
+			if (reply.say) out.emit({ type: "assistant_text", text: reply.say, final: true });
 			out.emit(LISTENING);
 			return true;
 		},
@@ -317,7 +322,8 @@ function webSpeech(deps, out) {
 		out.emit(LISTENING);
 	}
 
-	function speak(text) {
+	function say(text) {
+		if (!recognition || stopped) return;
 		const utterance = new deps.SpeechSynthesisUtterance(text);
 		utterance.lang = "ko-KR";
 		utterance.rate = rate;
@@ -357,7 +363,12 @@ function webSpeech(deps, out) {
 				for (let i = event.resultIndex; i < event.results.length; i += 1) {
 					const result = event.results[i];
 					const text = result[0].transcript.trim();
-					if (result.isFinal && text) fragments.push(text);
+					if (!result.isFinal || !text) continue;
+					// Android Chrome reports one sentence as growing results that are all final, often more than once:
+					// a result that repeats or extends the one before it replaces it.
+					const previous = fragments.at(-1);
+					if (previous && text.startsWith(previous)) fragments[fragments.length - 1] = text;
+					else fragments.push(text);
 				}
 				if (timer !== null) deps.clearTimer(timer);
 				if (fragments.length) timer = deps.setTimer(flush, SPEECH_PAUSE_MS);
@@ -390,10 +401,16 @@ function webSpeech(deps, out) {
 		async sendText(text, turnId) {
 			const reply = await postTurn(deps, out, convId, text, turnId);
 			if (!reply) return false;
+			// A turn the server merged into a later one has nothing to say: listening goes on.
+			if (!reply.say) {
+				out.emit(LISTENING);
+				return true;
+			}
 			out.emit({ type: "assistant_text", text: reply.say, final: true });
-			if (!stopped) speak(reply.say);
+			say(reply.say);
 			return true;
 		},
+		say,
 		toolResult() {},
 	};
 }
@@ -742,6 +759,7 @@ export function createVendor(kind, deps) {
 		},
 	};
 	return {
+		say() {},
 		...factory(deps, out),
 		on(listener) {
 			listeners.add(listener);

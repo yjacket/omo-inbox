@@ -387,6 +387,8 @@ The organization lives in its own home (see Organization, Org home):
 ```
 Git tracks only the definition files (`registry.json`, `policy.json`, `voice.md`, every `AGENTS.md`, `goals.json`, `improve/`); `.gitignore` lists the record paths, and every commit names its paths.
 
+Each charter layer file carries a version marker. When a newer app ships a higher version, the file is rewritten with the new text, and git keeps the old text. With the same version only the facts are merged. The server runs this check once when the organization starts.
+
 `config.json` key `live` holds the voice page settings: `vendor`, `openaiModel` (default `gpt-live-1.1`), `openaiVoice` (default `noeul`), `openaiBackendModel` and `geminiModel` (default `gemini-4-live`); keys of voice vendors never go into `config.json`.
 
 ## HTTP API
@@ -465,11 +467,12 @@ Server on `127.0.0.1:4387`. All POSTs need `content-type: application/json` and 
 | GET | `/api/live/conversation/<id>` | feedback | the conversation's events, for resume |
 | POST | `/api/org/cmd` | feedback | `{commandId, sessionId?, owner?, verb, args, confirm?}` -> `{ok: true, result}` or `{ok: false, code, message}`. A confirmed message to a session is sent by the server, once, and its result carries `delivered` |
 | POST | `/api/org/confirm` | feedback | `{subject: {type, id}, revision, choice}` -> `{token, expiresAt}`; refused with a session id |
-| POST | `/api/live/vendor` | feedback | `{convId}` -> `{vendor, limits}` (the choice only; no vendor is contacted) |
+| POST | `/api/live/vendor` | feedback | `{convId}` -> `{vendor, limits, fallback}` (the choice only; no vendor is contacted; `fallback` is `{from, reason}` or `null`) |
 | POST | `/api/live/session` | feedback | `{convId, vendor, sdp?}`: openai-live gets the answer SDP, gemini-live gets `token`, `wsUrl` and `setup`; a vendor that isn't the current choice is refused with `vendor_changed`, and a paid vendor is refused with `no_watch` unless `/api/live/watch` was called for the conversation within the last 90 s |
 | POST | `/api/live/tool` | feedback | `{convId, id, name, args}` -> the tool result |
 | POST | `/api/live/turns` | feedback | `{convId, turnId, role, via, text, final}` -> `{seq, vendorAllowed}` |
 | POST | `/api/live/turn` | feedback | `{convId, turnId, text}` -> the answer; a repeated `turnId` gets the stored answer and runs nothing twice |
+| POST | `/api/live/greet` | feedback | `{convId}` -> `{say}`: the chief's greeting, recorded as an assistant turn; `say` is empty when the conversation had a turn in the last 10 minutes |
 | POST | `/api/live/watch` | feedback | `{convId, vendor}` -> `{vendorAllowed}`, held open until the allow list changes, else answered after 25 s. The page opens it before `/api/live/session` and keeps one open while a vendor runs; the server measures a paid session's minutes by these calls |
 | POST | `/api/live/end` | feedback | `{convId}` -> `{ok, ended}`: ends the metering of that conversation's voice session, with or without an organization |
 
@@ -730,7 +733,7 @@ pi.events.on("inbox:action", (event) => {
 ```
 
 ## Live voice
-`/live` is a voice conversation with the voice assistant, built for a phone in hand or in a pocket. The voice assistant is a role of its own: it tidies the owner's spoken instruction, passes it on, and reads results back in a form that's easy to hear.
+`/live` is a voice conversation with the chief secretary, built for a phone in hand or in a pocket. It speaks by its registry name. With no organization it's a nameless voice assistant. It tidies the owner's spoken instruction, passes it on, and reads results back in a form that's easy to hear.
 
 - One tap starts the conversation. Browser speech (`webspeech`) joins recognized phrases into one message after about 1.5 seconds without a new result or when recognition ends. It pauses recognition during each answer and resumes afterward. Gemini stops sending microphone audio during playback. To interrupt browser speech or Gemini, tap the state chip. OpenAI keeps listening over WebRTC, so you can also interrupt by speaking. Both OpenAI and Gemini request echo cancellation, noise suppression and automatic gain control. Card dictation stops when an answer starts and is unavailable during playback.
 - Typed text goes into the same conversation, and with no allowed voice vendor the page is a typed conversation.
@@ -739,7 +742,12 @@ pi.events.on("inbox:action", (event) => {
 - In `/live`, `next_item` and `answer` show the decision itself. Both `/live` and `/org` show the current wording and the original options. A revision changes only the question, text, spoken wording or form. The options (unique non-blank values, labels and arguments), subject and work ID are fixed at creation. The general opener refuses `supersedes`. When speech input is available, `음성으로 답변` dictates into the card’s reply field. Review the text and tap Answer or a listed option to send it. Dictation never sends it. It can use browser speech or an allowed voice vendor; closing or answering the card ends dictation.
 - Every owner answer on either screen needs a one-time grant for the proposal, displayed revision and exact option value or non-blank answer text. Registry decisions and decisions with effects require the displayed `cardEpoch` when requesting a grant; the server does not substitute the current epoch. Naming an option or entering text without tapping does not answer. After a server restart, resume restores all open decisions the conversation showed, at the current revisions read from stored proposals.
 - Effect-bearing decisions check the displayed fingerprint before publishing changes. A stale revision, changed target, or unmet precondition refuses settlement without changing records. Owner HTTP proposal and report settlement (including `proposal.answer`, `work.decide`, and settlement aliases) is refused without a valid grant.
-- Organization structure changes are not part of this version.
+- Each answer comes from a facts block the server builds for every turn: who is speaking (name, role, mission), the organization (running or paused, teams with their head, members and open goals, open work and waiting decisions), the runtime (voice vendor, brain model and thinking, the state of GPT-Live and Gemini, the previous reply's wait time, model time and call count) and the local date and time. Anything not in the facts or in a tool result is unknown: the chief says it doesn't know and never invents a cause, number or name. It reads waiting items (`next_item`) only when the owner asks for news, reports or what's waiting.
+- The `org_overview` tool puts a `팀` card with the roster on screen.
+- When a talk starts, the chief greets first: its name, plus a paused organization or the number of waiting decisions. No greeting comes when the conversation had a turn in the last 10 minutes.
+- Turns that queue up while one is being answered are merged: the earlier ones get no reply (`merged: true`), and the last one is answered once with all their text.
+- A spoken turn the page couldn't send within 60 seconds is never sent.
+- The resume block given to the brain holds only turns from the last 30 minutes.
 - The topic list shows open, parked and closed topics, so "where are we" has an answer. The status strip shows the state and the vendor. Cards show what is said: reports, decisions, `show` cards.
 - The assistant reads the draft back once and asks you to tap its card. The read-back and card preserve signed and decimal quantities, completion conditions, and the deadline's date and local time, including the offset when it differs from the policy time zone. When the read-back is longer than `policy.voice.maxChars` or speech cleanup would change its meaning (for example a URL, `#`, `*`, a path or a long hash), the exact draft stays on the card and speech points you to it. Session-message read-backs include the session title when it can be spoken. A confirmed message is delivered by the server once.
 - A topic move is answered with where the talk is now, by name.
@@ -750,6 +758,10 @@ Vendors: `openai-live`, `gemini-live`, `webspeech` (the browser's keyless recogn
 A vendor is contacted, and the microphone opened, only when it is on `policy.voice.allowed` (default `["webspeech", "openai-live", "gemini-live"]`). A change to that list is a public effect, so it needs a tap, and only `policy.set` of the key `voice.allowed` itself makes it: a write of another key that would change the effective list (`voice` as a whole) is refused with `protected_leaf` and changes nothing. The same holds for `export.titles` and for the two decision lists `decision.tap` and `decision.owner`, so the floor of what needs a tap can't be lowered by voice. A home created with `inbox org init --confidential` starts with an empty list: no voice vendor is allowed until the owner turns one on, and `/live` stays a typed conversation.
 
 Keep-awake: while a conversation runs the page holds a screen wake lock. Resume: every turn is stored on the server, so a reload or a dropped connection continues the same conversation. Before it asks `/api/live/session` the page starts its `/api/live/watch` loop, and it ends every vendor run, a failed start included, with `POST /api/live/end {convId}`. Pocket guard: `주머니 잠금` blocks stray taps until a long press unlocks it.
+
+The brain runs as one kept-alive `omo --mode rpc` process with no tools, started with the voice charter, the brain rules and the tool list as its system prompt. Every ask starts from an empty conversation. The process stops after 10 idle minutes, or when the model, thinking level or system prompt changes. When it fails or times out, the answer falls back to a one-shot call over `voice.brain.models`.
+
+When a paid vendor (openai-live, gemini-live) fails to start, the page shows one line, `<vendor> 시작 실패: <reason>` (`키가 맞지 않음` for 401 or 403, `크레딧 없음` for 402 or 429, else `연결 실패`), and starts the vendor choice again. That vendor is left out of the conversation until its first vendor choice 10 minutes or more later, so a talk that already runs on another vendor keeps it. Keys in `live-keys.json` are read at every vendor choice, so a key written while the server runs counts at the next choice.
 
 ## Organization
 An organization of agent personas that takes the owner's instructions and does the work. Everything stays inert until `<org home>/registry.json` exists: `/org` shows a start panel and `/live` still works over the inbox data (brief, sessions).
@@ -773,6 +785,8 @@ An organization of agent personas that takes the owner's instructions and does t
 | `voice.rate` | 1 | speech rate |
 | `voice.idleEndMin` | 5 | idle minutes before a paid voice session ends |
 | `voice.maxMinutesPerDay` | 120 | paid voice minutes a day |
+| `voice.brain.models` | `chatgpt-subscription/gpt-6-luna-fast`, `anthropic-subscription/claude-sonnet-5`, `anthropic-subscription/claude-haiku-4-5` | models of the `/live` brain, first one used; set in `/org` as `대화 모델` |
+| `voice.brain.thinking` | `off` | thinking level of the `/live` brain (`off`, `minimal`, `low`, `medium`, `high`) |
 | `audit.sweepMin` | 15 | minutes between sweeps |
 | `audit.ackTimeoutMin` | 10 | minutes a delivered order or a launched docket may go without an answer before it's resumed |
 | `audit.staleHours` | 24 | hours without progress before a demand |
@@ -812,7 +826,7 @@ A head routes, assigns, splits and checks the work of its own organization only.
 ### Chief secretary
 The chief takes no work orders. An order addressed to the chief is refused with `chief_cannot_receive_work`, and the read-back card asks the owner to choose a team or leader. If an already accepted order has no team or active leader to route it, dispatch asks the owner instead of failing the tick.
 
-The chief secretary doesn't speak in `/live`; the owner talks with the voice assistant there. Its reminders, relayed demands and after-reports reach the owner through the items the voice assistant hands over and through notices. The chief secretary answers decisions in the owner's place only when the decision is class auto: reversible, inside an active goal and inside the budget. It tells the owner afterwards in one reminder. Spending beyond budget, irreversible or destructive effects, public or external sends, and goal or budget changes stay with the owner (`policy.decision.owner`). Spending, irreversible and public effects also need a tap on screen (`policy.decision.tap`), on every channel; without one the command returns `needs_tap` and changes nothing.
+The chief secretary is the one the owner talks with in `/live`. Its reminders, relayed demands and after-reports reach the owner there and through notices. The chief secretary answers decisions in the owner's place only when the decision is class auto: reversible, inside an active goal and inside the budget. It tells the owner afterwards in one reminder. Spending beyond budget, irreversible or destructive effects, public or external sends, and goal or budget changes stay with the owner (`policy.decision.owner`). Spending, irreversible and public effects also need a tap on screen (`policy.decision.tap`), on every channel; without one the command returns `needs_tap` and changes nothing.
 
 ### Proposals and nudges
 A push counts as shown and toward the daily limit only after the notifier confirms delivery. A failed delivery remains eligible on the next tick.
@@ -914,6 +928,8 @@ Browser QA for live voice and the organization: `bun qa/live-qa.mjs` (port 4406)
 - GitHub shows the inline picture only to viewers with access to the repo.
 - The web can't keep the microphone after the screen is really off.
 - Chrome on Android has no continuous keyless recognition.
+- With GPT-Live or Gemini the chief's greeting is shown but not spoken.
+- Browser speech keeps one copy when a sentence begins with the whole sentence said just before it without a pause. When the recognizer reports a corrected sentence as a second result, both are kept.
 - A real voice vendor needs the owner's key.
 - Keyless recognition sends audio to the browser vendor's speech service, and the Gemini free tier may use content to improve products.
 - A company PC uses its own keys.

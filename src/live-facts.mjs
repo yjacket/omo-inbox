@@ -1,0 +1,79 @@
+import { tzOffsetMin } from "./org/policy.mjs";
+
+/**
+ * What the voice brain is told before every turn: who is speaking, the organization as it is now, how this
+ * conversation runs, and the local time. Pure: every value is passed in.
+ */
+
+const VENDOR_LABEL = { webspeech: "브라우저 음성", "openai-live": "GPT-Live", "gemini-live": "Gemini", text: "글자만", fake: "테스트" };
+const PAID_STATE = { in_use: () => "사용 중", off: () => "꺼짐", no_key: () => "키 없음", failed: (reason) => `시작 실패(${reason})`, ready: () => "쓸 수 있음" };
+const WEEKDAY = ["일", "월", "화", "수", "목", "금", "토"];
+
+const chiefOf = (state) => state.personas.find((persona) => persona.kind === "chief");
+
+function teamLine(org, personas) {
+	// A team that runs on another PC has no people here.
+	if (org.remote) return `팀 ${org.name}: 다른 PC`;
+	const head = personas.find((persona) => persona.id === org.headId);
+	const roles = personas
+		.filter((persona) => persona.org === org.id && persona.kind === "role")
+		.map((persona) => (persona.owns[0] ? `${persona.name}(${persona.owns[0]})` : persona.name));
+	const goals = org.goals.filter((goal) => goal.state === "open").map((goal) => goal.title);
+	const members = roles.length ? `담당자 ${roles.join(", ")}` : "담당자 없음";
+	const aims = goals.length ? `목표 ${goals.join(", ")}` : "목표 없음";
+	return `팀 ${org.name}: 리더 ${head.name}, ${members}; ${aims}`;
+}
+
+function organizationLines(state) {
+	if (!state) return ["팀이 아직 없습니다."];
+	const openWork = Object.entries(state.counts)
+		.filter(([key]) => key !== "done" && key !== "cancelled")
+		.reduce((sum, [, count]) => sum + count, 0);
+	return [
+		`상태: ${state.paused ? "멈춤" : "가동 중"}`,
+		`팀 ${state.orgs.length}개, 총괄 포함 재직 ${state.personas.length}명`,
+		...state.orgs.map((org) => teamLine(org, state.personas)),
+		`열린 일 ${openWork}건, 기다리는 결정 ${state.openProposals}건`,
+	];
+}
+
+function dateLine(nowMs, tz) {
+	const at = new Date(nowMs + tzOffsetMin(tz) * 60 * 1000);
+	const pad = (n) => String(n).padStart(2, "0");
+	const date = `${at.getUTCFullYear()}-${pad(at.getUTCMonth() + 1)}-${pad(at.getUTCDate())}`;
+	return `${date} ${WEEKDAY[at.getUTCDay()]} ${pad(at.getUTCHours())}:${pad(at.getUTCMinutes())} (${tz})`;
+}
+
+export function liveFacts({ state, runtime, timing, nowMs, tz }) {
+	const lines = ["[나]"];
+	if (state) {
+		const chief = chiefOf(state);
+		lines.push(`이름: ${chief.name}`, "역할: 소유자의 총괄비서");
+		if (chief.mission) lines.push(`임무: ${chief.mission}`);
+	} else {
+		lines.push("역할: 소유자의 음성비서");
+	}
+	lines.push("[조직]", ...organizationLines(state));
+	lines.push("[실행]", `음성: ${VENDOR_LABEL[runtime.vendor]}`, `두뇌 모델: ${runtime.brain.model}, 생각 깊이 ${runtime.brain.thinking}`);
+	for (const { kind, state: paidState, reason } of runtime.paid) lines.push(`${VENDOR_LABEL[kind]}: ${PAID_STATE[paidState](reason)}`);
+	if (timing) {
+		const seconds = (ms) => (ms / 1000).toFixed(1);
+		lines.push(`직전 답: 대기 ${seconds(timing.waitMs)}초, 모델 ${seconds(timing.modelMs)}초, 호출 ${timing.calls}번`);
+	}
+	lines.push("[시각]", dateLine(nowMs, tz));
+	return lines.join("\n");
+}
+
+/** What the chief says first when a talk starts. */
+export function greetingText({ state }) {
+	if (!state) return "음성비서입니다. 말씀하세요.";
+	const { name } = chiefOf(state);
+	if (state.paused) return `${name}입니다. 조직이 멈춰 있습니다.`;
+	if (state.openProposals > 0) return `${name}입니다. 결정 ${state.openProposals}건이 기다립니다.`;
+	return `${name}입니다. 말씀하세요.`;
+}
+
+/** The roster card for the screen. */
+export function overviewCard(state) {
+	return { title: "팀", lines: organizationLines(state) };
+}
