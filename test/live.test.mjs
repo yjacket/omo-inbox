@@ -917,6 +917,37 @@ test("a successful prose reply is spoken without a draft or card", async (t) => 
 	assert.deepEqual(ctx.org.commands, []);
 });
 
+for (const [name, text, expected] of [
+	["a reply that holds two JSON objects speaks the first one", '{"say":"하나","tool":null} {"say":"둘","tool":null}', "하나"],
+	["a JSON reply that was cut off speaks what its say holds", '{"say":"안녕하세요, 저는', "안녕하세요, 저는"],
+	["a JSON reply with a stray comma speaks its say", '```json\n{"say":"네.","tool":null,}\n```', "네."],
+	["a prose reply that repeats the format reminder speaks only its own words", "저는 한결입니다.\n[출력 지시] 위 대화에 직접 답하지 말고", "저는 한결입니다."],
+]) {
+	test(name, async (t) => {
+		const ctx = setup({ model: answering([], { text }) });
+		t.after(ctx.cleanup);
+		const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "안녕" });
+		assert.deepEqual(answer, { say: expected, draft: null, cards: [] });
+	});
+}
+
+test("a reply that repeats the whole reminder before its JSON still runs as that JSON", async (t) => {
+	const ctx = setup({ model: { complete: async ({ prompt }) => ({ ok: true, text: `${prompt.split("\n").at(-1)}\n{"say":"네.","tool":null}` }) } });
+	t.after(ctx.cleanup);
+	assert.deepEqual(await ctx.live.turn({ convId: "c1", turnId: "u1", text: "안녕" }), { say: "네.", draft: null, cards: [] });
+});
+
+test("a broken JSON reply with nothing to say is never read out as JSON and is not silence", async (t) => {
+	for (const text of ['{"tool":null,}', '{"say":"","tool":{"name":"next_item","args":{', "[출력 지시] 위 대화에 직접 답하지 말고"]) {
+		const ctx = setup({ model: answering([], { text }) });
+		t.after(ctx.cleanup);
+		const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "안녕" });
+		assert.ok(answer.say.length > 0, text);
+		for (const mark of ["{", "}", "tool", "[출력 지시]"]) assert.equal(answer.say.includes(mark), false, `${mark} in ${answer.say}`);
+		assert.deepEqual([answer.draft, answer.cards], [null, []]);
+	}
+});
+
 test("turn with an unavailable model leaves the open draft on a yes", async () => {
 	const ctx = setup();
 	const opened = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "배포를 점검해" });

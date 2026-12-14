@@ -773,7 +773,7 @@ Keep-awake: while a conversation runs the page holds a screen wake lock. Resume:
 
 The brain runs as one kept-alive `omo --mode rpc` process with no tools, started with the voice charter, the tool list and the brain rules as its system prompt. It starts when a talk starts, without waiting for the first question. Every ask starts from an empty conversation. The process stops after 10 idle minutes, or when the model, thinking level or system prompt changes. When it fails or times out, the answer falls back to a one-shot call over `voice.brain.models`.
 
-Both processes disable the provider's own image generation, web search and web fetch tools. If the model replies without a JSON object, the assistant speaks the reply as it is.
+Both processes disable the provider's own image generation, web search and web fetch tools. If the model replies in plain prose, the assistant speaks the reply as it is. A reply whose JSON is broken is spoken through its `say` text, never as raw JSON; with nothing to say, the assistant speaks the failure line.
 
 When a paid vendor (openai-live, gemini-live) fails to start, the page shows one line, `<vendor> 시작 실패: <reason>` (`키가 맞지 않음` for 401 or 403, `크레딧 없음` for 402 or 429, else `연결 실패`), and starts the vendor choice again. That vendor is left out of the conversation until its first vendor choice 10 minutes or more later, so a talk that already runs on another vendor keeps it. Keys in `live-keys.json` are read at every vendor choice, so a key written while the server runs counts at the next choice.
 
@@ -921,7 +921,7 @@ Each PC runs its own install and org home. An organization on the other PC is ad
 
 ## Tests
 
-`node qa/live-brain-eval.mjs` uses the installed omo and a real model subscription to check ten voice replies, a median response time of at most 2500 ms, and that the engine writes no files and leaves no processes running.
+`node qa/live-brain-eval.mjs` uses the installed omo and a real model subscription to check thirty voice replies (three talks of the owner's ten questions), a median response time of at most 2500 ms over those thirty turns, and that the engine writes no files in its working directory and leaves no processes running. The engine start, which happens at the greeting, is printed apart from the median.
 ```
 node --test "test/**/*.test.mjs"
 ```
