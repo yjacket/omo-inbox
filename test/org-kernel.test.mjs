@@ -6,7 +6,80 @@ import test from "node:test";
 import { createOrgHttp } from "../src/org-http.mjs";
 import { marker } from "../src/org/charter.mjs";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
-import { ACTORS, BIZ_HEAD, CHIEF, CLI, DEV, GOAL, HEAD, MIN, OWNER, START, SYSTEM, activate, ask, chiefOnly, finishDockets, jsonDir, jsonLines, mtimes, order, report, setup, world } from "./helpers/org-world.mjs";
+import { ACTORS, BIZ_HEAD, CHIEF, CLI, DEV, GOAL, HEAD, MIN, OWNER, ROUTINE, START, SYSTEM, activate, ask, chiefOnly, finishDockets, jsonDir, jsonLines, mtimes, order, report, setup, world } from "./helpers/org-world.mjs";
+
+test("auto holds an urgent decision through routine quiet, then sends at active 04:00", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const routine = structuredClone(ROUTINE);
+	routine.quiet[10] = true;
+	routine.quiet[4] = false;
+	routine.channels.here.hours[4] = true;
+	w.writeRoutine(routine);
+	const { proposalId } = await w.ok(HEAD, "goal.set", { org: "vlay", goal: GOAL });
+	await w.tick();
+	assert.equal(w.noticesFor(`proposal:${proposalId}`).length, 0);
+	w.clock += 18 * 60 * MIN;
+	await w.tick();
+	assert.equal(w.noticesFor(`proposal:${proposalId}`).length, 1);
+});
+
+test("without a routine auto defers decisions until 08:00", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	w.clock -= 6 * 60 * MIN;
+	const { proposalId } = await w.ok(HEAD, "goal.set", { org: "vlay", goal: GOAL });
+	await w.tick();
+	assert.equal(w.noticesFor(`proposal:${proposalId}`).length, 0);
+	w.clock += 4 * 60 * MIN;
+	await w.tick();
+	assert.equal(w.noticesFor(`proposal:${proposalId}`).length, 1);
+});
+
+test("inactive nonquiet hour allows urgent decisions but holds soon reports until active", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const routine = structuredClone(ROUTINE);
+	routine.channels.here.hours[10] = false;
+	w.writeRoutine(routine);
+	const workId = await order(w);
+	await activate(w, workId);
+	await w.ok(DEV, "work.report", { workId, report: report(["오타 없음"]) });
+	await w.ok(HEAD, "work.check", { workId, accept: true });
+	const { proposalId } = await w.ok(HEAD, "goal.set", { org: "vlay", goal: GOAL });
+	await w.tick();
+	assert.equal(w.noticesFor(`proposal:${proposalId}`).length, 1);
+	await w.tick();
+	assert.equal(w.noticesFor(`report:${workId}`).length, 0);
+	w.clock += 60 * MIN;
+	await w.tick();
+	assert.equal(w.noticesFor(`report:${workId}`).length, 1);
+});
+
+test("startup soon notice waits for an active hour even outside quiet", async (t) => {
+	const w = await chiefOnly();
+	t.after(w.cleanup);
+	const routine = structuredClone(ROUTINE);
+	routine.channels.here.hours[10] = false;
+	w.writeRoutine(routine);
+	await w.tick();
+	assert.deepEqual(w.startup().noticed, {});
+	w.clock += 60 * MIN;
+	await w.tick();
+	assert.equal(w.startup().noticed["startup:survey:1"], w.clock);
+});
+
+test("proposal.shown uses routine quiet unless given a next time", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	w.writeRoutine(ROUTINE);
+	w.clock -= 4 * 60 * MIN;
+	const { proposalId } = await w.ok(HEAD, "goal.set", { org: "vlay", goal: GOAL });
+	await w.ok(OWNER, "proposal.shown", { proposalId, via: "voice" });
+	assert.equal(w.proposals()[0].nextAt, START - 60 * MIN);
+	await w.ok(OWNER, "proposal.shown", { proposalId, via: "voice", nextAt: START });
+	assert.equal(w.proposals()[0].nextAt, START);
+});
 
 test("chief-only init commits just the office and shared definitions", async (t) => {
 	const w = await chiefOnly();
