@@ -968,7 +968,7 @@ Browser QA for live voice and the organization: `bun qa/live-qa.mjs` (port 4406)
 - The web can't keep the microphone after the screen is really off.
 - Chrome on Android has no continuous keyless recognition.
 - With GPT-Live or Gemini the chief's greeting is shown but not spoken.
-- Browser speech keeps one copy when a sentence begins with the whole sentence said just before it without a pause.
+- Browser speech keeps one copy when a sentence begins with the whole sentence said just before it without a pause. When the recognizer reports a corrected sentence as a second result, both are kept.
 - A real voice vendor needs the owner's key.
 - Keyless recognition sends audio to the browser vendor's speech service, and the Gemini free tier may use content to improve products.
 - A company PC uses its own keys.

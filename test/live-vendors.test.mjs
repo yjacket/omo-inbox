@@ -687,7 +687,9 @@ for (const [name, parts, growing, expected] of [
 		const { events, recognition, clock } = await startWebSpeech();
 		const results = parts.map((part) => speechResult(part).results[0]);
 		for (const [index, result] of results.entries()) {
-			recognition.onresult({ resultIndex: 0, results: growing ? results.slice(0, index + 1) : [result] });
+			// The shapes the owner's phone log allows: one result rewritten in place, or a growing list whose
+			// event also reports the result before the new one again.
+			recognition.onresult(growing ? { resultIndex: Math.max(0, index - 1), results: results.slice(0, index + 1) } : { resultIndex: 0, results: [result] });
 		}
 		clock.advance(1500);
 		const spoken = events.filter((event) => event.type === "user_text");
@@ -802,14 +804,13 @@ test("text start touches no microphone, recognition, peer or socket and sendText
 	assert.deepEqual(events.at(-1), { type: "interrupted" });
 });
 
-test("webspeech takes a result reported again after a pause only once", async () => {
+test("webspeech sends the same short answer again when it is said after a pause", async () => {
 	const { events, recognition, clock } = await startWebSpeech();
-	const [one, two] = ["하나", "둘"].map((part) => speechResult(part).results[0]);
-	recognition.onresult({ resultIndex: 0, results: [one] });
+	recognition.onresult(speechResult("네"));
 	clock.advance(1500);
-	recognition.onresult({ resultIndex: 0, results: [one, two] });
+	recognition.onresult(speechResult("네"));
 	clock.advance(1500);
-	assert.deepEqual(events.filter((event) => event.type === "user_text").map((event) => event.text), ["하나", "둘"]);
+	assert.deepEqual(events.filter((event) => event.type === "user_text").map((event) => event.text), ["네", "네"]);
 });
 
 test("text shows no reply for a turn the server merged into a later one", async () => {
