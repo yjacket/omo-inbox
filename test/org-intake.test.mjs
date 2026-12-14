@@ -24,6 +24,7 @@ function makeRegistry() {
 		],
 		personas: [
 			{ id: "chief-1", org: "office", kind: "chief", name: "Jin", role: "chief", state: "active" },
+			{ id: "advisor", org: "office", kind: "consultant", name: "Ara", role: "consultant", state: "active" },
 			{ id: "mina", org: "acme", kind: "head", name: "Mina", role: "head", state: "active" },
 			{ id: "sora", org: "acme", kind: "role", name: "Sora", role: "writer", state: "active" },
 			{ id: "nari", org: "acme", kind: "role", name: "Nari", role: "writer", state: "active" },
@@ -75,6 +76,35 @@ test("one organization and no addressee gives its head", () => {
 
 test("an addressee in a remote organization gives remote_org", () => {
 	assert.equal(codeOf(() => resolveTo("Branch", makeRegistry())), "remote_org");
+});
+
+test("a draft addressed to the consultant by name is refused", () => {
+	const registry = makeRegistry();
+	const draft = makeDraft({ to: " Ara " }, registry);
+	assert.deepEqual([draft.to, draft.requested, draft.refusal, draft.missing], [
+		null, null, "consultant_cannot_receive_work", ["to"],
+	]);
+	assert.notEqual(readback(draft, registry), readback(makeDraft({ to: "Nobody" }, registry), registry));
+});
+
+test("a structured consultant addressee or consultant id gives the same refusal", () => {
+	for (const to of [{ org: "office", personaId: "advisor" }, " ADVISOR "]) {
+		const draft = makeDraft({ to });
+		assert.deepEqual([draft.to, draft.requested, draft.refusal], [null, null, "consultant_cannot_receive_work"]);
+	}
+});
+
+test("the consultant is not a candidate even when sharing a role label", () => {
+	const registry = makeRegistry();
+	assert.deepEqual(resolveTo("Nobody", registry).candidates.map(({ personaId }) => personaId), ["mina", "sora", "nari", "dana"]);
+	registry.personas.find(({ id }) => id === "sora").role = "consultant";
+	assert.deepEqual(resolveTo("consultant", registry), { org: "acme", personaId: "sora", requested: "sora" });
+});
+
+test("confirmation refuses a draft addressed to the consultant", () => {
+	assert.deepEqual(confirm(makeDraft({ to: "Ara" }), { via: "screen", tap: true }), {
+		ok: false, code: "consultant_cannot_receive_work",
+	});
 });
 
 test("readback names the addressee, the title, the due date and the full body", () => {

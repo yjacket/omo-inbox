@@ -7,6 +7,7 @@ const NOW = Date.UTC(2026, 11, 9, 3, 0, 0);
 const CHIEF = { kind: "chief", personaId: "chief" };
 const HEAD = { kind: "head", personaId: "head-a" };
 const ROLE = { kind: "role", personaId: "role-a" };
+const CONSULTANT = { kind: "consultant", personaId: "advisor" };
 const OWNER = { kind: "owner", personaId: null };
 const SYSTEM = { kind: "system", personaId: null };
 /** Every condition satisfied, so that only the actor kind can refuse. */
@@ -104,24 +105,58 @@ const proxy = (extra = {}, { item = ITEM, usage = USAGE, choice = "yes" } = {}) 
 
 test("VERBS_BY_ACTOR lists the actor kinds of the Contracts for every verb", () => {
 	const table = {
-		owner: "registry.init registry.addRemote registry.rename registry.update persona.hire persona.fire work.draft work.revise work.confirm work.cancel work.heard work.open reminder.heard proposal.later proposal.signal topic.move calendar.sync policy.set kernel.resume",
+		owner: "registry.init registry.addRemote registry.rename registry.update persona.hire persona.fire team.add team.rename team.remove startup.resume work.draft work.revise work.confirm work.cancel work.heard work.open reminder.heard proposal.later proposal.signal topic.move calendar.sync policy.set kernel.resume",
 		"owner head": "goal.set goal.remove calendar.put calendar.remove budget.set",
 		system: "work.route work.deliver work.remind work.overdue work.reassign work.join proposal.reopen calendar.import docket.create docket.launched docket.fail",
 		head: "work.assign work.split work.check",
 		"head role": "work.ack work.progress work.coord work.report proposal.revise",
-		"chief head role": "work.note docket.done",
+		"chief head role": "work.note",
+		"chief consultant head role": "docket.done",
+		"chief owner": "consultant.hire",
+		consultant: "plan.propose",
 		"chief system": "work.demand",
 		"chief owner system": "work.decide proposal.answer",
 		"chief head owner system": "work.hold work.resume",
 		"head role system": "proposal.open",
 		"owner system": "proposal.shown improve.run improve.rollback kernel.pause telemetry.record",
-		chief: "proposal.escalate",
+		chief: "proposal.escalate survey.report",
 	};
 	const expected = Object.fromEntries(
 		Object.entries(table).flatMap(([kinds, verbs]) => verbs.split(" ").map((verb) => [verb, kinds.split(" ").sort()])),
 	);
 	const actual = Object.fromEntries(Object.entries(VERBS_BY_ACTOR).map(([verb, rules]) => [verb, Object.keys(rules).sort()]));
 	assert.deepEqual(actual, expected);
+});
+
+test("the chief may hire a consultant but not a role", () => {
+	assert.equal(checkActor("consultant.hire", CHIEF, {}), true);
+	assert.equal(checkActor("persona.hire", CHIEF, ALL), "forbidden");
+});
+
+test("heads and roles may not hire roles or consultants", () => {
+	for (const actor of [HEAD, ROLE]) {
+		for (const verb of ["persona.hire", "consultant.hire"]) assert.equal(checkActor(verb, actor, ALL), "forbidden");
+	}
+});
+
+test("only the consultant proposes a plan and only the chief files a survey", () => {
+	for (const actor of [OWNER, CHIEF, CONSULTANT, HEAD, ROLE, SYSTEM]) {
+		assert.equal(checkActor("plan.propose", actor, {}), actor === CONSULTANT ? true : "forbidden");
+		assert.equal(checkActor("survey.report", actor, {}), actor === CHIEF ? true : "forbidden");
+	}
+});
+
+test("a consultant may finish only its own docket", () => {
+	assert.equal(checkActor("docket.done", CONSULTANT, { isDocketPersona: true }), true);
+	assert.equal(checkActor("docket.done", CONSULTANT, { isDocketPersona: false }), "forbidden");
+});
+
+test("the system cannot open an orgplan and only the owner may answer it", () => {
+	const orgplan = { ...ALL, family: "orgplan", proposalClass: "owner", asked: "owner" };
+	assert.equal(checkActor("proposal.open", SYSTEM, orgplan), "forbidden");
+	for (const actor of [OWNER, CHIEF, CONSULTANT, HEAD, ROLE, SYSTEM]) {
+		assert.equal(checkActor("proposal.answer", actor, orgplan), actor === OWNER ? true : "forbidden");
+	}
 });
 
 test("the chief does no concrete work and drafts no proposals", () => {
@@ -242,6 +277,75 @@ function context(kind, extra = {}) {
 }
 
 const facts = (kind, extra, more = {}) => docketFacts(kind, { ...context(kind, extra), ...more });
+
+const STARTUP_REGISTRY = {
+	orgs: [
+		{ ...REGISTRY.orgs[0], private: true },
+		{ id: "remote", name: "Remote", headId: null, finalGoals: [], budget: null, remote: { pc: "other" } },
+	],
+	personas: [
+		persona("chief", "office", { kind: "chief", model: null, thinking: "high" }),
+		persona("advisor", "office", { kind: "consultant", model: "decide-model", thinking: "xhigh" }),
+		persona("old", "office", { kind: "consultant", state: "retired" }),
+	],
+	bannedNames: ["Banned"],
+};
+const CONSULT_CONTEXT = {
+	registry: STARTUP_REGISTRY,
+	survey: { id: "s-261209-aaaaaa", report: { summary: "Recent work" } },
+	modelOptions: { models: ["decide-model"], thinkingLevels: ["high", "xhigh"] },
+	limits: { teams: 8 },
+	previous: { proposalId: "p-261209-bbbbbb", revision: 1, choice: "reject", ownerText: null, plan: { v: 1 } },
+};
+
+test("survey facts carry observation, threads and the current local roster", () => {
+	const observe = { at: NOW, recent: { projects: [{ name: "Acme" }] }, routine: { table: [[1]] } };
+	const threads = [{ title: "Open thread", product: "Acme", status: "open", at: NOW }];
+	const docket = { facts: { epoch: 2, round: 3 } };
+	const expected = {
+		epoch: 2, round: 3, observedAt: NOW, recent: observe.recent, routine: observe.routine, threads,
+		roster: { teams: 1, personas: [
+			{ id: "chief", kind: "chief", name: "name of chief" },
+			{ id: "advisor", kind: "consultant", name: "name of advisor" },
+		] },
+	};
+	assert.deepEqual(facts("survey", docket, { registry: STARTUP_REGISTRY, observe, threads }), expected);
+	assert.deepEqual(facts("survey", docket, { registry: STARTUP_REGISTRY, observe: null, threads }), {
+		...expected, observedAt: null, recent: null, routine: null,
+	});
+});
+
+test("consult facts project the registry and carry survey, policy and previous plan", () => {
+	const [chief, advisor] = STARTUP_REGISTRY.personas;
+	const projected = (p) => ({
+		id: p.id, org: p.org, kind: p.kind, name: p.name, role: p.role, mission: p.mission,
+		owns: p.owns, model: p.model, thinking: p.thinking, budget: p.budget,
+	});
+	assert.deepEqual(facts("consult", {}, CONSULT_CONTEXT), {
+		survey: CONSULT_CONTEXT.survey,
+		registry: { orgs: [REGISTRY.orgs[0], STARTUP_REGISTRY.orgs[1]], personas: [projected(chief), projected(advisor)], bannedNames: ["Banned"] },
+		seeds: DEFAULT_POLICY.budget.seeds, models: CONSULT_CONTEXT.modelOptions,
+		limits: CONSULT_CONTEXT.limits, previous: CONSULT_CONTEXT.previous,
+	});
+	assert.equal(facts("consult", {}, { ...CONSULT_CONTEXT, survey: null, previous: null }).survey, null);
+	assert.equal(facts("consult", {}, { ...CONSULT_CONTEXT, survey: null, previous: null }).previous, null);
+});
+
+test("orgplan revise facts carry the plan and owner text; head revise facts are unchanged", () => {
+	const plan = { v: 1, teams: [] };
+	const current = proposal({ family: "orgplan", plan, answers: [
+		{ choice: "revise", text: "first answer", revision: 1 },
+		{ choice: "revise", text: "second answer", revision: 2 },
+	] });
+	const docket = { proposalId: current.id, facts: { epoch: 1, round: 2, revision: 2 } };
+	assert.deepEqual(facts("revise", docket, { ...CONSULT_CONTEXT, proposal: current }), {
+		...facts("consult", {}, CONSULT_CONTEXT), proposalId: current.id, revision: 2, plan, ownerText: "second answer",
+	});
+	const other = proposal();
+	assert.deepEqual(facts("revise", { facts: { form: "short", defect: "too_long", want: "shorter" } }, { proposal: other }), {
+		proposal: other, form: "short", silence: "too_long", want: "shorter",
+	});
+});
 
 function answered(n, extra = {}, via = "screen") {
 	return proposal({
