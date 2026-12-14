@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { buildBrief, speakable } from "./brief.mjs";
 import { createLive, loadKeys } from "./live.mjs";
 import { noticeItemInput, validateNotice } from "./notices.mjs";
@@ -28,6 +29,8 @@ import { OrgError, readJson, readJsonl, writeJsonIfChanged } from "./org/store.m
 export const QA_HOOKS = ["INBOX_ORG_LAUNCH_SINK", "INBOX_ORG_TAB_SINK", "INBOX_ORG_MODEL_SINK", "INBOX_LIVE_FAKE"];
 
 const TICK_MS = 60 * 1000;
+const OBSERVE_MS = 24 * 60 * 60 * 1000;
+const INBOX_BIN = fileURLToPath(new URL("../bin/inbox.mjs", import.meta.url));
 const TOKEN_MS = 2 * 60 * 1000;
 const FAILED_TICKS = 3;
 const OWNER = { kind: "owner", personaId: null };
@@ -480,6 +483,7 @@ export function createOrgRuntime({
 	allow,
 	log,
 	homedir = os.homedir,
+	spawnImpl = spawn,
 }) {
 	const orgDir = orgHome(env, homedir, home);
 	const P = orgPaths(orgDir);
@@ -490,6 +494,42 @@ export function createOrgRuntime({
 	// The kept-alive voice brain; it stops itself when idle and with the server.
 	const brain = createBrain({ env: hooksEnv, spawnImpl: spawn, setTimer, clearTimer, now, log });
 	const model = createOrgModel({ env: hooksEnv, spawnImpl: spawn, tmpDir: os.tmpdir(), setTimer, clearTimer, now, maxCallsPerHour: () => policy().model.maxCallsPerHour, brain, log });
+	let observer = null;
+	let lastObserveStart;
+
+	function observeOwner({ force }) {
+		if (closed || observer) return;
+		const at = now();
+		if (lastObserveStart === undefined) {
+			try {
+				lastObserveStart = readJson(P.observe, null)?.at ?? 0;
+			} catch (error) {
+				log(`org owner observe summary not loaded: ${error.message}`);
+				lastObserveStart = 0;
+			}
+		}
+		if (!force && at - lastObserveStart < OBSERVE_MS) return;
+		try {
+			const child = spawnImpl(process.execPath, [INBOX_BIN, "org", "owner", "observe"], {
+				env: { ...env, OMO_ORG_HOME: orgDir, INBOX_AGENT_DIR: agentDirOf(env, homedir) },
+				windowsHide: true,
+				stdio: "ignore",
+			});
+			observer = child;
+			lastObserveStart = at;
+			child.once("error", (error) => {
+				if (observer === child) observer = null;
+				log(`org owner observe spawn failed: ${error.message}`);
+			});
+			child.once("exit", (code, signal) => {
+				if (observer === child) observer = null;
+				log(`org owner observe exited ${code ?? signal}`);
+				poke();
+			});
+		} catch (error) {
+			log(`org owner observe spawn failed: ${error.message}`);
+		}
+	}
 
 	async function notify(notice) {
 		const fields = { v: 1, producer: ORG_PRODUCER, dedupeKey: notice.key, title: notice.title, body: notice.body, urgency: notice.urgency, url: notice.href };
@@ -539,6 +579,11 @@ export function createOrgRuntime({
 		closeSession,
 		stopSession: (sessionId) => launcher.stopProven(sessionId, { detailed: true }),
 		readFeedback,
+		observeOwner,
+		readThreads: () => threads.list()
+			.filter((row) => !row.hidden && row.status !== "ended" && row.session !== NOTICES && !personaSession(row.session))
+			.slice(0, 30)
+			.map(({ title, product, status, newest }) => ({ title, product, status, at: newest?.at ?? null })),
 		fetch: fetchImpl,
 		git: createOrgGit({ home: orgDir, setTimer, clearTimer }),
 		log,
@@ -704,8 +749,10 @@ export function createOrgRuntime({
 
 	/** No tick is armed after this, also not by one in flight; resolves once that tick has finished. */
 	function close() {
+		if (closed) return inFlight;
 		closed = true;
 		scheduler.cancel("org:tick");
+		observer?.kill();
 		live.close();
 		brain.close();
 		return inFlight;
