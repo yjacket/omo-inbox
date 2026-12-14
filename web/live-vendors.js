@@ -291,8 +291,6 @@ function webSpeech(deps, out) {
 	let aborting = false;
 	let stopped = false;
 	let fragments = [];
-	// The last final text of each result of this recognition session: a result reported again is not taken twice.
-	let slots = [];
 	let timer = null;
 
 	function flush() {
@@ -305,7 +303,6 @@ function webSpeech(deps, out) {
 
 	function listen() {
 		if (stopped || listening || aborting || cardActive || utterances.size) return;
-		slots = [];
 		recognition.start();
 		listening = true;
 	}
@@ -366,10 +363,9 @@ function webSpeech(deps, out) {
 				for (let i = event.resultIndex; i < event.results.length; i += 1) {
 					const result = event.results[i];
 					const text = result[0].transcript.trim();
-					if (!result.isFinal || !text || slots[i] === text) continue;
-					slots[i] = text;
-					// Android Chrome reports one sentence as growing results that are all final: a result that
-					// extends the one before it replaces it.
+					if (!result.isFinal || !text) continue;
+					// Android Chrome reports one sentence as growing results that are all final, often more than once:
+					// a result that repeats or extends the one before it replaces it.
 					const previous = fragments.at(-1);
 					if (previous && text.startsWith(previous)) fragments[fragments.length - 1] = text;
 					else fragments.push(text);
