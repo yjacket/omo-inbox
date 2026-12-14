@@ -17,11 +17,12 @@ import {
 
 const MINUTE_MS = 60000;
 const REPLY_QUIET_MS = 1500;
+const SPEECH_PAUSE_MS = 1500;
 const GEMINI_OUTPUT_RATE = 24000;
 const SOCKET_OPEN = 1;
 const PCM_PROCESSOR = "live-pcm";
 const PCM_URL = new URL("./live-pcm.js", import.meta.url).href;
-const MICROPHONE = { audio: { echoCancellation: true, noiseSuppression: true } };
+const MICROPHONE = { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } };
 const FATAL_RECOGNITION_ERRORS = new Set(["not-allowed", "service-not-allowed", "audio-capture"]);
 
 const LISTENING = { type: "state", state: "listening" };
@@ -169,7 +170,7 @@ export function createKoreanRecognition(Recognition, { continuous, interimResult
 
 let dictating = null;
 
-export function cardDictation(input, { allowed, suspend = () => null, vendorInput = () => null } = {}) {
+export function cardDictation(input, { allowed, playing = () => false, suspend = () => null, vendorInput = () => null } = {}) {
 	const Recognition = globalThis.SpeechRecognition || globalThis.webkitSpeechRecognition;
 	const enabled = typeof allowed === "function" ? allowed : () => allowed;
 	const button = document.createElement("button");
@@ -183,16 +184,16 @@ export function cardDictation(input, { allowed, suspend = () => null, vendorInpu
 	};
 	button.refreshDictation = () => {
 		if (dictating?.button === button && !dictating.valid()) dictating.finish();
-		button.hidden = input.disabled || (!browserAllowed() && !vendorInput());
+		button.hidden = playing() || input.disabled || (!browserAllowed() && !vendorInput());
 	};
 	button.refreshDictation();
 	button.addEventListener("click", () => {
 		if (dictating?.button === button) return button.stopDictation();
-		if (dictating || input.disabled || !input.isConnected) return;
+		if (dictating || playing() || input.disabled || !input.isConnected) return;
 		const browser = browserAllowed();
 		const source = browser ? null : vendorInput();
 		if (!browser && !source) return;
-		const valid = () => input.isConnected && !input.disabled && (browser ? browserAllowed() : vendorInput()?.kind === source.kind && !!vendorInput());
+		const valid = () => !playing() && input.isConnected && !input.disabled && (browser ? browserAllowed() : vendorInput()?.kind === source.kind && !!vendorInput());
 		let stop = null;
 		const resume = suspend();
 		const active = { button, valid, finish() {
@@ -279,13 +280,39 @@ function webSpeech(deps, out) {
 	let convId = null;
 	let rate = 1;
 	let recognition = null;
-	let suspended = false;
-	let restartAfterEnd = false;
+	const utterances = new Set();
+	let cardActive = false;
+	let listening = false;
 	let aborting = false;
 	let stopped = false;
+	let fragments = [];
+	let timer = null;
+
+	function flush() {
+		if (timer !== null) deps.clearTimer(timer);
+		timer = null;
+		const text = fragments.join(" ");
+		fragments = [];
+		if (text && !stopped) out.emit({ type: "user_text", text, final: true, needsSend: true });
+	}
+
+	function listen() {
+		if (stopped || listening || aborting || cardActive || utterances.size) return;
+		recognition.start();
+		listening = true;
+	}
+
+	function pause() {
+		if (!listening) return;
+		listening = false;
+		aborting = true;
+		recognition.abort();
+	}
 
 	function interrupt() {
+		utterances.clear();
 		synthesis.cancel();
+		if (recognition) listen();
 		out.emit(INTERRUPTED);
 		out.emit(LISTENING);
 	}
@@ -296,9 +323,13 @@ function webSpeech(deps, out) {
 		utterance.rate = rate;
 		const voice = koreanVoice(synthesis);
 		if (voice) utterance.voice = voice;
-		utterance.onend = () => {
-			if (!stopped) out.emit(LISTENING);
+		utterance.onend = utterance.onerror = () => {
+			if (!utterances.delete(utterance) || utterances.size || stopped) return;
+			listen();
+			out.emit(LISTENING);
 		};
+		utterances.add(utterance);
+		pause();
 		out.emit(SPEAKING);
 		synthesis.speak(utterance);
 	}
@@ -306,40 +337,41 @@ function webSpeech(deps, out) {
 	function stop(reason, code) {
 		if (stopped) return;
 		stopped = true;
+		flush();
+		utterances.clear();
 		synthesis.cancel();
-		if (recognition) recognition.abort();
+		pause();
 		if (code) out.emit({ type: "error", code });
 		out.emit(ended(reason));
 	}
 
 	return {
-		capabilities: { fullDuplex: false, bargeIn: true },
+		capabilities: { fullDuplex: false, bargeIn: false },
+		playing: () => utterances.size > 0,
 		async start(options) {
 			convId = options.convId;
 			rate = options.limits.rate;
 			recognition = createKoreanRecognition(deps.SpeechRecognition, { continuous: true, interimResults: true });
-			recognition.onspeechstart = () => {
-				if (synthesis.speaking) interrupt();
-			};
 			recognition.onresult = (event) => {
-				if (suspended) return;
+				if (!listening) return;
 				for (let i = event.resultIndex; i < event.results.length; i += 1) {
 					const result = event.results[i];
-					if (result.isFinal) out.emit({ type: "user_text", text: result[0].transcript, final: true, needsSend: true });
-					else if (synthesis.speaking) interrupt();
+					const text = result[0].transcript.trim();
+					if (result.isFinal && text) fragments.push(text);
 				}
+				if (timer !== null) deps.clearTimer(timer);
+				if (fragments.length) timer = deps.setTimer(flush, SPEECH_PAUSE_MS);
 			};
 			recognition.onerror = (event) => {
 				if (FATAL_RECOGNITION_ERRORS.has(event.error)) stop(undefined, event.error);
 			};
 			recognition.onend = () => {
+				listening = false;
 				aborting = false;
-				if (!stopped && (!suspended || restartAfterEnd)) {
-					suspended = restartAfterEnd = false;
-					recognition.start();
-				}
+				flush();
+				listen();
 			};
-			recognition.start();
+			listen();
 			out.emit(LISTENING);
 		},
 		async stop() {
@@ -348,15 +380,11 @@ function webSpeech(deps, out) {
 		interrupt,
 		suspendInput() {
 			if (!recognition || stopped) return null;
-			suspended = aborting = true;
-			recognition.abort();
+			cardActive = true;
+			pause();
 			return () => {
-				if (stopped) return;
-				if (aborting) restartAfterEnd = true;
-				else {
-					suspended = false;
-					recognition.start();
-				}
+				cardActive = false;
+				listen();
 			};
 		},
 		async sendText(text, turnId) {
@@ -390,6 +418,7 @@ function openAiLive(deps, out) {
 	function release(closeSession) {
 		if (guard) guard.clear();
 		clearReply();
+		if (audio) audio.muted = true;
 		if (closeSession && channel && channel.readyState === "open") channel.send(JSON.stringify({ type: "session.close" }));
 		if (pc) pc.close();
 		stopTracks(stream);
@@ -445,9 +474,9 @@ function openAiLive(deps, out) {
 					clearReply();
 					openGate();
 				}
+				replyContinues(raw);
 				out.emit(SPEAKING);
 				out.emit(event);
-				replyContinues(raw);
 				continue;
 			}
 			out.emit(event);
@@ -462,6 +491,7 @@ function openAiLive(deps, out) {
 
 	return {
 		suspendInput: () => pauseTracks(stream),
+		playing: () => replyTimer !== null && !gate,
 		capabilities: { fullDuplex: true, bargeIn: true },
 		async start({ convId, dictation: card = false }) {
 			dictation = card;
@@ -644,7 +674,8 @@ function geminiLive(deps, out) {
 
 	return {
 		suspendInput: () => pauseTracks(stream),
-		capabilities: { fullDuplex: true, bargeIn: true },
+		playing: () => playing.length > 0,
+		capabilities: { fullDuplex: false, bargeIn: false },
 		async start(options) {
 			convId = options.convId;
 			dictation = options.dictation === true;
@@ -657,6 +688,7 @@ function geminiLive(deps, out) {
 				if (done) return release();
 				node = new deps.AudioWorkletNode(context, PCM_PROCESSOR);
 				node.port.onmessage = (event) => {
+					if (playing.length || done) return;
 					const pcm = floatTo16kPcm(event.data, context.sampleRate);
 					send(geminiAudio(bytesToBase64(new Uint8Array(pcm.buffer))));
 				};
