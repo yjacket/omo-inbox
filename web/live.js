@@ -102,7 +102,6 @@ let greetPending = false;
 let paidRetried = false;
 // The paid vendor the server left out after it failed to start, with why: { from, reason } or null.
 let fallback = null;
-const mergedTurns = new Set();
 let micRefused = false;
 let startFailed = false;
 let offline = !navigator.onLine;
@@ -353,7 +352,7 @@ async function sendText({ turnId, text }) {
 	}
 	if (ok) unsent.delete(turnId);
 	else unsent.add(turnId);
-	dispatch({ type: "send_result", turnId, ok, merged: mergedTurns.delete(turnId) });
+	dispatch({ type: "send_result", turnId, ok });
 }
 
 /** The chief's first words of a talk: stored by the server, shown here and said by the vendor. */
@@ -494,11 +493,8 @@ async function liveFetch(url, init) {
 	if (!response.ok) return response;
 	const { turnId } = JSON.parse(init.body);
 	const answer = await response.json();
-	// A turn the server folded into a later one has no answer of its own.
-	if (answer.merged === true) {
-		mergedTurns.add(turnId);
-		return new Response(JSON.stringify(answer), { headers: { "content-type": "application/json" } });
-	}
+	// A turn the server folded into a later one has no answer of its own: no card, draft or topic to take in.
+	if (answer.merged === true) return new Response(JSON.stringify(answer), { headers: { "content-type": "application/json" } });
 	const reply = await readdressed(turnId, answer);
 	// A typed or keyless turn runs its tools on the server: a new card or a changed draft is one that worked,
 	// and the topic may have moved.

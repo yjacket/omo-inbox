@@ -50,6 +50,7 @@ function expireStale(state) {
 	let changed = false;
 	for (const entry of state.outbox) {
 		if (entry.handled || entry.turn.via !== "speech") continue;
+		// An entry without a time was saved before this rule: it belongs to the backlog that used to be sent again.
 		const at = entry.turn.at;
 		if (Number.isFinite(at) && state.nowMs - at <= STALE_SPEECH_MS) continue;
 		entry.handled = true;

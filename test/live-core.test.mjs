@@ -547,16 +547,6 @@ test("a restored outbox with three speech entries 5 minutes old sends only the n
 	assert.equal(only(reduce(reduce(fresh, { type: "start" }).state, { type: "vendor", event: { type: "state", state: "listening" }, nowMs: T0 + 59_000 }).effects, "send_text").length, 1);
 });
 
-test("a send_result with merged true marks the turn handled and adds no assistant turn", () => {
-	const typed = reduce(listening(), { type: "typed", text: "first of many", turnId: "turn-m" });
-	const posted = reduce(typed.state, { type: "post_result", turnId: "turn-m", seq: 1, ok: true });
-	const merged = reduce(posted.state, { type: "send_result", turnId: "turn-m", ok: true, merged: true });
-	assert.equal(merged.state.outbox.length, 0);
-	assert.equal(merged.state.turns.filter((turn) => turn.role === "assistant").length, 0);
-	const empty = reduce(merged.state, { type: "vendor", event: { type: "assistant_text", text: "", final: true } });
-	assert.equal(empty.state.turns.filter((turn) => turn.role === "assistant").length, 0);
-});
-
 test("a greeting adds one final assistant turn under the given id and is not in the outbox", () => {
 	const { state, effects } = reduce(listening(), { type: "greeting", text: "총괄비서입니다. 말씀하세요.", turnId: "conv-1-greet" });
 	assert.deepEqual(state.turns.map((turn) => [turn.role, turn.via, turn.final, turn.turnId]), [["assistant", "greet", true, "conv-1-greet"]]);

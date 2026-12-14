@@ -678,7 +678,8 @@ for (const [name, parts, growing, expected] of [
 	["growing result list", MODEL_STEPS, true, MODEL_QUESTION],
 	["single result per event", MODEL_STEPS, false, MODEL_QUESTION],
 	["separate pieces", ["너는", "어떤", "모델이냐"], false, MODEL_QUESTION],
-	["shorter repeat", [...MODEL_STEPS, "너는 어떤"], false, MODEL_QUESTION],
+	["repeated results", ["너는", "너는", "너는 어떤", "너는 어떤", MODEL_QUESTION], false, MODEL_QUESTION],
+	["a shorter sentence after a longer one is kept", ["네 맞아요", "네"], false, "네 맞아요 네"],
 	["organization question", ["현재", "현재 내", "현재 내 조직", "현재 내 조직 구성에 대해서 말해 줘 봐"], true, "현재 내 조직 구성에 대해서 말해 줘 봐"],
 	["name question", ["네", "네 이름이 뭐야"], false, "네 이름이 뭐야"],
 ]) {
@@ -799,6 +800,25 @@ test("text start touches no microphone, recognition, peer or socket and sendText
 	assert.ok(events.some((event) => event.type === "assistant_text" && event.text === "답" && event.final));
 	vendor.interrupt();
 	assert.deepEqual(events.at(-1), { type: "interrupted" });
+});
+
+test("webspeech takes a result reported again after a pause only once", async () => {
+	const { events, recognition, clock } = await startWebSpeech();
+	const [one, two] = ["하나", "둘"].map((part) => speechResult(part).results[0]);
+	recognition.onresult({ resultIndex: 0, results: [one] });
+	clock.advance(1500);
+	recognition.onresult({ resultIndex: 0, results: [one, two] });
+	clock.advance(1500);
+	assert.deepEqual(events.filter((event) => event.type === "user_text").map((event) => event.text), ["하나", "둘"]);
+});
+
+test("text shows no reply for a turn the server merged into a later one", async () => {
+	const net = fakeFetch({ "/api/live/turn": { status: 200, body: { say: "", cards: [], merged: true, draft: null } } });
+	const vendor = createVendor("text", deps({ fetch: net.fetch }));
+	const events = collect(vendor);
+	await vendor.start({ convId: "c4", limits: LIMITS });
+	assert.equal(await vendor.sendText("지금", "t1"), true);
+	assert.deepEqual(events.slice(1), [{ type: "state", state: "thinking" }, { type: "state", state: "listening" }]);
 });
 
 test("text sendText resolves false when the POST fails", async () => {
