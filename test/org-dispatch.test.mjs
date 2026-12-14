@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { periodStart } from "../src/org/budget.mjs";
-import { planDispatch } from "../src/org/dispatch.mjs";
+import { budgetAsked, budgetCard, budgetRefusal, planDispatch } from "../src/org/dispatch.mjs";
 import { classify, DEFAULT_POLICY, needsTap } from "../src/org/policy.mjs";
 import { applyWork } from "../src/org/work.mjs";
 
@@ -459,4 +459,31 @@ test("rule 18: onboard and decide dockets stop after three as well", () => {
 	const second = plan({ proposals: [proposal()], dockets: decide });
 	assert.equal(created(second, "decide").length, 0);
 	assert.equal(opens(second, "stuck").length, 1);
+});
+
+test("budgetRefusal names the persona, organization or overall scope that refuses a launch", () => {
+	const chief = REGISTRY.personas[0];
+	const role = REGISTRY.personas[2];
+	const refusal = (persona, usage, policy = DEFAULT_POLICY) => budgetRefusal(persona, { orgs: REGISTRY.orgs, usage, policy, chief });
+	assert.equal(refusal(role, { personas: {}, orgs: {} }), null);
+	assert.deepEqual(refusal(role, { personas: { "role-a": 25 }, orgs: {} }),
+		{ scope: { type: "persona", id: "role-a" }, org: "acme", name: "role-a", cap: 25, used: 25 });
+	assert.deepEqual(refusal(role, { personas: {}, orgs: { acme: 100 } }),
+		{ scope: { type: "org", id: "acme" }, org: "acme", name: "Acme", cap: 100, used: 100 });
+	const overall = { ...DEFAULT_POLICY, budget: { ...DEFAULT_POLICY.budget, overallUsd: 50 } };
+	assert.deepEqual(refusal(role, { personas: {}, orgs: {}, overall: 50 }, overall),
+		{ scope: { type: "overall", id: "*" }, org: "office", name: "전체", cap: 50, used: 50 });
+});
+
+test("budgetCard and budgetAsked give the card rule 15 opens, once a period", () => {
+	const usage = { personas: { "role-a": 25 }, orgs: {} };
+	const actions = plan({ items: [work()], usage });
+	const period = periodStart(NOW, 540);
+	const refusal = budgetRefusal(REGISTRY.personas[2], { orgs: REGISTRY.orgs, usage, policy: DEFAULT_POLICY, chief: REGISTRY.personas[0] });
+	assert.deepEqual(budgetCard(refusal, period), opens(actions, "budget")[0].command.args);
+	assert.equal(budgetAsked([], refusal.scope, period), false);
+	const proposals = [opened(opens(actions, "budget")[0])];
+	assert.equal(budgetAsked(proposals, refusal.scope, period), true);
+	assert.equal(budgetAsked(proposals, { type: "persona", id: "role-b" }, period), false);
+	assert.equal(budgetAsked(proposals, refusal.scope, period + 7 * 86400000), false);
 });

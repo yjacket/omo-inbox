@@ -1,0 +1,195 @@
+import crypto from "node:crypto";
+import { periodStart } from "./budget.mjs";
+import { budgetAsked, budgetCard } from "./dispatch.mjs";
+import { isQuiet, routineSummary } from "./owner.mjs";
+import { busyOf, keptOf, ownerGoals, planInputs, proposeWeek, remainderOf, weekOf } from "./ownerweek.mjs";
+import { tzOffsetMin as offsetOfTz } from "./policy.mjs";
+import { isUnanswered } from "./proposals.mjs";
+import { nextNudgeAt, ownerDay } from "./schedule.mjs";
+import { makeId } from "./store.mjs";
+
+/**
+ * The chief's proactive duties (G4 contract 5.5). Pure: the caller passes the
+ * records, the policy, the time and a budget probe, and applies what comes back.
+ */
+
+const MINUTE_MS = 60000;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+const OPEN_DOCKET = new Set(["queued", "launched"]);
+const ENDED_WORK = new Set(["done", "cancelled"]);
+const BUSY_WORK = new Set(["assigned", "active"]);
+const STARTUP_LABELS = { survey: "조사", consult: "컨설팅", plan: "조직안" };
+const BODY_MAX = 500;
+
+export const PROFILE_LIMITS = Object.freeze({ items: 20, text: 160, evidence: 200, evidencePerItem: 10, perList: 60, forgotten: 50 });
+
+const atMs = (value) => typeof value === "string" ? Date.parse(value) : value;
+const sha256 = (value) => crypto.createHash("sha256").update(JSON.stringify(value)).digest();
+const byId = (a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+
+/** This week's chief calendar items, by start, with their stored ISO times. */
+function weekItems(calendar, week) {
+	return (calendar?.items ?? []).filter((item) => item.source === "chief" && item.week === week.key)
+		.toSorted((a, b) => atMs(a.start) - atMs(b.start));
+}
+
+const asPlacement = ({ org, goalId, title, start, end }) => ({ org, goalId, title, start: atMs(start), end: atMs(end) });
+
+function nowOf(routine, nowMs) {
+	if (routine?.known !== true) return "unknown";
+	if (isQuiet(routine, nowMs)) return "quiet";
+	const hour = new Date(nowMs + offsetOfTz(routine.tz) * MINUTE_MS).getUTCHours();
+	return routine.channels.here?.hours?.[hour] ? "active" : "other";
+}
+
+const profileItems = (list) => (list ?? []).map(({ text, evidence }) => ({ text, evidence }));
+
+/** `state.owner` (3.12). `goals` is `ownerGoals(registry, goalsByOrg)`. */
+export function ownerView({ routine, summary, profile, plan, calendar, goals, nowMs, policy }) {
+	const week = weekOf(nowMs, policy.tz);
+	const items = weekItems(calendar, week);
+	const record = plan?.week === week.key ? plan : null;
+	return {
+		routine: {
+			known: routine?.known === true,
+			at: routine?.to ?? null,
+			lines: routineSummary(routine ?? { known: false }),
+			quiet: routine?.quiet ?? null,
+			channels: Object.entries(routine?.channels ?? {})
+				.map(([id, { total, activeDays, hours, weekdays }]) => ({ id, total, activeDays, hours, weekdays })),
+		},
+		now: nowOf(routine, nowMs),
+		day: ownerDay({ nowMs, quiet: policy.nudge.quiet, routine, tzOffsetMin: offsetOfTz(policy.tz) }),
+		sources: (summary?.sources ?? []).map(({ id, kind, state, reason }) => ({ id, kind, state: state ?? "ok", reason: reason ?? null })),
+		profile: { preferences: profileItems(profile?.preferences), corrections: profileItems(profile?.corrections), updatedAt: profile?.updatedAt ?? 0 },
+		week: {
+			key: week.key,
+			start: week.start,
+			end: week.end,
+			filedAt: record?.filedAt ?? null,
+			by: record?.by ?? null,
+			placements: items.map(({ id, org, goalId, title, start, end }) => ({ id, org, goalId, title, start, end })),
+			unplaced: remainderOf({ placements: items.map(asPlacement), goals, routine, limits: policy.owner }),
+		},
+	};
+}
+
+/** The daily briefing (3.10): `{ title, body }`, or `null` when no line has anything. */
+export function briefingOf({ nowMs, tz, day, proposals, items, events, policy, placements, unplaced, startup }) {
+	const offset = offsetOfTz(tz) * MINUTE_MS;
+	const hhmm = (ms) => new Date(ms + offset).toISOString().slice(11, 16);
+	const listed = (entries, max, show) => entries.slice(0, max).map(show).join(", ")
+		+ (entries.length > max ? ` 외 ${entries.length - max}건` : "");
+	const lines = [];
+
+	const waiting = proposals.filter((proposal) => proposal.asked === "owner" && isUnanswered(proposal));
+	if (waiting.length > 0) {
+		const firstShown = (proposal) => Math.min(...(proposal.revisions ?? []).flatMap((revision) => (revision.shown ?? []).map(({ at }) => at)));
+		// Never shown is Infinity; two of them compare as NaN and fall to the id.
+		const [first] = waiting.toSorted((a, b) => firstShown(a) - firstShown(b) || byId(a, b));
+		lines.push(`결정 대기 ${waiting.length}건: ${first.question.slice(0, 40)}`);
+	}
+
+	const today = placements.map(asPlacement)
+		.filter(({ start, end }) => start >= day.start && start < day.start + DAY_MS && end > nowMs)
+		.toSorted((a, b) => a.start - b.start);
+	if (today.length > 0) lines.push(`오늘 내 시간: ${listed(today, 3, ({ start, end, title }) => `${hhmm(start)}-${hhmm(end)} ${title}`)}`);
+
+	if (unplaced.length > 0) lines.push(`못 놓은 내 시간: ${listed(unplaced, 12, ({ title, minutes }) => `${title.slice(0, 24)} ${minutes}분`)}`);
+
+	const newest = new Map();
+	for (const event of events) newest.set(event.workId, Math.max(newest.get(event.workId) ?? -Infinity, event.at));
+	const staleBefore = nowMs - policy.audit.staleHours * HOUR_MS;
+	const stalled = items.filter((item) => !ENDED_WORK.has(item.state) && (
+		item.state === "hold"
+		|| (item.due != null && atMs(item.due) < nowMs)
+		|| (BUSY_WORK.has(item.state) && (newest.get(item.id) ?? item.updatedAt) < staleBefore)));
+	if (stalled.length > 0) lines.push(`멈춘 일 ${stalled.length}건: ${stalled[0].title.slice(0, 40)}`);
+
+	if (startup && startup.stage !== "done") lines.push(`조직 준비: ${STARTUP_LABELS[startup.stage]}${startup.held ? " (대기)" : ""}`);
+
+	return lines.length === 0 ? null : { title: "오늘 브리핑", body: lines.join("\n").slice(0, BODY_MAX) };
+}
+
+/** One tick of the chief's proactive duties (5.5). `budget` is called at most once. */
+export function planOwner({ nowMs, policy, registry, items, events, proposals, dockets, calendar, goalsByOrg, routine, summary, plan, duty, startup, budget }) {
+	const { tz } = policy;
+	const tzOffsetMin = offsetOfTz(tz);
+	const { quiet } = policy.nudge;
+	const day = ownerDay({ nowMs, quiet, routine, tzOffsetMin });
+	const chief = registry.personas.find((persona) => persona.kind === "chief" && persona.state === "active") ?? null;
+	const open = (kind) => chief !== null && dockets.some((docket) => docket.kind === kind && docket.personaId === chief.id && OPEN_DOCKET.has(docket.state));
+	let probed = false;
+	let refusal = null;
+	const blocked = () => {
+		if (!probed) {
+			probed = true;
+			refusal = budget();
+		}
+		return refusal;
+	};
+	const out = { duty: duty ?? null, dockets: [], commands: [], file: null, notice: null, briefingMark: null };
+	const mark = (key, value) => {
+		out.duty = { ...(out.duty ?? { v: 1 }), [key]: value };
+	};
+	const newDocket = (kind, id, facts) => ({
+		id, kind, org: "office", personaId: chief.id, subject: { type: "owner", id: kind }, workId: null, proposalId: null, facts,
+		attempt: 0, launchedAt: null, state: "queued", sessionId: null, createdAt: nowMs, result: null,
+	});
+
+	// Profile: once an owner day, only for material newer than the last docket saw.
+	const material = summary?.recent?.lastAt ?? 0;
+	if (chief !== null && material > (duty?.profile?.materialAt ?? 0) && duty?.profile?.day !== day.key
+		&& !open("profile") && !open("survey") && blocked() === null) {
+		const id = makeId("k", day.start, () => sha256(["profile", day.key]));
+		out.dockets.push(newDocket("profile", id, { day: day.key, materialAt: material }));
+		mark("profile", { day: day.key, materialAt: material, docketId: id });
+	}
+
+	// Week plan: ask the chief when it can judge, else the system files the planner's own proposal.
+	const week = weekOf(nowMs, tz);
+	const goals = ownerGoals(registry, goalsByOrg);
+	const cal = calendar ?? { items: [] };
+	const busy = busyOf(cal, week);
+	const kept = keptOf(cal, week, nowMs);
+	const limits = policy.owner;
+	const current = weekItems(cal, week);
+	const inputs = planInputs({ week, goals, busy, routine, limits });
+	const record = plan?.week === week.key ? plan : null;
+	const need = goals.length > 0 || current.some((item) => atMs(item.start) >= nowMs);
+	if (need && record?.inputs !== inputs && duty?.weekplan?.failed !== inputs) {
+		const id = makeId("k", week.start, () => sha256(["weekplan", week.key, inputs]));
+		const waiting = open("weekplan");
+		const want = chief !== null && routine?.known === true && duty?.weekplan?.day !== day.key && !dockets.some((docket) => docket.id === id);
+		if ((waiting || want) && blocked() === null) {
+			if (!waiting) {
+				out.dockets.push(newDocket("weekplan", id, { week: week.key, inputs, reason: record ? "changed" : "week_start" }));
+				mark("weekplan", { day: day.key, inputs, docketId: id, failed: null });
+			}
+		} else {
+			const { placements } = proposeWeek({ goals, kept, routine, busy, week, nowMs, tz, limits });
+			out.file = { week: week.key, inputs, placements };
+		}
+	}
+
+	// Budget: the existing card, once a period, when a docket above was withheld for it.
+	if (refusal !== null) {
+		const period = periodStart(nowMs, tzOffsetMin);
+		if (!budgetAsked(proposals, refusal.scope, period)) out.commands.push({ verb: "proposal.open", args: budgetCard(refusal, period) });
+	}
+
+	// Briefing: once an owner day, when a non-urgent notice may go.
+	if (duty?.briefing?.day !== day.key && nowMs >= day.due
+		&& nextNudgeAt({ nowMs, quiet, tzOffsetMin, routine, urgency: "soon" }) <= nowMs) {
+		const placements = (cal.items ?? []).filter((item) => item.source === "chief");
+		const unplaced = remainderOf({ placements: current.map(asPlacement), goals, routine, limits });
+		const briefing = briefingOf({ nowMs, tz, day, proposals, items, events, policy, placements, unplaced, startup });
+		if (briefing === null) mark("briefing", { day: day.key, at: nowMs, sent: false });
+		else {
+			out.notice = { key: "owner:briefing", urgency: "soon", ...briefing, href: "/org#me" };
+			out.briefingMark = { day: day.key, at: nowMs, sent: true };
+		}
+	}
+	return out;
+}
