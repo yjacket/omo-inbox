@@ -107,9 +107,11 @@ export function briefingOf({ nowMs, tz, day, proposals, items, events, policy, p
 		|| (BUSY_WORK.has(item.state) && (newest.get(item.id) ?? item.updatedAt) < staleBefore)));
 	if (stalled.length > 0) lines.push(`멈춘 일 ${stalled.length}건: ${stalled[0].title.slice(0, 40)}`);
 
+	// Every stage change of the start-up has its own notice: its line goes with a briefing, it never makes one.
+	if (lines.length === 0) return null;
 	if (startup && startup.stage !== "done") lines.push(`조직 준비: ${STARTUP_LABELS[startup.stage]}${startup.held ? " (대기)" : ""}`);
 
-	return lines.length === 0 ? null : { title: "오늘 브리핑", body: lines.join("\n").slice(0, BODY_MAX) };
+	return { title: "오늘 브리핑", body: lines.join("\n").slice(0, BODY_MAX) };
 }
 
 /** One tick of the chief's proactive duties (5.5). `budget` is called at most once. */

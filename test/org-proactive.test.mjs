@@ -210,12 +210,18 @@ test("briefingOf counts held, overdue and stale items as stalled", () => {
 	assert.match(line, /\b3건/);
 });
 
-test("briefingOf adds the start-up line only while the flow is not done", () => {
+test("briefingOf adds the start-up line only while the flow is not done, and never as the only line", () => {
 	const view = (stage, held = null) => ({ stage, held, epoch: 1, since: NOW - DAY, round: 1, consultantId: null, proposalId: null });
-	assert.ok(briefing({ startup: view("survey") }).body.includes("조사"));
-	assert.ok(briefing({ startup: view("consult", "stalled") }).body.includes("컨설팅"));
-	assert.ok(briefing({ startup: view("plan") }).body.includes("조직안"));
-	assert.equal(briefing({ startup: view("done") }), null);
+	const lines = (startup) => briefing({ proposals: [proposal()], startup }).body.split("\n");
+	const plain = lines(null);
+	for (const [stage, held, label] of [["survey", null, "조사"], ["consult", "stalled", "컨설팅"], ["plan", null, "조직안"]]) {
+		const withStage = lines(view(stage, held));
+		assert.deepEqual(withStage.slice(0, -1), plain);
+		assert.ok(withStage.at(-1).includes(label), withStage.at(-1));
+	}
+	assert.deepEqual(lines(view("done")), plain);
+	// Every stage change has its own notice: the stage alone is nothing to brief the owner about.
+	for (const stage of ["survey", "consult", "plan", "done"]) assert.equal(briefing({ startup: view(stage) }), null);
 });
 
 test("briefingOf cuts the body to 500 characters", () => {
