@@ -16,12 +16,13 @@ export function personaModelOptions(policy = DEFAULT_POLICY) {
 export const RUNTIMES = ["tab", "headless"];
 export const PERSONA_STATES = ["proposed", "active", "draining", "retired"];
 const UPDATE_FIELDS = new Set(["mission", "owns", "notOwns", "model", "thinking", "runtime", "budget"]);
-const PERSONA_KINDS = ["chief", "head", "role"];
+const PERSONA_KINDS = ["chief", "head", "role", "consultant"];
 const PERIODS = ["week"];
 const RESERVED_IDS = new Set(["office"]);
+export const RESERVED_ORG_IDS = new Set([...RESERVED_IDS, "ledger", "drafts", "dockets", "proposals", "reminders", "topics", "telemetry", "improve", "imports"]);
 
-function checkReserved(id) {
-	if (RESERVED_IDS.has(id)) fail("reserved_id", `id: ${id} is reserved for the chief's home`);
+function checkReserved(id, reserved = RESERVED_IDS) {
+	if (reserved.has(id)) fail("reserved_id", `id: ${id} is reserved`);
 }
 
 function isPlainObject(value) {
@@ -70,16 +71,19 @@ function checkBase(base) {
 	return `${url.protocol}//${url.host}`;
 }
 
-export function createRegistry({ home, now = Date.now, store, seeds, modelOptions = personaModelOptions() } = {}) {
+export function createRegistry({
+	home, now = Date.now, store, seeds, modelOptions = personaModelOptions(),
+	exists = (file) => Boolean(fs.lstatSync(file, { throwIfNoEntry: false })),
+} = {}) {
 	if (!home) throw new Error("createRegistry: home is required");
 	if (!isPlainObject(seeds)) throw new Error("createRegistry: seeds are required");
-	for (const kind of ["org", ...PERSONA_KINDS]) {
+	for (const kind of ["org", "chief", "head", "role"]) {
 		if (typeof seeds[kind] !== "number" || !Number.isFinite(seeds[kind]) || seeds[kind] < 0) {
 			throw new Error(`createRegistry: seeds.${kind} must be a non-negative number`);
 		}
 	}
 	const root = path.resolve(home);
-	const budgetSeeds = { org: seeds.org, head: seeds.head, role: seeds.role, chief: seeds.chief };
+	const budgetSeeds = { org: seeds.org, head: seeds.head, role: seeds.role, chief: seeds.chief, consultant: seeds.consultant ?? seeds.role };
 	const clock = typeof now === "function" ? now : Date.now;
 	const io = store ?? { readJson, writeJsonIfChanged };
 	const registryPath = path.join(root, "registry.json");
@@ -119,9 +123,9 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 		return registry.personas.find((item) => item.org === org && item.kind === "head" && item.state === "active") ?? null;
 	}
 
-	function checkIdFree(id, reg = registry) {
-		if (!ID_RE.test(String(id ?? ""))) fail("bad_id", `id: ${id} does not match the id pattern`);
-		checkReserved(id);
+	function checkIdFree(id, reg = registry, reserved = RESERVED_IDS) {
+		if (typeof id !== "string" || !ID_RE.test(id)) fail("bad_id", `id: ${id} does not match the id pattern`);
+		checkReserved(id, reserved);
 		if (reg.personas.some((item) => item.id === id) || reg.orgs.some((item) => item.id === id)) {
 			fail("duplicate_id", `id: ${id} is already used`);
 		}
@@ -142,7 +146,7 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 	}
 
 	function buildPersona(input, org, kind) {
-		const homePath = personaHome(root, org, input.id);
+		const homePath = personaHome(root, org, input.id, kind);
 		return {
 			id: input.id,
 			org,
@@ -170,7 +174,7 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 		checkIdFree(input.id);
 		checkName(input.name, registry.bannedNames);
 		checkPersonaNameFree(input.name);
-		checkThinking(input.thinking ?? "high");
+		checkThinking(input.thinking === undefined ? "high" : input.thinking);
 		if (input.runtime !== undefined && !RUNTIMES.includes(input.runtime)) fail("bad_runtime", `runtime: ${input.runtime} is unknown`);
 		if (input.budget !== undefined) checkBudget(input.budget);
 	}
@@ -178,7 +182,8 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 	function init(args = {}) {
 		if (registry === null) load();
 		if (registry !== null) fail("exists", "registry.json already exists");
-		if (!isPlainObject(args.chief) || !Array.isArray(args.orgs)) fail("bad_init", "init: chief and orgs are required");
+		const orgs = args.orgs ?? [];
+		if (!isPlainObject(args.chief) || !Array.isArray(orgs)) fail("bad_init", "init: expected a chief and optional organizations");
 		const bannedNames = [...DEFAULT_BANNED_NAMES];
 		const thinking = args.thinking ?? "high";
 		checkThinking(thinking);
@@ -190,10 +195,10 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 		checkName(chief.name, bannedNames);
 		checkPersonaNameFree(chief.name, undefined, draft);
 		const orgIds = new Set();
-		for (const org of args.orgs) {
+		for (const org of orgs) {
 			if (!isPlainObject(org)) fail("bad_init", "init: each organization must be an object");
 			if (!ID_RE.test(String(org.id ?? ""))) fail("bad_id", `id: ${org.id} does not match the id pattern`);
-			checkReserved(org.id);
+			checkReserved(org.id, RESERVED_ORG_IDS);
 			if (orgIds.has(org.id) || org.id === chief.id) fail("duplicate_id", `id: ${org.id} is already used`);
 			orgIds.add(org.id);
 			checkName(org.name, bannedNames, "organization name");
@@ -208,7 +213,7 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 		}
 
 		draft.personas.push(buildPersona(chief, "office", "chief"));
-		for (const org of args.orgs) {
+		for (const org of orgs) {
 			const finalGoals = Array.isArray(org.finalGoals) ? [...org.finalGoals] : [];
 			const budget = { period: "week", usd: budgetSeeds.org };
 			draft.orgs.push({ id: org.id, name: org.name.trim(), headId: org.head.id, finalGoals, budget, remote: null });
@@ -243,7 +248,7 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 				return;
 			}
 			if (!ID_RE.test(String(org.id ?? ""))) errors.push({ code: "bad_id", path: `${at}.id` });
-			if (RESERVED_IDS.has(org.id)) errors.push({ code: "reserved_id", path: `${at}.id` });
+			if (RESERVED_ORG_IDS.has(org.id)) errors.push({ code: "reserved_id", path: `${at}.id` });
 			if (ids.has(org.id)) errors.push({ code: "duplicate_id", path: `${at}.id` });
 			ids.add(org.id);
 			orgById.set(org.id, org);
@@ -281,9 +286,11 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 			ids.add(persona.id);
 			if (!PERSONA_KINDS.includes(persona.kind)) errors.push({ code: "bad_kind", path: `${at}.kind` });
 			if (!PERSONA_STATES.includes(persona.state)) errors.push({ code: "bad_state", path: `${at}.state` });
-			const chiefOrg = persona.kind === "chief" && persona.org === "office";
-			const org = orgById.get(persona.org) ?? (chiefOrg ? { id: "office", remote: null } : null);
+			const officePersona = ["chief", "consultant"].includes(persona.kind) && persona.org === "office";
+			const org = officePersona ? { id: "office", remote: null } : orgById.get(persona.org);
 			if (!org) {
+				if (persona.state !== "retired") errors.push({ code: "unknown_org", path: `${at}.org` });
+			} else if (persona.kind === "consultant" && !officePersona) {
 				errors.push({ code: "unknown_org", path: `${at}.org` });
 			} else if (org.remote) {
 				errors.push({ code: "remote_persona", path: `${at}.org` });
@@ -301,11 +308,11 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 			}
 			if (!THINKING_LEVELS.includes(persona.thinking)) errors.push({ code: "effort_floor", path: `${at}.thinking` });
 			if (!RUNTIMES.includes(persona.runtime)) errors.push({ code: "bad_runtime", path: `${at}.runtime` });
-			if (org) {
-				const expectedHome = personaHome(root, persona.org, persona.id);
+			if ((org || persona.state === "retired") && typeof persona.org === "string" && typeof persona.id === "string") {
+				const expectedHome = personaHome(root, persona.org, persona.id, persona.kind);
 				if (persona.home !== expectedHome) errors.push({ code: "bad_home", path: `${at}.home` });
 				if (persona.memoryId !== memoryIdFor(expectedHome)) errors.push({ code: "bad_memory", path: `${at}.memoryId` });
-				if (!chiefOrg) {
+				if (org && !officePersona) {
 					const list = personasByOrg.get(persona.org) ?? [];
 					list.push(persona);
 					personasByOrg.set(persona.org, list);
@@ -317,6 +324,8 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 
 		const chiefs = reg.personas.filter((persona) => isPlainObject(persona) && persona.kind === "chief");
 		if (chiefs.length !== 1) errors.push({ code: "one_chief", path: "personas" });
+		const consultants = reg.personas.filter((persona) => isPlainObject(persona) && persona.kind === "consultant" && persona.state === "active");
+		if (consultants.length > 1) errors.push({ code: "one_consultant", path: "personas" });
 
 		reg.orgs.forEach((org, index) => {
 			if (!isPlainObject(org) || org.remote) return;
@@ -330,7 +339,7 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 		return errors;
 	}
 
-	function hire({ id, org: orgId, name, job, model, thinking, budget }) {
+	function hire({ id, org: orgId, name, job, mission, model, thinking, budget }) {
 		ensure();
 		const org = orgOf(orgId);
 		if (org.remote) fail("remote_persona", `organization ${orgId} is remote`);
@@ -338,10 +347,25 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 		if (model !== undefined && !modelOptions.models.includes(model)) fail("bad_model", "model: must be an available model");
 		if (thinking !== undefined) checkThinking(thinking);
 		if (budget !== undefined && !Number.isFinite(budget)) fail("bad_budget", "budget: must be a finite number");
-		const input = { id, name, owns: [job.trim()], model, thinking, ...(budget === undefined ? {} : { budget: { period: "week", usd: budget } }) };
+		const input = { id, name, mission, owns: [job.trim()], model, thinking, ...(budget === undefined ? {} : { budget: { period: "week", usd: budget } }) };
 		checkPersonaInput(input);
 		const persona = buildPersona(input, orgId, "role");
-		if (fs.lstatSync(persona.home, { throwIfNoEntry: false })) fail("home_exists", "persona home already exists");
+		if (exists(persona.home)) fail("home_exists", "persona home already exists");
+		registry.personas.push(persona);
+		persist();
+		return persona;
+	}
+
+	function hireConsultant({ id, name, mission, model }) {
+		ensure();
+		if (registry.personas.some((persona) => persona.kind === "consultant" && persona.state === "active")) {
+			fail("consultant_exists", "an active consultant already exists");
+		}
+		const input = { id, name, mission, model, thinking: "xhigh", owns: ["조직안"] };
+		checkPersonaInput(input);
+		if (!modelOptions.models.includes(model)) fail("bad_model", "model: must be an available model");
+		const persona = buildPersona(input, "office", "consultant");
+		if (exists(persona.home)) fail("home_exists", "persona home already exists");
 		registry.personas.push(persona);
 		persist();
 		return persona;
@@ -350,7 +374,9 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 	function fire(id) {
 		ensure();
 		const persona = personaOf(id);
-		if (persona.kind !== "role" || persona.state !== "active") fail("not_fireable", `persona ${id} is not an active role`);
+		if (!["role", "consultant"].includes(persona.kind) || persona.state !== "active") {
+			fail("not_fireable", `persona ${id} is not an active role or consultant`);
+		}
 		// Keep the identity for historical work and session authorization, not as a member of the team.
 		persona.state = "retired";
 		persona.rev += 1;
@@ -402,9 +428,57 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 		return org;
 	}
 
+	function addTeam({ id, name, finalGoals = [], budget = budgetSeeds.org, head }) {
+		ensure();
+		if (!isPlainObject(head)) fail("no_head", `organization ${id} needs a head`);
+		checkIdFree(id, registry, RESERVED_ORG_IDS);
+		checkName(name, registry.bannedNames, "organization name");
+		checkOrgNameFree(name);
+		const { id: headId, name: headName, mission, model, thinking, budget: headBudget = budgetSeeds.head } = head;
+		if (headId === id) fail("duplicate_id", `id: ${id} is already used`);
+		const input = { id: headId, name: headName, mission, model, thinking, budget: { period: "week", usd: headBudget } };
+		checkPersonaInput(input);
+		if (model != null && !modelOptions.models.includes(model)) fail("bad_model", "model: must be an available model or null");
+		if (!Number.isFinite(budget) || budget < 0 || !Number.isFinite(headBudget)) fail("bad_budget", "budget: must be a finite non-negative number");
+		if (headBudget > budget) fail("over_budget", "the head budget exceeds the organization budget");
+		if (exists(path.join(root, id))) fail("home_exists", "organization home already exists");
+		const org = { id, name: name.trim(), headId, finalGoals: Array.isArray(finalGoals) ? [...finalGoals] : [], budget: { period: "week", usd: budget }, remote: null };
+		const persona = buildPersona(input, id, "head");
+		registry.orgs.push(org);
+		registry.personas.push(persona);
+		persist();
+		return { org, head: persona };
+	}
+
+	function renameTeam(orgId, name) {
+		ensure();
+		const org = orgOf(orgId);
+		checkName(name, registry.bannedNames, "organization name");
+		checkOrgNameFree(name, orgId);
+		org.name = name.trim();
+		persist();
+		return org;
+	}
+
+	function removeTeam(orgId) {
+		ensure();
+		const org = orgOf(orgId);
+		if (org.remote) fail("remote_org", `organization ${orgId} is remote`);
+		const personaIds = registry.personas
+			.filter((persona) => persona.org === orgId && persona.kind === "role" && persona.state === "active")
+			.map((persona) => persona.id);
+		if (personaIds.length > 0) fail("busy", `organization ${orgId} has active roles`, { personaIds });
+		const head = personaOf(org.headId);
+		head.state = "retired";
+		head.rev += 1;
+		registry.orgs = registry.orgs.filter((item) => item !== org);
+		persist();
+		return { org, head };
+	}
+
 	function addRemote({ id, name, base } = {}) {
 		ensure();
-		checkIdFree(id);
+		checkIdFree(id, registry, RESERVED_ORG_IDS);
 		checkName(name, registry.bannedNames, "organization name");
 		checkOrgNameFree(name);
 		const canonicalBase = checkBase(base);
@@ -444,9 +518,13 @@ export function createRegistry({ home, now = Date.now, store, seeds, modelOption
 		validate,
 		init,
 		hire,
+		hireConsultant,
 		fire,
 		rename,
 		update,
+		addTeam,
+		renameTeam,
+		removeTeam,
 		addRemote,
 		setOrgBudget,
 		get,

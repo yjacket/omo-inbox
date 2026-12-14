@@ -61,6 +61,21 @@ test("personaHome gives a role its org folder and the chief office/chief", () =>
 	assert.equal(personaHome("C:/org", "office", "someone"), path.join("C:/org", "office", "chief"));
 });
 
+test("personaHome separates a consultant's office home from the chief's", () => {
+	assert.equal(personaHome("C:/org", "office", "someone", "chief"), path.join("C:/org", "office", "chief"));
+	assert.equal(personaHome("C:/org", "office", "advisor", "consultant"), path.join("C:/org", "office", "advisor"));
+});
+
+test("orgPaths locates startup state, survey reports, and owner observations", () => {
+	const home = "C:/org";
+	const p = orgPaths(home);
+	assert.equal(p.startup, path.join(home, "office", "startup.json"));
+	assert.equal(p.surveys, path.join(home, "office", "survey"));
+	assert.equal(p.surveyFile("s-260607-aaaaaa"), path.join(p.surveys, "s-260607-aaaaaa.json"));
+	assert.equal(p.observe, path.join(home, "office", "owner", "observe.json"));
+	assert.equal(p.observeState, path.join(home, "office", "owner", "observe-state.json"));
+});
+
 test("memoryIdFor resolves the dir and appends eight hex digits of its sha256", () => {
 	assert.equal(memoryIdFor("C:\\dev\\omo\\omo-inbox", path.win32.resolve), "omo-inbox-e1215aaf");
 });

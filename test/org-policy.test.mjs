@@ -69,7 +69,7 @@ test("DEFAULT_POLICY holds the fixed decision and model values", () => {
 	assert.deepEqual(DEFAULT_POLICY.improve.models.gather, ["anthropic-subscription/claude-sonnet-5", "chatgpt-subscription/gpt-6-luna-fast", "anthropic-subscription/claude-haiku-4-5"]);
 	assert.deepEqual(DEFAULT_POLICY.improve.models.decide, ["anthropic-subscription/claude-fable-5-2", "chatgpt-subscription/gpt-6.2-astra", "anthropic-subscription/claude-opus-5-5"]);
 	assert.equal(DEFAULT_POLICY.budget.usdPerMTok, 2);
-	assert.deepEqual(DEFAULT_POLICY.budget.seeds, { org: 100, head: 15, role: 25, chief: 10 });
+	assert.deepEqual(DEFAULT_POLICY.budget.seeds, { org: 100, head: 15, role: 25, chief: 30, consultant: 30 });
 	assert.equal(DEFAULT_POLICY.model.maxCallsPerHour, 120);
 });
 
@@ -122,7 +122,7 @@ test("validatePolicy refuses a nudge gap below five minutes", () => {
 test("budget seeds are filled in and must be positive numbers", () => {
 	const loaded = loadPolicy({ budget: { usdPerMTok: 3 } });
 	assert.equal(loaded.budget.usdPerMTok, 3);
-	assert.deepEqual(loaded.budget.seeds, { org: 100, head: 15, role: 25, chief: 10 });
+	assert.deepEqual(loaded.budget.seeds, { org: 100, head: 15, role: 25, chief: 30, consultant: 30 });
 	assert.deepEqual(loadPolicy({}), DEFAULT_POLICY);
 	assert.deepEqual(validatePolicy(DEFAULT_POLICY), []);
 	for (const bad of [0, -1, "10", null]) {
@@ -131,6 +131,11 @@ test("budget seeds are filled in and must be positive numbers", () => {
 		assert.equal(errors[0].code, "bad_seed");
 		assert.equal(errors[0].path, "budget.seeds.head");
 	}
+});
+
+test("a stored four-seed policy gets the missing consultant seed without changing stored amounts", () => {
+	const stored = { budget: { seeds: { org: 70, head: 12, role: 21, chief: 10 } } };
+	assert.deepEqual(loadPolicy(stored).budget.seeds, { ...stored.budget.seeds, consultant: 30 });
 });
 
 test("INVARIANT_KEYS names what the improvement loop may never change", () => {
