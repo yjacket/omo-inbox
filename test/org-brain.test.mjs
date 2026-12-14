@@ -6,6 +6,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { omoPathFor } from "../src/reopen.mjs";
 import { createBrain } from "../src/org-brain.mjs";
+import { createOrgModel } from "../src/org-model.mjs";
+import { makeTmpHome } from "./helpers/tmp-home.mjs";
 
 const ENV = { PATH: path.join("C:", "fake-bin") };
 const EXISTS = () => true;
@@ -349,4 +351,30 @@ test("the log carries model and outcome but never the prompt, system text or pat
 		assert.ok(!line.includes(SYSTEM), `log leaked the system text: ${line}`);
 		assert.ok(!line.includes(omo), `log leaked the path: ${line}`);
 	}
+});
+
+test("a warm brain whose process is killed is answered through the one-shot run", async (t) => {
+	const tmp = makeTmpHome("org-brain-");
+	t.after(tmp.cleanup);
+	const fake = fakeOmo((child) => process.nextTick(() => child.emit("exit", 1)));
+	const oneShots = [];
+	const spawnImpl = (cmd, args, options) => {
+		if (args.includes("rpc")) return fake.impl(cmd, args, options);
+		oneShots.push(args);
+		const child = new EventEmitter();
+		child.stdout = new EventEmitter();
+		child.kill = () => {};
+		process.nextTick(() => {
+			child.stdout.emit("data", "one-shot answer");
+			child.emit("close", 0);
+		});
+		return child;
+	};
+	const model = createOrgModel({ env: ENV, exists: EXISTS, spawnImpl, tmpDir: tmp.home, now: () => 0, brain: brain(fake), log: () => {} });
+	const result = await model.complete({ purpose: "intake", warm: true, systemPrompt: SYSTEM, prompt: PROMPT, models: [MODEL], thinking: "off" });
+	assert.deepEqual(result, { ok: true, text: "one-shot answer", model: MODEL, ms: 0, warm: false });
+	assert.equal(fake.children.length, 1);
+	assert.equal(fake.children[0].killed, true);
+	assert.equal(oneShots.length, 1);
+	assert.equal(oneShots[0][0], "-p");
 });

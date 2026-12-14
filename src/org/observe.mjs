@@ -5,7 +5,7 @@ import { orgHome, orgPaths } from "./paths.mjs";
 import { buildRoutine } from "./owner.mjs";
 import { loadPolicy, tzOffsetMin } from "./policy.mjs";
 import { observeScreen, readSources, runCommand } from "./sources.mjs";
-import { readJson, writeJsonIfChanged } from "./store.mjs";
+import { OrgError, readJson, writeJsonIfChanged } from "./store.mjs";
 
 const DAY = 86_400_000;
 const WINDOW_DAYS = 30;
@@ -83,8 +83,9 @@ function scanFile(file, entry, home, retainFrom) {
 			if (n === 0) break;
 			const chunk = buffer.subarray(0, n);
 			let start = 0;
-			for (let end; (end = chunk.indexOf(10, start)) !== -1; start = end + 1) {
+			for (let end = chunk.indexOf(10); end !== -1; end = chunk.indexOf(10, start)) {
 				const part = chunk.subarray(start, end);
+				start = end + 1;
 				const line = fragments.length ? Buffer.concat([...fragments, part]) : part;
 				fragments.length = 0;
 				const firstLine = entry.offset === 0;
@@ -162,6 +163,21 @@ function storedRead(entry) {
 	return { table: entry.table.map((row) => [...row]), days: entry.days, apps, at: entry.at };
 }
 
+/** What the last run kept, per session file and per screen source. A state file or an entry that cannot be used is dropped: it is read again. */
+function priorState(file) {
+	let prior;
+	try {
+		prior = readJson(file, null);
+	} catch (error) {
+		if (!(error instanceof OrgError)) throw error;
+		prior = null;
+	}
+	const part = (key) => prior?.v === 1 && prior[key] !== null && typeof prior[key] === "object" ? prior[key] : {};
+	const usable = ([, entry]) => entry !== null && typeof entry === "object" && [entry.size, entry.mtimeMs, entry.offset].every(Number.isFinite)
+		&& typeof entry.cwd === "string" && Array.isArray(entry.hits);
+	return { files: Object.fromEntries(Object.entries(part("files")).filter(usable)), screens: part("screens") };
+}
+
 export async function runObserve({
 	agentDir = defaultAgentDir(), home = orgHome(), nowMs = Date.now(),
 	env = process.env, fetchImpl = globalThis.fetch, runImpl = runCommand, log = () => {},
@@ -171,14 +187,14 @@ export async function runObserve({
 	const offsetMin = tzOffsetMin(tz);
 	const from = nowMs - WINDOW_DAYS * DAY;
 	const retainFrom = nowMs - RETENTION_DAYS * DAY;
-	const prior = readJson(paths.observeState, null);
+	const prior = priorState(paths.observeState);
 	const files = {};
 	const source = { id: "here", kind: "sessions", files: 0, read: 0 };
 	const sessions = [...sessionFiles(path.join(agentDir, "sessions"))].sort((a, b) => a.key.localeCompare(b.key));
 	for (const { file, key, top } of sessions) {
 		try {
 			const { size, mtimeMs } = fs.statSync(file);
-			const old = prior?.v === 1 && Object.hasOwn(prior.files, key) ? prior.files[key] : null;
+			const old = Object.hasOwn(prior.files, key) ? prior.files[key] : null;
 			const unchanged = old && size === old.size && mtimeMs === old.mtimeMs;
 			const entry = unchanged || (old && size > old.size) ?
 				{ ...old, size, mtimeMs, top, hits: old.hits.filter((at) => at >= retainFrom) } :
@@ -197,7 +213,6 @@ export async function runObserve({
 	// Each source in turn, each bounded by its own deadline. A source that fails is a reason code; it keeps its last good read.
 	const { sources: configured, errors } = readSources({ text: readText(paths.sources) });
 	for (const { code, path: at } of errors) log(`owner sources: ${code} ${at}`);
-	const storedScreens = prior?.v === 1 && prior.screens !== null && typeof prior.screens === "object" ? prior.screens : {};
 	const screens = {};
 	const sources = [{ ...source, state: "ok", reason: null }];
 	for (const entry of configured) {
@@ -205,7 +220,7 @@ export async function runObserve({
 		if (read.state === "ok") {
 			screens[entry.id] = { table: read.table, days: read.days, apps: read.apps, at: nowMs };
 		} else {
-			const kept = Object.hasOwn(storedScreens, entry.id) ? storedRead(storedScreens[entry.id]) : null;
+			const kept = Object.hasOwn(prior.screens, entry.id) ? storedRead(prior.screens[entry.id]) : null;
 			if (kept) screens[entry.id] = kept;
 			log(`owner source ${entry.id}: ${read.reason}`);
 		}

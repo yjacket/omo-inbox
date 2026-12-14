@@ -95,6 +95,37 @@ test("the 30-day window excludes older messages and retains them for 35 days", a
 	assert.deepEqual(Object.values(stored("observe-state").files)[0].hits, [NOW - 30 * DAY, NOW - 31 * DAY]);
 });
 
+test("a state file that cannot be used is dropped and the sessions are read again", async (t) => {
+	const { orgHome, project, session, scan } = fixture(t);
+	session("one", project("one"), msg("hello"));
+	const stateFile = path.join(orgHome, "office", "owner", "observe-state.json");
+	for (const text of ["{ not json", JSON.stringify({ v: 1 }), JSON.stringify({ v: 1, files: { "folder/one.jsonl": { size: 1 } }, screens: "none" })]) {
+		await scan();
+		fs.writeFileSync(stateFile, text);
+		assert.equal((await scan()).recent.ownerMessages, 1, text);
+	}
+});
+
+test("a second run on the same data at the same time rewrites neither the scan state nor the routine, and new data rewrites all", async (t) => {
+	const { orgHome, project, session, scan } = fixture(t);
+	const file = session("one", project("one"), msg("hello"));
+	await scan();
+	const dir = path.join(orgHome, "office", "owner");
+	const names = fs.readdirSync(dir).sort();
+	assert.deepEqual(names, ["observe-state.json", "observe.json", "routine.json"]);
+	const old = new Date("2020-01-01T00:00:00Z");
+	const backdate = () => names.forEach((name) => fs.utimesSync(path.join(dir, name), old, old));
+	const written = () => names.filter((name) => fs.statSync(path.join(dir, name)).mtimeMs !== old.getTime());
+	backdate();
+	await scan();
+	// observe.json is also the record of the run (how many files it read), so it alone is written again.
+	assert.deepEqual(written(), ["observe.json"]);
+	fs.appendFileSync(file, msg("again", { at: AT + 5 }));
+	backdate();
+	await scan();
+	assert.deepEqual(written(), names);
+});
+
 test("a persona session under the org home is not counted", async (t) => {
 	const { orgHome, session, scan } = fixture(t);
 	session("one", path.join(orgHome, "office", "chief"), msg("private"));

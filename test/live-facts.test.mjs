@@ -182,10 +182,11 @@ test("liveFacts names the consultant on the roster", () => {
 
 test("greeting says the organization is being set up during survey and consult after higher-priority greetings", () => {
 	const greet = (stage, over) => greetingText({ state: makeState({ startup: { stage }, ...over }) });
+	const plain = (over) => greetingText({ state: makeState(over) });
 	for (const stage of ["survey", "consult"]) {
-		assert.match(greet(stage), /조직.*구성 중/);
-		assert.match(greet(stage, { paused: true, openProposals: 2 }), /멈춰/);
-		assert.match(greet(stage, { openProposals: 2 }), /결정 2건/);
+		assert.notEqual(greet(stage), plain());
+		assert.equal(greet(stage, { paused: true, openProposals: 2 }), plain({ paused: true, openProposals: 2 }));
+		assert.equal(greet(stage, { openProposals: 2 }), plain({ openProposals: 2 }));
 	}
-	for (const stage of ["plan", "done"]) assert.doesNotMatch(greet(stage), /구성 중/);
+	for (const stage of ["plan", "done"]) assert.equal(greet(stage), plain());
 });

@@ -673,6 +673,16 @@ test("webspeech joins three finals after 1500 ms without interim or final result
 
 const MODEL_QUESTION = "너는 어떤 모델이냐";
 const MODEL_STEPS = ["너는", "너는 어떤", MODEL_QUESTION];
+// Five turns of the owner's phone log (2026-12-15), as the word counts of their successive finals: each final
+// repeats or extends the one before it.
+const LOG_WORDS = ["하나", "둘", "셋", "넷", "다섯", "여섯", "일곱", "여덟"];
+const LOG_SHAPES = { 55: [1, 1, 2, 2, 3], 59: [1, 2, 2, 3, 3, 3, 3, 3, 3, 4, 5, 8], 61: [1, 1, 1, 1, 2, 3, 4], 63: [1, 1, 1, 2, 2, 3, 3, 5], 69: [1, 1, 2, 3] };
+const LOG_CASES = Object.entries(LOG_SHAPES).flatMap(([seq, counts]) => [false, true].map((growing) => [
+	`phone log turn ${seq}${growing ? " as a growing list" : ""}`,
+	counts.map((count) => LOG_WORDS.slice(0, count).join(" ")),
+	growing,
+	LOG_WORDS.slice(0, counts.at(-1)).join(" "),
+]));
 
 for (const [name, parts, growing, expected] of [
 	["growing result list", MODEL_STEPS, true, MODEL_QUESTION],
@@ -682,6 +692,7 @@ for (const [name, parts, growing, expected] of [
 	["a shorter sentence after a longer one is kept", ["네 맞아요", "네"], false, "네 맞아요 네"],
 	["organization question", ["현재", "현재 내", "현재 내 조직", "현재 내 조직 구성에 대해서 말해 줘 봐"], true, "현재 내 조직 구성에 대해서 말해 줘 봐"],
 	["name question", ["네", "네 이름이 뭐야"], false, "네 이름이 뭐야"],
+	...LOG_CASES,
 ]) {
 	test(`webspeech flushes one transcript: ${name}`, async () => {
 		const { events, recognition, clock } = await startWebSpeech();

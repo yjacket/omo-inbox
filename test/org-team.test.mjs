@@ -85,6 +85,27 @@ test("team.remove retires the head and preserves folders", async (t) => {
 	assert.equal((await w.exec(OWNER, "team.add", { ...team, head: { name: "새 리더" } })).code, "home_exists");
 });
 
+test("team.add refuses the name of the pause flag and the organization keeps running", async (t) => {
+	const w = await chiefOnly();
+	t.after(w.cleanup);
+	const result = await w.exec(OWNER, "team.add", { ...team, id: "paused" });
+	assert.equal(result.code, "reserved_id");
+	assert.equal((await w.kernel.query.state()).paused, false);
+});
+
+test("removing the last team starts the start-up again as a new epoch with its own notice", async (t) => {
+	const w = await chiefOnly();
+	t.after(w.cleanup);
+	await w.tick();
+	assert.deepEqual(w.notices.map((notice) => notice.key), ["startup:survey:1"]);
+	await w.ok(OWNER, "team.add", team);
+	await w.ok(OWNER, "team.remove", { org });
+	await w.tick();
+	const { stage, epoch, round, held } = (await w.kernel.query.state()).startup;
+	assert.deepEqual([stage, epoch, round, held], ["survey", 2, 1, null]);
+	assert.deepEqual(w.notices.map((notice) => notice.key), ["startup:survey:1", "startup:survey:2"]);
+});
+
 test("removing the last team starts a survey", async (t) => {
 	const w = await added(t);
 	await w.ok(OWNER, "team.remove", { org });

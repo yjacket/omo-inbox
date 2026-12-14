@@ -94,6 +94,7 @@ test("record-folder ids are reserved for local and remote organizations", (t) =>
 	}), { code: "reserved_id" });
 	const stored = initOrg(registry);
 	assert.throws(() => registry.addRemote({ id: "drafts", name: "Archive", base: "http://127.0.0.1:4409" }), { code: "reserved_id" });
+	assert.throws(() => registry.addTeam({ id: "paused", name: "Pause", head: { id: "pause-head", name: "Rae" } }), { code: "reserved_id" });
 	stored.orgs[0].id = "ledger";
 	assert.ok(registry.validate(stored).some(({ code, path }) => code === "reserved_id" && path === "orgs[0].id"));
 });

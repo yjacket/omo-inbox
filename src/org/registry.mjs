@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DEFAULT_FAST } from "../org-model.mjs";
 import { DEFAULT_POLICY } from "./policy.mjs";
-import { ID_RE, memoryIdFor, personaHome } from "./paths.mjs";
+import { ID_RE, memoryIdFor, orgPaths, personaHome } from "./paths.mjs";
 import { OrgError, readJson, writeJsonIfChanged } from "./store.mjs";
 
 export const DEFAULT_BANNED_NAMES = ["페퍼", "pepper"];
@@ -19,7 +19,11 @@ const UPDATE_FIELDS = new Set(["mission", "owns", "notOwns", "model", "thinking"
 const PERSONA_KINDS = ["chief", "head", "role", "consultant"];
 const PERIODS = ["week"];
 const RESERVED_IDS = new Set(["office"]);
-export const RESERVED_ORG_IDS = new Set([...RESERVED_IDS, "ledger", "drafts", "dockets", "proposals", "reminders", "topics", "telemetry", "improve", "imports"]);
+// A team's folder may not take a name the org home itself keeps at its top level (office, ledger, paused, ...).
+export const RESERVED_ORG_IDS = new Set([
+	...RESERVED_IDS,
+	...Object.values(orgPaths("")).filter((file) => typeof file === "string").map((file) => file.split(path.sep)[0]).filter((name) => ID_RE.test(name)),
+]);
 
 function checkReserved(id, reserved = RESERVED_IDS) {
 	if (reserved.has(id)) fail("reserved_id", `id: ${id} is reserved`);

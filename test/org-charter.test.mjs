@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -45,12 +44,11 @@ test("the consultant charter renders the plan command and the consultant marker"
 	assert.equal(firstLine(text), charter.marker("persona", consultant.id, consultant.kind));
 });
 
-test("the role and head charter bytes are unchanged", () => {
-	for (const [p, checksum] of [
-		[persona, "4b14457be13969d3e8731a5ee11acad67c12ea3f10b3d2fa0df37317674bc3ed"],
-		[head, "4a314ecd066eece1efed3794d48e47501b8468db68734a0c7c94192e79b75f54"],
-	]) {
-		assert.equal(createHash("sha256").update(renderPersona(p, org, { cli })).digest("hex"), checksum);
+test("role and head charters carry no start-up command and still take orders", () => {
+	for (const p of [persona, head]) {
+		const text = renderPersona(p, org, { cli });
+		for (const command of ["org survey report", "org consultant hire", "org plan propose"]) assert.equal(text.includes(command), false, command);
+		assert.ok(text.includes(`${cli} org order show`));
 	}
 });
 

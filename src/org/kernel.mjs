@@ -1572,6 +1572,11 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				throw new OrgError("busy", "team is busy", { workIds, personaIds, proposalIds, sessionIds });
 			}
 			registryOf(ctx).removeTeam(org.id);
+			// Without a local team the start-up runs again: as a new epoch, so its rounds and its notice start over.
+			const startup = readJson(P.startup, null);
+			if (startup && !ctx.registry.orgs.some(({ id, remote }) => remote == null && id !== org.id)) {
+				ctx.tx.put(P.startup, { ...startup, epoch: startup.epoch + 1, since: ctx.at, held: null });
+			}
 			failDockets(ctx.tx, allDockets().filter((d) => d.org === org.id && d.state === "queued"));
 			ctx.tx.definitions(`remove team ${org.id}`, ["registry.json"], false);
 			return { orgId: org.id, headId: org.headId };
