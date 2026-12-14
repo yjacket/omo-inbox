@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { TOOLLESS_ENV } from "./org-model.mjs";
 import { omoPathFor } from "./reopen.mjs";
 
 /**
@@ -35,7 +36,7 @@ export function createBrain({ env = {}, exists = fs.existsSync, spawnImpl, idleM
 		if (!omo) return null;
 		let proc;
 		try {
-			proc = spawnImpl(omo, ["--mode", "rpc", "--no-session", "-ne", "-ns", "-nc", "--no-tools", "--model", model, "--thinking", thinking, "--system-prompt", systemPrompt], { windowsHide: true, stdio: ["pipe", "pipe", "ignore"], env });
+			proc = spawnImpl(omo, ["--mode", "rpc", "--no-session", "-ne", "-ns", "-nc", "--no-tools", "--model", model, "--thinking", thinking, "--system-prompt", systemPrompt], { windowsHide: true, stdio: ["pipe", "pipe", "ignore"], env: { ...env, ...TOOLLESS_ENV } });
 		} catch (error) {
 			log(`org-brain ${model} spawn failed ${error?.code ?? "error"}`);
 			return null;

@@ -10,6 +10,12 @@ import { omoPathFor } from "./reopen.mjs";
  */
 
 export const GUARD_FLAGS = ["--no-session", "-ne", "-ns", "-nc", "--no-tools"];
+export const TOOLLESS_ENV = {
+	PI_OPENAI_IMAGE_GEN: "0",
+	PI_OPENAI_WEB_SEARCH: "0",
+	PI_ANTHROPIC_WEB_SEARCH: "0",
+	PI_WEBFETCH: "0",
+};
 
 export const DEFAULT_FAST = ["anthropic-subscription/claude-sonnet-5", "chatgpt-subscription/gpt-6-luna-fast", "anthropic-subscription/claude-haiku-4-5"];
 
@@ -57,7 +63,7 @@ export function createOrgModel({ env = {}, exists = fs.existsSync, spawnImpl, tm
 			};
 			try {
 				const identity = systemPrompt ? ["--system-prompt", systemPrompt] : [];
-				child = spawnImpl(omo, ["-p", ...GUARD_FLAGS, "--model", model, "--thinking", thinking, ...identity, `@${file}`, INSTRUCTION], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"], env });
+				child = spawnImpl(omo, ["-p", ...GUARD_FLAGS, "--model", model, "--thinking", thinking, ...identity, `@${file}`, INSTRUCTION], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"], env: { ...env, ...TOOLLESS_ENV } });
 			} catch (error) {
 				log(`org-model ${model} spawn failed ${error?.message ?? error}`);
 				resolve({ ok: false });

@@ -63,12 +63,15 @@ test("complete runs one tool-less omo run on the attached file and returns its t
 	try {
 		const logs = [];
 		const spawn = fakeSpawn(() => ({ close: 0, out: "  hello from the model  " }));
-		const seam = model({ spawnImpl: spawn.impl, tmpDir: tmp.home, log: (line) => logs.push(line) });
+		const seam = model({ spawnImpl: spawn.impl, tmpDir: tmp.home, log: (line) => logs.push(line), env: { ...ENV, PI_WEBFETCH: "1" } });
 		const result = await seam.complete({ purpose: "intake", system: "SYSTEM TEXT", prompt: "PROMPT TEXT", models: [SONNET] });
 		assert.deepEqual(GUARD_FLAGS, FLAGS);
 		assert.deepEqual(result, { ok: true, text: "hello from the model", model: SONNET, ms: 0, warm: false });
 		assert.equal(spawn.calls.length, 1);
 		const call = spawn.calls[0];
+		assert.deepEqual(call.options.env, {
+			...ENV, PI_OPENAI_IMAGE_GEN: "0", PI_OPENAI_WEB_SEARCH: "0", PI_ANTHROPIC_WEB_SEARCH: "0", PI_WEBFETCH: "0",
+		});
 		for (const flag of FLAGS) assert.ok(call.args.includes(flag), `argv is missing ${flag}`);
 		assert.ok(call.args.includes("-p"));
 		assert.equal(call.args[call.args.indexOf("--model") + 1], SONNET);

@@ -94,18 +94,20 @@ test("the first ask launches one rpc child with the exact arguments and answers 
 			child.line({ type: "agent_end" });
 		});
 	});
-	const b = brain(fake, { now: () => clock });
+	const b = brain(fake, { now: () => clock, env: { ...ENV, PI_OPENAI_IMAGE_GEN: "1" } });
 	const result = await ask(b);
+	b.close();
 	assert.deepEqual(result, { ok: true, text: "안녕하세요", model: MODEL, ms: 250, warm: false });
 	assert.equal(fake.children.length, 1);
 	const child = fake.children[0];
 	assert.equal(child.cmd, omoPathFor(ENV, EXISTS));
 	assert.deepEqual(child.args, ["--mode", "rpc", "--no-session", "-ne", "-ns", "-nc", "--no-tools", "--model", MODEL, "--thinking", "off", "--system-prompt", SYSTEM]);
-	assert.deepEqual(child.options, { windowsHide: true, stdio: ["pipe", "pipe", "ignore"], env: ENV });
+	assert.deepEqual(child.options, { windowsHide: true, stdio: ["pipe", "pipe", "ignore"], env: {
+		...ENV, PI_OPENAI_IMAGE_GEN: "0", PI_OPENAI_WEB_SEARCH: "0", PI_ANTHROPIC_WEB_SEARCH: "0", PI_WEBFETCH: "0",
+	} });
 	assert.deepEqual(child.sent.map((msg) => msg.type), ["prompt", "new_session"]);
 	assert.equal(child.sent[0].message, PROMPT);
 	assert.equal(typeof child.sent[0].id, "string");
-	b.close();
 });
 
 test("new_session goes out right after an answer and the next prompt waits for its success", async () => {
