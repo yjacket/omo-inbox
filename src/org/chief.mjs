@@ -1,6 +1,6 @@
 import { level } from "./budget.mjs";
 import { classify } from "./policy.mjs";
-import { optionsOf } from "./proposals.mjs";
+import { isStructureDecision, optionsOf } from "./proposals.mjs";
 
 /**
  * Who may run which command, the chief's proxy decisions and the facts a docket
@@ -33,6 +33,13 @@ export const VERBS_BY_ACTOR = {
 	"registry.update": OWNER,
 	"persona.hire": OWNER,
 	"persona.fire": OWNER,
+	"survey.report": { chief: always },
+	"consultant.hire": { owner: always, chief: always },
+	"plan.propose": { consultant: always },
+	"team.add": OWNER,
+	"team.rename": OWNER,
+	"team.remove": OWNER,
+	"startup.resume": OWNER,
 	"work.draft": OWNER,
 	"work.revise": OWNER,
 	"work.confirm": OWNER,
@@ -58,9 +65,13 @@ export const VERBS_BY_ACTOR = {
 	"work.decide": { owner: always, chief: autoClass, system: autoClass },
 	"work.hold": HOLD,
 	"work.resume": HOLD,
-	"proposal.open": { head: (context) => ownOrg(context) && askFamily(context), role: (context) => assignee(context) && askFamily(context), system: (context) => !isStructureDecision(context.family) },
+	"proposal.open": { head: (context) => ownOrg(context) && askFamily(context), role: (context) => assignee(context) && askFamily(context), system: (context) => context.family !== "orgplan" && !isStructureDecision(context.family) },
 	"proposal.revise": { head: ownOrg, role: assignee },
-	"proposal.answer": { owner: always, chief: (context) => autoClass(context) && context.asked === "chief", system: (context) => context.defaultExpiry === true },
+	"proposal.answer": {
+		owner: always,
+		chief: (context) => context.family !== "orgplan" && autoClass(context) && context.asked === "chief",
+		system: (context) => context.family !== "orgplan" && context.defaultExpiry === true,
+	},
 	"proposal.later": OWNER,
 	"proposal.signal": OWNER,
 	"proposal.shown": OWNER_SYSTEM,
@@ -82,7 +93,7 @@ export const VERBS_BY_ACTOR = {
 	"improve.rollback": OWNER_SYSTEM,
 	"kernel.pause": OWNER_SYSTEM,
 	"kernel.resume": OWNER,
-	"docket.done": { chief: docketPersona, head: docketPersona, role: docketPersona },
+	"docket.done": { chief: docketPersona, head: docketPersona, role: docketPersona, consultant: docketPersona },
 	"docket.create": SYSTEM,
 	"docket.launched": SYSTEM,
 	"docket.fail": SYSTEM,
@@ -149,7 +160,41 @@ function activePersonas({ docket, registry, usage, running }) {
 		}));
 }
 
+function consultFacts({ survey, registry, policy, modelOptions, limits, previous }) {
+	return {
+		survey: survey ?? null,
+		registry: {
+			orgs: registry.orgs.map(({ id, name, headId, finalGoals, budget, remote }) =>
+				({ id, name, headId, finalGoals, budget, remote })),
+			personas: registry.personas.filter(({ state }) => state !== "retired")
+				.map(({ id, org, kind, name, role, mission, owns, model, thinking, budget }) =>
+					({ id, org, kind, name, role, mission, owns, model, thinking, budget })),
+			bannedNames: registry.bannedNames,
+		},
+		seeds: policy.budget.seeds,
+		models: modelOptions,
+		limits,
+		previous: previous ?? null,
+	};
+}
+
 const FACTS = {
+	survey({ docket, observe, threads, registry }) {
+		const { epoch, round } = docket.facts;
+		return {
+			epoch,
+			round,
+			observedAt: observe?.at ?? null,
+			recent: observe?.recent ?? null,
+			routine: observe?.routine ?? null,
+			threads: threads ?? [],
+			roster: {
+				teams: registry.orgs.filter(({ remote }) => remote == null).length,
+				personas: registry.personas.filter(({ state }) => state === "active").map(({ id, kind, name }) => ({ id, kind, name })),
+			},
+		};
+	},
+	consult: consultFacts,
 	onboard({ docket, registry }) {
 		const { id, org, kind, name, role, mission, owns, notOwns, budget } =
 			registry.personas.find((persona) => persona.id === docket.personaId);
@@ -184,7 +229,18 @@ const FACTS = {
 		const measured = defect === "idle" ? { goals: goals.filter((goal) => goalIds.includes(goal.id)) } : { scope, ratio, period };
 		return { subject: { type: "org", id, name, finalGoals, budget }, defect, want: null, ...measured, personas };
 	},
-	revise({ docket, proposal }) {
+	revise(context) {
+		const { docket, proposal } = context;
+		if (proposal?.family === "orgplan") {
+			const { revision } = docket.facts;
+			return {
+				...consultFacts(context),
+				proposalId: proposal.id,
+				revision,
+				plan: proposal.plan,
+				ownerText: proposal.answers.findLast((answer) => answer.choice === "revise" && answer.revision === revision)?.text ?? null,
+			};
+		}
 		const { form, defect, want } = docket.facts;
 		return { proposal, form, silence: defect, want };
 	},
@@ -206,9 +262,8 @@ const FACTS = {
  * Everything the docket's session needs without another read. `context` holds the
  * docket and registry, and per kind: usage and running ({personaId: count}) for a
  * persona list, item and events, reworkRounds, goals of the organization,
- * proposal, proposals and policy.
+ * proposal, proposals and policy, or the start-up observation and plan context.
  */
 export function docketFacts(kind, context) {
 	return FACTS[kind](context);
 }
-import { isStructureDecision } from "./proposals.mjs";

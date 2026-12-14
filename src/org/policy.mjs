@@ -46,7 +46,7 @@ export const DEFAULT_POLICY = {
 		},
 	},
 	export: { titles: false, pullMin: 30 },
-	budget: { usdPerMTok: 2, overallUsd: null, seeds: { org: 100, head: 15, role: 25, chief: 10 } },
+	budget: { usdPerMTok: 2, overallUsd: null, seeds: { org: 100, head: 15, role: 25, chief: 30, consultant: 30 } },
 	model: { maxCallsPerHour: 120 },
 };
 

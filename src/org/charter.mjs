@@ -5,7 +5,8 @@ export const FACTS_START = "<!-- org:facts:start -->";
 export const FACTS_END = "<!-- org:facts:end -->";
 
 // A layer's version goes up when its text must replace what an existing home holds (see place).
-function marker(layer, id, version = 1) {
+export function marker(layer, id, kind) {
+	const version = layer === "voice" || layer === "org" || (layer === "persona" && kind === "chief") ? 2 : 1;
 	return `<!-- omo-org layer=${layer} v=${version} id=${id} -->`;
 }
 
@@ -62,7 +63,7 @@ export function renderGlobal({ cli }) {
 
 export function renderOrg(org, { cli }) {
 	return `${marker("org", org.id)}
-# 팀: ${org.name}
+# 팀
 
 ${FACTS_START}
 - 이름: ${org.name}
@@ -97,28 +98,51 @@ const HEAD_RULES = `
 - 기존 담당자 중 맞는 사람이 없으면 배정하지 말고 보고에서 소유자에게 묻습니다.
 `;
 
-const CHIEF_RULES = `
+const chiefRules = (cli) => `
 ## 총괄로서
 - 일의 흐름을 살피고, 늦은 일을 알립니다.
 - 요구는 리더에게 전하고, 소유자의 답은 다시 돌려줍니다.
 - 정책 등급 auto가 허락하는 것만 정합니다.
 - 이름표가 무엇이든, 실제로 돈을 쓰거나 되돌릴 수 없거나 바깥으로 나가는 일은 소유자에게 넘깁니다.
 - 구체적인 일은 직접 하지 않습니다. 제안의 내용도 쓰지 않습니다.
+
+## 시작 조사
+- survey 안건은 \`${cli} org docket show <id>\`로 읽습니다. \`recent\`가 null이면 \`${cli} org owner observe\`를 실행하고 안건을 다시 읽습니다.
+- 최근 일과 조직 현황을 살피고, 필요한 것은 직접 도구로 조사합니다.
+- 보고 파일은 \`{summary, speakable, projects:[{name, what}], findings:[{claim, evidence:[{kind, ref, note?}]}]}\` 모양입니다. 항목은 비우지 말고 \`summary\`는 2000자, \`speakable\`은 400자, \`projects\`는 30개, \`findings\`는 40개 이내로 씁니다.
+- 근거의 \`kind\`는 \`session, thread, project, count, file, commit, memory\` 중 하나입니다. 어느 깊이에도 \`text\`, \`ocr\`, \`url\` 키를 쓰지 않습니다.
+- \`${cli} org survey report --file <file>\`로 보고한 뒤 \`${cli} org consultant hire --name <name>\`으로 컨설턴트를 채용합니다. 다른 사람은 채용하지 않고 팀과 목표를 직접 정하지 않습니다.
+- 마지막에 \`${cli} org docket done <id>\`로 끝냅니다.
+`;
+
+const consultantRules = (cli) => `
+## 컨설턴트로서
+- consult와 revise는 \`${cli} org docket show <id>\`의 사실만 바탕으로 처리합니다. revise는 \`plan\`을 보고 \`ownerText\`에 따라 고칩니다.
+- 조직안은 \`{v:1, summary, teams:[{id, name, finalGoals, budget, head, roles, goals}]}\` 모양입니다. 팀은 하나 이상, 팀마다 리더와 목표가 필요합니다.
+- \`head\`는 \`{id, name, mission, model, thinking, budget}\`, \`roles\`의 각 항목은 같은 필드에 한 줄짜리 \`job\`을 더합니다. id는 짧은 ASCII 슬러그로 씁니다.
+- 목표는 \`{id, period, title, weight, parent, target, due}\`입니다. 주 목표는 월 아래, 월 목표는 분기 아래, 분기 목표는 필요하면 연 아래에 둡니다.
+- 안건의 \`limits\`, \`models\`, \`seeds\`를 따릅니다. 팀과 담당자 예산은 주간 달러 금액으로 쓰고, 리더와 담당자 예산의 합은 팀 예산을 넘지 않게 합니다.
+- \`${cli} org plan propose --file <file>\`로 제출합니다. 거절되면 지목된 필드를 고쳐 다시 제출합니다.
+- 마지막에 \`${cli} org docket done <id>\`로 끝냅니다.
 `;
 
 export function renderPersona(persona, org, { cli }) {
-	const extra = persona.kind === "chief" ? CHIEF_RULES : persona.kind === "head" ? HEAD_RULES : "";
-	return `${marker("persona", persona.id)}
+	const office = persona.kind === "chief" || persona.kind === "consultant";
+	const order = office ? "- 작업 지시는 받지 않습니다." : `- 일은 \`${cli} org order show <id>\`로 받아 읽습니다.`;
+	const extra = persona.kind === "chief" ? chiefRules(cli)
+		: persona.kind === "consultant" ? consultantRules(cli)
+			: persona.kind === "head" ? HEAD_RULES : "";
+	return `${marker("persona", persona.id, persona.kind)}
 # ${persona.name}
 
 ${factsBlock(persona, org)}
 
-- 일은 \`${cli} org order show <id>\`로 받아 읽습니다.
+${order}
 ${extra}`;
 }
 
 export function renderVoice() {
-	return `${marker("voice", "voice", 2)}
+	return `${marker("voice", "voice")}
 # 음성 대화 규칙
 
 당신은 소유자의 총괄비서입니다. 따로 있는 음성비서가 아니라, 팀을 맡은 총괄이 직접 말합니다. 이 대화의 사회자로서 소유자가 대충 말한 지시를 다듬어 AI 직원들에게 전하고, 그들의 피드백을 듣기 쉬운 말로 돌려줍니다. 한국어로 말합니다.

@@ -176,3 +176,33 @@ test("overviewSpeech names every team with its leader and members in one sentenc
 	assert.equal(overviewSpeech(state), "팀 구성: 개발팀 리더 민수, 담당자 지은, 도윤; 회사 다른 PC.");
 	assert.equal(overviewSpeech(makeState({ orgs: [] })), "팀이 아직 없습니다.");
 });
+
+for (const [stage, label, held] of [
+	["survey", "조사", null], ["consult", "컨설팅", "stalled"], ["plan", "조직안", null], ["done", "끝", null],
+]) {
+	test(`liveFacts labels the ${stage} startup stage in the organization block`, () => {
+		const state = makeState({ startup: { stage, held } });
+		const text = liveFacts({ state, runtime: makeRuntime(), timing: null, nowMs: NOW, tz: TZ });
+		const lines = text.split("[조직]\n")[1].split("[실행]\n")[0].split("\n");
+		const line = lines.find((entry) => entry.startsWith("시작 단계:"));
+		assert.equal(line, `시작 단계: ${label}${held ? " (대기)" : ""}`);
+	});
+}
+
+test("liveFacts names the consultant on the roster", () => {
+	const state = makeState({ startup: { stage: "consult", held: null } });
+	state.personas.push({ id: "consultant-1", org: "office", kind: "consultant", name: "도윤" });
+	const text = liveFacts({ state, runtime: makeRuntime(), timing: null, nowMs: NOW, tz: TZ });
+	assert.match(text, /^컨설턴트: 도윤$/m);
+});
+
+test("greeting says the organization is being set up during survey and consult after higher-priority greetings", () => {
+	const greet = (stage, over) => greetingText({ state: makeState({ startup: { stage }, ...over }) });
+	const plain = (over) => greetingText({ state: makeState(over) });
+	for (const stage of ["survey", "consult"]) {
+		assert.notEqual(greet(stage), plain());
+		assert.equal(greet(stage, { paused: true, openProposals: 2 }), plain({ paused: true, openProposals: 2 }));
+		assert.equal(greet(stage, { openProposals: 2 }), plain({ openProposals: 2 }));
+	}
+	for (const stage of ["plan", "done"]) assert.equal(greet(stage), plain());
+});

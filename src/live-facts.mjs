@@ -8,6 +8,7 @@ import { tzOffsetMin } from "./org/policy.mjs";
 const VENDOR_LABEL = { webspeech: "브라우저 음성", "openai-live": "GPT-Live", "gemini-live": "Gemini", text: "글자만", fake: "테스트" };
 const PAID_STATE = { in_use: () => "사용 중", off: () => "꺼짐", no_key: () => "키 없음", failed: (reason) => `시작 실패(${reason})`, ready: () => "쓸 수 있음" };
 const WEEKDAY = ["일", "월", "화", "수", "목", "금", "토"];
+const STARTUP_STAGE = { survey: "조사", consult: "컨설팅", plan: "조직안", done: "끝" };
 
 const chiefOf = (state) => state.personas.find((persona) => persona.kind === "chief");
 
@@ -26,12 +27,16 @@ function teamLine(org, personas) {
 
 function organizationLines(state) {
 	if (!state) return ["팀이 아직 없습니다."];
+	const { startup } = state;
+	const consultant = state.personas.find((persona) => persona.kind === "consultant");
 	const openWork = Object.entries(state.counts)
 		.filter(([key]) => key !== "done" && key !== "cancelled")
 		.reduce((sum, [, count]) => sum + count, 0);
 	return [
 		`상태: ${state.paused ? "멈춤" : "가동 중"}`,
+		...(startup ? [`시작 단계: ${STARTUP_STAGE[startup.stage]}${startup.held ? " (대기)" : ""}`] : []),
 		`팀 ${state.orgs.length}개, 총괄 포함 재직 ${state.personas.length}명`,
+		...(consultant ? [`컨설턴트: ${consultant.name}`] : []),
 		...state.orgs.map((org) => teamLine(org, state.personas)),
 		`열린 일 ${openWork}건, 기다리는 결정 ${state.openProposals}건`,
 	];
@@ -73,6 +78,7 @@ export function greetingText({ state }) {
 	const { name } = chiefOf(state);
 	if (state.paused) return `${name}입니다. 조직이 멈춰 있습니다.`;
 	if (state.openProposals > 0) return `${name}입니다. 결정 ${state.openProposals}건이 기다립니다.`;
+	if (state.startup?.stage === "survey" || state.startup?.stage === "consult") return `${name}입니다. 조직을 구성 중입니다.`;
 	return `${name}입니다. 말씀하세요.`;
 }
 

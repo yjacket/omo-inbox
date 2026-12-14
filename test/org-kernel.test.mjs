@@ -5,7 +5,20 @@ import path from "node:path";
 import test from "node:test";
 import { createOrgHttp } from "../src/org-http.mjs";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
-import { ACTORS, BIZ_HEAD, CHIEF, CLI, DEV, GOAL, HEAD, MIN, OWNER, START, SYSTEM, activate, ask, finishDockets, jsonDir, jsonLines, mtimes, order, report, setup, world } from "./helpers/org-world.mjs";
+import { ACTORS, BIZ_HEAD, CHIEF, CLI, DEV, GOAL, HEAD, MIN, OWNER, START, SYSTEM, activate, ask, chiefOnly, finishDockets, jsonDir, jsonLines, mtimes, order, report, setup, world } from "./helpers/org-world.mjs";
+
+test("chief-only init commits just the office and shared definitions", async (t) => {
+	const w = await chiefOnly();
+	t.after(w.cleanup);
+	assert.deepEqual(w.registry().orgs, []);
+	assert.deepEqual(w.registry().personas.map(({ kind }) => kind), ["chief"]);
+	assert.equal(w.commits.length, 1);
+	assert.deepEqual(w.commits[0].paths.sort(), ["AGENTS.md", "office/chief/AGENTS.md", "policy.json", "registry.json", "voice.md"]);
+	assert.equal(w.startup(), null);
+	assert.deepEqual((await w.kernel.query.state()).startup, {
+		stage: "survey", epoch: 1, round: 1, held: null, since: null, consultantId: null, proposalId: null, surveyId: null, observedAt: null,
+	});
+});
 
 test("re-review 12: an escalated recommended report remains open and only reminds", async (t) => {
 	const w = await setup();

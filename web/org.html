@@ -225,6 +225,16 @@
 		}
 		.paused strong { margin-right: auto; font-size: var(--fs-row); font-weight: 700; }
 
+		/* the start-up: its four stages in order, the current one in the row's ink; held, 대기 and 다시 진행 follow */
+		.startup { margin-bottom: var(--s4); padding: var(--s2) var(--s2) var(--s2) var(--s4); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-row); }
+		.startup-in { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); min-height: var(--tap); }
+		.steps { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s1) var(--s2); margin: 0; padding: 0; list-style: none; font-size: var(--fs-cap); color: var(--ink-3); }
+		.steps li + li::before { content: "›"; margin-right: var(--s2); color: var(--ink-3); }
+		.steps [data-step="past"] { color: var(--ink-2); }
+		.steps strong { font-size: var(--fs-row); font-weight: 700; color: var(--ink); }
+		#startupResume { margin-left: auto; }
+		.startup-in .status { flex-basis: 100%; }
+
 		/* section links */
 		.jump {
 			display: flex;
@@ -347,6 +357,11 @@
 		.org-goals { margin-top: var(--s3); }
 		.goal-tree li + li, .goal-tree .goal-tree { margin-top: var(--s1); }
 
+		/* an organization plan on its card: one framed part per team, label and value pairs as in a team block */
+		.plan { display: grid; gap: var(--s3); }
+		.plan-team { display: grid; gap: var(--s2); padding: var(--s3); border: 1px solid var(--line); border-radius: var(--r-ctl); }
+		.plan-team h4 { font-size: var(--fs-row); color: var(--ink); }
+
 		/* 팀: one block each, label and value pairs */
 		.block { display: grid; gap: var(--s3); padding: var(--s3) var(--s4); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-row); }
 		.facts { display: grid; gap: var(--s2); margin: 0; }
@@ -454,13 +469,6 @@
 		input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 		::placeholder { color: var(--ink-3); opacity: 1; }
 		.actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--s2); }
-		.orgs-field, .org-rows { display: grid; gap: var(--s2); }
-		.org-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) var(--tap); gap: var(--s2); align-items: center; }
-		.org-row .ctl { padding: 0; }
-		/* one organization cannot be taken out, so its row keeps the full width */
-		.org-rows[data-single] .org-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-		.org-rows[data-single] .ctl { display: none; }
-		.add { justify-self: start; }
 
 
 		/* a row with its control at the end: the switches (회사 자료 PC, 음성 업체) and 멈추기 */
@@ -603,12 +611,6 @@
 					<span class="label">총괄 이름</span>
 					<input type="text" name="chief" autocomplete="off">
 				</label>
-				<div class="orgs-field" role="group" aria-label="팀">
-					<div class="org-rows" id="orgRows">
-						<div class="org-row" aria-hidden="true"><span class="label">팀 이름</span><span class="label">리더 이름</span></div>
-					</div>
-					<button type="button" class="ctl add" id="addOrg">팀 추가</button>
-				</div>
 				<label class="ctl-row">
 					<span class="switch-label">
 						<span class="title">회사 자료 PC</span>
@@ -625,6 +627,9 @@
 					<strong>멈춤</strong>
 					<span class="status is-error" id="resumeStatus"></span>
 					<button type="button" class="btn" id="resume">재개</button>
+				</div>
+				<div class="startup" id="startup" aria-label="시작 단계" role="group" hidden>
+					<div class="startup-in" id="startupBody"></div>
 				</div>
 				<nav class="jump" aria-label="섹션">
 					<a href="#orgs">팀</a>

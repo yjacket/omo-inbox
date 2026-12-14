@@ -64,6 +64,8 @@ export function world({ fetchImpl, model, notify } = {}) {
 		stops: [],
 		closes: [],
 		notices: [],
+		observes: [],
+		threads: [],
 		commits: [],
 		logs: [],
 		fetches: [],
@@ -155,6 +157,8 @@ export function world({ fetchImpl, model, notify } = {}) {
 		createKernel({
 			home,
 			now: () => w.clock,
+			observeOwner: (options) => w.observes.push(options),
+			readThreads: () => w.threads,
 			launcher: w.launcher,
 			model: model ?? {
 				complete: async (request) => {
@@ -257,6 +261,11 @@ export function world({ fetchImpl, model, notify } = {}) {
 	w.items = () => jsonDir(path.join(home, "ledger", "work"));
 	w.item = (id) => JSON.parse(fs.readFileSync(path.join(home, "ledger", "work", `${id}.json`), "utf8"));
 	w.dockets = () => jsonDir(path.join(home, "dockets"));
+	w.surveys = () => jsonDir(path.join(home, "office", "survey"));
+	w.startup = () => {
+		const file = path.join(home, "office", "startup.json");
+		return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
+	};
 	w.proposals = () => jsonDir(path.join(home, "proposals"));
 	w.reminders = () => jsonDir(path.join(home, "reminders"));
 	w.registry = () => JSON.parse(fs.readFileSync(path.join(home, "registry.json"), "utf8"));
@@ -338,3 +347,36 @@ export function ask(id, nexts = ["continue", "done"], effectKind = "plain") {
 }
 
 export const GOAL = { id: "g1", period: "week", weight: 3, title: "문서" };
+
+export async function chiefOnly(options = {}) {
+	const w = world(options);
+	await w.ok(OWNER, "registry.init", { chief: { id: "chief", name: "총괄" }, paused: options.paused });
+	return w;
+}
+
+export const REPORT = {
+	summary: "제품 출시 준비", speakable: "출시 준비 중입니다.",
+	projects: [{ name: "app", what: "출시" }],
+	findings: [{ claim: "화면 필요", evidence: [{ kind: "project", ref: "app" }] }],
+};
+
+export const PLAN = {
+	v: 1, summary: "출시와 운영",
+	teams: [
+		{
+			id: "product", name: "제품", budget: 100, finalGoals: ["제품 출시"],
+			head: { id: "product-head", name: "지호" },
+			roles: [{ id: "frontend", name: "민서", job: "화면", mission: "접근성", budget: 25 }],
+			goals: [
+				{ id: "y", period: "year", title: "출시", weight: 5 },
+				{ id: "q", period: "quarter", title: "베타", weight: 4, parent: "y" },
+				{ id: "m", period: "month", title: "시연", weight: 3, parent: "q" },
+				{ id: "w", period: "week", title: "첫 화면", weight: 2, parent: "m" },
+			],
+		},
+		{
+			id: "ops", name: "운영", budget: 60, finalGoals: ["안정성"], head: { id: "ops-head", name: "서연" },
+			goals: [{ id: "q", period: "quarter", title: "모니터링", weight: 3 }],
+		},
+	],
+};

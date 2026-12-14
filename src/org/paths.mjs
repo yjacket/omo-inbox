@@ -26,6 +26,11 @@ export function orgPaths(home) {
 		office: path.join(home, "office"),
 		chief: path.join(home, "office", "chief"),
 		chiefAgents: path.join(home, "office", "chief", "AGENTS.md"),
+		startup: path.join(home, "office", "startup.json"),
+		surveys: path.join(home, "office", "survey"),
+		surveyFile: (id) => path.join(home, "office", "survey", `${id}.json`),
+		observe: path.join(home, "office", "owner", "observe.json"),
+		observeState: path.join(home, "office", "owner", "observe-state.json"),
 		calendar: path.join(home, "calendar.json"),
 		ledger: path.join(home, "ledger"),
 		workFile: (id) => path.join(home, "ledger", "work", `${id}.json`),
@@ -57,9 +62,9 @@ export function orgPaths(home) {
 	};
 }
 
-export function personaHome(home, org, id) {
+export function personaHome(home, org, id, kind) {
 	// The chief secretary lives at office/chief whatever its persona id is.
-	if (org === "office") return path.join(home, "office", "chief");
+	if (org === "office" && kind !== "consultant") return path.join(home, "office", "chief");
 	return path.join(home, org, id);
 }
 
