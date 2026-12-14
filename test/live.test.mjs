@@ -1171,6 +1171,18 @@ test("D6 the texts merged turns carry are answered by the retry when the answeri
 	assert.deepEqual(roleLines(resumeOf(prompt)), []);
 });
 
+test("D6 thirteen turns queued at once, as in the owner's phone log, get at most two brain calls and two replies", async (t) => {
+	const requests = [];
+	const ctx = setup({ model: answering(requests) });
+	t.after(ctx.cleanup);
+	const texts = [..."가나다라마바사아자차카타파"].map((syllable) => `${syllable}말씀`);
+	const answers = await Promise.all(texts.map((text, i) => ctx.live.turn({ convId: "c1", turnId: `b${i}`, text })));
+	assert.ok(requests.length <= 2, String(requests.length));
+	assert.ok(answers.filter((answer) => answer.say !== "").length <= 2);
+	assert.ok(answers.filter((answer) => answer.merged === true).length >= 11);
+	for (const text of texts) assert.ok(requests.some((request) => request.prompt.includes(text)), text);
+});
+
 test("D7 the resume block holds only turns of the last 30 minutes", async (t) => {
 	const ctx = setup();
 	t.after(ctx.cleanup);
