@@ -94,6 +94,17 @@ test("the 30-day window excludes older messages and retains them for 35 days", (
 	assert.deepEqual(Object.values(stored("observe-state").files)[0].hits, [NOW - 30 * DAY, NOW - 31 * DAY]);
 });
 
+test("a state file that cannot be used is dropped and the sessions are read again", (t) => {
+	const { orgHome, project, session, scan } = fixture(t);
+	session("one", project("one"), msg("hello"));
+	const stateFile = path.join(orgHome, "office", "owner", "observe-state.json");
+	for (const text of ["{ not json", JSON.stringify({ v: 1 }), JSON.stringify({ v: 1, files: { "folder/one.jsonl": { size: 1 } } })]) {
+		scan();
+		fs.writeFileSync(stateFile, text);
+		assert.equal(scan().recent.ownerMessages, 1, text);
+	}
+});
+
 test("a persona session under the org home is not counted", (t) => {
 	const { orgHome, session, scan } = fixture(t);
 	session("one", path.join(orgHome, "office", "chief"), msg("private"));

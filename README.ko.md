@@ -779,7 +779,7 @@ pi.events.on("inbox:action", (event) => {
 주인의 지시를 받아 일하는 에이전트 페르소나 팀입니다. `<org home>/registry.json`이 생기기 전에는 아무것도 하지 않습니다: `/org`는 시작 패널을 보여 주고 `/live`는 inbox 데이터(브리핑, 세션)로 계속 동작합니다. 새 조직에는 총괄만 있습니다. 로컬 팀이 없으면 조직이 스스로 시작합니다(시작 흐름 참고).
 
 ### Org home
-`OMO_ORG_HOME`; 없으면 inbox 홈이 기본값(`~/.omo-inbox`)일 때 `~/.omo-org`; 아니면 `<inbox home>/org`. 그래서 임시 inbox 홈의 서버는 실제 팀 홈을 건드리지 않습니다. 비공개 로컬 git 저장소입니다(데이터 구조 참고). `inbox org init`이 만듭니다. id: 팀과 페르소나 `^[a-z][a-z0-9-]{1,30}$`; 팀은 예약된 id(`office`, `ledger`, `drafts`, `dockets`, `proposals`, `reminders`, `topics`, `telemetry`, `improve`, `imports`)를 쓸 수 없음; 조사 `s-YYMMDD-xxxxxx`; 작업 `w-YYMMDD-xxxxxx`; 주제 `t-`, 제안 `p-`, 초안 `d-`, 도켓 `k-`. `paused` 파일이 있으면 tick이 멈춥니다: 실행도, 점검도, 알림도 없습니다. 주인의 명령은 그대로 되고, 페르소나의 명령은 `paused`로 거부됩니다.
+`OMO_ORG_HOME`; 없으면 inbox 홈이 기본값(`~/.omo-inbox`)일 때 `~/.omo-org`; 아니면 `<inbox home>/org`. 그래서 임시 inbox 홈의 서버는 실제 팀 홈을 건드리지 않습니다. 비공개 로컬 git 저장소입니다(데이터 구조 참고). `inbox org init`이 만듭니다. id: 팀과 페르소나 `^[a-z][a-z0-9-]{1,30}$`; 팀은 팀 홈이 맨 위에 두는 이름(`office`, `ledger`, `drafts`, `dockets`, `proposals`, `reminders`, `topics`, `telemetry`, `improve`, `imports`, `paused`)를 쓸 수 없음; 조사 `s-YYMMDD-xxxxxx`; 작업 `w-YYMMDD-xxxxxx`; 주제 `t-`, 제안 `p-`, 초안 `d-`, 도켓 `k-`. `paused` 파일이 있으면 tick이 멈춥니다: 실행도, 점검도, 알림도 없습니다. 주인의 명령은 그대로 되고, 페르소나의 명령은 `paused`로 거부됩니다.
 
 `policy.json` 기본값(`DEFAULT_POLICY`; 빠진 키는 기본값을 씀):
 
@@ -846,7 +846,7 @@ pi.events.on("inbox:action", (event) => {
 컨설턴트는 `office`에 있는, 조언만 하는 페르소나이고 홈은 `office/<id>`입니다. `improve.models.decide`의 첫 모델과 생각 깊이 `xhigh`를 씁니다. 한 번에 한 명만 활동합니다(`consultant_exists`). 주인은 `consultant.hire`로 채용할 수 있고, 총괄은 조사 중 보고를 올린 뒤에 채용할 수 있습니다. 작업 지시를 받지 않고(`consultant_cannot_receive_work`), 어느 팀에도 속하지 않으며, 조직안을 올리고 자기 도켓을 끝내는 일만 합니다. 조직안이 승인되면 은퇴하고, 주인이 해고할 수도 있습니다. 홈과 기억은 남습니다. 다른 페르소나처럼 첫 실행은 온보딩 탭입니다.
 
 ### 팀
-주인은 `inbox org team add`, `team rename`, `team remove`로 팀을 관리합니다. 추가는 팀 폴더, 팀 헌장, 리더와 리더 헌장을 한 단계, 커밋 하나로 만듭니다. 이름 바꾸기는 등록부와 팀 헌장의 사실을 바꿉니다. 열린 일, 활동 중인 담당자, 답 없는 제안, 종료가 증명되지 않은 리더 세션이 있으면 없애기는 `busy`이고 그 ID를 알려 줍니다. 없애면 리더는 은퇴하고 그 팀의 대기 도켓은 실패 처리되며 폴더는 모두 남습니다. 마지막 로컬 팀을 없애면 조사가 다시 시작됩니다.
+주인은 `inbox org team add`, `team rename`, `team remove`로 팀을 관리합니다. 추가는 팀 폴더, 팀 헌장, 리더와 리더 헌장을 한 단계, 커밋 하나로 만듭니다. 이름 바꾸기는 등록부와 팀 헌장의 사실을 바꿉니다. 열린 일, 활동 중인 담당자, 답 없는 제안, 종료가 증명되지 않은 리더 세션이 있으면 없애기는 `busy`이고 그 ID를 알려 줍니다. 없애면 리더는 은퇴하고 그 팀의 대기 도켓은 실패 처리되며 폴더는 모두 남습니다. 마지막 로컬 팀을 없애면 조사가 새 epoch로 다시 시작되고, 알림과 회차도 새로 셉니다.
 
 ### Work orders
 증거가 없거나 형식이 잘못되어도 보고는 검토용으로 접수하고, 어느 조건의 증거에 문제가 있는지 표시합니다. 리더는 보고를 재작업으로 돌려보낼 수 있습니다. 보고를 승인하거나 작업을 완료하려면 모든 조건이 충족되었고 조건마다 공백이 아닌 글, 공백이 아닌 `ref`가 있는 참조, 또는 이들로 이루어진 비어 있지 않은 목록이 필요합니다. 그렇지 않으면 `no_evidence`로 거부합니다.

@@ -3,7 +3,7 @@ import path from "node:path";
 import { agentDir as defaultAgentDir } from "../paths.mjs";
 import { orgHome, orgPaths } from "./paths.mjs";
 import { loadPolicy, tzOffsetMin } from "./policy.mjs";
-import { readJson, writeJsonIfChanged } from "./store.mjs";
+import { OrgError, readJson, writeJsonIfChanged } from "./store.mjs";
 
 const DAY = 86_400_000;
 const WINDOW_DAYS = 30;
@@ -81,8 +81,9 @@ function scanFile(file, entry, home, retainFrom) {
 			if (n === 0) break;
 			const chunk = buffer.subarray(0, n);
 			let start = 0;
-			for (let end; (end = chunk.indexOf(10, start)) !== -1; start = end + 1) {
+			for (let end = chunk.indexOf(10); end !== -1; end = chunk.indexOf(10, start)) {
 				const part = chunk.subarray(start, end);
+				start = end + 1;
 				const line = fragments.length ? Buffer.concat([...fragments, part]) : part;
 				fragments.length = 0;
 				const firstLine = entry.offset === 0;
@@ -139,20 +140,35 @@ function summarize(files, home, from, to, offsetMin) {
 	return { recent, routine: { ownerMessages: recent.ownerMessages, table } };
 }
 
+/** What the last run kept per session file. A state file or an entry that cannot be used is dropped: that file is read again. */
+function priorFiles(file) {
+	let prior;
+	try {
+		prior = readJson(file, null);
+	} catch (error) {
+		if (!(error instanceof OrgError)) throw error;
+		return {};
+	}
+	const files = prior?.v === 1 && prior.files !== null && typeof prior.files === "object" ? prior.files : {};
+	const usable = ([, entry]) => entry !== null && typeof entry === "object" && [entry.size, entry.mtimeMs, entry.offset].every(Number.isFinite)
+		&& typeof entry.cwd === "string" && Array.isArray(entry.hits);
+	return Object.fromEntries(Object.entries(files).filter(usable));
+}
+
 export function runObserve({ agentDir = defaultAgentDir(), home = orgHome(), nowMs = Date.now() } = {}) {
 	const paths = orgPaths(home);
 	const { tz } = loadPolicy(() => readJson(paths.policy, null));
 	const offsetMin = tzOffsetMin(tz);
 	const from = nowMs - WINDOW_DAYS * DAY;
 	const retainFrom = nowMs - RETENTION_DAYS * DAY;
-	const prior = readJson(paths.observeState, null);
+	const prior = priorFiles(paths.observeState);
 	const files = {};
 	const source = { id: "here", kind: "sessions", files: 0, read: 0 };
 	const sessions = [...sessionFiles(path.join(agentDir, "sessions"))].sort((a, b) => a.key.localeCompare(b.key));
 	for (const { file, key, top } of sessions) {
 		try {
 			const { size, mtimeMs } = fs.statSync(file);
-			const old = prior?.v === 1 && Object.hasOwn(prior.files, key) ? prior.files[key] : null;
+			const old = Object.hasOwn(prior, key) ? prior[key] : null;
 			const unchanged = old && size === old.size && mtimeMs === old.mtimeMs;
 			const entry = unchanged || (old && size > old.size) ?
 				{ ...old, size, mtimeMs, top, hits: old.hits.filter((at) => at >= retainFrom) } :
