@@ -284,6 +284,22 @@ test("close kills the child and clears the idle timer", async () => {
 	assert.equal(idle.cleared, true);
 });
 
+test("close answers the asks that still wait as unavailable and starts nothing again", async () => {
+	const fake = fakeOmo(autoReply);
+	const clock = fakeTimers();
+	const b = brain(fake, { idleMs: 5000, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+	const sent = once(fake, "sent");
+	const first = ask(b, { prompt: "one" });
+	const second = ask(b, { prompt: "two" });
+	await sent;
+	b.close();
+	assert.deepEqual(await first, { ok: false, code: "unavailable" });
+	assert.deepEqual(await second, { ok: false, code: "unavailable" });
+	assert.equal(fake.children.length, 1);
+	assert.equal(fake.children[0].killed, true);
+	assert.deepEqual(clock.timers.filter((timer) => !timer.cleared), []);
+});
+
 test("non-JSON lines, split chunks and unknown events are ignored", async () => {
 	const fake = fakeOmo((child) => {
 		process.nextTick(() => {

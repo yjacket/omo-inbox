@@ -16,6 +16,7 @@ export function createBrain({ env = {}, exists = fs.existsSync, spawnImpl, idleM
 	let idle = null;
 	let queue = Promise.resolve();
 	let sequence = 0;
+	let closed = false;
 
 	function stop(target) {
 		if (!target || target.dead) return;
@@ -85,6 +86,8 @@ export function createBrain({ env = {}, exists = fs.existsSync, spawnImpl, idleM
 	}
 
 	async function serve({ systemPrompt = "", prompt = "", model, thinking = "off", timeoutMs = 60000 }) {
+		// After close() nothing starts again: an ask that still waited answers unavailable.
+		if (closed) return UNAVAILABLE;
 		clearTimer(idle);
 		idle = null;
 		const key = JSON.stringify([model, thinking, systemPrompt]);
@@ -151,6 +154,7 @@ export function createBrain({ env = {}, exists = fs.existsSync, spawnImpl, idleM
 	}
 
 	function close() {
+		closed = true;
 		clearTimer(idle);
 		idle = null;
 		if (child) stop(child);
