@@ -12,6 +12,8 @@ const WEEKDAY = ["일", "월", "화", "수", "목", "금", "토"];
 const chiefOf = (state) => state.personas.find((persona) => persona.kind === "chief");
 
 function teamLine(org, personas) {
+	// A team that runs on another PC has no people here.
+	if (org.remote) return `팀 ${org.name}: 다른 PC`;
 	const head = personas.find((persona) => persona.id === org.headId);
 	const roles = personas
 		.filter((persona) => persona.org === org.id && persona.kind === "role")

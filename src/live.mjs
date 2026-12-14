@@ -747,7 +747,8 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			carried.delete(convId);
 			const timing = { waitMs: now() - calledAt, modelMs: 0, calls: 0 };
 			const block = await resumeBlock(convId, state, new Set(carry.map((entry) => entry.turnId)));
-			const facts = await factsFor(state, state.vendor ?? choice(state).vendor);
+			// A talk that never chose a vendor came in as typed text.
+			const facts = await factsFor(state, state.vendor ?? "text");
 			record(convId, { turnId, role: "owner", via: "text", text, final: true });
 			const said = [...carry.map((entry) => entry.text), text].join(" ");
 			const answer = { ...await brain(convId, state, turnId, said, [facts, block], timing), draft: state.draft };

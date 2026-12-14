@@ -51,6 +51,8 @@ async function boot(tmp, home) {
 	const clock = { at: START };
 	const timers = fakeTimers(clock);
 	const fetches = [];
+	// What the voice vendor answers; a test sets another status to play a refusal.
+	const vendor = { status: 200 };
 	const server = createServer({
 		home,
 		webDir: path.join(tmp.home, "web"),
@@ -63,12 +65,12 @@ async function boot(tmp, home) {
 		env: { OMO_ORG_HOME: path.join(tmp.home, "org"), INBOX_ORG_MODEL_SINK: tmp.home, INBOX_ORG_LAUNCH_SINK: path.join(tmp.home, "launches.jsonl") },
 		fetchImpl: async (url, init = {}) => {
 			fetches.push({ url, method: init.method ?? "GET" });
-			return new Response(JSON.stringify({ name: "auth_tokens/eph-1" }), { status: 200, headers: { "content-type": "application/json" } });
+			return new Response(JSON.stringify({ name: "auth_tokens/eph-1" }), { status: vendor.status, headers: { "content-type": "application/json" } });
 		},
 	});
 	const { port } = await server.listen();
 	const base = `http://127.0.0.1:${port}`;
-	return { tmp, home, clock, timers, server, fetches, base, n: 0 };
+	return { tmp, home, clock, timers, server, fetches, vendor, base, n: 0 };
 }
 
 async function postJson(ctx, p, body) {
@@ -462,6 +464,26 @@ test("D1 the keys file is read at every vendor choice and a bad file is logged o
 	assert.deepEqual(ctx.fetches, []);
 });
 
+test("D8 a paid start refused for no credit makes the next choice fall back and that talk keeps its browser-voice watch", async (t) => {
+	const ctx = await withServer(t, { keys: { gemini: "test-gemini-key" } });
+	ctx.vendor.status = 402;
+	const choose = async () => (await postJson(ctx, "/api/live/vendor", { convId: "f1" })).body;
+	assert.equal((await choose()).vendor, "gemini-live");
+	const paidWatch = postJson(ctx, "/api/live/watch", { convId: "f1", vendor: "gemini-live" });
+	await watchHeld(ctx);
+	const refused = await postJson(ctx, "/api/live/session", { convId: "f1", vendor: "gemini-live" });
+	assert.deepEqual([refused.status, refused.body.code], [502, "vendor_refused"]);
+	const next = await choose();
+	assert.deepEqual([next.vendor, next.fallback], ["webspeech", { from: "gemini-live", reason: "크레딧 없음" }]);
+	assert.equal(JSON.stringify([refused.body, next]).includes("test-gemini-key"), false);
+	releaseWatches(ctx);
+	await paidWatch;
+	const kept = postJson(ctx, "/api/live/watch", { convId: "f1", vendor: "webspeech" });
+	assert.equal(await Promise.race([kept.then((answer) => answer.body), ctx.timers.armed().then(() => "held")]), "held");
+	releaseWatches(ctx);
+	assert.deepEqual((await kept).body, { vendorAllowed: true });
+});
+
 test("D2 a typed turn reaches the model as the chief: own system prompt, warm, the roster in the prompt", async (t) => {
 	const ctx = await withServer(t);
 	await initOrg(ctx);
@@ -502,7 +524,10 @@ test("D11 the runtime start rewrites an older voice.md with one commit and a sta
 	const voice = path.join(orgDir, "voice.md");
 	const commits = () => Number(execFileSync("git", ["-C", orgDir, "rev-list", "--count", "HEAD"], { encoding: "utf8" }).trim());
 	// Kernel commands run one at a time, so a refused command answers after the start's scaffold.
-	const settled = async () => assert.equal((await postJson(ctx, "/api/org/cmd", { commandId: `x${(ctx.n += 1)}`, verb: "no.such.verb", args: {} })).body.code, "bad_verb");
+	const settled = async () => {
+		ctx.n += 1;
+		assert.equal((await postJson(ctx, "/api/org/cmd", { commandId: `x${ctx.n}`, verb: "no.such.verb", args: {} })).body.code, "bad_verb");
+	};
 	ctx = await boot(tmp, home);
 	await initOrg(ctx);
 	await ctx.server.close();

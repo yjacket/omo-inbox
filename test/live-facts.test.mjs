@@ -77,6 +77,14 @@ test("liveFacts says 담당자 없음 and 목표 없음 when empty", () => {
 	assert.ok(text.split("\n").includes("팀 개발팀: 리더 민수, 담당자 없음; 목표 없음"));
 });
 
+test("liveFacts names a team on another PC without a leader", () => {
+	const state = makeState();
+	state.orgs.push({ id: "remote", name: "회사", headId: null, finalGoals: [], goals: [], remote: { base: "https://pc2.invalid" } });
+	const lines = liveFacts({ state, runtime: makeRuntime(), timing: null, nowMs: NOW, tz: TZ }).split("\n");
+	assert.ok(lines.includes("팀 회사: 다른 PC"));
+	assert.ok(lines.includes("팀 2개, 총괄 포함 재직 3명"));
+});
+
 test("liveFacts shows the organization state line", () => {
 	const running = liveFacts({ state: makeState(), runtime: makeRuntime(), timing: null, nowMs: NOW, tz: TZ });
 	assert.ok(running.includes("\n상태: 가동 중\n"));
