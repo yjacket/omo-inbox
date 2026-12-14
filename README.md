@@ -928,6 +928,7 @@ Browser QA for live voice and the organization: `bun qa/live-qa.mjs` (port 4406)
 - GitHub shows the inline picture only to viewers with access to the repo.
 - The web can't keep the microphone after the screen is really off.
 - Chrome on Android has no continuous keyless recognition.
+- With GPT-Live or Gemini the chief's greeting is shown but not spoken.
 - A real voice vendor needs the owner's key.
 - Keyless recognition sends audio to the browser vendor's speech service, and the Gemini free tier may use content to improve products.
 - A company PC uses its own keys.
