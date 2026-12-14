@@ -21,6 +21,7 @@ export const DEFAULT_FAST = ["anthropic-subscription/claude-sonnet-5", "chatgpt-
 
 const INSTRUCTION = "Follow the attached file and answer with nothing else.";
 const WINDOW_MS = 60 * 60 * 1000;
+const modelOrder = (models) => Array.isArray(models) && models.length ? models : DEFAULT_FAST;
 
 export function createOrgModel({ env = {}, exists = fs.existsSync, spawnImpl, tmpDir, writeFile = fs.writeFileSync, removeFile = (file) => fs.rmSync(file, { force: true }), setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now, maxCallsPerHour = 120, brain = null, log = () => {} } = {}) {
 	let sequence = 0;
@@ -91,7 +92,7 @@ export function createOrgModel({ env = {}, exists = fs.existsSync, spawnImpl, tm
 
 	async function complete(request = {}) {
 		const { purpose, thinking = "low", timeoutMs = 60000 } = request;
-		const models = Array.isArray(request.models) && request.models.length ? request.models : DEFAULT_FAST;
+		const models = modelOrder(request.models);
 		const at = now();
 		while (calls.length && calls[0] <= at - WINDOW_MS) calls.shift();
 		// The limit is the policy's at this call, so a changed policy.json counts at once.
@@ -131,5 +132,10 @@ export function createOrgModel({ env = {}, exists = fs.existsSync, spawnImpl, tm
 		}
 	}
 
-	return { complete };
+	function warm({ systemPrompt, models, thinking = "low" } = {}) {
+		if (env.INBOX_ORG_MODEL_SINK) return;
+		return brain?.warm?.({ systemPrompt, model: modelOrder(models)[0], thinking });
+	}
+
+	return { complete, warm };
 }

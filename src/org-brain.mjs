@@ -3,8 +3,8 @@ import { TOOLLESS_ENV } from "./org-model.mjs";
 import { omoPathFor } from "./reopen.mjs";
 
 /**
- * The kept-alive voice brain (contract G2 section C). One `omo --mode rpc` child answers the voice turns, so only the
- * first turn pays the engine start. The child speaks newline-delimited JSON: a `prompt` command streams `text_delta`
+ * The kept-alive voice brain (contract G2 section C). One `omo --mode rpc` child starts at the greeting and answers
+ * the voice turns. The child speaks newline-delimited JSON: a `prompt` command streams `text_delta`
  * events until `agent_end`. Right after each answer the child is told `new_session`, so every ask starts from an empty
  * conversation and the next prompt goes out without waiting for that reset. Asks are served one at a time. Any failure kills the child and answers unavailable; the caller decides what next.
  * Only the model name, milliseconds and the outcome reach the log.
@@ -86,21 +86,24 @@ export function createBrain({ env = {}, exists = fs.existsSync, spawnImpl, idleM
 		target.onEvent?.(event);
 	}
 
-	async function serve({ systemPrompt = "", prompt = "", model, thinking = "off", timeoutMs = 60000 }) {
-		// After close() nothing starts again: an ask that still waited answers unavailable.
-		if (closed) return UNAVAILABLE;
+	function acquire({ model, thinking, systemPrompt }) {
 		clearTimer(idle);
 		idle = null;
 		const key = JSON.stringify([model, thinking, systemPrompt]);
 		if (child && child.key !== key) stop(child);
+		child ??= launch({ model, thinking, systemPrompt, key });
+		if (!child) log(`org-brain ${model} unavailable`);
+		return child;
+	}
+
+	async function serve({ systemPrompt = "", prompt = "", model, thinking = "off", timeoutMs = 60000 }) {
+		// After close() nothing starts again: an ask that still waited answers unavailable.
+		if (closed) return UNAVAILABLE;
 		const startedAt = now();
-		const warm = child !== null;
-		const target = child ?? launch({ model, thinking, systemPrompt, key });
-		if (!target) {
-			log(`org-brain ${model} unavailable`);
-			return UNAVAILABLE;
-		}
-		child = target;
+		const previous = child;
+		const target = acquire({ model, thinking, systemPrompt });
+		if (!target) return UNAVAILABLE;
+		const warm = target === previous;
 		const result = await new Promise((resolve) => {
 			let text = "";
 			let timer = null;
@@ -145,13 +148,26 @@ export function createBrain({ env = {}, exists = fs.existsSync, spawnImpl, idleM
 		}, idleMs);
 	}
 
-	function ask(request = {}) {
-		const run = queue.then(() => serve(request)).catch(() => {
+	function enqueue(task, failed) {
+		const run = queue.then(task).catch(() => {
 			if (child) stop(child);
-			return UNAVAILABLE;
+			return failed;
 		});
 		queue = run;
 		return run;
+	}
+
+	function ask(request = {}) {
+		return enqueue(() => serve(request), UNAVAILABLE);
+	}
+
+	function warm(request = {}) {
+		return enqueue(() => {
+			if (closed) return;
+			const { model, thinking = "off", systemPrompt = "" } = request;
+			acquire({ model, thinking, systemPrompt });
+			armIdle();
+		});
 	}
 
 	function close() {
@@ -161,5 +177,5 @@ export function createBrain({ env = {}, exists = fs.existsSync, spawnImpl, idleM
 		if (child) stop(child);
 	}
 
-	return { ask, close };
+	return { ask, warm, close };
 }

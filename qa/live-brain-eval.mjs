@@ -84,7 +84,12 @@ function toolOf(text) {
 }
 
 const calls = [];
+let warming;
 const model = {
+	warm(request) {
+		warming = realModel.warm(request);
+		return warming;
+	},
 	async complete(request) {
 		if (VERBOSE) console.log(`characters: system ${request.systemPrompt.length}, turn ${request.prompt.length}`);
 		const startedAt = Date.now();
@@ -198,11 +203,51 @@ function scanChildren() {
 	}
 }
 
+// Warming launches without an RPC write. Probe the already empty session here, outside measured turns.
+function waitForRpc(proc) {
+	if (!proc?.pid || proc.exitCode !== null || proc.signalCode !== null) return;
+	return new Promise((resolve) => {
+		const id = "eval-ready";
+		let buffer = "";
+		const finish = () => {
+			clearTimeout(timer);
+			proc.stdout.off("data", onData);
+			proc.off("exit", finish);
+			proc.off("error", finish);
+			proc.stdin.off("error", finish);
+			resolve();
+		};
+		const onData = (chunk) => {
+			const lines = (buffer + String(chunk)).split("\n");
+			buffer = lines.pop();
+			for (const line of lines) {
+				let event;
+				try {
+					event = JSON.parse(line);
+				} catch {
+					continue;
+				}
+				if (event?.type === "response" && event.id === id) finish();
+			}
+		};
+		const timer = setTimeout(finish, 60000);
+		proc.on("exit", finish);
+		proc.on("error", finish);
+		proc.stdin.on("error", finish);
+		proc.stdout.on("data", onData);
+		proc.stdin.write(`${JSON.stringify({ id, type: "new_session" })}\n`);
+	});
+}
+
 // --- the turns ------------------------------------------------------------------------
 
 function filesUnder(dir) {
 	return fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile());
 }
+
+await live.greet({ convId: CONV });
+await warming;
+await waitForRpc(procs[0]?.proc);
 
 const results = [];
 let writtenBefore = 0;
@@ -222,7 +267,7 @@ for (const [index, [label, text, check]] of LINES.entries()) {
 	const toolText = mine.length ? mine.map((call) => call.tool ?? "-").join(",") : "no call";
 	const wroteNow = written - writtenBefore;
 	writtenBefore = written;
-	console.log(`${problems.length ? "FAIL" : "PASS"} ${label} | ${text} | say: ${JSON.stringify(say)} | tools: ${toolText} | ${wallMs} ms (model ${mine.map((call) => `${call.ms}${call.warm ? "w" : "c"}`).join("+")})${wroteNow ? ` | engine wrote ${wroteNow} file(s)` : ""}${problems.length ? ` | ${problems.join("; ")}` : ""}`);
+	console.log(`${problems.length ? "FAIL" : "PASS"} ${label} | ${text} | say: ${JSON.stringify(say)} | tools: ${toolText} | ${wallMs} ms (model ${mine.map((call) => `${call.ms} ${call.warm ? "warm" : "cold"}`).join("+")})${wroteNow ? ` | engine wrote ${wroteNow} file(s)` : ""}${problems.length ? ` | ${problems.join("; ")}` : ""}`);
 	if (VERBOSE) {
 		for (const [n, call] of mine.entries()) {
 			console.log(`  --- call ${n + 1} prompt ---\n${call.prompt.replace(/^/gmu, "  | ")}`);

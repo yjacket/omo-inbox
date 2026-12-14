@@ -759,7 +759,7 @@ A vendor is contacted, and the microphone opened, only when it is on `policy.voi
 
 Keep-awake: while a conversation runs the page holds a screen wake lock. Resume: every turn is stored on the server, so a reload or a dropped connection continues the same conversation. Before it asks `/api/live/session` the page starts its `/api/live/watch` loop, and it ends every vendor run, a failed start included, with `POST /api/live/end {convId}`. Pocket guard: `주머니 잠금` blocks stray taps until a long press unlocks it.
 
-The brain runs as one kept-alive `omo --mode rpc` process with no tools, started with the voice charter, the tool list and the brain rules as its system prompt. Every ask starts from an empty conversation. The process stops after 10 idle minutes, or when the model, thinking level or system prompt changes. When it fails or times out, the answer falls back to a one-shot call over `voice.brain.models`.
+The brain runs as one kept-alive `omo --mode rpc` process with no tools, started with the voice charter, the tool list and the brain rules as its system prompt. It starts when a talk starts, without waiting for the first question. Every ask starts from an empty conversation. The process stops after 10 idle minutes, or when the model, thinking level or system prompt changes. When it fails or times out, the answer falls back to a one-shot call over `voice.brain.models`.
 
 Both processes disable the provider's own image generation, web search and web fetch tools. If the model replies without a JSON object, the assistant speaks the reply as it is.
 

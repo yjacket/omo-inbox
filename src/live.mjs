@@ -594,17 +594,22 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return refused("needs_tap");
 	}
 
-	/** Answers one owner text; `timing` gathers the brain's calls and their milliseconds. */
-	async function brain(convId, state, turnId, text, context, timing) {
+	function brainRequest() {
 		const systemPrompt = [voiceText(), JSON.stringify(toolSchemas()), BRAIN_RULES].join("\n\n");
 		const { models, thinking } = policy().voice.brain;
+		return { systemPrompt, models, thinking };
+	}
+
+	/** Answers one owner text; `timing` gathers the brain's calls and their milliseconds. */
+	async function brain(convId, state, turnId, text, context, timing) {
+		const request = brainRequest();
 		let prompt = [...context, `owner: ${text}`].filter(Boolean).join("\n\n");
 		const cards = [];
 		let last = null;
 		let closedDecision;
 		const result = (say) => ({ say, cards, ...(closedDecision ? { closedDecision } : {}) });
 		for (let hop = 0; ; hop += 1) {
-			const reply = await model.complete({ purpose: "intake", systemPrompt, prompt: `${prompt}\n${REPLY_FORMAT}`, warm: true, models, thinking });
+			const reply = await model.complete({ purpose: "intake", ...request, prompt: `${prompt}\n${REPLY_FORMAT}`, warm: true });
 			timing.calls += 1;
 			timing.modelMs += reply.ms ?? 0;
 			if (!reply.ok) {
@@ -775,6 +780,8 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	/** What the chief says first: nothing when the talk had a turn in the last GREET_QUIET_MS. */
 	function greet({ convId }) {
 		return serial(convId, async () => {
+			// Enqueue startup even for a silent greeting, without making the greeting wait on it.
+			Promise.resolve().then(() => model.warm?.(brainRequest())).catch(() => {});
 			const turns = readTurns(convId);
 			if (turns.some((line) => now() - line.at < GREET_QUIET_MS)) return { say: "" };
 			const say = speak(greetingText({ state: await orgState() }));

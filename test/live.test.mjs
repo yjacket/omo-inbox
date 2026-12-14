@@ -1293,3 +1293,54 @@ test("D10 paid vendor instructions hold the voice text, the facts and the resume
 	const at = ["단비", "새봄", "[이어지는 대화]", "이전 말"].map((part) => text.indexOf(part));
 	assert.ok(at.every((index, i) => index > 0 && (i === 0 || index > at[i - 1])), JSON.stringify(at));
 });
+
+test("greet warms once with the same system prompt, models and thinking as the next turn", async (t) => {
+	const warms = [];
+	const completes = [];
+	const ctx = setup({ model: { ...answering(completes), warm: (request) => warms.push(request) } });
+	t.after(ctx.cleanup);
+	await ctx.live.greet({ convId: "c1" });
+	assert.equal(warms.length, 1);
+	await ctx.live.turn({ convId: "c1", turnId: "u1", text: "안녕" });
+	assert.equal(completes.length, 1);
+	for (const field of ["systemPrompt", "models", "thinking"]) assert.deepEqual(warms[0][field], completes[0][field], field);
+});
+
+test("greet still warms when a recent turn makes it stay quiet", async (t) => {
+	const warms = [];
+	const ctx = setup({ model: { warm: (request) => warms.push(request) } });
+	t.after(ctx.cleanup);
+	await say(ctx.live, "c1", "owner", "안녕");
+	ctx.clock.ms += 9 * MINUTE;
+	assert.deepEqual(await ctx.live.greet({ convId: "c1" }), { say: "" });
+	assert.equal(warms.length, 1);
+});
+
+test("greet works when the model has no warm function", async (t) => {
+	const ctx = setup();
+	t.after(ctx.cleanup);
+	assert.match((await ctx.live.greet({ convId: "c1" })).say, /단비/);
+});
+
+test("greet answers without waiting for warm to settle", async (t) => {
+	let called = false;
+	const pending = new Promise(() => {});
+	const ctx = setup({ model: { warm: () => { called = true; return pending; } } });
+	t.after(ctx.cleanup);
+	assert.match((await ctx.live.greet({ convId: "c1" })).say, /단비/);
+	assert.equal(called, true);
+});
+
+for (const [kind, warm] of [
+	["a throw", () => { throw new Error("warm failed"); }],
+	["a rejection", () => Promise.reject(new Error("warm failed"))],
+]) {
+	test(`greet ignores ${kind} from warm`, async (t) => {
+		let called = false;
+		const ctx = setup({ model: { warm: () => { called = true; return warm(); } } });
+		t.after(ctx.cleanup);
+		assert.match((await ctx.live.greet({ convId: "c1" })).say, /단비/);
+		assert.equal(called, true);
+		assert.deepEqual(ctx.logs, []);
+	});
+}
