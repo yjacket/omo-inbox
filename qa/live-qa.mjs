@@ -223,7 +223,7 @@ const HOOKS = `(() => {
 		try {
 			const res = await real(url, init);
 			entry.status = res.status;
-			if (entry.url === "/api/org/cmd" || entry.url === "/api/live/turn" || entry.url === "/api/live/vendor") entry.reply = await res.clone().json();
+			if (entry.url === "/api/org/cmd" || entry.url === "/api/live/turn" || entry.url === "/api/live/vendor" || entry.url === "/api/live/greet") entry.reply = await res.clone().json();
 			return res;
 		} finally { entry.open = false; }
 	};
@@ -271,6 +271,7 @@ const workItems = async () => (await api("GET", "/api/org/work")).body.items;
 const proposalOf = async (id) => (await api("GET", "/api/org/proposals")).body.items.find((item) => item.id === id);
 const conversation = async (id) => (await api("GET", `/api/live/conversation/${id}`)).body;
 const draftFiles = () => (fs.existsSync(path.join(orgHome, "drafts")) ? fs.readdirSync(path.join(orgHome, "drafts")).length : 0);
+const sinkRequests = () => fs.readdirSync(modelSink).filter((file) => /^\d+\.json$/.test(file)).map((file) => JSON.parse(fs.readFileSync(path.join(modelSink, file), "utf8")));
 const sinkLines = () => (fs.existsSync(launchSink) ? fs.readFileSync(launchSink, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
 const docketFiles = () => {
 	const dir = path.join(orgHome, "dockets");
@@ -344,6 +345,8 @@ async function callTool(name, args = {}) {
 async function startTalk() {
 	await tap("#talk");
 	await waitChip("듣는 중");
+	// The greeting is asked for when the vendor first listens; the talk goes on once it is on the screen.
+	await waitFor(`window.__sent.some((e) => e.url === "/api/live/greet" && !e.open && e.reply && (e.reply.say === "" || [...document.querySelectorAll("#log .msg.agent .bubble")].some((n) => n.textContent === e.reply.say)))`, "greeting settled");
 }
 async function type(text) {
 	await ev(`(() => { const field = document.getElementById("text"); field.value = ${fmt(text)}; field.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
@@ -354,6 +357,7 @@ const sentences = (text) => text.split(/(?<=[.?!…])\s+/).filter(Boolean);
 // ---------- the organization ----------
 
 let personas = {};
+const RETIRED = "퇴직 담당";
 async function setupOrg() {
 	await command("registry.init", {
 		chief: { id: "chief", name: "총괄비서" },
@@ -364,6 +368,7 @@ async function setupOrg() {
 	});
 	seedPersona(orgHome, { id: "care", org: "shop", name: "고객 담당", role: "고객 응대", mission: "문의에 답합니다", owns: ["support"] });
 	seedPersona(orgHome, { id: "design", org: "dev", name: "디자인 담당", role: "디자인", mission: "화면과 인쇄물을 만듭니다", owns: ["design"] });
+	seedPersona(orgHome, { id: "gone", org: "shop", name: RETIRED, role: "재고", mission: "재고를 셌니다", owns: ["stock"], state: "retired" });
 	const state = await orgState();
 	personas = Object.fromEntries(state.personas.map((persona) => [persona.id, persona]));
 	// Every persona's memory is there, so a launch needs no onboarding first.
@@ -382,10 +387,14 @@ async function s1(size) {
 	await fresh("", size);
 	await startTalk();
 	const id = await convId();
+	const greeting = (await conversation(id)).turns.map((turn) => [turn.role, turn.text]);
+	const shown = await ev(`[...document.querySelectorAll("#log .msg .bubble")].map((n) => n.textContent)`);
+	check(`F5a ${w} before any owner turn the talk holds one assistant turn, the greeting with the chief's name, on the screen too`, greeting.length === 1 && greeting[0][0] === "assistant" && greeting[0][1].includes(personas.chief.name) && fmt(shown) === fmt([greeting[0][1]]), fmt({ greeting, shown }));
+	await shots("F5a-greeting");
 	await say("오늘 일정 알려 줘");
 	await reply("오늘은 일정이 두 개 있습니다.");
 	await say("첫 번째는 언제야");
-	const turns = (await conversation(id)).turns.map((turn) => [turn.role, turn.text]);
+	const turns = (await conversation(id)).turns.slice(1).map((turn) => [turn.role, turn.text]);
 	const now = await chip();
 	check(`S1 ${w} one tap starts the talk, and two owner turns with a reply between them pass with no further tap`, now === "듣는 중" && fmt(turns) === fmt([["owner", "오늘 일정 알려 줘"], ["assistant", "오늘은 일정이 두 개 있습니다."], ["owner", "첫 번째는 언제야"]]), fmt({ now, turns }));
 	await shots("S1");
@@ -823,11 +832,63 @@ async function s8Outbox() {
 	]));
 	await type(change);
 	await waitFor(`Number(document.getElementById("draft").dataset.revision) === ${draft.revision + 1}`, "revised draft");
-	const request = fs.readdirSync(modelSink).filter((file) => /^\d+\.json$/.test(file)).map((file) => JSON.parse(fs.readFileSync(path.join(modelSink, file), "utf8"))).find((entry) => entry.prompt.includes(`owner: ${change}`));
+	const request = sinkRequests().find((entry) => entry.prompt.includes(`owner: ${change}`));
 	check("S8 the change request reaches the model with the draft's id and the earlier turns", request?.purpose === "intake" && request.prompt.includes(draft.id) && request.prompt.includes(lost) && request.prompt.includes(held), fmt(request && { purpose: request.purpose, prompt: request.prompt }));
 	const after = (await conversation(id)).draft;
 	check("S8 the scripted answer changes the due date of that same draft and no second draft appears", after.id === draft.id && after.revision === draft.revision + 1 && after.due === "2026-12-20" && draftFiles() === drafts + 1, fmt({ before: [draft.id, draft.revision, draft.due], after: [after.id, after.revision, after.due] }));
 	await shots("S8");
+}
+
+async function sIdentity() {
+	const text = "우리 팀은 어떻게 구성돼 있어";
+	// Plain answers after the scripted ones of S8, so these turns and the next scenario's get a reply without a tool.
+	const answers = JSON.parse(fs.readFileSync(path.join(modelSink, "answers.json"), "utf8"));
+	fs.writeFileSync(path.join(modelSink, "answers.json"), fmt([...answers, fmt({ say: "팀은 두 개입니다.", tool: null }), fmt({ say: "알겠습니다.", tool: null })]));
+	await fresh();
+	await type(text);
+	await waitFor(`window.__sent.some((e) => e.url === "/api/live/turn" && !e.open && e.body.text === ${fmt(text)})`, "roster question answered");
+	const requests = sinkRequests().filter((entry) => entry.prompt.includes(`owner: ${text}`));
+	const names = (await orgState()).personas.map((persona) => persona.name);
+	const request = requests[0];
+	const system = request?.systemPrompt;
+	check("F5b the roster question reaches the model once, as the chief: no OmO in its system prompt, the chief and every active persona in its prompt, no retired one", requests.length === 1 && typeof system === "string" && system !== "" && !system.includes("OmO") && request.prompt.includes(personas.chief.name) && names.length === 5 && names.every((name) => request.prompt.includes(name)) && !names.includes(RETIRED) && !request.prompt.includes(RETIRED), fmt({ count: requests.length, names, prompt: request?.prompt }));
+	await shots("F5b-roster");
+}
+
+// The QA server cannot reach a paid vendor, so the state a 402 leaves is seeded: a key, openai-live allowed, and the
+// conversation's recorded fallback. The server's vendor choice then carries it, as it does after a real refusal.
+async function sFallback() {
+	const id = "qa-fallback";
+	const keys = path.join(home, "live-keys.json");
+	fs.writeFileSync(keys, fmt({ openai: "qa-dummy-key", gemini: null }));
+	await setPolicy("voice.allowed", VOICES);
+	fs.mkdirSync(path.join(home, "data", "live", id), { recursive: true });
+	fs.writeFileSync(path.join(home, "data", "live", id, "state.json"), fmt({ fallback: { from: "openai-live", reason: "크레딧 없음", at: Date.now() } }));
+	await fresh(`?c=${id}`);
+	await startTalk();
+	const seen = await ev(`(() => { const note = document.getElementById("fallbackNote"); return { text: note.textContent, shown: !note.hidden && note.getBoundingClientRect().height > 0, vendor: document.getElementById("vendor").textContent, choices: window.__sent.filter((e) => e.url === "/api/live/vendor").map((e) => e.reply && [e.reply.vendor, e.reply.fallback]), notice: !document.getElementById("notice").hidden }; })()`);
+	const fromServer = seen.choices.length > 0 && seen.choices.every((choice) => choice && choice[1]?.from === "openai-live" && choice[1]?.reason === "크레딧 없음");
+	check("F5c a conversation whose paid vendor failed with 402 shows the fallback line from the server's vendor choice, and the talk goes on with another vendor", fromServer && seen.shown && seen.text === "GPT-Live 시작 실패: 크레딧 없음" && ["브라우저 음성", "테스트"].includes(seen.vendor) && (await chip()) === "듣는 중" && !seen.notice, fmt(seen));
+	await shots("F5c-fallback");
+	fs.rmSync(keys);
+}
+
+async function sStale() {
+	await fresh();
+	const id = await convId();
+	const key = `inbox.live.outbox.${id}`;
+	const at = Date.now() - 5 * 60000;
+	const old = [1, 2, 3].map((n) => ({ turn: { turnId: `${id}-t${n}`, role: "owner", via: "speech", text: `오래된 말 ${n}`, final: true, interrupted: false, at }, stored: false, handled: false }));
+	await ev(`(localStorage.setItem(${fmt(key)}, ${fmt(JSON.stringify(old))}), true)`);
+	await visit(`?c=${id}`);
+	await waitFor(`localStorage.getItem(${fmt(key)}) === null`, "old entries stored and dropped");
+	const text = "지금 할 일 알려 줘";
+	await type(text);
+	await waitFor(`window.__sent.some((e) => e.url === "/api/live/turn" && !e.open && e.body.text === ${fmt(text)})`, "new turn answered");
+	const sent = await ev(`window.__sent.filter((e) => e.url === "/api/live/turn").map((e) => e.body.text)`);
+	const stored = (await conversation(id)).turns.filter((turn) => turn.text.startsWith("오래된 말")).length;
+	check("F5d three unanswered speech entries 5 minutes old plus one new utterance make exactly one /api/live/turn request", fmt(sent) === fmt([text]) && stored === 3, fmt({ sent, stored }));
+	await shots("F5d-stale");
 }
 
 try {
@@ -855,6 +916,9 @@ try {
 	await s14(second);
 	await s8Talk();
 	await s8Outbox();
+	await sIdentity();
+	await sFallback();
+	await sStale();
 	await s1(WIDE);
 	await harvest();
 } catch (error) {

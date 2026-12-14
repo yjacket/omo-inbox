@@ -29,6 +29,7 @@ const HEARD = { report: ["work.heard", "workId"], reminder: ["reminder.heard", "
 const SVG_NS = "http://www.w3.org/2000/svg";
 const CHECK = "M20 6 9 17l-5-5";
 const VENDOR_LABEL = { webspeech: "브라우저 음성", "openai-live": "GPT-Live", "gemini-live": "Gemini", text: "글자만", fake: "테스트" };
+const PAID = new Set(["openai-live", "gemini-live"]);
 const PHASE_LABEL = {
 	idle: "대기 중",
 	connecting: "연결 중",
@@ -53,7 +54,7 @@ const SENDING_TEXT = "보내는 중";
 
 const els = Object.fromEntries(
 	[
-		"phase", "phaseText", "vendor", "topic", "topicHead", "topicRoot", "topicSum", "topicBody", "rosterHead", "rosterSum", "rosterBody",
+		"phase", "phaseText", "vendor", "fallbackNote", "topic", "topicHead", "topicRoot", "topicSum", "topicBody", "rosterHead", "rosterSum", "rosterBody",
 		"room", "log", "empty", "notice", "retry", "draft", "draftSay", "draftFlags", "draftBody", "draftFacts", "draftStatus", "draftSend",
 		"draftEdit", "draftCancel", "talk", "compose", "text", "send", "sheet", "sheetForm", "sheetTitle", "sheetLines", "sheetFields",
 		"sheetStatus", "sheetOk", "sheetClose",
@@ -75,7 +76,7 @@ const OUTBOX_KEY = `inbox.live.outbox.${convId}`;
 const holdMs = Math.min(Number(params.get("hold")) || POCKET_HOLD_MS, POCKET_HOLD_MS);
 const speechRecognition = globalThis.SpeechRecognition || globalThis.webkitSpeechRecognition;
 
-let state = initialState(convId, { outbox: JSON.parse(localStorage.getItem(OUTBOX_KEY) || "[]") });
+let state = initialState(convId, { outbox: JSON.parse(localStorage.getItem(OUTBOX_KEY) || "[]"), nowMs: Date.now() });
 // An earlier conversation is read back from the server before anything can be said in it.
 let restoring = earlier !== undefined;
 let restoreFailed = false;
@@ -96,6 +97,12 @@ let unsubscribe = null;
 let run = 0;
 let starting = false;
 let listened = false;
+// A talk greets once, when its first vendor listens; a paid vendor that fails before that is replaced once.
+let greetPending = false;
+let paidRetried = false;
+// The paid vendor the server left out after it failed to start, with why: { from, reason } or null.
+let fallback = null;
+const mergedTurns = new Set();
 let micRefused = false;
 let startFailed = false;
 let offline = !navigator.onLine;
@@ -207,7 +214,7 @@ function onMark(typedOnly) {
 // ---------- the core: events in, effects out ----------
 
 function dispatch(event) {
-	queue.push(event);
+	queue.push({ nowMs: Date.now(), ...event });
 	if (draining) return;
 	draining = true;
 	try {
@@ -346,7 +353,25 @@ async function sendText({ turnId, text }) {
 	}
 	if (ok) unsent.delete(turnId);
 	else unsent.add(turnId);
-	dispatch({ type: "send_result", turnId, ok });
+	dispatch({ type: "send_result", turnId, ok, merged: mergedTurns.delete(turnId) });
+}
+
+/** The chief's first words of a talk: stored by the server, shown here and said by the vendor. */
+async function greet() {
+	let say = "";
+	try {
+		const res = await inOrder(() => postJson("/api/live/greet", { convId }, AbortSignal.timeout(POST_TIMEOUT_MS)));
+		if (!res.ok) throw new Error(`HTTP ${res.status}`);
+		say = (await res.json()).say;
+	} catch (error) {
+		console.error("live: greeting failed", error);
+		return;
+	}
+	if (!say || !vendor) return;
+	const turnId = `${convId}-greet-${randomId()}`;
+	posted.add(turnId);
+	dispatch({ type: "greeting", text: say, turnId });
+	vendor.say(say);
 }
 
 // Store earlier turns before running a tool.
@@ -467,7 +492,14 @@ async function liveFetch(url, init) {
 	if (url !== "/api/live/turn") return fetch(url, request);
 	const response = await inOrder(() => fetch(url, { ...request, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }));
 	if (!response.ok) return response;
-	const reply = await readdressed(JSON.parse(init.body).turnId, await response.json());
+	const { turnId } = JSON.parse(init.body);
+	const answer = await response.json();
+	// A turn the server folded into a later one has no answer of its own.
+	if (answer.merged === true) {
+		mergedTurns.add(turnId);
+		return new Response(JSON.stringify(answer), { headers: { "content-type": "application/json" } });
+	}
+	const reply = await readdressed(turnId, answer);
 	// A typed or keyless turn runs its tools on the server: a new card or a changed draft is one that worked,
 	// and the topic may have moved.
 	if (reply.cards.length > 0 || reply.draft?.id !== state.draft?.id || reply.draft?.revision !== state.draft?.revision) resumeSettled();
@@ -485,6 +517,7 @@ async function chooseVendor() {
 	// A browser without speech recognition cannot run the keyless voice: the talk goes on typed.
 	const hears = speechRecognition && globalThis.speechSynthesis;
 	const kind = choice.vendor === "webspeech" && !hears ? "text" : choice.vendor;
+	fallback = choice.fallback ?? null;
 	voiceOffered = kind !== "text";
 	localStorage.setItem(VOICE_KEY, voiceOffered ? "1" : "0");
 	return { ...choice, vendor: kind };
@@ -558,9 +591,15 @@ function failStart() {
 	render();
 }
 
-// A vendor that ended before it ever listened failed to start: it is not started again by itself.
+// A vendor that ended before it ever listened failed to start. A paid one is chosen again once, since the server
+// now leaves it out; any other is not started again by itself.
 function restart() {
 	if (starting) return;
+	if (!micRefused && !listened && PAID.has(vendorKind) && !paidRetried) {
+		paidRetried = true;
+		void startVendor();
+		return;
+	}
 	if (micRefused || !listened) failStart();
 	else resumeVendor();
 }
@@ -742,6 +781,10 @@ function onVendorEvent(event) {
 	dispatch({ type: "tick", nowMs: Date.now() });
 	dispatch({ type: "vendor", event });
 	if (state.interim && ticker === null) ticker = setInterval(tick, TICK_MS);
+	if (greetPending && event.type === "state" && event.state === "listening") {
+		greetPending = false;
+		void greet();
+	}
 }
 
 // The core closes an owner's unfinished sentence by its own clock, which these ticks move.
@@ -754,6 +797,8 @@ function tick() {
 
 function startConversation() {
 	if (restoring) return;
+	greetPending = true;
+	paidRetried = false;
 	dispatch({ type: "start" });
 	if (!starting) void startVendor();
 }
@@ -761,6 +806,7 @@ function startConversation() {
 function endConversation() {
 	run += 1;
 	starting = false;
+	greetPending = false;
 	addressee = null;
 	dispatch({ type: "stop" });
 	dropVendor();
@@ -788,8 +834,9 @@ function startTyped() {
 function restored(saved) {
 	const turns = saved.turns.map(({ seq, role, via, text, final, interrupted, turnId }) => ({ seq, role, via, text, final, interrupted, turnId }));
 	const stored = new Map(turns.map((turn) => [turn.turnId, turn]));
+	// A stored turn keeps the time it was said, which tells the core whether it is still worth sending.
 	const outbox = state.outbox
-		.map((entry) => (stored.has(entry.turn.turnId) ? { ...entry, turn: stored.get(entry.turn.turnId), stored: true } : entry))
+		.map((entry) => (stored.has(entry.turn.turnId) ? { ...entry, turn: Object.assign(stored.get(entry.turn.turnId), { at: entry.turn.at }), stored: true } : entry))
 		.filter((entry) => !(entry.stored && entry.handled));
 	const all = [...turns, ...state.turns.filter((turn) => !stored.has(turn.turnId))];
 	// The core numbers new turns on from here: a number used twice would be taken by the server for the earlier turn.
@@ -1119,6 +1166,8 @@ function renderBand() {
 	else els.phase.removeAttribute("aria-label");
 	els.vendor.hidden = vendorKind === null;
 	els.vendor.textContent = vendorKind === null ? "" : VENDOR_LABEL[vendorKind];
+	els.fallbackNote.hidden = fallback === null;
+	els.fallbackNote.textContent = fallback === null ? "" : `${VENDOR_LABEL[fallback.from]} 시작 실패: ${fallback.reason}`;
 	els.talk.textContent = on ? "대화 끝내기" : "대화 시작";
 	els.talk.dataset.on = on ? "true" : "false";
 	els.talk.disabled = restoring;

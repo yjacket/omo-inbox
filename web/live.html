@@ -370,6 +370,8 @@
 			font-size: var(--fs-cap);
 		}
 		.notice .link { margin-left: auto; color: var(--danger); }
+		/* a paid voice that did not start: one quiet line, the talk goes on with another vendor */
+		.fallback-note { padding: 0 var(--s1); font-size: var(--fs-cap); line-height: 1.4; color: var(--ink-2); }
 		.draft { display: grid; gap: var(--s2); padding: var(--s3); background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-row); }
 		.draft-scroll { display: grid; gap: var(--s2); max-block-size: 28dvb; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--wash-2) transparent; }
 		.say { font-size: var(--fs-row); font-weight: 700; line-height: 1.4; }
@@ -510,6 +512,7 @@
 			<div class="log" id="log" aria-live="polite"><p class="empty" id="empty">아직 나눈 말이 없습니다</p></div>
 		</main>
 		<footer class="dock">
+			<p class="fallback-note" id="fallbackNote" role="status" hidden></p>
 			<div class="notice" id="notice" role="status" hidden>
 				<span>연결하지 못했습니다.</span>
 				<button type="button" class="link" id="retry">다시 시도</button>
