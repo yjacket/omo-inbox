@@ -7,6 +7,7 @@ import { buildBrief, speakable } from "./brief.mjs";
 import { createLive, loadKeys } from "./live.mjs";
 import { noticeItemInput, validateNotice } from "./notices.mjs";
 import { createOrgGit } from "./org-git.mjs";
+import { createBrain } from "./org-brain.mjs";
 import { createOrgLauncher } from "./org-launch.mjs";
 import { createOrgModel } from "./org-model.mjs";
 import { renderVoice } from "./org/charter.mjs";
@@ -32,7 +33,7 @@ const FAILED_TICKS = 3;
 const OWNER = { kind: "owner", personaId: null };
 const NOTICES = "_notices";
 const GEMINI_ORIGIN = "wss://generativelanguage.googleapis.com";
-const LIVE_POSTS = new Set(["vendor", "session", "tool", "turns", "turn", "watch", "end"]);
+const LIVE_POSTS = new Set(["vendor", "session", "tool", "turns", "turn", "greet", "watch", "end"]);
 const STATUS = { forbidden: 403, unknown_actor: 403, not_found: 404, no_org: 404, vendor_unreachable: 502, vendor_refused: 502 };
 
 const liveCsp = (csp) => `${csp.replace("connect-src 'self'", `connect-src 'self' ${GEMINI_ORIGIN}`)}; media-src 'self' blob:`;
@@ -446,6 +447,7 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 			tool: () => live.tool(body),
 			turns: () => live.appendTurn(body),
 			turn: () => live.turn(body),
+			greet: () => live.greet(body),
 			watch: () => live.watch(body),
 		}[parts[3]];
 		return answer(res, async () => ({ body: await run() }));
@@ -485,7 +487,9 @@ export function createOrgRuntime({
 	const memoryRoot = env.INBOX_ORG_MEMORY_ROOT || path.join(homedir(), ".omo", "memory");
 	const launcher = createOrgLauncher({ env: hooksEnv, home, orgHome: orgDir, setTimer, clearTimer, log, now });
 	const policy = () => loadPolicy(readJson(P.policy, {}));
-	const model = createOrgModel({ env: hooksEnv, spawnImpl: spawn, tmpDir: os.tmpdir(), setTimer, clearTimer, now, maxCallsPerHour: () => policy().model.maxCallsPerHour, log });
+	// The kept-alive voice brain; it stops itself when idle and with the server.
+	const brain = createBrain({ env: hooksEnv, spawnImpl: spawn, setTimer, clearTimer, now, log });
+	const model = createOrgModel({ env: hooksEnv, spawnImpl: spawn, tmpDir: os.tmpdir(), setTimer, clearTimer, now, maxCallsPerHour: () => policy().model.maxCallsPerHour, brain, log });
 
 	async function notify(notice) {
 		const fields = { v: 1, producer: ORG_PRODUCER, dedupeKey: notice.key, title: notice.title, body: notice.body, urgency: notice.urgency, url: notice.href };
@@ -629,12 +633,21 @@ export function createOrgRuntime({
 		},
 	};
 
-	let keys = { openai: null, gemini: null };
-	try {
-		keys = loadKeys({ home, env, read: readText });
-	} catch (error) {
-		if (!(error instanceof OrgError)) throw error;
-		log(`live keys not loaded: ${error.code}`);
+	// live-keys.json is read at every vendor choice, so a key written while the server runs counts at once. A file
+	// that cannot be read as keys gives none and is logged once until its text changes.
+	let badKeys = null;
+	function keys() {
+		try {
+			const found = loadKeys({ home, env, read: readText });
+			badKeys = null;
+			return found;
+		} catch (error) {
+			if (!(error instanceof OrgError)) throw error;
+			const text = readText(path.join(home, "live-keys.json"));
+			if (text !== badKeys) log(`live keys not loaded: ${error.code}`);
+			badKeys = text;
+			return { openai: null, gemini: null };
+		}
 	}
 
 	live = createLive({
@@ -666,7 +679,11 @@ export function createOrgRuntime({
 		clearTimer,
 	});
 
-	if (core.exists()) arm(now() + TICK_MS);
+	if (core.exists()) {
+		arm(now() + TICK_MS);
+		// An existing home gets this version's charter text (a newer voice.md) without a registry change.
+		core.refreshCharters().catch((error) => log(`charter refresh failed: ${error && error.stack ? error.stack : error}`));
+	}
 
 	/**
 	 * A persona's session is never pushed to the phone; an org home that cannot be read must not stop the inbox's own
@@ -690,6 +707,7 @@ export function createOrgRuntime({
 		closed = true;
 		scheduler.cancel("org:tick");
 		live.close();
+		brain.close();
 		return inFlight;
 	}
 

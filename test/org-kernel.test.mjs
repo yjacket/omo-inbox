@@ -1173,3 +1173,16 @@ test("a reflection run from before the budget period is not counted", async (t) 
 	const dev = (await w.kernel.query.state()).personas.find((entry) => entry.id === "dev");
 	assert.deepEqual([dev.usedUsd, dev.budgetLevel], [2, "ok"]);
 });
+
+test("D11 refreshCharters rewrites an older voice.md with one commit and commits nothing when nothing changed", async (t) => {
+	const w = world();
+	t.after(w.cleanup);
+	assert.equal((await w.kernel.init({ chief: { id: "chief", name: "총괄" }, orgs: [] })).ok, true);
+	fs.writeFileSync(path.join(w.home, "voice.md"), "<!-- omo-org layer=voice v=1 id=voice -->\n# 옛 규칙\n");
+	await w.kernel.refreshCharters();
+	assert.equal(w.commits.length, 2);
+	assert.deepEqual(w.commits[1].paths, ["voice.md"]);
+	assert.ok(fs.readFileSync(path.join(w.home, "voice.md"), "utf8").startsWith("<!-- omo-org layer=voice v=2 "));
+	await w.kernel.refreshCharters();
+	assert.equal(w.commits.length, 2);
+});
