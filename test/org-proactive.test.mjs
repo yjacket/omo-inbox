@@ -238,6 +238,53 @@ test("briefingOf gives the count, the minutes and how many are left when the unp
 	for (let i = 0; i < named; i += 1) assert.ok(line.includes(`${String(i).padStart(2, "0")}-`));
 });
 
+test("briefingOf over 3000 seeded inputs: the body fits and every unplaced goal is named or counted", () => {
+	let state = 20261215;
+	const next = () => {
+		state = (state + 0x6d2b79f5) | 0;
+		let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+		mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+		return ((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296;
+	};
+	const upTo = (n) => Math.floor(next() * n);
+	const word = (length) => Array.from({ length }, () => String.fromCharCode(0xac00 + upTo(2000))).join("");
+	const head = "못 놓은 내 시간: ";
+	const modes = new Set();
+	for (let run = 0; run < 3000; run += 1) {
+		const count = upTo(4) === 0 ? upTo(130) : upTo(30);
+		const unplaced = Array.from({ length: count }, (_, i) => ({ org: "p", goalId: `g${i}`, title: word(1 + upTo(upTo(3) === 0 ? 100 : 20)), minutes: [5, 30, 90, 600, 10080][upTo(5)], reason: "no_time" }));
+		const placements = Array.from({ length: upTo(6) }, (_, i) => ({ title: word(1 + upTo(200)), start: NOW + (i + 1) * 3600000, end: NOW + (i + 1) * 3600000 + 1800000 }));
+		const proposals = Array.from({ length: upTo(3) }, (_, i) => proposal({ id: `p${i}`, question: word(1 + upTo(120)) }));
+		const items = Array.from({ length: upTo(3) }, (_, i) => ({ id: `w${i}`, title: word(1 + upTo(200)), state: "hold", due: null, updatedAt: NOW }));
+		const startup = upTo(2) ? { stage: ["survey", "consult", "plan"][upTo(3)], held: upTo(2) ? "rejected" : null } : null;
+		const out = briefing({ unplaced, placements, proposals, items, startup });
+		if (out === null) {
+			assert.equal(count, 0, `run ${run}`);
+			continue;
+		}
+		assert.ok(out.body.length <= 500, `run ${run}: ${out.body.length}`);
+		const line = out.body.split("\n").find((text) => text.startsWith("못 놓은 내 시간"));
+		if (count === 0) {
+			assert.equal(line, undefined, `run ${run}`);
+			continue;
+		}
+		if (line.startsWith(head)) {
+			const entries = line.slice(head.length).split(", ");
+			assert.equal(entries.length, count, `run ${run}`);
+			for (const [i, entry] of entries.entries()) assert.ok(entry.endsWith(` ${unplaced[i].minutes}분`) && entry[0] === unplaced[i].title[0], `run ${run} entry ${i}`);
+			modes.add(entries.every((entry, i) => entry === `${unplaced[i].title} ${unplaced[i].minutes}분`) ? "full" : "cut");
+			if (/^(결정 대기|오늘 내 시간|멈춘 일) \d+건$/mu.test(out.body)) modes.add("counts");
+		} else {
+			const found = /^못 놓은 내 시간 (\d+)건 (\d+)분: (.+?) 외 (\d+)건$/u.exec(line);
+			assert.ok(found, `run ${run}: ${line.slice(0, 60)}`);
+			const total = unplaced.reduce((sum, { minutes }) => sum + minutes, 0);
+			assert.deepEqual([Number(found[1]), Number(found[2]), found[3].split(", ").length + Number(found[4])], [count, total, count], `run ${run}`);
+			modes.add("sum");
+		}
+	}
+	assert.deepEqual([...modes].sort(), ["counts", "cut", "full", "sum"]);
+});
+
 test("briefingOf counts held, overdue and stale items as stalled", () => {
 	const item = (id, state, extra = {}) => ({ id, org: "product", title: id, state, due: null, updatedAt: NOW - H, ...extra });
 	const items = [
