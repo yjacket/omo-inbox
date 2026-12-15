@@ -220,7 +220,9 @@ export function planOwner({ nowMs, policy, registry, items, events, proposals, d
 	const inputs = planInputs({ week, goals, busy, routine, limits });
 	const record = plan?.week === week.key ? plan : null;
 	const need = goals.length > 0 || current.some((item) => atMs(item.start) >= nowMs);
-	if (need && record?.inputs !== inputs && duty?.weekplan?.failed !== inputs) {
+	// Settled: the week plan was filed, or could not be filed, for the inputs as they are now.
+	const settled = !need || record?.inputs === inputs || duty?.weekplan?.failed === inputs;
+	if (!settled) {
 		const id = makeId("k", week.start, () => sha256(["weekplan", week.key, inputs]));
 		const waiting = open("weekplan");
 		const want = chief !== null && routine?.known === true && !served(duty?.weekplan) && !dockets.some((docket) => docket.id === id);
@@ -241,8 +243,9 @@ export function planOwner({ nowMs, policy, registry, items, events, proposals, d
 		if (!budgetAsked(proposals, refusal.scope, period)) out.commands.push({ verb: "proposal.open", args: budgetCard(refusal, period) });
 	}
 
-	// Briefing: once an owner day, when a non-urgent notice may go.
-	if (!served(duty?.briefing) && nowMs >= day.due
+	// Briefing: once an owner day, when a non-urgent notice may go. It waits for a settled week plan, so own time is
+	// never reported unplaced from a calendar that a plan of this tick, or the chief's open docket, is about to change.
+	if (settled && !served(duty?.briefing) && nowMs >= day.due
 		&& nextNudgeAt({ nowMs, quiet, tzOffsetMin, routine, urgency: "soon" }) <= nowMs) {
 		const placements = (cal.items ?? []).filter((item) => item.source === "chief");
 		const unplaced = remainderOf({ placements: current.map(asPlacement), goals, routine, limits });

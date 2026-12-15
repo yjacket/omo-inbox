@@ -537,13 +537,40 @@ test("an empty briefing marks the day without sending", async (t) => {
 	assert.deepEqual(w.duty().briefing, { day: WEEK.key, sent: false, at: START });
 });
 
-test("more minutes than fit in the week: briefing names every unplaced goal", async (t) => {
+test("more minutes than fit in the week: the briefing waits for the chief's week plan, then names every unplaced goal", async (t) => {
 	const w = await start(t);
 	w.writeRoutine(ROUTINE);
 	const titles = ["초안", "완성"];
 	for (const title of titles) await goal(w, { title, id: title, ownerMinutes: 10080 });
 	await w.tick();
-	for (const title of titles) assert.ok(briefings(w)[0].body.includes(title));
+	// The chief's weekplan docket is open: nothing is reported as unplaced before its plan is filed.
+	assert.equal(byKind(w, "weekplan").length, 1);
+	assert.deepEqual(briefings(w), []);
+	const { proposal } = await facts(w, "weekplan");
+	await place(w, proposal.placements);
+	await w.tick();
+	assert.equal(briefings(w).length, 1);
+	const { unplaced } = (await w.kernel.query.state()).owner.week;
+	assert.deepEqual(unplaced.map(({ title }) => title).sort(), [...titles].sort());
+	for (const { title, minutes } of unplaced) assert.ok(briefings(w)[0].body.includes(`${title} ${minutes}분`), title);
+});
+
+test("the tick that files the system's week plan sends no briefing; the next one reports no goal as unplaced", async (t) => {
+	// The chief is at its budget stop, the calendar is empty and one 30-minute goal fits the week.
+	const w = await start(t);
+	w.writeRoutine(ROUTINE);
+	await goal(w, { ownerMinutes: 30 });
+	await w.ok(OWNER, "budget.set", { id: "chief", usd: 0 });
+	await w.tick();
+	assert.equal(w.plan().by, "system");
+	assert.equal(w.calendar().items.length, 1);
+	assert.deepEqual(briefings(w), []);
+	assert.equal(w.duty()?.briefing, undefined);
+	await w.tick();
+	assert.equal(briefings(w).length, 1);
+	assert.doesNotMatch(briefings(w)[0].body, /못 놓은 내 시간/u);
+	assert.deepEqual((await w.kernel.query.state()).owner.week.unplaced, []);
+	assert.equal(w.duty().briefing.sent, true);
 });
 
 function privateFieldsAbsent(value) {
