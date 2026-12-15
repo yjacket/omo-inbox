@@ -13,6 +13,18 @@ const OWNER_NOW = { active: "활동 시간대", quiet: "조용한 시간대", ot
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const chiefOf = (state) => state.personas.find((persona) => persona.kind === "chief");
+const CHIEF_KIND_LABEL = {
+	survey: "시작 조사",
+	profile: "소유자 프로필 정리",
+	weekplan: "주간 계획",
+	onboard: "헌장 읽기",
+	decide: "결정 검토",
+};
+
+function modelDisplayName(model) {
+	const slash = model.lastIndexOf("/");
+	return slash < 0 ? model : `${model.slice(slash + 1)} (${model.slice(0, slash)})`;
+}
 
 function teamLine(org, personas) {
 	// A team that runs on another PC has no people here.
@@ -79,6 +91,7 @@ export function liveFacts({ state, runtime, timing, nowMs, tz }) {
 		lines.push("역할: 소유자의 음성비서");
 	}
 	lines.push("[조직]", ...organizationLines(state));
+	if (state?.chief != null) lines.push("[총괄]", ...chiefLines(state, nowMs));
 	// The owner's name is not stored anywhere: saying so keeps the brain from lending him its own.
 	if (state?.owner) lines.push("[소유자]", "이름: 모름", ...ownerLines(state.owner, nowMs, tz));
 	lines.push("[실행]", `음성: ${VENDOR_LABEL[runtime.vendor]}`);
@@ -89,9 +102,7 @@ export function liveFacts({ state, runtime, timing, nowMs, tz }) {
 		if (backend != null) lines.push(`도구 처리 모델: ${backend} (${provider})`);
 	} else {
 		const { model, thinking } = runtime.brain;
-		const slash = model.lastIndexOf("/");
-		const name = slash < 0 ? model : `${model.slice(slash + 1)} (${model.slice(0, slash)})`;
-		lines.push(`두뇌 모델: ${name}, 생각 깊이 ${thinking}`);
+		lines.push(`두뇌 모델: ${modelDisplayName(model)}, 생각 깊이 ${thinking}`);
 	}
 	for (const { kind, state: paidState, reason } of runtime.paid) lines.push(`${VENDOR_LABEL[kind]}: ${PAID_STATE[paidState](reason)}`);
 	if (timing) {
@@ -100,6 +111,25 @@ export function liveFacts({ state, runtime, timing, nowMs, tz }) {
 	}
 	lines.push("[시각]", dateLine(nowMs, tz));
 	return lines.join("\n");
+}
+
+export function chiefLines(state, nowMs) {
+	if (state?.chief == null) return [];
+	const lines = [];
+	const chief = chiefOf(state);
+	if (typeof chief?.model === "string") lines.push(`본 세션 모델: ${modelDisplayName(chief.model)}, 생각 깊이 ${chief.thinking}`);
+	const labelOf = (kind, intent) => (kind === "inquiry" ? `요청 "${intent}"` : (CHIEF_KIND_LABEL[kind] ?? kind));
+	const minutesSince = (time) => Math.max(0, Math.floor((nowMs - time) / 60000));
+	if (state.chief.open.length === 0) lines.push("하는 일: 없음");
+	for (const entry of state.chief.open) {
+		if (entry.state === "launched") lines.push(`하는 일: ${labelOf(entry.kind, entry.intent)} (${minutesSince(entry.launchedAt)}분째)`);
+		else if (entry.state === "queued") lines.push(`기다리는 일: ${labelOf(entry.kind, entry.intent)} (${minutesSince(entry.createdAt)}분째)`);
+	}
+	for (const entry of state.chief.recent) {
+		const result = entry.state === "answered" ? "답함" : "답하지 못함";
+		lines.push(`끝난 요청: "${entry.intent}" ${result} (${minutesSince(entry.at)}분 전)`);
+	}
+	return lines;
 }
 
 /** What the chief says first when a talk starts. */
