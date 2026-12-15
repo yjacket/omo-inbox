@@ -1386,3 +1386,37 @@ for (const [kind, warm] of [
 		assert.deepEqual(ctx.logs, []);
 	});
 }
+
+test("the brain's owner rule comes before its final two format lines", async (t) => {
+	const requests = [];
+	const ctx = setup({ model: answering(requests) });
+	t.after(ctx.cleanup);
+	await ctx.live.turn({ convId: "c1", turnId: "u1", text: "My routine?" });
+	const lines = requests[0].systemPrompt.split("\n");
+	assert.ok(lines[lines.length - 3].includes("[소유자]"));
+});
+
+test("the system prompt still ends with the format marker and JSON prefix", async (t) => {
+	const requests = [];
+	const ctx = setup({ model: answering(requests) });
+	t.after(ctx.cleanup);
+	await ctx.live.turn({ convId: "c1", turnId: "u1", text: "My routine?" });
+	assert.match(requests[0].systemPrompt.split("\n").at(-1), /^\[[^\]]+\].*\{"say":"/);
+});
+
+test("the per-turn prompt ends with the same format reminder after each tool hop", async (t) => {
+	const requests = [];
+	const reply = JSON.stringify({ say: "", tool: { name: "get_brief", args: {} } });
+	const ctx = setup({ model: answering(requests, { text: reply }) });
+	t.after(ctx.cleanup);
+	ctx.org.query.state = () => ({
+		...ORG_STATE,
+		owner: { routine: { lines: ["Owner routine sample"] }, now: "active", day: { start: START }, profile: {}, week: {} },
+	});
+	await ctx.live.turn({ convId: "c1", turnId: "u1", text: "My routine?" });
+	assert.equal(requests.length, 3);
+	for (const { prompt, systemPrompt } of requests) {
+		assert.ok(prompt.includes("Owner routine sample"));
+		assert.equal(prompt.split("\n").at(-1), systemPrompt.split("\n").at(-1));
+	}
+});

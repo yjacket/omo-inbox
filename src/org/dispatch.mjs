@@ -42,6 +42,51 @@ export function canChangeRetryBarrier(args, events, dockets, proposals) {
 		fruitless.length - args.dockets.length < STUCK_LIMIT;
 }
 
+/** Rule 15's verdict for one persona: `null`, or the refused scope with its cap and usage. `orgs` is `registry.orgs`. */
+export function budgetRefusal(persona, { orgs, usage, policy, chief }) {
+	const org = orgs.find((entry) => entry.id === persona.org);
+	const personaUsage = usage.personas[persona.id] ?? 0;
+	const orgUsage = usage.orgs[persona.org] ?? 0;
+	const overallCap = policy.budget.overallUsd;
+	const overallUsage = usage.overall ?? 0;
+	const verdict = canLaunch({ persona, org, personaUsage, orgUsage, overallCap, overallUsage });
+	if (verdict.ok) return null;
+	if (verdict.code === "budget_overall") {
+		return { scope: { type: "overall", id: OVERALL_BUDGET_ID }, org: chief.org, name: "전체", cap: overallCap, used: overallUsage };
+	}
+	return verdict.code === "budget_persona"
+		? { scope: { type: "persona", id: persona.id }, org: persona.org, name: persona.name, cap: persona.budget.usd, used: personaUsage }
+		: { scope: { type: "org", id: org.id }, org: org.id, name: org.name, cap: org.budget.usd, used: orgUsage };
+}
+
+/** Whether a budget card for this scope and budget period was already opened, whatever its state. */
+export function budgetAsked(proposals, scope, period) {
+	return proposals.some((proposal) => {
+		if (proposal.family !== "budget") return false;
+		const raise = optionsOf(proposal).find((option) => option.value === "raise");
+		return raise?.period === period && raise.scope?.type === scope.type && raise.scope.id === scope.id;
+	});
+}
+
+/** The `proposal.open` args of the budget card (raise or wait) for one refusal. */
+export function budgetCard({ scope, org, name, cap, used }, period) {
+	const usd = Math.max(Math.floor(used) + 1, Math.ceil(used + cap));
+	const speakable = `${name}의 이번 주 예산 ${cap}달러를 다 썼습니다. 상한을 ${usd}달러로 올릴까요, 다음 주까지 기다릴까요?`;
+	return {
+		family: "budget",
+		org,
+		workId: null,
+		question: speakable,
+		text: speakable,
+		speakable,
+		options: [
+			{ value: "raise", label: `상한을 ${usd}달러로 올리기`, why: "멈춘 일이 바로 다시 시작됩니다", rec: false, args: { id: scope.id, usd }, scope, period },
+			{ value: "wait", label: "다음 주까지 기다리기", why: "추가 비용이 없습니다", rec: true },
+		],
+		effect: { kind: "budget_change", reversible: "yes", withinGoal: true, withinBudget: false },
+	};
+}
+
 export function planDispatch({ items, events, dockets, proposals, registry, usage, policy, nowMs, uuid, memoryExists, running }) {
 	const personas = new Map(registry.personas.map((persona) => [persona.id, persona]));
 	const orgs = new Map(registry.orgs.map((org) => [org.id, org]));
@@ -131,21 +176,7 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 		});
 	};
 
-	const budgetOf = (persona) => {
-		const org = orgs.get(persona.org);
-		const personaUsage = usage.personas[persona.id] ?? 0;
-		const orgUsage = usage.orgs[persona.org] ?? 0;
-		const overallCap = policy.budget.overallUsd;
-		const overallUsage = usage.overall ?? 0;
-		const verdict = canLaunch({ persona, org, personaUsage, orgUsage, overallCap, overallUsage });
-		if (verdict.ok) return null;
-		if (verdict.code === "budget_overall") {
-			return { scope: { type: "overall", id: OVERALL_BUDGET_ID }, org: chief.org, name: "전체", cap: overallCap, used: overallUsage };
-		}
-		return verdict.code === "budget_persona"
-			? { scope: { type: "persona", id: persona.id }, org: persona.org, name: persona.name, cap: persona.budget.usd, used: personaUsage }
-			: { scope: { type: "org", id: org.id }, org: org.id, name: org.name, cap: org.budget.usd, used: orgUsage };
-	};
+	const budgetOf = (persona) => budgetRefusal(persona, { orgs: registry.orgs, usage, policy, chief });
 
 	/** Rules 15, 1 and 14 for one wanted launch: "launch", "budget" or "wait". */
 	const admit = (persona, kind) => {
@@ -286,28 +317,8 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 	// Rule 15: one proposal for each refused persona or organization in each budget period.
 	if (refused.size > 0) {
 		const period = periodStart(nowMs, tzOffsetMin(policy.tz));
-		for (const { scope, org, name, cap, used } of refused.values()) {
-			const asked = proposals.some((proposal) => {
-				if (proposal.family !== "budget") return false;
-				const raise = optionsOf(proposal).find((option) => option.value === "raise");
-				return raise?.period === period && raise.scope?.type === scope.type && raise.scope.id === scope.id;
-			});
-			if (asked) continue;
-			const usd = Math.max(Math.floor(used) + 1, Math.ceil(used + cap));
-			const speakable = `${name}의 이번 주 예산 ${cap}달러를 다 썼습니다. 상한을 ${usd}달러로 올릴까요, 다음 주까지 기다릴까요?`;
-			command("proposal.open", {
-				family: "budget",
-				org,
-				workId: null,
-				question: speakable,
-				text: speakable,
-				speakable,
-				options: [
-					{ value: "raise", label: `상한을 ${usd}달러로 올리기`, why: "멈춘 일이 바로 다시 시작됩니다", rec: false, args: { id: scope.id, usd }, scope, period },
-					{ value: "wait", label: "다음 주까지 기다리기", why: "추가 비용이 없습니다", rec: true },
-				],
-				effect: { kind: "budget_change", reversible: "yes", withinGoal: true, withinBudget: false },
-			});
+		for (const refusal of refused.values()) {
+			if (!budgetAsked(proposals, refusal.scope, period)) command("proposal.open", budgetCard(refusal, period));
 		}
 	}
 

@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 import { createServer } from "../src/server.mjs";
+import { marker } from "../src/org/charter.mjs";
 import { openProposal } from "../src/org/proposals.mjs";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import { createPusher } from "../src/push.mjs";
@@ -539,7 +540,7 @@ test("D11 the runtime start rewrites an older voice.md with one commit and a sta
 	const made = commits();
 	ctx = await boot(tmp, home);
 	await settled();
-	assert.equal(fs.readFileSync(voice, "utf8").split("\n")[0], "<!-- omo-org layer=voice v=2 id=voice -->");
+	assert.equal(fs.readFileSync(voice, "utf8").split("\n")[0], marker("voice", "voice"));
 	assert.equal(commits(), made + 1);
 	await ctx.server.close();
 	ctx = await boot(tmp, home);

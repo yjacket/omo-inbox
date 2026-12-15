@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { createKernel } from "../../src/org/kernel.mjs";
+import { buildRoutine } from "../../src/org/owner.mjs";
+import { orgPaths } from "../../src/org/paths.mjs";
+import { readJson, writeJsonIfChanged } from "../../src/org/store.mjs";
 import { seedPersona } from "./org-persona.mjs";
 import { makeTmpHome } from "./tmp-home.mjs";
 
@@ -10,6 +13,21 @@ import { makeTmpHome } from "./tmp-home.mjs";
 export const MIN = 60000;
 // Monday 10:00 at +09:00, outside the quiet hours.
 export const START = Date.UTC(2026, 11, 7, 1, 0);
+export const ROUTINE = buildRoutine({
+	nowMs: START, tz: "+09:00",
+	channels: { here: Array.from({ length: 140 }, (_, i) =>
+		START - (1 + Math.floor(i / 14)) * 1440 * MIN + (i % 14 - 1) * 60 * MIN) },
+});
+export const SUMMARY = {
+	v: 1, at: START, tz: ROUTINE.tz, windowDays: 30, from: START - 30 * 1440 * MIN, to: START,
+	recent: { lastAt: START - MIN, sessions: 1, ownerMessages: 1, projects: [], otherProjects: 0, requests: [] },
+	routine: { ownerMessages: 140, table: [...ROUTINE.channels.here.table.slice(1), ROUTINE.channels.here.table[0]] },
+	sources: [
+		{ id: "here", kind: "sessions", files: 1, read: 1, state: "ok", reason: null },
+		{ id: "work", kind: "remote", state: "ok", reason: null, at: START },
+	],
+	screens: [{ id: "work", apps: [{ name: "Editor", count: 24 }], hours: Array(24).fill(1), days: 10 }],
+};
 export const OWNER = { kind: "owner", personaId: null };
 export const SYSTEM = { kind: "system", personaId: null };
 export const CHIEF = { kind: "chief", personaId: "chief" };
@@ -52,7 +70,7 @@ export function mtimes(dir) {
  * does the same for the next n session stops; `w.launchRefuses = n` makes the next n launches answer an error.
  * `w.launchCalls` and `w.runningChecks` count every call of launch and isRunning.
  */
-export function world({ fetchImpl, model, notify } = {}) {
+export function world({ fetchImpl, model, notify, notifyBriefing } = {}) {
 	const tmp = makeTmpHome("org-world-");
 	const home = path.join(tmp.home, "org");
 	let counter = 0;
@@ -63,7 +81,12 @@ export function world({ fetchImpl, model, notify } = {}) {
 		running: new Set(),
 		stops: [],
 		closes: [],
+		// Independent delivery scripts: a briefing must not consume a scripted
+		// startup or sweep failure. allNotices preserves the exact call order.
 		notices: [],
+		briefings: [],
+		allNotices: [],
+		notifyRefuses: 0,
 		observes: [],
 		threads: [],
 		commits: [],
@@ -166,10 +189,18 @@ export function world({ fetchImpl, model, notify } = {}) {
 					return { ok: false, code: "no_model" };
 				},
 			},
-			notify: notify ?? (async (notice) => {
-				w.notices.push(notice);
+			notify: async (notice) => {
+				const briefing = notice.key === "owner:briefing";
+				w.allNotices.push(notice);
+				(briefing ? w.briefings : w.notices).push(notice);
+				const deliver = briefing ? notifyBriefing : notify;
+				if (deliver) return deliver(notice);
+				if (w.notifyRefuses > 0) {
+					w.notifyRefuses--;
+					return false;
+				}
 				return true;
-			}),
+			},
 			speakable: (text) => text,
 			readUsage: (sessionId) => {
 				if (w.tokens.has(sessionId)) return { usd: 0, tokens: w.tokens.get(sessionId) };
@@ -240,6 +271,15 @@ export function world({ fetchImpl, model, notify } = {}) {
 		return result.result;
 	};
 	w.tick = () => w.kernel.tick();
+	const paths = orgPaths(home);
+	w.writeRoutine = (routine) => writeJsonIfChanged(paths.routine, routine);
+	w.writeSummary = (summary) => writeJsonIfChanged(paths.observe, summary);
+	w.writeProfile = (profile) => writeJsonIfChanged(paths.profile, profile);
+	w.writeCalendar = (calendar) => writeJsonIfChanged(paths.calendar, calendar);
+	w.profile = () => readJson(paths.profile, null);
+	w.duty = () => readJson(paths.duty, null);
+	w.plan = () => readJson(paths.weekplan, null);
+	w.calendar = () => readJson(paths.calendar, { v: 1, items: [] });
 	w.events = () => {
 		const dir = path.join(home, "ledger");
 		if (!fs.existsSync(dir)) return [];
@@ -276,7 +316,7 @@ export function world({ fetchImpl, model, notify } = {}) {
 	};
 	w.homeOf = (personaId, org = "vlay") => path.join(home, org, personaId);
 	w.newLaunches = (from) => w.launches.slice(from);
-	w.noticesFor = (key) => w.notices.filter((notice) => notice.key === key);
+	w.noticesFor = (key) => w.allNotices.filter((notice) => notice.key === key);
 	w.gate = () => {
 		let hit;
 		let release;

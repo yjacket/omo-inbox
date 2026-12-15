@@ -20,6 +20,11 @@ const MIN = 60000;
 const INIT = ["init", "--chief", "chief:총괄", "--org", "vlay:브이레이:vlay-head:조직장"];
 const seedDev = (ctx, patch) => seedPersona(ctx.orgDir, { id: "dev", org: "vlay", name: "개발자", role: "developer", mission: "코드를 고칩니다", owns: ["code", "docs"], ...patch });
 const PLAIN = { kind: "plain", reversible: "yes", withinGoal: true, withinBudget: true };
+const LEARN = {
+	preferences: [{ text: "짧은 보고", evidence: ["세션 3건"] }],
+	corrections: [{ text: "아침 회의 없음", evidence: ["세션 1건"] }],
+};
+const PLACE = { week: "2026-12-14", placements: [{ org: "product", goalId: "w1", start: "2026-12-15T05:00:00Z", end: "2026-12-15T05:30:00Z" }] };
 
 function fakeTimers(clock) {
 	const timers = new Map();
@@ -402,10 +407,10 @@ test("`org` resolves its session as the CLI does: --session, then INBOX_SESSION,
 	assert.deepEqual(await pause(["--owner"], { INBOX_SESSION: "nobody" }), [0, "ok paused"]);
 });
 
-async function runMapped(argv, { call = assert.fail, env = {}, readFile = assert.fail } = {}) {
+async function runMapped(argv, { call = assert.fail, env = {}, readFile = assert.fail, fetchImpl, runImpl } = {}) {
 	const lines = [];
 	const errors = [];
-	const code = await runOrg(argv, { call, env, readFile, cwd: ".", uuid: () => "u", sessionOf: () => ({ id: null }),
+	const code = await runOrg(argv, { call, env, readFile, cwd: ".", uuid: () => "u", sessionOf: () => ({ id: null }), fetchImpl, runImpl,
 		out: (line) => lines.push(line), err: (line) => errors.push(line) });
 	return { code, lines, errors };
 }
@@ -421,6 +426,10 @@ for (const [argv, verb, args, result, line, input] of [
 	[["team", "remove", "product"], "team.remove", { org: "product" }, { orgId: "product", headId: "h-1" }, "ok product"],
 	[["startup", "resume"], "startup.resume", {}, { epoch: 2 }, "ok 2"],
 	[["fire", "c-1"], "persona.fire", { personaId: "c-1" }, { personaId: "c-1" }, "ok c-1"],
+	[["owner", "learn", "--file", "items.json"], "owner.learn", LEARN, { changed: true, added: 2, skipped: [] }, "ok 2 added", LEARN],
+	[["owner", "learn", "--file", "pref.json"], "owner.learn", { preferences: LEARN.preferences }, { changed: false, added: 0, skipped: [] }, "ok unchanged", { preferences: LEARN.preferences }],
+	[["owner", "forget", "--list", "corrections", "--text", "짧게"], "owner.forget", { list: "corrections", text: "짧게" }, { removed: true }, "ok"],
+	[["week", "place", "--file", "plan.json"], "week.place", PLACE, { week: "2026-12-14", placements: 1, minutes: 30, unplaced: [] }, "ok 2026-12-14 1 placements 30 minutes", { ...PLACE, note: "ignored" }],
 ]) {
 	test(`org ${argv.join(" ")} maps to ${verb} and prints its result`, async () => {
 		const sent = [];
@@ -476,12 +485,49 @@ test("org owner observe writes the summary and never calls the server", async (t
 	].map((row) => `${JSON.stringify(row)}\n`).join(""));
 	const summaryPath = path.join(env.OMO_ORG_HOME, "office", "owner", "observe.json");
 	const text = await runMapped(["owner", "observe"], { env });
-	assert.deepEqual(text, { code: 0, lines: ["ok 1 sessions 1 messages 1 projects"], errors: [] });
+	assert.deepEqual(text, { code: 0, lines: ["ok 1 sessions 1 messages 1 projects 0 sources 0 unavailable"], errors: [] });
 	const json = await runMapped(["owner", "observe", "--json"], { env });
 	assert.equal(json.code, 0);
 	const summary = JSON.parse(json.lines[0]);
 	assert.deepEqual(summary, JSON.parse(fs.readFileSync(summaryPath, "utf8")));
 	assert.equal(summary.recent.projects[0].name, "project");
+});
+
+test("a refused org week place prints the code and the index, and with --json the answer", async () => {
+	const json = { ok: false, code: "overlap", message: "placement 2", index: 2 };
+	const call = async () => ({ status: 409, json });
+	const readFile = () => JSON.stringify(PLACE);
+	assert.deepEqual(await runMapped(["week", "place", "--file", "plan.json"], { call, readFile }), { code: 1, lines: [], errors: ["overlap 2"] });
+	const raw = await runMapped(["week", "place", "--file", "plan.json", "--json"], { call, readFile });
+	assert.equal(raw.code, 1);
+	assert.deepEqual(JSON.parse(raw.errors[0]), json);
+});
+
+test("org owner observe counts its sources and never shows a secret, the key, the machine or an argv element", async (t) => {
+	const tmp = makeTmpHome("org-cli-sources-");
+	t.after(tmp.cleanup);
+	const key = "test-key-placeholder";
+	const argv = ["C:/fake/remote-exec.exe", "exec", "--on", "pc-under-test", "--"];
+	const env = { OMO_ORG_HOME: path.join(tmp.home, "org"), INBOX_AGENT_DIR: path.join(tmp.home, "agent"), SCREENPIPE_API_KEY: key };
+	const sources = path.join(env.OMO_ORG_HOME, "office", "owner", "sources.json");
+	fs.mkdirSync(path.dirname(sources), { recursive: true });
+	fs.writeFileSync(sources, JSON.stringify({ v: 1, sources: [{ kind: "remote", id: "회사", argv }, { kind: "screen-here", id: "화면" }] }));
+	const b64 = (text) => Buffer.from(text).toString("base64");
+	// A name that holds a path is dropped whole; the plain program name is kept.
+	const stdout = ["omo-screen 1", "title:QA-SECRET-TITLE", "url:https://secret.example/x", "cell:2:9:5",
+		`app:9:${b64("C:\\QA-SECRET\\Notes.exe")}`, `app:5:${b64("Code.exe")}`, "end"].join("\n");
+	const runImpl = async () => ({ code: 0, stdout, timedOut: false });
+	const fetchImpl = async (url, init) => {
+		assert.equal(init.headers.authorization, `Bearer ${key}`);
+		return new Response(JSON.stringify({ error: `QA-SECRET ${url}` }), { status: 403 });
+	};
+	const got = await runMapped(["owner", "observe"], { env, runImpl, fetchImpl });
+	assert.deepEqual(got, { code: 0, lines: ["ok 0 sessions 0 messages 0 projects 2 sources 1 unavailable"], errors: ["owner source 화면: refused"] });
+	const json = await runMapped(["owner", "observe", "--json"], { env, runImpl, fetchImpl });
+	for (const text of [...got.lines, ...got.errors, ...json.lines, ...json.errors]) {
+		for (const secret of ["QA-SECRET", "secret.example", key, "127.0.0.1", ...argv]) assert.ok(!text.includes(secret), secret);
+	}
+	assert.deepEqual(JSON.parse(json.lines[0]).screens[0].apps, [{ name: "Code.exe", count: 5 }]);
 });
 
 test("org survey report rejects a file missing any required section", async (t) => {

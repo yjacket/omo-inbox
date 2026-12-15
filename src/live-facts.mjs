@@ -9,6 +9,8 @@ const VENDOR_LABEL = { webspeech: "브라우저 음성", "openai-live": "GPT-Liv
 const PAID_STATE = { in_use: () => "사용 중", off: () => "꺼짐", no_key: () => "키 없음", failed: (reason) => `시작 실패(${reason})`, ready: () => "쓸 수 있음" };
 const WEEKDAY = ["일", "월", "화", "수", "목", "금", "토"];
 const STARTUP_STAGE = { survey: "조사", consult: "컨설팅", plan: "조직안", done: "끝" };
+const OWNER_NOW = { active: "활동 시간대", quiet: "조용한 시간대", other: "그 밖" };
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 const chiefOf = (state) => state.personas.find((persona) => persona.kind === "chief");
 
@@ -49,6 +51,24 @@ function dateLine(nowMs, tz) {
 	return `${date} ${WEEKDAY[at.getUTCDay()]} ${pad(at.getUTCHours())}:${pad(at.getUTCMinutes())} (${tz})`;
 }
 
+function ownerLines({ routine, now, day, profile, week }, nowMs, tz) {
+	const lines = [...routine.lines];
+	if (Object.hasOwn(OWNER_NOW, now)) lines.push(`지금: ${OWNER_NOW[now]}`);
+	for (const [key, label] of [["preferences", "선호"], ["corrections", "정정"]]) {
+		for (const { text } of (profile[key] ?? []).slice(-5)) lines.push(`${label}: ${text.slice(0, 80)}`);
+	}
+
+	const offset = tzOffsetMin(tz) * 60 * 1000;
+	const hhmm = (ms) => new Date(ms + offset).toISOString().slice(11, 16);
+	const today = (week.placements ?? [])
+		.map(({ start, end, title }) => ({ start: Date.parse(start), end: Date.parse(end), title }))
+		.filter(({ start, end }) => start >= day.start && start < day.start + DAY_MS && end > nowMs)
+		.slice(0, 5);
+	if (today.length) lines.push(`오늘 내 시간: ${today.map(({ start, end, title }) => `${hhmm(start)}-${hhmm(end)} ${title}`).join(", ")}`);
+	if (week.unplaced?.length) lines.push(`못 놓은 내 시간: ${week.unplaced.map(({ title, minutes }) => `${title} ${minutes}분`).join(", ")}`);
+	return lines;
+}
+
 export function liveFacts({ state, runtime, timing, nowMs, tz }) {
 	const lines = ["[나]"];
 	if (state) {
@@ -59,6 +79,7 @@ export function liveFacts({ state, runtime, timing, nowMs, tz }) {
 		lines.push("역할: 소유자의 음성비서");
 	}
 	lines.push("[조직]", ...organizationLines(state));
+	if (state?.owner) lines.push("[소유자]", ...ownerLines(state.owner, nowMs, tz));
 	const { model, thinking } = runtime.brain;
 	const slash = model.lastIndexOf("/");
 	const name = slash < 0 ? model : `${model.slice(slash + 1)} (${model.slice(0, slash)})`;

@@ -353,6 +353,12 @@
 		.chip-ok, .rec { background: rgb(var(--ok-rgb) / 0.14); color: var(--ok); }
 		.chip-blocked { background: rgb(var(--danger-rgb) / 0.14); color: var(--danger); }
 
+		/* 나: the routine as lines, each learned item with its evidence folded, each source with its state */
+		ul.rows { list-style: none; padding: 0; }
+		[data-unplaced] { margin: 0 var(--s1); }
+		.evidence > summary { display: inline-flex; align-items: center; gap: var(--s2); min-height: var(--tap); font-size: var(--fs-cap); color: var(--ink-2); }
+		.evidence .plain { font-size: var(--fs-cap); color: var(--ink-2); overflow-wrap: anywhere; }
+
 		.goal-tree { margin: 0; padding-inline-start: var(--s4); }
 		.org-goals { margin-top: var(--s3); }
 		.goal-tree li + li, .goal-tree .goal-tree { margin-top: var(--s1); }
@@ -637,6 +643,7 @@
 					<a href="#decide">내 결정<span class="count" id="decideCount" hidden></span></a>
 					<a href="#work">일</a>
 					<a href="#calendar">일정</a>
+					<a href="#me">나</a>
 					<a href="#settings">설정</a>
 				</nav>
 				<div class="cols" id="cols">
@@ -666,6 +673,10 @@
 							<div class="sec-head"><h2 id="calendarTitle">일정</h2><span class="sum" id="calendarSum"></span></div>
 							<div class="notice" id="calendarError" role="status" hidden><span>불러오지 못했습니다</span><button type="button" data-retry>다시 시도</button></div>
 							<div class="sec-body" id="calendarBody" aria-busy="true"><div class="sk" aria-hidden="true"><i></i><i></i></div></div>
+						</section>
+						<section class="sec" id="me" aria-labelledby="meTitle">
+							<div class="sec-head"><h2 id="meTitle">나</h2></div>
+							<div class="sec-body" id="meBody"></div>
 						</section>
 						<section class="sec" id="settings" aria-labelledby="settingsTitle">
 							<div class="sec-head"><h2 id="settingsTitle">설정</h2></div>

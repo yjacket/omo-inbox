@@ -25,7 +25,7 @@ test("each render starts with its layer marker and id", () => {
 	assert.equal(firstLine(renderGlobal({ cli })), "<!-- omo-org layer=global v=1 id=global -->");
 	assert.equal(firstLine(renderOrg(org, { cli })), "<!-- omo-org layer=org v=2 id=dev -->");
 	assert.equal(firstLine(renderPersona(persona, org, { cli })), "<!-- omo-org layer=persona v=1 id=writer -->");
-	assert.equal(firstLine(renderVoice()), "<!-- omo-org layer=voice v=2 id=voice -->");
+	assert.equal(firstLine(renderVoice()), "<!-- omo-org layer=voice v=3 id=voice -->");
 });
 
 test("the chief charter renders the survey and consultant hire commands from cli", () => {
@@ -33,7 +33,7 @@ test("the chief charter renders the survey and consultant hire commands from cli
 	for (const command of ["docket show <id>", "owner observe", "survey report --file <file>", "consultant hire --name <name>", "docket done <id>"]) {
 		assert.ok(text.includes(`${cli} org ${command}`), command);
 	}
-	assert.equal(firstLine(text), "<!-- omo-org layer=persona v=2 id=chief -->");
+	assert.equal(firstLine(text), "<!-- omo-org layer=persona v=3 id=chief -->");
 });
 
 test("the consultant charter renders the plan command and the consultant marker", () => {
@@ -144,9 +144,9 @@ test("D11 a charter file with a lower layer version is rewritten whole, the same
 	const agents = path.join(home, "AGENTS.md");
 	const team = path.join(home, org.id, "AGENTS.md");
 	const chiefFile = path.join(home, "office", "chief", "AGENTS.md");
-	fs.writeFileSync(voice, "<!-- omo-org layer=voice v=1 id=voice -->\n# 옛 규칙\n");
+	fs.writeFileSync(voice, "<!-- omo-org layer=voice v=2 id=voice -->\n# 옛 규칙\n");
 	fs.writeFileSync(team, `<!-- omo-org layer=org v=1 id=dev -->\n# ${org.name}\n`);
-	fs.writeFileSync(chiefFile, "<!-- omo-org layer=persona v=1 id=chief -->\n# 옛 규칙\n");
+	fs.writeFileSync(chiefFile, "<!-- omo-org layer=persona v=2 id=chief -->\n# 옛 규칙\n");
 	const ownerLine = "\n소유자가 덧붙인 줄\n";
 	fs.writeFileSync(agents, fs.readFileSync(agents, "utf8") + ownerLine);
 	const io = fsIo();
@@ -161,4 +161,58 @@ test("D11 a charter file with a lower layer version is rewritten whole, the same
 	const again = fsIo();
 	scaffold({ home, registry, cli, ...again });
 	assert.deepEqual(again.writes, []);
+});
+
+const OWNER_FACTS = {
+	lines: ["Late routine sample", "Quiet routine sample"],
+	preferences: Array.from({ length: 11 }, (_, i) => `Preference<${i}>`),
+	corrections: Array.from({ length: 11 }, (_, i) => `Correction<${i}>`),
+};
+
+test("chief facts end with the routine, newest ten preferences and newest ten corrections", () => {
+	const block = renderPersona(chief, null, { cli, owner: OWNER_FACTS }).split(FACTS_END)[0];
+	const lines = block.trimEnd().split("\n").slice(-3);
+	assert.ok(lines[0].endsWith(OWNER_FACTS.lines.join(" / ")));
+	assert.ok(lines[1].endsWith(OWNER_FACTS.preferences.slice(-10).join("; ")));
+	assert.ok(lines[2].endsWith(OWNER_FACTS.corrections.slice(-10).join("; ")));
+});
+
+for (const p of [head, persona, consultant]) {
+	test(`${p.kind} charter ignores owner data`, () => {
+		assert.equal(renderPersona(p, org, { cli, owner: OWNER_FACTS }), renderPersona(p, org, { cli }));
+	});
+}
+
+test("chief docket rules name the owner learn and week place commands using cli", () => {
+	const text = renderPersona(chief, null, { cli });
+	for (const command of ["docket show <id>", "owner learn --file <file>", "week place --file <file>", "docket done <id>"]) {
+		assert.ok(text.includes(`${cli} org ${command}`), command);
+	}
+	assert.ok(text.includes("`forgotten`"));
+});
+
+test("consultant rules name both week owner-time fields and the channel facts", () => {
+	const text = renderPersona(consultant, null, { cli });
+	for (const field of ["ownerMinutes", "channel", "owner.channels"]) assert.ok(text.includes(`\`${field}\``), field);
+});
+
+test("changing an owner preference changes only the chief charter's facts", (t) => {
+	const { home, cleanup } = makeTmpHome("org-charter-owner-");
+	t.after(cleanup);
+	const registry = { orgs: [org], personas: [head, persona, chief, consultant] };
+	const file = path.join(home, "office", "chief", "AGENTS.md");
+	const io = fsIo();
+	scaffold({ home, registry, cli, owner: OWNER_FACTS, ...io });
+	const edited = `${io.read(file)}\nKeep this note\n`;
+	fs.writeFileSync(file, edited);
+	const next = fsIo();
+	const owner = { ...OWNER_FACTS, preferences: [...OWNER_FACTS.preferences, "Newest preference"] };
+	scaffold({ home, registry, cli, owner, ...next });
+	assert.deepEqual(next.writes, [file]);
+	assert.ok(next.read(file).split(FACTS_END)[0].includes(owner.preferences.at(-1)));
+	assert.equal(next.read(file).split(FACTS_END)[1], edited.split(FACTS_END)[1]);
+});
+
+test("the voice charter names the owner facts block", () => {
+	assert.ok(renderVoice().includes("`[소유자]`"));
 });

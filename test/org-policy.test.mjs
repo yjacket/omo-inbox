@@ -218,3 +218,40 @@ test("tzOffsetMin reads a signed offset and refuses anything else", () => {
 		assert.throws(() => tzOffsetMin(bad), { name: "OrgError", code: "bad_tz" }, String(bad));
 	}
 });
+
+test("the default policy follows the routine", () => {
+	assert.equal(DEFAULT_POLICY.nudge.quiet, "auto");
+});
+
+test("the default policy sets 90 owner minutes with 30-minute slots", () => {
+	assert.deepEqual(DEFAULT_POLICY.owner, { minutesPerDay: 90, slotMinutes: 30 });
+});
+
+test("old policies gain owner defaults without losing a stored fixed window", () => {
+	const quiet = { from: "21:30", to: "06:15" };
+	const loaded = loadPolicy({ nudge: { quiet } });
+	assert.deepEqual(loaded.owner, { minutesPerDay: 90, slotMinutes: 30 });
+	assert.deepEqual(loaded.nudge.quiet, quiet);
+	assert.deepEqual(validatePolicy(loaded), []);
+});
+
+test("validatePolicy only accepts auto, null or a window with two HH:MM strings", () => {
+	for (const quiet of ["night", false, { from: "24:00", to: "08:00" }, { from: ["23:00"], to: "08:00" }]) {
+		assert.deepEqual(validatePolicy(loadPolicy({ nudge: { quiet } })), [{ code: "bad_quiet", path: "nudge.quiet" }]);
+	}
+	assert.deepEqual(validatePolicy(loadPolicy({ nudge: { quiet: null } })), []);
+});
+
+test("validatePolicy requires an owner slot between 5 and 120 minutes that divides a day", () => {
+	for (const slotMinutes of [7, 4, 121, 7.5, "30"]) {
+		assert.deepEqual(validatePolicy(loadPolicy({ owner: { slotMinutes } })), [{ code: "bad_owner_time", path: "owner.slotMinutes" }]);
+	}
+	for (const slotMinutes of [5, 120]) assert.deepEqual(validatePolicy(loadPolicy({ owner: { slotMinutes } })), []);
+});
+
+test("validatePolicy requires an integer owner time limit from zero to 1440 minutes", () => {
+	for (const minutesPerDay of [-1, 1441, 1.5, "90"]) {
+		assert.deepEqual(validatePolicy(loadPolicy({ owner: { minutesPerDay } })), [{ code: "bad_owner_time", path: "owner.minutesPerDay" }]);
+	}
+	for (const minutesPerDay of [0, 1440]) assert.deepEqual(validatePolicy(loadPolicy({ owner: { minutesPerDay } })), []);
+});

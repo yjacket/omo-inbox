@@ -28,7 +28,7 @@ const PLAN_KEYS = new Set(["v", "summary", "teams"]);
 const TEAM_KEYS = new Set(["id", "name", "finalGoals", "budget", "head", "roles", "goals"]);
 const HEAD_KEYS = new Set(["id", "name", "mission", "model", "thinking", "budget"]);
 const ROLE_KEYS = new Set([...HEAD_KEYS, "job"]);
-const GOAL_KEYS = new Set(["id", "period", "title", "weight", "parent", "target", "due"]);
+const GOAL_KEYS = new Set(["id", "period", "title", "weight", "parent", "target", "due", "ownerMinutes", "channel"]);
 const PARENT_PERIOD = { year: null, quarter: "year", month: "quarter", week: "month" };
 // The order of the checks; the first error after sorting is the one a verb answers with.
 const CODE_ORDER = [
@@ -219,6 +219,8 @@ export function normalizePlan(plan, { seeds }) {
 				parent: trim(goal.parent) ?? null,
 				target: goal.target ?? null,
 				due: goal.due ?? null,
+				...(Object.hasOwn(goal, "ownerMinutes") ? { ownerMinutes: goal.ownerMinutes } : {}),
+				...(Object.hasOwn(goal, "channel") ? { channel: goal.channel } : {}),
 			})),
 		})),
 	};
@@ -265,7 +267,10 @@ export function planLines(plan) {
 		lines.push(`${team.name} · 리더 ${team.head?.name ?? "없음"} · 주 $${team.budget}`);
 		if ((team.finalGoals ?? []).length > 0) lines.push(`  최종 목표: ${team.finalGoals.join(", ")}`);
 		for (const role of team.roles ?? []) lines.push(`  ${role.name}: ${role.job}`);
-		for (const [goal, depth] of goalTree(team.goals ?? [])) lines.push(`${"  ".repeat(depth + 1)}목표: ${goal.title}`);
+		for (const [goal, depth] of goalTree(team.goals ?? [])) {
+			const ownTime = goal.period === "week" && goal.ownerMinutes > 0 ? ` · 내 시간 ${goal.ownerMinutes}분` : "";
+			lines.push(`${"  ".repeat(depth + 1)}목표: ${goal.title}${ownTime}`);
+		}
 	}
 	return lines;
 }

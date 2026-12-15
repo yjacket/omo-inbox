@@ -23,14 +23,15 @@ const REWRITTEN_FORMS = new Set(["short", "split", "full", "default-veto"]);
 
 const digestOf = (value) => createHash("sha256").update(JSON.stringify(value)).digest();
 
-export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, calendar, usage, registry, policy, nowMs, last }) {
+export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, calendar, usage, registry, policy, nowMs, last, routine }) {
 	const out = { commands: [], dockets: [], notices: [], reminders: [], telemetry: [] };
 	const issued = { ...last?.issued };
 	const { minGapMin, maxPerDay, vetoMin, parkedDays, quiet } = policy.nudge;
 	const tzOffsetMin = offsetOfTz(policy.tz);
 	const staleMs = policy.audit.staleHours * HOUR_MS;
 	const pushes = (last?.pushes ?? []).filter((at) => pushesToday([at], nowMs, tzOffsetMin) === 1);
-	const quietNow = nextNudgeAt({ nowMs, quiet, tzOffsetMin }) > nowMs;
+	const blocked = (urgency) => nextNudgeAt({ nowMs, quiet, tzOffsetMin, routine, urgency }) > nowMs;
+	const held = { now: blocked("now"), soon: blocked("soon") };
 	const personas = new Map(registry.personas.map((persona) => [persona.id, persona]));
 	const orgs = new Map(registry.orgs.map((org) => [org.id, org]));
 	const chief = registry.personas.find((persona) => persona.kind === "chief");
@@ -87,7 +88,7 @@ export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, c
 
 	const shown = (proposal, via, form) => {
 		const minGap = form === "default-veto" ? Math.max(minGapMin, vetoMin) : minGapMin;
-		const nextAt = nextNudgeAt({ nowMs, lastNudgeAt: nowMs, minGapMin: minGap, quiet, tzOffsetMin });
+		const nextAt = nextNudgeAt({ nowMs, lastNudgeAt: nowMs, minGapMin: minGap, quiet, tzOffsetMin, routine, urgency: "now" });
 		command("proposal.shown", { proposalId: proposal.id, at: nowMs, via, nextAt, form });
 	};
 
@@ -98,7 +99,7 @@ export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, c
 		const due = isDue(proposal, {
 			nowMs,
 			maxPerDay,
-			nextNudgeAt: (at) => nextNudgeAt({ nowMs: at, lastNudgeAt, minGapMin, quiet, tzOffsetMin }),
+			nextNudgeAt: (at) => nextNudgeAt({ nowMs: at, lastNudgeAt, minGapMin, quiet, tzOffsetMin, routine, urgency: "now" }),
 			pushesToday: (times, at) => pushesToday(times, at, tzOffsetMin),
 		});
 		if (!due) return;
@@ -300,11 +301,12 @@ export function sweep({ items, events, proposals, dockets, topics, goalsByOrg, c
 	}
 
 	// One per sweep: never shown first, then urgent, then shown longest ago; the stable sort keeps the sweep's order.
+	const sendable = candidates.filter((candidate) => !held[candidate.notice.urgency === "now" ? "now" : "soon"]);
 	let chosen;
-	if (!quietNow && candidates.length > 0 && pushesToday(pushes, nowMs, tzOffsetMin) < maxPerDay) {
+	if (sendable.length > 0 && pushesToday(pushes, nowMs, tzOffsetMin) < maxPerDay) {
 		const seen = (candidate) => Number(candidate.shownAt > 0);
 		const urgent = (candidate) => Number(candidate.notice.urgency === "now");
-		[chosen] = candidates.sort((a, b) => seen(a) - seen(b) || urgent(b) - urgent(a) || a.shownAt - b.shownAt);
+		[chosen] = sendable.sort((a, b) => seen(a) - seen(b) || urgent(b) - urgent(a) || a.shownAt - b.shownAt);
 		out.notices.push(chosen.notice);
 	}
 

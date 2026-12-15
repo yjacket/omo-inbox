@@ -136,7 +136,10 @@ Overrides for tests and sandboxes: `INBOX_USER_HOME` (user home, default `os.hom
 | `handback` | `<step>: <result>` lines | 0 switched; 1 skipped or failed |
 | `install [--from-package] [--no-tailscale] [--no-autostart]`, `uninstall`, `doctor` | `<step>: <result>` lines | 0 ok; 1 any failed |
 | `org init --chief <id>:<name> [--org <id>:<name>:<headId>:<headName> ...] [--model <id>] [--thinking <level>] [--confidential] [--paused]` | `ok <home>`; without `--org` the home holds only the chief | 0; 1 refused (code on stderr); 2 usage error |
-| `org owner observe [--json]` | `ok <sessions> sessions <ownerMessages> messages <projects> projects`; with `--json` the summary. Runs here, never calls the server | 0; 1 |
+| `org owner observe [--json]` | `ok <sessions> sessions <ownerMessages> messages <projects> projects <n> sources <m> unavailable`; with `--json` the summary. Runs here, never calls the server; also reads `office/owner/sources.json` of the org home and `SCREENPIPE_API_KEY` of its own environment | 0; 1 |
+| `org owner learn --file <items.json>` | `ok <added> added` or `ok unchanged` (`owner.learn` with the file's `preferences` and `corrections`; the chief only) | 0; 1; 2 |
+| `org owner forget --list <preferences\|corrections> --text <text>` | `ok` | 0; 1; 2 |
+| `org week place --file <plan.json>` | `ok <week> <placements> placements <minutes> minutes`; a refusal prints `<code> <index>` | 0; 1; 2 |
 | `org survey report --file <report.json>` | `ok <surveyId>` | 0; 1; 2 |
 | `org consultant hire --name <name> [--mission <text>]` | `ok <personaId>` | 0; 1; 2 |
 | `org plan propose --file <plan.json>` | `ok <proposalId> <revision>` | 0; 1; 2 |
@@ -155,7 +158,7 @@ Overrides for tests and sandboxes: `INBOX_USER_HOME` (user home, default `os.hom
 | `org demand <id> --to <headId> --defect --want` | `ok` | 0; 1; 2 |
 | `org decide <proposalId> --choice <value> --reason <text>` or `--to-owner` | `ok` (the chief secretary's proxy answer is `proposal.answer`; `--to-owner` is `proposal.escalate`) | 0; 1; 2 |
 | `org propose-revise <proposalId> --form --file` (the file holds wording: `{question?, text?, speakable?}`; an attempt to change options or targets returns `bad_revision`) | `ok <proposalId> <n>` | 0; 1; 2 |
-| `org goal set --org --file`, `org goal rm --org <org> <goalId>` | `ok`, or `ok <proposalId>` when a head asked | 0; 1; 2 |
+| `org goal set --org --file`, `org goal rm --org <org> <goalId>` | `ok`, or `ok <proposalId>` when a head asked. The goal file may carry `ownerMinutes` and `channel`. | 0; 1; 2 |
 | `org budget set <orgOrPersonaId> <usd>` | `ok` | 0; 1; 2 |
 | `org calendar put --file`, `org calendar rm <id>`, `org calendar sync --org <id>` | `ok` (`sync` pulls that remote organization's export now) | 0; 1; 2 |
 | `org export --org <id>` | the export JSON | 0; 1; 2 |
@@ -297,6 +300,8 @@ One page for talking with the voice assistant. Tap the big button once to start.
 
 The organization board starts with a form that asks only the chief's name, plus a confidentiality switch. While the organization starts itself, a stage line above the columns shows `조사`, `컨설팅`, `조직안` or `끝`, with a `대기` chip and a `다시 진행` button when the flow is held. The organization-plan card lists every team with its head, weekly budget and final goals, every person with one line of work, and every goal under its parent. Each local team block has `이름 바꾸기` and `없애기` (with an inline confirm; a `busy` answer shows its IDs in the block). After setup it shows each head, budget and quarterly, monthly and weekly goals as a tree. When no such goals exist for an organization, use `설정` to add them. The persona list shows budgets and lets the owner change the model and thinking level. The board also shows open decisions (first on phones), open work, the calendar with conflicts, voice settings, and pause/resume.
 
+The `나` section shows the owner's routine lines (`아직 모름` while the routine is unknown), what the chief learned (each preference and correction with `삭제`), each source with its state and reason, and a line for own time that couldn't be placed. In `일정` the week plan's items carry the chip `내 시간` with the goal's title and the team's name. The goal form has `내 시간(분)` for a week goal.
+
 ## Brief
 The brief answers three things in a few short lines, written to be read on the phone or heard: where each session stands, what waits on your decision, and what was put off. `inbox brief`, `GET /api/brief` and the card on `/` show the same text.
 
@@ -385,6 +390,9 @@ The organization lives in its own home (see Organization, Org home):
   office/survey/<id>.json                                  survey reports (tracked)
   office/startup.json                                      start-up state (not tracked)
   office/owner/observe.json  office/owner/observe-state.json   survey summary and observer state (not tracked)
+  office/owner/sources.json                                the owner's screen sources (not tracked)
+  office/owner/profile.json                                what the chief learned about the owner (tracked)
+  office/owner/routine.json  office/owner/duty.json  office/owner/weekplan.json   routine, duty marks, week plan record (not tracked)
   <org>/AGENTS.md  <org>/goals.json                        layer 2 and the goals
   <org>/<personaId>/AGENTS.md                              layer 3: the persona home and session cwd
   calendar.json
@@ -397,7 +405,7 @@ The organization lives in its own home (see Organization, Org home):
   paused                   present = no tick
   .gitignore
 ```
-Git tracks only the definition files (`registry.json`, `policy.json`, `voice.md`, every `AGENTS.md`, `goals.json`, `improve/`) and the survey reports (`office/survey/`); `.gitignore` lists the record paths, and every commit names its paths.
+Git tracks only the definition files (`registry.json`, `policy.json`, `voice.md`, every `AGENTS.md`, `goals.json`, `improve/`) the survey reports (`office/survey/`) and the owner profile (`office/owner/profile.json`); `.gitignore` lists the record paths, and every commit names its paths. A new home's `.gitignore` also lists `office/startup.json` and the untracked `office/owner/` files. A calendar item with `source: "chief"` is the owner's own time from the week plan and also carries `goalId` and `week`.
 
 Each charter layer file carries a version marker. When a newer app ships a higher version, the file is rewritten with the new text, and git keeps the old text. With the same version only the facts are merged. The server runs this check once when the organization starts.
 
@@ -465,19 +473,19 @@ Server on `127.0.0.1:4387`. All POSTs need `content-type: application/json` and 
 | GET | `/api/threads/<sid>/episodes/<key>` | read | `{request, lines: [{id, at, text, headline}], final: {id, at, text} \| null}` in order; a last line equal to the final is not repeated |
 | GET | `/api/items/<itemId>` | read | the item with its status and delivered deliveryIds |
 | GET | `/live`, `/org` | read | live page, organization page |
-| GET | `/api/org/state` | read | `{exists, paused, policy, orgs, personas, personaSessions, counts, openProposals, oldestWaitMs, waiting, startup}`: `startup` is `null` or `{stage, held, epoch, since, round, consultantId, proposalId, surveyId, observedAt}`; each organization with `goals`, `usedUsd` and `budgetLevel`, each persona with `usedUsd`, `budgetLevel`, `running` and `memoryReady` |
+| GET | `/api/org/state` | read | `{exists, paused, policy, orgs, personas, personaSessions, counts, openProposals, oldestWaitMs, waiting, startup, owner}`: `startup` is `null` or `{stage, held, epoch, since, round, consultantId, proposalId, surveyId, observedAt}`; each organization with `goals`, `usedUsd` and `budgetLevel`, each persona with `usedUsd`, `budgetLevel`, `running` and `memoryReady`; `owner` is `{routine: {known, at, lines, quiet, channels}, now, day, sources, profile, week}`: `now` is `active`, `quiet`, `other` or `unknown`, `sources` holds `{id, kind, state, reason}`, and `week` holds this week's placements and what couldn't be placed. It holds no table of counts |
 | GET | `/api/org/work` | read | `{items}` in the server's rank order; `?state=`, `?org=`, `?assignee=` filter |
 | GET | `/api/org/work/<id>` | read | one work item; with `?session=<sid>` only for that record's session, else 403 |
 | GET | `/api/org/dockets/<id>` | read | the docket; `?session=<sid>` as above |
 | GET | `/api/org/topics` | read | the topic tree |
 | GET | `/api/org/digest` | read | `{items}`, the digest; `?limit=` |
 | GET | `/api/org/proposals` | read | `{items}`; `?state=`, `?org=`, `?workId=`, `?family=` filter |
-| GET | `/api/org/calendar` | read | `{items, conflicts}`; `?from=`, `?to=` |
+| GET | `/api/org/calendar` | read | `{items, conflicts}`; `?from=`, `?to=`; an item may carry `source: "chief"`, `goalId` and `week` |
 | GET | `/api/org/export` | read | busy slots and counts for the other PC (titles only when `export.titles` is true) |
 | GET | `/api/org/metrics` | read | metrics; `?from=`, `?to=` in epoch ms |
 | GET | `/api/org/cycles` | read | `{items}`, the improvement cycles |
 | GET | `/api/live/conversation/<id>` | feedback | the conversation's events, for resume |
-| POST | `/api/org/cmd` | feedback | `{commandId, sessionId?, owner?, verb, args, confirm?}` -> `{ok: true, result}` or `{ok: false, code, message}`. A confirmed message to a session is sent by the server, once, and its result carries `delivered`. Start-up verbs: `survey.report {report}` -> `{surveyId}`, `consultant.hire {name, mission?}` -> `{personaId}`, `plan.propose {plan}` -> `{proposalId, revision}`, `team.add {name, head: {name, id?, mission?, model?, thinking?, budget?}, id?, finalGoals?, budget?}` -> `{orgId, headId}`, `team.rename {org, name}` -> `{orgId}`, `team.remove {org}` -> `{orgId, headId}`, `startup.resume {}` -> `{epoch}`. An orgplan `proposal.answer` needs a confirm grant for the displayed `cardEpoch` |
+| POST | `/api/org/cmd` | feedback | `{commandId, sessionId?, owner?, verb, args, confirm?}` -> `{ok: true, result}` or `{ok: false, code, message}`. A confirmed message to a session is sent by the server, once, and its result carries `delivered`. Start-up verbs: `survey.report {report}` -> `{surveyId}`, `consultant.hire {name, mission?}` -> `{personaId}`, `plan.propose {plan}` -> `{proposalId, revision}`, `team.add {name, head: {name, id?, mission?, model?, thinking?, budget?}, id?, finalGoals?, budget?}` -> `{orgId, headId}`, `team.rename {org, name}` -> `{orgId}`, `team.remove {org}` -> `{orgId, headId}`, `startup.resume {}` -> `{epoch}`. An orgplan `proposal.answer` needs a confirm grant for the displayed `cardEpoch` Owner verbs: `owner.learn {preferences?, corrections?}` (the chief) -> `{changed, added, skipped}`, `owner.forget {list, text}` (the owner) -> `{removed}`, `week.place {week, placements: [{org, goalId, start, end}]}` (the chief with its launched weekplan docket, or the system) -> `{week, placements, minutes, unplaced}`; a refused `week.place` carries `index`. `goal.set` takes `ownerMinutes` and `channel` on a week goal; `policy.set` takes `nudge.quiet`, `owner.minutesPerDay` and `owner.slotMinutes` |
 | POST | `/api/org/confirm` | feedback | `{subject: {type, id}, revision, choice}` -> `{token, expiresAt}`; refused with a session id |
 | POST | `/api/live/vendor` | feedback | `{convId}` -> `{vendor, limits, fallback}` (the choice only; no vendor is contacted; `fallback` is `{from, reason}` or `null`) |
 | POST | `/api/live/session` | feedback | `{convId, vendor, sdp?}`: openai-live gets the answer SDP, gemini-live gets `token`, `wsUrl` and `setup`; a vendor that isn't the current choice is refused with `vendor_changed`, and a paid vendor is refused with `no_watch` unless `/api/live/watch` was called for the conversation within the last 90 s |
@@ -656,6 +664,7 @@ Pushes follow the item kind and policy. A push is held for the hold time and can
 | cache reminder | yes | `config.json` `cacheLeadMinutes` (default 5) before the cache cools | open |
 
 - Title `🙋 <thread title>`; body the headline plus the ask, redacted, up to 120 characters. Tapping opens `/s/<sid>#<itemId>`; a notice from the organization opens the page it names under `/org` or `/live` instead. Notifications of one thread replace each other (`tag: s-<sid>`).
+- The organization's notices follow the owner's routine (see Proposals and nudges). Once an owner day it sends `owner:briefing`, titled `오늘 브리핑`, which opens `/org#me`. Its lines: decisions waiting, today's own time, own time that couldn't be placed, stalled work, and the start-up stage (`조직 준비: 조사`, `컨설팅` or `조직안`). A line shows only when it has something. The start-up stage goes only with another line, because each stage change has its own notice. With no other line, no briefing goes. Each briefing replaces the previous one.
 - Cache reminder: `🔥 캐시가 <n>분 뒤 식습니다`, once per item and warm-until time, only while the thread has no active goal and the item is still open.
 - After a server restart the schedule is rebuilt from open items; overdue holds fire at once for items under 60 minutes old.
 - Episodes: lines never push. Only the final pushes, with the usual 30 s hold, so one request gives one push.
@@ -755,6 +764,7 @@ pi.events.on("inbox:action", (event) => {
 - Every owner answer on either screen needs a one-time grant for the proposal, displayed revision and exact option value or non-blank answer text. Registry decisions and decisions with effects require the displayed `cardEpoch` when requesting a grant; the server does not substitute the current epoch. Naming an option or entering text without tapping does not answer. After a server restart, resume restores all open decisions the conversation showed, at the current revisions read from stored proposals.
 - Effect-bearing decisions check the displayed fingerprint before publishing changes. A stale revision, changed target, or unmet precondition refuses settlement without changing records. Owner HTTP proposal and report settlement (including `proposal.answer`, `work.decide`, and settlement aliases) is refused without a valid grant.
 - Each answer comes from a facts block the server builds for every turn: who is speaking (name, role, mission), the organization (running or paused, teams with their head, members and open goals, open work and waiting decisions), the runtime (voice vendor, brain model and thinking, the state of GPT-Live and Gemini, the previous reply's wait time, model time and call count) and the local date and time. Anything not in the facts or in a tool result is unknown: the chief says it doesn't know and never invents a cause, number or name. It reads waiting items (`next_item`) only when the owner asks for news, reports or what's waiting.
+- With an organization the facts also hold a `[소유자]` block: the routine lines, whether now is an active or a quiet hour, the 5 newest preferences and 5 newest corrections, today's own time and own time that couldn't be placed. The chief answers about the owner's day, preferences and own time from it.
 - The `org_overview` tool puts a `팀` card with the roster on screen.
 - When a talk starts, the chief greets first: its name, plus a paused organization or the number of waiting decisions. No greeting comes when the conversation had a turn in the last 10 minutes.
 - Turns that queue up while one is being answered are merged: the earlier ones get no reply (`merged: true`), and the last one is answered once with all their text.
@@ -788,6 +798,7 @@ An organization of agent personas that takes the owner's instructions and does t
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `v` | 1 | file format version |
+| `nudge.quiet` | `auto` | quiet hours: `auto` follows the owner's routine (23:00 to 08:00 while it's unknown), `{from, to}` is a fixed window, `null` is none. A home made before this version keeps its stored window until the owner sets `auto` |
 | `nudge.minGapMin` | 45 | minutes between two nudges of one decision (at least 5) |
 | `nudge.maxPerDay` | 6 | pushes a day |
 | `nudge.vetoMin` | 60 | the window of a chief-only default-veto form, in minutes |
@@ -816,6 +827,8 @@ An organization of agent personas that takes the owner's instructions and does t
 | `budget.seeds.role` | 25 | weekly USD of a new role persona |
 | `budget.seeds.chief` | 30 | weekly USD of the chief secretary |
 | `budget.seeds.consultant` | 30 | weekly USD of the consultant |
+| `owner.minutesPerDay` | 90 | the owner's own minutes the week plan may take on one local day |
+| `owner.slotMinutes` | 30 | the length of one placement slot (5 to 120, divides a day) |
 | `model.maxCallsPerHour` | 120 | model calls an hour |
 
 ### Start-up
@@ -834,7 +847,31 @@ The observer is `inbox org owner observe`. It runs outside the server, as its ow
 
 A survey report is `{summary, speakable, projects: [{name, what}], findings: [{claim, evidence: [{kind, ref, note?}]}]}`. Evidence kinds are `session`, `thread`, `project`, `count`, `file`, `commit` and `memory`. The report is refused with `bad_survey` when a field is missing or blank, a list is empty, a finding has no evidence, a key named `text`, `ocr` or `url` appears at any depth, or a limit is passed (30 projects, 40 findings). A valid report is stored as `office/survey/<id>.json` in one commit.
 
-A round that ends without progress counts. After three such rounds the flow is held (`held: "stalled"`); a rejected plan holds it too (`held: "rejected"`). While held no start-up docket is made. `inbox org startup resume` (or `다시 진행` on `/org`) clears the hold and starts a new epoch. Each stage change sends one notice: survey started, consultant hired, held. The plan card's own first notice tells the owner the plan arrived.
+A round that ends without progress counts. After three such rounds the flow is held (`held: "stalled"`); a rejected plan holds it too (`held: "rejected"`). While held no start-up docket is made. `inbox org startup resume` (or `다시 진행` on `/org`) clears the hold and starts a new epoch. Each stage change sends one notice: survey started, consultant hired, held. A survey notice that waited through quiet hours isn't sent once the survey is over. The plan card's own first notice tells the owner the plan arrived.
+
+### The owner
+The chief learns the owner's day and preferences from what he leaves on his machines.
+
+Sources. The owner writes `office/owner/sources.json`. It isn't tracked.
+```json
+{ "v": 1, "sources": [
+	{ "kind": "remote", "id": "회사", "argv": ["<path of herdr-core.exe>", "exec", "--on", "<machine>", "--"], "timeoutMs": 60000 },
+	{ "kind": "screen-here", "id": "화면", "url": "http://127.0.0.1:3030" }
+] }
+```
+- `remote` runs `argv` on this PC with a fixed PowerShell script after it (`powershell.exe -NoProfile -NonInteractive -EncodedCommand <base64>`). The script asks that machine's own Screenpipe. `argv` is 2 to 16 ASCII strings; `timeoutMs` is 1000 to 120000 (default 60000).
+- `screen-here` asks a Screenpipe on this PC. `url` must be `http` on `127.0.0.1`, `localhost` or `[::1]` (default `http://127.0.0.1:3030`).
+- `id` is the owner's name for the source: up to 20 letters, digits, spaces, `_` or `-`. It names the routine channel and the label on screen. `here` is reserved. An id can't be any part of an `argv` entry (the parts between `@ . : / \ = ,` and spaces), so a machine name never becomes one.
+- The file holds no key. Each machine's key stays in that machine's `SCREENPIPE_API_KEY`: the remote script reads it there, and `screen-here` reads it from the observer's environment. A key goes only to the Screenpipe of its own machine.
+- A bad entry is left out and the others stay. Codes: `bad_sources`, `bad_source`, `bad_id`, `reserved_id`, `duplicate_id`, `id_is_machine`, `bad_url`.
+
+What's read. Three fixed queries over the last 28 days of click and scroll events: counts per weekday and hour, the number of days, and application names with their counts (top 20). Only a plain program name is kept: letters, digits, spaces and `_ + # & ' ( ) -`, up to 60 characters, with at most a trailing `.exe` or `.app`. A path, a title, an address or a file name is dropped whole. Counts move into the policy time zone. Nothing else crosses machines, and nothing else is stored or shown: no window title, URL, screen text, element text, audio or file name. A source that can't be read is `unavailable` with a reason: `no_key`, `refused` (401 or 403), `timeout`, `unreachable`, `bad_answer` (also an answer over 256 KB) or `no_events`. A failed read keeps the last good one.
+
+Routine. The observer (`inbox org owner observe`) runs outside the server, at most once a day plus once per survey docket. It writes `office/owner/routine.json` from the last 28 days. Channel `here` is the owner's messages in this PC's engine sessions, and every source that has answered is one more channel. The routine is known once `here` has messages on 7 days. It holds each channel's active hours and weekdays and the quiet run, the longest run of hours active in no channel. Screens and facts show it as lines like `활동 시간대(여기): 13-22시` and `조용한 시간대: 06-12시`. The owner day starts when the quiet run ends (with a fixed window, at its end; with no quiet time, at local midnight). A day that was already served isn't served again when a rebuilt routine moves that start back. A `routine.json` that can't be used counts as an unknown routine, with one log line.
+
+Profile. `office/owner/profile.json` holds preferences and corrections, one line each, and every item needs evidence. Only the chief writes it, with `inbox org owner learn`. Each change is one commit, and a write that changes nothing writes nothing. Evidence may name an application and its count, nothing finer. Limits: 20 items a write, 160 characters a text, 200 an evidence string, 10 evidence strings kept per item, 60 items a list. The owner removes an item with `삭제` in `/org` (`owner.forget`). A removed item goes on the `forgotten` list and isn't learned again. A text is stored trimmed, with single spaces, and texts that differ only in spacing or case are one item. A `profile.json` that can't be used (not JSON, or an item without evidence) counts as absent, with one log line; `owner.learn` and `owner.forget` are then refused with `bad_profile` and the file stays as it is.
+
+The chief gets at most one `profile` docket an owner day, and only when there's new material: the owner wrote after the newest message the last profile docket saw. None opens while a `profile` or `survey` docket is queued or running. Its facts hold the recent summary, the routine, the sources with their state, the application counts and the current profile.
 
 ### Personas
 A persona has a stable `id` (its directory) and an editable `name`, a kind (`chief`, `head`, `role` or `consultant`), a role, a mission, what it owns and doesn't own, a model, a thinking level (`high`, `xhigh` or `max`; anything lower is refused), a runtime (`tab` or `headless`, default headless), a weekly budget. Its home `<org home>/<org>/<id>` is the session cwd, and its memory id is `<dirname>-<first 8 hex of sha256 of the absolute home>`, so a rename never loses memory. Three AGENTS.md layers apply: every persona, its organization, itself. Names on the banned list are refused. The owner can change the model and thinking level in `/org`. Changes apply to the next launch and do not affect running sessions. Model and thinking choices not in the list are refused.
@@ -868,6 +905,8 @@ The chief takes no work orders. An order addressed to the chief is refused with 
 
 The chief secretary is the one the owner talks with in `/live`. Its reminders, relayed demands and after-reports reach the owner there and through notices. The chief secretary answers decisions in the owner's place only when the decision is class auto: reversible, inside an active goal and inside the budget. It tells the owner afterwards in one reminder. Spending beyond budget, irreversible or destructive effects, public or external sends, and goal or budget changes stay with the owner (`policy.decision.owner`). Spending, irreversible and public effects also need a tap on screen (`policy.decision.tap`), on every channel; without one the command returns `needs_tap` and changes nothing.
 
+The chief also acts first, with three duties, each at most once an owner day: one `profile` docket (see The owner), one `weekplan` docket (see Goals and calendar) and one briefing (see Notifications). They stop while the organization is paused. A chief at its budget cap gets no docket: the owner gets the budget card once a budget period, and the system files the week plan itself. The chief still takes no work order.
+
 ### Proposals and nudges
 A push counts as shown and toward the daily limit only after the notifier confirms delivery. A failed delivery remains eligible on the next tick.
 
@@ -892,7 +931,7 @@ The card identity is derived from its dependencies. After a server restart, an a
 
 For a decision with listed options, only an exact option value answers it; free text is an optional note, never the choice. A text-only answer is valid only without listed options. A recommended option (`rec: true`) never answers a decision asked of the owner.
 
-A decision the owner hasn't answered comes back, each time in a different form chosen from the guessed reason for the silence (too long, unclear, missing info, bad time, low priority, disagreement). Limits: at least 45 minutes apart per decision, at most 6 pushes a day, none between 23:00 and 08:00 local. An open decision is never dropped. The sweep (every 15 minutes) sends the owner at most one notification, and a subject's first notice goes before any re-nudge. A decision heard by voice gets its next nudge time from the same rule as a pushed one. An expired owner card is only nudged, never settled; the chief secretary answers only the decisions left to it. A direct approval or rejection (`inbox org approve`, `inbox org reject`) also closes the open approval proposal of the same subject. An answer names one of the decision's options or, without a choice, carries non-blank text; anything else is refused with `bad_choice` and changes nothing.
+A decision the owner hasn't answered comes back, each time in a different form chosen from the guessed reason for the silence (too long, unclear, missing info, bad time, low priority, disagreement). Limits: at least 45 minutes apart per decision, at most 6 pushes a day, none in the owner's quiet hours. A non-urgent notice also waits for the owner's next active hour. A fixed window applies while the routine is unknown (23:00 to 08:00) or when the owner set one in `nudge.quiet`. An open decision is never dropped. The sweep (every 15 minutes) sends the owner at most one notification, and a subject's first notice goes before any re-nudge. A decision heard by voice gets its next nudge time from the same rule as a pushed one. An expired owner card is only nudged, never settled; the chief secretary answers only the decisions left to it. A direct approval or rejection (`inbox org approve`, `inbox org reject`) also closes the open approval proposal of the same subject. An answer names one of the decision's options or, without a choice, carries non-blank text; anything else is refused with `bad_choice` and changes nothing.
 
 ### Topics
 The conversation keeps a topic tree: open, branch, merge, park, resume, close and promote. A closed topic records its conclusion and its effect (adopted, rejected, conditional, info, deferred); a parked one records when or on what condition it resumes. Returning to an open branch is a `resume`; the current topic follows the last move; a promoted topic leaves its old parent.
@@ -901,13 +940,13 @@ The conversation keeps a topic tree: open, branch, merge, park, resume, close an
 Cost is read in USD from each session's usage and from the engine's memory reflection runs for that persona, with tokens as the fallback. Weekly seeds by default (USD-equivalent): organization 100, role persona 25, head 15, chief secretary 30, consultant 30. A persona or organization created without a budget gets the seed of its kind. The optional overall weekly cap covers all local usage, including the chief (`budget.set` with `id: "*"`, stored as `budget.overallUsd`; unset by default). At 80% the head is told for team and persona budgets. Reaching any applicable cap, including a cap of $0, stops all launches, including resumes, reopening in a tab, headless runs and onboarding. The stop opens a budget proposal; raising the binding cap lets held work resume.
 
 ### Goals and calendar
-Each organization has final goals and goals in `<org>/goals.json`; work is ranked by the goal it serves. An accepted plan creates each team's goal tree: a week goal sits under a month goal, a month goal under a quarter goal, and a quarter goal may sit under a year goal. One calendar holds every organization's items and flags overlaps as a conflict proposal; a slot without a title is named by its organization.
+Each organization has final goals and goals in `<org>/goals.json`; work is ranked by the goal it serves. An accepted plan creates each team's goal tree: a week goal sits under a month goal, a month goal under a quarter goal, and a quarter goal may sit under a year goal. One calendar holds every organization's items and flags overlaps as a conflict proposal; a slot without a title is named by its organization. A week goal may carry `ownerMinutes` (1 to 10080, the owner's own minutes it needs) and `channel` (a source id, default `here`). The week plan puts that time on the calendar. It's made again when a new week starts or when the goals, the calendar, the routine or the limits change. A placement must lie in the future, inside the week and before the goal's due time (a due given as a date lasts until that day ends in the policy time zone); in hours active on its channel, not quiet, and where that channel leads; on `owner.slotMinutes` slots; overlapping nothing; and within `owner.minutesPerDay` on each local day. The chief gets one `weekplan` docket with a proposal and may move a placement only inside these rules. A filing with one bad placement is refused whole, with its code and index. When the chief can't file (budget stop, or it already had a docket for these inputs), the system files the proposal. The calendar items with `source: "chief"` are the plan. Time that couldn't be placed is told in the briefing, in `/org` and in `/live`, and opens no proposal.
 
 ### Telemetry
 `telemetry/<YYYY-MM>.jsonl` records ids and enums only, never the owner's text: one event per command, plus metric events such as `intake.confirmed`, `proposal.answered` and `budget.level`. `inbox org metrics` and `/api/org/metrics` read it.
 
 ### Improvement loop
-The loop reads telemetry and changes one definition file per cycle as a commit in the org home, which can be rolled back. It runs daily until 3 cycles in a row pass without rollback, then weekly; every 4th cycle may be exploratory; it needs at least 20 events. A cheap model gathers, a top model decides. Authority gates, privacy, budget ceilings, the model floor and role separation are outside the loop: it may never change `decision`, `export`, `confidential` or `voice.allowed`.
+The loop reads telemetry and changes one definition file per cycle as a commit in the org home, which can be rolled back. It runs daily until 3 cycles in a row pass without rollback, then weekly; every 4th cycle may be exploratory; it needs at least 20 events. A cheap model gathers, a top model decides. Authority gates, privacy, budget ceilings, the model floor and role separation are outside the loop: it may never change `decision`, `export`, `confidential` or `voice.allowed`. Under `nudge.quiet: "auto"` it can't change `nudge.quiet`.
 
 ### Two PCs
 Each PC runs its own install and org home. An organization on the other PC is added with `inbox org add-remote`; this PC pulls its `GET /api/org/export` every 30 minutes: busy slots and counts only, with titles off by default (`export.titles: false`, switched on the exporting PC). Company text never leaves its PC.
@@ -940,7 +979,7 @@ Every push in tests and QA goes to an `INBOX_PUSH_SINK` file, and every reopen t
 
 Browser QA for the Inbox pages: `bun qa/inbox-qa.mjs` (port 4394), the same way.
 
-Browser QA for live voice and the organization: `bun qa/live-qa.mjs` (port 4406), `bun qa/org-qa.mjs` (ports 4407 and 4409) and `bun qa/org-engine-qa.mjs` (port 4408 plus a fake provider on an ephemeral port). They use the `fake` voice vendor, temp inbox and org homes, and never call a paid API. `org-engine-qa` builds its organization through the start-up flow: survey docket, survey report, consultant hire, plan, a revise round, a `stale_revision` check and accept. `org-qa` covers the chief-only start form, the stage line, the plan card and the team block buttons at phone and desktop widths.
+Browser QA for live voice and the organization: `bun qa/live-qa.mjs` (port 4406), `bun qa/org-qa.mjs` (ports 4407 and 4409) and `bun qa/org-engine-qa.mjs` (port 4408 plus a fake provider on an ephemeral port). They use the `fake` voice vendor, temp inbox and org homes, and never call a paid API. `org-engine-qa` builds its organization through the start-up flow: survey docket, survey report, consultant hire, plan, a revise round, a `stale_revision` check and accept. `org-qa` covers the chief-only start form, the stage line, the plan card and the team block buttons at phone and desktop widths. `org-engine-qa` also runs a fake Screenpipe on an ephemeral port and a fake remote exec script. It checks the profile and week plan flow, and that no window title, URL, screen text, key or machine name leaks.
 
 ## Development
 - Work in a git worktree on a branch and open a PR against `main`. Direct pushes, force pushes and branch deletion on `main` are blocked; a PR merges only when its `test` check passes (`.github/workflows/test.yml`, windows-latest, `npm test`).

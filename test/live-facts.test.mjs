@@ -210,3 +210,91 @@ test("greeting says the organization is being set up during survey and consult a
 	}
 	for (const stage of ["plan", "done"]) assert.equal(greet(stage), plain());
 });
+
+const OWNER = {
+	routine: { lines: ["Studio routine sample", "Quiet routine sample"] },
+	now: "active",
+	day: { start: Date.UTC(2026, 11, 14, 4) }, // 13:00 in the policy zone
+	profile: {
+		preferences: Array.from({ length: 6 }, (_, i) => ({ text: `Preference<${i}>${"x".repeat(100)}` })),
+		corrections: Array.from({ length: 6 }, (_, i) => ({ text: `Correction<${i}>${"y".repeat(100)}` })),
+	},
+	week: {
+		placements: [
+			{ title: "BeforeOwnerDay", start: "2026-12-14T03:30:00Z", end: "2026-12-14T07:00:00Z" },
+			{ title: "EndedAtNow", start: "2026-12-14T05:00:00Z", end: new Date(NOW).toISOString() },
+			{ title: "CurrentSlot", start: "2026-12-14T06:00:00Z", end: "2026-12-14T06:30:00Z" },
+			...Array.from({ length: 5 }, (_, i) => ({
+				title: `Upcoming<${i}>`, start: `2026-12-14T${7 + i < 10 ? "0" : ""}${7 + i}:00:00Z`,
+				end: `2026-12-14T${7 + i < 10 ? "0" : ""}${7 + i}:30:00Z`,
+			})),
+			{ title: "NextOwnerDay", start: "2026-12-15T04:00:00Z", end: "2026-12-15T04:30:00Z" },
+		],
+		unplaced: [{ title: "UnplacedSample", minutes: 45, reason: "no_time" }],
+	},
+};
+const render = (state) => liveFacts({ state, runtime: makeRuntime(), nowMs: NOW, tz: TZ });
+const ownerBlock = (text) => {
+	const lines = text.split("\n");
+	const first = lines.indexOf("[소유자]");
+	assert.ok(first > lines.indexOf("[조직]") && first < lines.indexOf("[실행]"));
+	return lines.slice(first + 1, lines.indexOf("[실행]"));
+};
+
+test("the owner block starts with the supplied routine lines", () => {
+	assert.deepEqual(ownerBlock(render(makeState({ owner: OWNER }))).slice(0, 2), OWNER.routine.lines);
+});
+
+test("live facts distinguish the three known owner activity states and omit unknown", () => {
+	const block = (now) => ownerBlock(render(makeState({ owner: { ...OWNER, now } })));
+	const unknown = block("unknown");
+	const at = OWNER.routine.lines.length;
+	const labels = ["active", "quiet", "other"].map((now) => {
+		const known = block(now);
+		assert.equal(known.length, unknown.length + 1);
+		assert.deepEqual(known.slice(at + 1), unknown.slice(at));
+		return known[at];
+	});
+	assert.equal(new Set(labels).size, 3);
+});
+
+test("live facts use only the five newest preferences and corrections, clipped to 80 characters each", () => {
+	const text = ownerBlock(render(makeState({ owner: OWNER }))).join("\n");
+	for (const list of [OWNER.profile.preferences, OWNER.profile.corrections]) {
+		assert.equal(text.includes(list[0].text.slice(0, 13)), false);
+		for (const { text: value } of list.slice(-5)) {
+			assert.ok(text.includes(value.slice(0, 80)));
+			assert.equal(text.includes(value.slice(0, 81)), false);
+		}
+	}
+});
+
+test("live facts name only the first five not-ended placements starting in the owner day", () => {
+	const text = ownerBlock(render(makeState({ owner: OWNER }))).join("\n");
+	assert.ok(text.includes("15:00-15:30 CurrentSlot"));
+	for (const i of [0, 1, 2, 3]) assert.ok(text.includes(`Upcoming<${i}>`));
+	for (const title of ["BeforeOwnerDay", "EndedAtNow", "Upcoming<4>", "NextOwnerDay"]) assert.equal(text.includes(title), false, title);
+});
+
+test("live facts name the unplaced goals and remaining minutes", () => {
+	const text = ownerBlock(render(makeState({ owner: OWNER }))).join("\n");
+	assert.ok(text.includes("UnplacedSample 45"));
+	assert.equal(text.includes(OWNER.week.unplaced[0].reason), false);
+});
+
+test("old and absent organization states have no owner marker; adding the owner leaves other blocks unchanged", () => {
+	const legacy = render(makeState());
+	assert.equal(legacy.includes("[소유자]"), false);
+	assert.equal(render(null).includes("[소유자]"), false);
+	const augmented = render(makeState({ owner: OWNER }));
+	assert.equal(augmented.replace(/\[소유자\]\n[\s\S]*?(?=\[실행\])/, ""), legacy);
+});
+
+test("live facts never render the owner routine count table, channel counts or screen rows", () => {
+	const state = makeState({ owner: OWNER });
+	const extras = {
+		...OWNER, screens: [{ apps: [{ name: "RawAppName", count: 985123 }] }],
+		routine: { ...OWNER.routine, table: [[985124]], channels: [{ id: "RawChannelId", total: 985125 }] },
+	};
+	assert.equal(render(makeState({ owner: extras })), render(state));
+});

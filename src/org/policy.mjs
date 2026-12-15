@@ -19,7 +19,7 @@ export const DEFAULT_POLICY = {
 		vetoMin: 60,
 		laterMin: 180,
 		parkedDays: 2,
-		quiet: { from: "23:00", to: "08:00" },
+		quiet: "auto",
 	},
 	voice: {
 		maxSentences: 2,
@@ -47,6 +47,7 @@ export const DEFAULT_POLICY = {
 	},
 	export: { titles: false, pullMin: 30 },
 	budget: { usdPerMTok: 2, overallUsd: null, seeds: { org: 100, head: 15, role: 25, chief: 30, consultant: 30 } },
+	owner: { minutesPerDay: 90, slotMinutes: 30 },
 	model: { maxCallsPerHour: 120 },
 };
 
@@ -56,6 +57,7 @@ export const INVARIANT_KEYS = ["decision", "export", "confidential", "voice.allo
 // cannot be lowered by voice: only a write of the leaf itself, with a tap, changes them.
 const TAPPED_KEYS = ["voice.allowed", "export.titles", "decision.tap", "decision.owner"];
 const NEGATIVE = /(?<![\p{L}\p{M}\p{N}_])(?:안|말고|아니(?:요)?|취소(?:해|하세요|해줘)?|하지\s+마(?:요|세요)?|no|don['’]t)(?![\p{L}\p{M}\p{N}_])/iu;
+const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 function isPlain(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -82,6 +84,18 @@ export function validatePolicy(policy) {
 	const errors = [];
 	const gap = policy?.nudge?.minGapMin;
 	if (!Number.isFinite(gap) || gap < 5) errors.push({ code: "min_gap", path: "nudge.minGapMin" });
+	const quiet = policy?.nudge?.quiet;
+	if (quiet !== "auto" && quiet !== null &&
+		!(isPlain(quiet) && [quiet.from, quiet.to].every((time) => typeof time === "string" && HHMM.test(time)))) {
+		errors.push({ code: "bad_quiet", path: "nudge.quiet" });
+	}
+	const { minutesPerDay, slotMinutes } = policy?.owner ?? {};
+	if (!Number.isInteger(minutesPerDay) || minutesPerDay < 0 || minutesPerDay > 1440) {
+		errors.push({ code: "bad_owner_time", path: "owner.minutesPerDay" });
+	}
+	if (!Number.isInteger(slotMinutes) || slotMinutes < 5 || slotMinutes > 120 || 1440 % slotMinutes !== 0) {
+		errors.push({ code: "bad_owner_time", path: "owner.slotMinutes" });
+	}
 	const models = policy?.improve?.models;
 	for (const key of ["gather", "decide"]) {
 		const list = models?.[key];

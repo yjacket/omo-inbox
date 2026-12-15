@@ -7,7 +7,8 @@ import { OrgError } from "./store.mjs";
 
 const PERIODS = ["year", "quarter", "month", "week"];
 const STATES = ["open", "met", "missed", "dropped"];
-const FIELDS = new Set(["id", "period", "title", "target", "due", "state", "weight", "parent"]);
+const FIELDS = new Set(["id", "period", "title", "target", "due", "state", "weight", "parent", "ownerMinutes", "channel"]);
+const CHANNEL_ID = /^[\p{L}\p{N}][\p{L}\p{N} _-]{0,19}$/u;
 const CONTRIBUTION_ORDER = { critical: 0, direct: 1, support: 2, unmapped: 3 };
 
 function bad(code, message) {
@@ -27,6 +28,15 @@ export function normalizeGoal(goal) {
 		bad("bad_weight", `${goal.weight} is not a weight from 1 to 5`);
 	}
 	if (goal.state !== undefined && !STATES.includes(goal.state)) bad("bad_state", `${goal.state} is not a goal state`);
+	const ownerMinutes = goal.ownerMinutes ?? 0;
+	if (!Number.isInteger(ownerMinutes) || ownerMinutes < 0 || ownerMinutes > 10080) {
+		bad("bad_goal", "ownerMinutes must be an integer from 0 to 10080");
+	}
+	if (ownerMinutes > 0 && goal.period !== "week") bad("bad_goal", "owner time needs a week goal");
+	if (Object.hasOwn(goal, "channel") && (goal.period !== "week" || ownerMinutes === 0
+		|| typeof goal.channel !== "string" || !CHANNEL_ID.test(goal.channel))) {
+		bad("bad_goal", "channel needs a valid source id and owner time on a week goal");
+	}
 	return {
 		id: goal.id,
 		period: goal.period,
@@ -36,6 +46,7 @@ export function normalizeGoal(goal) {
 		state: goal.state ?? "open",
 		weight: goal.weight,
 		parent: goal.parent ?? null,
+		...(ownerMinutes > 0 ? { ownerMinutes, channel: goal.channel ?? "here" } : {}),
 	};
 }
 

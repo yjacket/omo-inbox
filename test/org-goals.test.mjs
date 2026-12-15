@@ -121,3 +121,38 @@ test("rank looks a parent up among the items and only its own organization's goa
 	];
 	assert.deepEqual(rank(items, { goalsByOrg, nowMs: 1000 }).map((entry) => entry.id), ["w-1", "w-2"]);
 });
+
+test("a week goal keeps owner minutes and defaults its channel to here", () => {
+	const week = goal("g-1", "week", 3);
+	assert.deepEqual(setGoal([], { ...week, ownerMinutes: 60 }), [{ ...week, ownerMinutes: 60, channel: "here" }]);
+});
+
+test("a week goal keeps a named source and accepts 10080 minutes", () => {
+	const week = { ...goal("g-1", "week", 3), ownerMinutes: 10080, channel: "회사 2" };
+	assert.deepEqual(setGoal([], week), [week]);
+});
+
+for (const ownerMinutes of [0, null]) {
+	test(`ownerMinutes ${ownerMinutes} preserves the old goal shape and key order`, () => {
+		const week = goal("g-1", "week", 3);
+		const [normalized] = setGoal([], { ...week, ownerMinutes });
+		assert.deepEqual(normalized, week);
+		assert.deepEqual(Object.keys(normalized), Object.keys(week));
+	});
+}
+
+for (const [name, patch] of [
+	["negative minutes", { ownerMinutes: -5 }],
+	["fractional minutes", { ownerMinutes: 1.5 }],
+	["string minutes", { ownerMinutes: "60" }],
+	["minutes over one week", { ownerMinutes: 10081 }],
+	["owner time on a month goal", { period: "month", ownerMinutes: 30 }],
+	["a channel on a month goal", { period: "month", channel: "here" }],
+	["a channel without minutes", { channel: "here" }],
+	["a channel with zero minutes", { ownerMinutes: 0, channel: "here" }],
+	["a channel with an invalid id", { ownerMinutes: 30, channel: "#office" }],
+]) {
+	test(`setGoal refuses ${name}`, () => {
+		assert.throws(() => setGoal([], { ...goal("g-1", "week", 3), ...patch }), { code: "bad_goal" });
+	});
+}

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { checkActor, docketFacts, proxyDecision, VERBS_BY_ACTOR } from "../src/org/chief.mjs";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
+import { PROFILE_LIMITS } from "../src/org/proactive.mjs";
 
 const NOW = Date.UTC(2026, 11, 9, 3, 0, 0);
 const CHIEF = { kind: "chief", personaId: "chief" };
@@ -105,7 +106,7 @@ const proxy = (extra = {}, { item = ITEM, usage = USAGE, choice = "yes" } = {}) 
 
 test("VERBS_BY_ACTOR lists the actor kinds of the Contracts for every verb", () => {
 	const table = {
-		owner: "registry.init registry.addRemote registry.rename registry.update persona.hire persona.fire team.add team.rename team.remove startup.resume work.draft work.revise work.confirm work.cancel work.heard work.open reminder.heard proposal.later proposal.signal topic.move calendar.sync policy.set kernel.resume",
+		owner: "registry.init registry.addRemote registry.rename registry.update persona.hire persona.fire team.add team.rename team.remove startup.resume work.draft work.revise work.confirm work.cancel work.heard work.open reminder.heard proposal.later proposal.signal topic.move calendar.sync policy.set kernel.resume owner.forget",
 		"owner head": "goal.set goal.remove calendar.put calendar.remove budget.set",
 		system: "work.route work.deliver work.remind work.overdue work.reassign work.join proposal.reopen calendar.import docket.create docket.launched docket.fail",
 		head: "work.assign work.split work.check",
@@ -114,12 +115,12 @@ test("VERBS_BY_ACTOR lists the actor kinds of the Contracts for every verb", () 
 		"chief consultant head role": "docket.done",
 		"chief owner": "consultant.hire",
 		consultant: "plan.propose",
-		"chief system": "work.demand",
+		"chief system": "work.demand week.place",
 		"chief owner system": "work.decide proposal.answer",
 		"chief head owner system": "work.hold work.resume",
 		"head role system": "proposal.open",
 		"owner system": "proposal.shown improve.run improve.rollback kernel.pause telemetry.record",
-		chief: "proposal.escalate survey.report",
+		chief: "proposal.escalate survey.report owner.learn",
 	};
 	const expected = Object.fromEntries(
 		Object.entries(table).flatMap(([kinds, verbs]) => verbs.split(" ").map((verb) => [verb, kinds.split(" ").sort()])),
@@ -127,6 +128,16 @@ test("VERBS_BY_ACTOR lists the actor kinds of the Contracts for every verb", () 
 	const actual = Object.fromEntries(Object.entries(VERBS_BY_ACTOR).map(([verb, rules]) => [verb, Object.keys(rules).sort()]));
 	assert.deepEqual(actual, expected);
 });
+
+for (const [verb, allowed] of [
+	["owner.learn", [CHIEF]], ["owner.forget", [OWNER]], ["week.place", [CHIEF, SYSTEM]],
+]) {
+	test(`${verb} authorizes only its specified actors`, () => {
+		for (const actor of [CHIEF, OWNER, SYSTEM, HEAD, ROLE, CONSULTANT]) {
+			assert.equal(checkActor(verb, actor, {}), allowed.includes(actor) ? true : "forbidden", actor.kind);
+		}
+	});
+}
 
 test("the chief may hire a consultant but not a role", () => {
 	assert.equal(checkActor("consultant.hire", CHIEF, {}), true);
@@ -299,11 +310,12 @@ const CONSULT_CONTEXT = {
 };
 
 test("survey facts carry observation, threads and the current local roster", () => {
-	const observe = { at: NOW, recent: { projects: [{ name: "Acme" }] }, routine: { table: [[1]] } };
+	const observe = { at: NOW, recent: { projects: [{ name: "Acme" }] }, routine: { ownerMessages: 1, table: [[1]] } };
 	const threads = [{ title: "Open thread", product: "Acme", status: "open", at: NOW }];
 	const docket = { facts: { epoch: 2, round: 3 } };
 	const expected = {
 		epoch: 2, round: 3, observedAt: NOW, recent: observe.recent, routine: observe.routine, threads,
+		screens: [], owner: { routine: [] },
 		roster: { teams: 1, personas: [
 			{ id: "chief", kind: "chief", name: "name of chief" },
 			{ id: "advisor", kind: "consultant", name: "name of advisor" },
@@ -326,10 +338,87 @@ test("consult facts project the registry and carry survey, policy and previous p
 		registry: { orgs: [REGISTRY.orgs[0], STARTUP_REGISTRY.orgs[1]], personas: [projected(chief), projected(advisor)], bannedNames: ["Banned"] },
 		seeds: DEFAULT_POLICY.budget.seeds, models: CONSULT_CONTEXT.modelOptions,
 		limits: CONSULT_CONTEXT.limits, previous: CONSULT_CONTEXT.previous,
+		owner: { routine: [], preferences: [], corrections: [], channels: [] },
 	});
 	assert.equal(facts("consult", {}, { ...CONSULT_CONTEXT, survey: null, previous: null }).survey, null);
 	assert.equal(facts("consult", {}, { ...CONSULT_CONTEXT, survey: null, previous: null }).previous, null);
 });
+
+const OWNER_CONTEXT = {
+	routine: { known: true, lines: ["Owner routine sample"], quiet: [false], channels: [{ id: "studio", total: 7, activeDays: 7, hours: [true], weekdays: [true] }] },
+	sources: [{ id: "studio", kind: "screen-here", state: "ok", reason: null }],
+	profile: {
+		preferences: [{ text: "Focus blocks", evidence: ["session one"] }],
+		corrections: [{ text: "No early calls", evidence: ["session two"] }],
+		forgotten: ["Old habit"],
+	},
+};
+const SCREEN = { id: "studio", apps: [{ name: "Editor", count: 2 }], hours: [2] };
+
+test("profile facts describe the observation, routine, sources and profile", () => {
+	const day = "2026-12-09";
+	const summary = { at: NOW, recent: { projects: [{ name: "Acme" }] }, screens: [SCREEN] };
+	assert.deepEqual(facts("profile", { facts: { day, materialAt: NOW - 1 } }, { summary, owner: OWNER_CONTEXT }), {
+		day, observedAt: NOW, recent: summary.recent, screens: [SCREEN],
+		routine: OWNER_CONTEXT.routine, sources: OWNER_CONTEXT.sources, profile: OWNER_CONTEXT.profile, limits: PROFILE_LIMITS,
+	});
+});
+
+test("observer facts project screen and source rows without leaking extra keys", () => {
+	const extra = { window: "fixture", url: "fixture", argv: ["fixture"], table: [[999999]] };
+	const summary = { screens: [{ ...SCREEN, ...extra, apps: [{ ...SCREEN.apps[0], ...extra }] }] };
+	const owner = {
+		...OWNER_CONTEXT,
+		routine: { ...OWNER_CONTEXT.routine, channels: OWNER_CONTEXT.routine.channels.map((channel) => ({ ...channel, ...extra })) },
+		sources: [{ ...OWNER_CONTEXT.sources[0], ...extra }],
+	};
+	for (const kind of ["profile", "survey"]) {
+		const output = facts(kind, {}, { summary, owner });
+		assert.deepEqual(output.screens, [SCREEN], kind);
+		assert.doesNotMatch(JSON.stringify(output), /"(window|url|argv|table)"|999999/, kind);
+	}
+	assert.deepEqual(facts("profile", {}, { summary, owner }).sources, OWNER_CONTEXT.sources);
+});
+
+test("weekplan facts carry goals, limits, proposal and current slots in the policy offset", () => {
+	const week = { key: "2026-12-07", start: NOW, end: NOW + 7 * 86400000 };
+	const slot = { org: "acme", goalId: "w1", title: "Quiet planning", start: NOW, end: NOW + 1800000 };
+	const displaySlot = { ...slot, start: "2026-12-09T12:00:00.000+09:00", end: "2026-12-09T12:30:00.000+09:00" };
+	const goal = { org: slot.org, id: slot.goalId, title: slot.title, ownerMinutes: 60, channel: "studio", due: slot.end, weight: 1 };
+	const unplaced = [{ org: slot.org, goalId: slot.goalId, title: slot.title, minutes: 30, reason: "no_time" }];
+	const limits = { minutesPerDay: 90, slotMinutes: 30 };
+	const busy = [{ start: new Date(NOW).toISOString(), end: slot.end, title: "Meeting" }];
+	const result = facts("weekplan", { facts: { reason: "changed" } }, {
+		owner: OWNER_CONTEXT, week, limits, busy, proposal: { placements: [slot], unplaced },
+		goals: [goal, { ...goal, id: "w2", due: null }], current: [{ ...slot, start: new Date(NOW).toISOString(), id: "own-a" }], tz: "+09:00",
+	});
+	assert.deepEqual(result, {
+		week: { key: week.key, start: displaySlot.start, end: "2026-12-16T12:00:00.000+09:00" },
+		reason: "changed", limits, goals: [
+			{ ...goal, orgName: "Acme", due: displaySlot.end }, { ...goal, id: "w2", orgName: "Acme", due: null },
+		],
+		routine: { known: true, lines: OWNER_CONTEXT.routine.lines },
+		busy: [{ start: displaySlot.start, end: displaySlot.end, title: busy[0].title }],
+		proposal: { placements: [displaySlot], unplaced }, current: [displaySlot],
+		preferences: ["Focus blocks"], corrections: ["No early calls"],
+	});
+});
+
+test("survey facts include screen aggregates and owner routine lines", () => {
+	const result = facts("survey", {}, { summary: { screens: [SCREEN] }, owner: OWNER_CONTEXT });
+	assert.deepEqual({ screens: result.screens, owner: result.owner }, { screens: [SCREEN], owner: { routine: OWNER_CONTEXT.routine.lines } });
+});
+
+for (const kind of ["consult", "revise"]) {
+	test(`${kind} orgplan facts carry only the owner profile texts, routine lines and channel ids`, () => {
+		const result = facts(kind, { facts: { revision: 1 } }, {
+			...CONSULT_CONTEXT, owner: OWNER_CONTEXT, proposal: proposal({ family: "orgplan" }),
+		});
+		assert.deepEqual(result.owner, {
+			routine: OWNER_CONTEXT.routine.lines, preferences: ["Focus blocks"], corrections: ["No early calls"], channels: ["studio"],
+		});
+	});
+}
 
 test("orgplan revise facts carry the plan and owner text; head revise facts are unchanged", () => {
 	const plan = { v: 1, teams: [] };

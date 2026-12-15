@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { createOrgHttp } from "../src/org-http.mjs";
 import { normalizeGoal } from "../src/org/goals.mjs";
+import { routineSummary } from "../src/org/owner.mjs";
 import { PLAN_LIMITS, planDigest } from "../src/org/orgplan.mjs";
 import { personaModelOptions } from "../src/org/registry.mjs";
 import { CHIEF, MIN, OWNER, PLAN, REPORT, SYSTEM, chiefOnly, mtimes, setup } from "./helpers/org-world.mjs";
@@ -57,11 +58,9 @@ test("survey facts read the latest observation and open threads", async (t) => {
 	assert.equal((await facts()).recent, null);
 	const recent = { projects: [{ name: "app" }] };
 	const routine = { table: Array.from({ length: 7 }, () => Array(24).fill(0)) };
-	const dir = path.join(w.home, "office", "owner");
-	fs.mkdirSync(dir);
-	fs.writeFileSync(path.join(dir, "observe.json"), JSON.stringify({ at: w.clock, recent, routine }));
+	w.writeSummary({ at: w.clock, recent, routine });
 	w.threads.push({ title: "app", product: "app", status: "working", at: w.clock });
-	assert.deepEqual(await facts(), { recent, routine, observedAt: w.clock, threads: w.threads, epoch: 1, round: 1,
+	assert.deepEqual(await facts(), { recent, routine, screens: [], owner: { routine: routineSummary({ known: false }) }, observedAt: w.clock, threads: w.threads, epoch: 1, round: 1,
 		roster: { teams: 0, personas: [{ id: "chief", kind: "chief", name: "총괄" }] } });
 	assert.equal((await state(w)).observedAt, w.clock);
 });

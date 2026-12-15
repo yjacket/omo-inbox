@@ -37,6 +37,22 @@ test("init leaves only definition files for git to see", async (t) => {
 	assert.deepEqual(seen.sort(), [".gitignore", ...definitions].sort());
 });
 
+test("a new home ignores the seven untracked owner files and can commit the owner profile", async (t) => {
+	const { git, run, put, paths } = await setup(t);
+	const ignored = ["/office/startup.json", "/office/owner/sources.json", "/office/owner/observe.json", "/office/owner/observe-state.json",
+		"/office/owner/routine.json", "/office/owner/duty.json", "/office/owner/weekplan.json"];
+	const lines = fs.readFileSync(paths.gitignore, "utf8").split("\n");
+	for (const line of ignored) assert.ok(lines.includes(line), line);
+	assert.ok(!lines.some((line) => line.includes("profile")));
+	for (const line of ignored) put(line.slice(1), "{}\n");
+	put("office/owner/profile.json", "{}\n");
+	assert.deepEqual(run("status", "--porcelain", "--untracked-files=all").split("\n").map((entry) => entry.slice(3)).sort(),
+		[".gitignore", "office/owner/profile.json"]);
+	const done = await git.commit("owner profile", ["office/owner/profile.json"]);
+	assert.equal(done.ok, true);
+	assert.equal(run("show", "--name-only", "--format=", "HEAD"), "office/owner/profile.json");
+});
+
 test("a commit holds only the named paths, and no change gives no commit", async (t) => {
 	const { git, run, put } = await setup(t);
 	put("policy.json", "{}\n");

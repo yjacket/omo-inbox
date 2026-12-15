@@ -1,0 +1,490 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { periodStart } from "../src/org/budget.mjs";
+import { budgetCard } from "../src/org/dispatch.mjs";
+import { buildRoutine } from "../src/org/owner.mjs";
+import { busyOf, keptOf, ownerGoals, planInputs, proposeWeek, weekOf } from "../src/org/ownerweek.mjs";
+import { DEFAULT_POLICY } from "../src/org/policy.mjs";
+import { briefingOf, ownerView, planOwner, PROFILE_LIMITS } from "../src/org/proactive.mjs";
+
+const TZ = "+09:00";
+const H = 3600000;
+const DAY = 24 * H;
+/** Epoch ms of a local time at +09:00. */
+const local = (month, day, hour, minute = 0) => Date.UTC(2026, month - 1, day, hour - 9, minute);
+const NOW = local(12, 15, 14); // Tuesday 14:00; the week began Monday 2026-12-14.
+const DAY_KEY = "2026-12-15";
+const WEEK_KEY = "2026-12-14";
+
+function samples(hours, days = 10, end = NOW) {
+	const out = [];
+	for (let d = 1; d <= days; d += 1) for (const hour of hours) out.push(local(12, 15, hour) - d * DAY);
+	return out.filter((at) => at <= end);
+}
+const range = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+
+// Active 09-22 here, quiet 23-08: the owner day of NOW starts and is due at 09:00.
+const ROUTINE = buildRoutine({ channels: { here: samples(range(9, 22)) }, nowMs: NOW, tz: TZ });
+// The company is active from 09, this PC only from 13: the day starts at 09, its briefing is due at 13.
+const SPLIT = buildRoutine({ channels: { here: samples(range(13, 22)), company: samples(range(9, 22)) }, nowMs: NOW, tz: TZ });
+const UNKNOWN = buildRoutine({ channels: { here: samples(range(9, 22), 3) }, nowMs: NOW, tz: TZ });
+
+const CHIEF = { id: "chief", org: "office", kind: "chief", name: "총괄", state: "active", budget: { period: "week", usd: 30 } };
+const REGISTRY = {
+	v: 1,
+	orgs: [{ id: "product", name: "Product", headId: "head-p", remote: null, budget: { period: "week", usd: 100 } }],
+	personas: [CHIEF],
+};
+const GOALS = { product: [{ id: "w1", period: "week", title: "Draft the spec", target: null, due: null, state: "open", weight: 3, parent: null, ownerMinutes: 60, channel: "here" }] };
+const REFUSAL = { scope: { type: "persona", id: "chief" }, org: "office", name: "총괄", cap: 30, used: 30 };
+
+function input(extra = {}) {
+	return {
+		nowMs: NOW,
+		policy: DEFAULT_POLICY,
+		registry: REGISTRY,
+		items: [],
+		events: [],
+		proposals: [],
+		dockets: [],
+		calendar: { v: 1, items: [] },
+		goalsByOrg: {},
+		routine: ROUTINE,
+		summary: null,
+		plan: null,
+		duty: null,
+		startup: null,
+		budget: () => null,
+		...extra,
+	};
+}
+
+function docket(kind, extra = {}) {
+	return { id: `k-261215-${kind.slice(0, 6).padEnd(6, "x")}`, kind, org: "office", personaId: "chief", subject: { type: "owner", id: kind },
+		workId: null, proposalId: null, facts: {}, attempt: 0, launchedAt: null, state: "queued", sessionId: null, createdAt: NOW - H, result: null, ...extra };
+}
+
+function weekInputs(nowMs = NOW, routine = ROUTINE, calendar = { items: [] }) {
+	const week = weekOf(nowMs, TZ);
+	const goals = ownerGoals(REGISTRY, GOALS);
+	return { week, goals, busy: busyOf(calendar, week), kept: keptOf(calendar, week, nowMs), inputs: planInputs({ week, goals, busy: busyOf(calendar, week), routine, limits: DEFAULT_POLICY.owner }) };
+}
+
+const material = (lastAt = NOW - H) => ({ summary: { recent: { lastAt } } });
+const kinds = (out) => out.dockets.map((d) => d.kind);
+
+function hasKey(value, key) {
+	if (Array.isArray(value)) return value.some((entry) => hasKey(entry, key));
+	if (value && typeof value === "object") return Object.entries(value).some(([k, v]) => k === key || hasKey(v, key));
+	return false;
+}
+
+function proposal(extra = {}) {
+	return { id: "p-261215-aaaaaa", family: "ask", asked: "owner", state: "open", question: "Ship it?", revisions: [{ n: 1, shown: [] }], ...extra };
+}
+
+function chiefItem(id, start, end, extra = {}) {
+	return { id, org: "product", start: new Date(start).toISOString(), end: new Date(end).toISOString(), title: "Draft the spec", source: "chief", goalId: "w1", week: WEEK_KEY, ...extra };
+}
+
+function briefing(extra = {}) {
+	return briefingOf({ nowMs: NOW, tz: TZ, day: { key: DAY_KEY, start: local(12, 15, 9), due: local(12, 15, 9) }, proposals: [], items: [], events: [],
+		policy: DEFAULT_POLICY, placements: [], unplaced: [], startup: null, ...extra });
+}
+
+// ownerView
+
+test("PROFILE_LIMITS carries the six profile limits", () => {
+	assert.deepEqual(PROFILE_LIMITS, { items: 20, text: 160, evidence: 200, evidencePerItem: 10, perList: 60, forgotten: 50 });
+});
+
+test("ownerView has the routine lines and no table key at any depth; sources keep four fields", () => {
+	const summary = { recent: { lastAt: NOW }, sources: [
+		{ id: "here", kind: "sessions", state: "ok", reason: null, url: "http://127.0.0.1:1", table: [[1]] },
+		{ id: "office", kind: "screen-remote" },
+	] };
+	const profile = { v: 1, preferences: [{ text: "short lines", evidence: ["m1"], extra: 1 }], corrections: [], forgotten: [{ list: "preferences", text: "x", at: 1 }], updatedAt: 5 };
+	const view = ownerView({ routine: ROUTINE, summary, profile, plan: null, calendar: { items: [] }, goals: [], nowMs: NOW, policy: DEFAULT_POLICY });
+	assert.equal(view.routine.known, true);
+	assert.equal(view.routine.at, ROUTINE.to);
+	assert.ok(view.routine.lines.some((line) => line.includes("09-22")));
+	assert.deepEqual(view.routine.channels.map((c) => [c.id, c.total, c.activeDays]), [["here", ROUTINE.channels.here.total, 10]]);
+	assert.equal(hasKey(view, "table"), false);
+	assert.deepEqual(view.sources, [
+		{ id: "here", kind: "sessions", state: "ok", reason: null },
+		{ id: "office", kind: "screen-remote", state: "ok", reason: null },
+	]);
+	assert.deepEqual(view.profile, { preferences: [{ text: "short lines", evidence: ["m1"] }], corrections: [], updatedAt: 5 });
+	assert.equal(view.now, "active");
+	assert.deepEqual(view.day, { key: DAY_KEY, start: local(12, 15, 9), due: local(12, 15, 9) });
+	const bare = ownerView({ routine: null, summary: null, profile: null, plan: null, calendar: null, goals: [], nowMs: NOW, policy: DEFAULT_POLICY });
+	assert.equal(bare.now, "unknown");
+	assert.deepEqual(bare.sources, []);
+	assert.deepEqual(bare.routine.channels, []);
+});
+
+test("ownerView.now is quiet in the quiet run and other at an hour not active here", () => {
+	const view = (routine, nowMs) => ownerView({ routine, summary: null, profile: null, plan: null, calendar: null, goals: [], nowMs, policy: DEFAULT_POLICY }).now;
+	assert.equal(view(ROUTINE, local(12, 15, 3)), "quiet");
+	assert.equal(view(SPLIT, local(12, 15, 10)), "other");
+});
+
+test("ownerView.week placements are this week's chief calendar items and unplaced the remainder", () => {
+	const goals = ownerGoals(REGISTRY, GOALS);
+	const calendar = { items: [
+		chiefItem("own-b", local(12, 16, 10), local(12, 16, 10, 30)),
+		{ id: "c-1", org: "product", start: new Date(local(12, 16, 9)).toISOString(), end: new Date(local(12, 16, 10)).toISOString(), title: "Meeting", source: "owner" },
+		chiefItem("own-old", local(12, 9, 10), local(12, 9, 11), { week: "2026-12-07" }),
+	] };
+	const plan = { v: 1, week: WEEK_KEY, inputs: "x", filedAt: NOW - H, by: "chief", docketId: null };
+	const { week } = ownerView({ routine: ROUTINE, summary: null, profile: null, plan, calendar, goals, nowMs: NOW, policy: DEFAULT_POLICY });
+	assert.equal(week.key, WEEK_KEY);
+	assert.equal(week.filedAt, NOW - H);
+	assert.equal(week.by, "chief");
+	assert.deepEqual(week.placements.map((p) => p.id), ["own-b"]);
+	assert.deepEqual(Object.keys(week.placements[0]).sort(), ["end", "goalId", "id", "org", "start", "title"]);
+	assert.deepEqual(week.unplaced, [{ org: "product", goalId: "w1", title: "Draft the spec", minutes: 30, reason: "no_time" }]);
+	const other = ownerView({ routine: ROUTINE, summary: null, profile: null, plan: { ...plan, week: "2026-12-07" }, calendar, goals, nowMs: NOW, policy: DEFAULT_POLICY });
+	assert.equal(other.week.filedAt, null);
+	assert.equal(other.week.by, null);
+});
+
+// briefingOf
+
+test("briefingOf: one waiting decision gives the decision line; nothing to say gives null", () => {
+	assert.equal(briefing(), null);
+	const out = briefing({ proposals: [
+		proposal({ id: "p-2", question: "Second", revisions: [{ n: 1, shown: [{ at: NOW - 3 * H }] }] }),
+		proposal({ id: "p-1", question: "First", state: "parked", revisions: [{ n: 1, shown: [{ at: NOW - H }] }] }),
+		proposal({ id: "p-3", asked: "chief" }),
+		proposal({ id: "p-4", state: "accepted" }),
+	] });
+	assert.equal(out.title.length > 0, true);
+	const lines = out.body.split("\n");
+	assert.equal(lines.length, 1);
+	assert.match(lines[0], /\b2\D/);
+	assert.ok(lines[0].includes("Second"));
+	assert.ok(!lines[0].includes("First"));
+	const never = briefing({ proposals: [proposal({ id: "p-9", question: "Later" }), proposal({ id: "p-8", question: "Sooner" })] });
+	assert.ok(never.body.includes("Sooner"));
+});
+
+test("briefingOf lists today's owner time that has not ended", () => {
+	const out = briefing({ placements: [
+		{ title: "Ended", start: local(12, 15, 10), end: local(12, 15, 11) },
+		{ title: "Later today", start: local(12, 15, 16), end: local(12, 15, 16, 30) },
+		{ title: "Tomorrow", start: local(12, 16, 10), end: local(12, 16, 11) },
+	] });
+	assert.ok(out.body.includes("Later today"));
+	assert.ok(out.body.includes("16:00-16:30"));
+	assert.ok(!out.body.includes("Ended"));
+	assert.ok(!out.body.includes("Tomorrow"));
+});
+
+test("briefingOf names every unplaced goal title", () => {
+	const unplaced = ["Alpha", "Beta", "Gamma"].map((title, i) => ({ org: "product", goalId: `w${i}`, title, minutes: 30 * (i + 1), reason: "no_time" }));
+	const out = briefing({ unplaced });
+	for (const { title, minutes } of unplaced) assert.ok(out.body.includes(`${title} ${minutes}`));
+	const many = Array.from({ length: 14 }, (_, i) => ({ org: "product", goalId: `g${i}`, title: `Goal-${String(i).padStart(2, "0")}`, minutes: 30, reason: "no_time" }));
+	const body = briefing({ unplaced: many }).body;
+	assert.equal(many.filter(({ title }) => body.includes(title)).length, 12);
+	assert.match(body, /\b2건$/);
+});
+
+test("briefingOf counts held, overdue and stale items as stalled", () => {
+	const item = (id, state, extra = {}) => ({ id, org: "product", title: id, state, due: null, updatedAt: NOW - H, ...extra });
+	const items = [
+		item("held", "hold"),
+		item("overdue", "routed", { due: new Date(NOW - H).toISOString() }),
+		item("stale", "active"),
+		item("fresh", "assigned"),
+		item("finished", "done", { due: NOW - DAY }),
+		item("dropped", "cancelled", { due: NOW - DAY }),
+	];
+	const events = [
+		{ seq: 1, at: NOW - 30 * H, workId: "stale", type: "acked", data: {} },
+		{ seq: 2, at: NOW - 2 * H, workId: "fresh", type: "assigned", data: {} },
+	];
+	const out = briefing({ items, events });
+	const line = out.body.split("\n").find((l) => l.includes("held"));
+	assert.match(line, /\b3건/);
+});
+
+test("briefingOf adds the start-up line only while the flow is not done, and never as the only line", () => {
+	const view = (stage, held = null) => ({ stage, held, epoch: 1, since: NOW - DAY, round: 1, consultantId: null, proposalId: null });
+	const lines = (startup) => briefing({ proposals: [proposal()], startup }).body.split("\n");
+	const plain = lines(null);
+	for (const [stage, held, label] of [["survey", null, "조사"], ["consult", "stalled", "컨설팅"], ["plan", null, "조직안"]]) {
+		const withStage = lines(view(stage, held));
+		assert.deepEqual(withStage.slice(0, -1), plain);
+		assert.ok(withStage.at(-1).includes(label), withStage.at(-1));
+	}
+	assert.deepEqual(lines(view("done")), plain);
+	// Every stage change has its own notice: the stage alone is nothing to brief the owner about.
+	for (const stage of ["survey", "consult", "plan", "done"]) assert.equal(briefing({ startup: view(stage) }), null);
+});
+
+test("briefingOf cuts the body to 500 characters", () => {
+	const many = Array.from({ length: 12 }, (_, i) => ({ org: "p", goalId: `g${i}`, title: "x".repeat(40), minutes: 30, reason: "no_time" }));
+	const items = [{ id: "a", title: "y".repeat(80), state: "hold", due: null, updatedAt: NOW }];
+	const placements = [{ title: "w".repeat(200), start: local(12, 15, 16), end: local(12, 15, 17) }];
+	const body = briefing({ unplaced: many, items, placements, proposals: [proposal({ question: "z".repeat(80) })] }).body;
+	assert.equal(body.length, 500);
+});
+
+// Profile docket
+
+test("new material and an unmarked owner day: one profile docket for the chief", () => {
+	const out = planOwner(input(material()));
+	assert.deepEqual(kinds(out), ["profile"]);
+	const [d] = out.dockets;
+	assert.equal(d.personaId, "chief");
+	assert.equal(d.org, "office");
+	assert.deepEqual(d.subject, { type: "owner", id: "profile" });
+	assert.deepEqual(d.facts, { day: DAY_KEY, materialAt: NOW - H });
+	assert.equal(d.state, "queued");
+	assert.equal(d.createdAt, NOW);
+	assert.match(d.id, /^k-261215-/);
+	assert.deepEqual(out.duty.profile, { day: DAY_KEY, materialAt: NOW - H, docketId: d.id });
+	assert.equal(out.duty.v, 1);
+});
+
+test("the same owner day again: no profile docket", () => {
+	const duty = { v: 1, profile: { day: DAY_KEY, materialAt: NOW - 3 * H, docketId: "k-261215-aaaaaa" } };
+	const out = planOwner(input({ ...material(NOW - H), duty }));
+	assert.deepEqual(kinds(out), []);
+	assert.deepEqual(out.duty.profile, duty.profile);
+});
+
+test("no newer owner message than the last docket saw: no profile docket", () => {
+	const duty = { v: 1, profile: { day: "2026-12-14", materialAt: NOW - H, docketId: "k-261214-aaaaaa" } };
+	assert.deepEqual(kinds(planOwner(input({ ...material(NOW - H), duty }))), []);
+	assert.deepEqual(kinds(planOwner(input({ summary: null }))), []);
+});
+
+test("an open survey or profile docket of the chief: no profile docket", () => {
+	assert.deepEqual(kinds(planOwner(input({ ...material(), dockets: [docket("survey", { subject: { type: "startup", id: "survey" } })] }))), []);
+	assert.deepEqual(kinds(planOwner(input({ ...material(), dockets: [docket("profile", { state: "launched" })] }))), []);
+	assert.deepEqual(kinds(planOwner(input({ ...material(), dockets: [docket("survey", { state: "done" })] }))), ["profile"]);
+});
+
+test("the next owner day with a newer message: one profile docket", () => {
+	const first = planOwner(input(material()));
+	const next = planOwner(input({ ...material(NOW + 20 * H), nowMs: NOW + DAY, duty: first.duty, dockets: [{ ...first.dockets[0], state: "done" }] }));
+	assert.deepEqual(kinds(next), ["profile"]);
+	assert.equal(next.duty.profile.day, "2026-12-16");
+	assert.notEqual(next.dockets[0].id, first.dockets[0].id);
+});
+
+// Week plan
+
+test("a stale plan, a known routine, budget free: one weekplan docket", () => {
+	const out = planOwner(input({ goalsByOrg: GOALS }));
+	const { inputs } = weekInputs();
+	assert.deepEqual(kinds(out), ["weekplan"]);
+	const [d] = out.dockets;
+	assert.deepEqual(d.subject, { type: "owner", id: "weekplan" });
+	assert.deepEqual(d.facts, { week: WEEK_KEY, inputs, reason: "week_start" });
+	// makeId dates the id by the UTC date of week.start: Monday 00:00 at +09:00 is Sunday 15:00 UTC.
+	assert.match(d.id, /^k-261213-/);
+	assert.equal(out.file, null);
+	assert.deepEqual(out.duty.weekplan, { day: DAY_KEY, inputs, docketId: d.id, failed: null });
+	const changed = planOwner(input({ goalsByOrg: GOALS, plan: { v: 1, week: WEEK_KEY, inputs: "0".repeat(32), filedAt: NOW - DAY, by: "chief", docketId: null } }));
+	assert.equal(changed.dockets[0].facts.reason, "changed");
+	const lastWeek = planOwner(input({ goalsByOrg: GOALS, plan: { v: 1, week: "2026-12-07", inputs, filedAt: NOW - 8 * DAY, by: "chief", docketId: null } }));
+	assert.equal(lastWeek.dockets[0].facts.reason, "week_start");
+});
+
+test("an open weekplan docket: nothing", () => {
+	for (const state of ["queued", "launched"]) {
+		const out = planOwner(input({ goalsByOrg: GOALS, dockets: [docket("weekplan", { state })] }));
+		assert.deepEqual(kinds(out), []);
+		assert.equal(out.file, null);
+	}
+});
+
+test("the docket for these inputs ended without a filing: file holds the planner's placements and no docket is made", () => {
+	const first = planOwner(input({ goalsByOrg: GOALS }));
+	const ended = { ...first.dockets[0], state: "done" };
+	const duty = { v: 1, weekplan: { ...first.duty.weekplan, day: "2026-12-14" } };
+	const out = planOwner(input({ goalsByOrg: GOALS, dockets: [ended], duty }));
+	const { week, goals, busy, kept, inputs } = weekInputs();
+	const expected = proposeWeek({ goals, kept, routine: ROUTINE, busy, week, nowMs: NOW, tz: TZ, limits: DEFAULT_POLICY.owner }).placements;
+	assert.deepEqual(kinds(out), []);
+	assert.ok(expected.length > 0);
+	assert.deepEqual(out.file, { week: WEEK_KEY, inputs, placements: expected });
+	assert.deepEqual(out.duty.weekplan, duty.weekplan);
+});
+
+test("an unknown routine: file with no placement, no docket", () => {
+	const out = planOwner(input({ goalsByOrg: GOALS, routine: UNKNOWN }));
+	assert.deepEqual(kinds(out), []);
+	assert.deepEqual(out.file, { week: WEEK_KEY, inputs: weekInputs(NOW, UNKNOWN).inputs, placements: [] });
+});
+
+test("a second change of the inputs on the same owner day: file, not a docket", () => {
+	const duty = { v: 1, weekplan: { day: DAY_KEY, inputs: "1".repeat(32), docketId: "k-261214-aaaaaa", failed: null } };
+	const plan = { v: 1, week: WEEK_KEY, inputs: "1".repeat(32), filedAt: NOW - H, by: "chief", docketId: "k-261214-aaaaaa" };
+	const out = planOwner(input({ goalsByOrg: GOALS, duty, plan }));
+	assert.deepEqual(kinds(out), []);
+	assert.equal(out.file.inputs, weekInputs().inputs);
+	assert.ok(out.file.placements.length > 0);
+});
+
+test("a filing refused for these inputs is not tried again", () => {
+	const { inputs } = weekInputs();
+	const duty = { v: 1, weekplan: { day: DAY_KEY, inputs, docketId: "k-261214-aaaaaa", failed: inputs } };
+	const out = planOwner(input({ goalsByOrg: GOALS, duty }));
+	assert.equal(out.file, null);
+	assert.deepEqual(kinds(out), []);
+});
+
+test("a plan that is not stale: nothing; no goals and no future chief item: nothing", () => {
+	const { inputs } = weekInputs();
+	const plan = { v: 1, week: WEEK_KEY, inputs, filedAt: NOW - H, by: "chief", docketId: null };
+	const fresh = planOwner(input({ goalsByOrg: GOALS, plan }));
+	assert.deepEqual([kinds(fresh), fresh.file], [[], null]);
+	const none = planOwner(input());
+	assert.deepEqual([kinds(none), none.file], [[], null]);
+	const past = planOwner(input({ calendar: { items: [chiefItem("own-a", local(12, 15, 10), local(12, 15, 10, 30))] } }));
+	assert.deepEqual([kinds(past), past.file], [[], null]);
+	const future = planOwner(input({ calendar: { items: [chiefItem("own-a", local(12, 16, 10), local(12, 16, 10, 30))] } }));
+	assert.deepEqual(kinds(future), ["weekplan"]);
+});
+
+// Budget
+
+test("the chief at budget stop: no docket of either kind, one budget card command, and file for a stale plan", () => {
+	let calls = 0;
+	const budget = () => {
+		calls += 1;
+		return REFUSAL;
+	};
+	const out = planOwner(input({ ...material(), goalsByOrg: GOALS, budget }));
+	assert.equal(calls, 1);
+	assert.deepEqual(kinds(out), []);
+	assert.deepEqual(out.commands, [{ verb: "proposal.open", args: budgetCard(REFUSAL, periodStart(NOW, 540)) }]);
+	assert.ok(out.file.placements.length > 0);
+	assert.equal(out.duty?.profile, undefined);
+	assert.equal(out.duty?.weekplan, undefined);
+	const waiting = planOwner(input({ goalsByOrg: GOALS, budget, dockets: [docket("weekplan", { state: "launched" })] }));
+	assert.ok(waiting.file.placements.length > 0);
+	assert.equal(waiting.commands.length, 1);
+});
+
+test("the budget card of this period already exists: no command", () => {
+	const card = budgetCard(REFUSAL, periodStart(NOW, 540));
+	const proposals = [{ ...card, id: "p-261215-bbbbbb", asked: "owner", class: "owner", state: "accepted", answers: [{ choice: "wait" }] }];
+	const out = planOwner(input({ ...material(), goalsByOrg: GOALS, budget: () => REFUSAL, proposals }));
+	assert.deepEqual(out.commands, []);
+	const next = planOwner(input({ ...material(), goalsByOrg: GOALS, budget: () => REFUSAL, proposals, nowMs: NOW + 7 * DAY }));
+	assert.equal(next.commands.length, 1);
+});
+
+test("budget is not called when no docket is wanted", () => {
+	let calls = 0;
+	const budget = () => {
+		calls += 1;
+		return REFUSAL;
+	};
+	const { inputs } = weekInputs();
+	const plan = { v: 1, week: WEEK_KEY, inputs, filedAt: NOW - H, by: "chief", docketId: null };
+	const out = planOwner(input({ goalsByOrg: GOALS, plan, budget }));
+	planOwner(input({ goalsByOrg: GOALS, routine: UNKNOWN, budget }));
+	assert.equal(calls, 0);
+	assert.deepEqual(out.commands, []);
+	planOwner(input({ ...material(), goalsByOrg: GOALS, budget: () => {
+		calls += 1;
+		return null;
+	} }));
+	assert.equal(calls, 1);
+});
+
+// Briefing
+
+test("briefing: due, sendable, with content: the notice and a mark to apply", () => {
+	const out = planOwner(input({ proposals: [proposal()] }));
+	assert.equal(out.notice.key, "owner:briefing");
+	assert.equal(out.notice.urgency, "soon");
+	assert.equal(out.notice.href, "/org#me");
+	assert.ok(out.notice.body.includes("Ship it?"));
+	assert.equal(typeof out.notice.title, "string");
+	assert.deepEqual(out.briefingMark, { day: DAY_KEY, at: NOW, sent: true });
+	assert.equal(out.duty, null);
+});
+
+test("briefing: before due, or while a soon notice is blocked: nothing", () => {
+	const early = planOwner(input({ routine: SPLIT, proposals: [proposal()], nowMs: local(12, 15, 10) }));
+	assert.deepEqual([early.notice, early.briefingMark, early.duty], [null, null, null]);
+	const late = planOwner(input({ proposals: [proposal()], nowMs: local(12, 15, 23, 30) }));
+	assert.deepEqual([late.notice, late.briefingMark, late.duty], [null, null, null]);
+	const due = planOwner(input({ routine: SPLIT, proposals: [proposal()], nowMs: local(12, 15, 13) }));
+	assert.equal(due.notice.key, "owner:briefing");
+});
+
+test("briefing: the day is marked: nothing", () => {
+	for (const sent of [true, false]) {
+		const duty = { v: 1, briefing: { day: DAY_KEY, at: NOW - H, sent } };
+		const out = planOwner(input({ proposals: [proposal()], duty }));
+		assert.deepEqual([out.notice, out.briefingMark, out.duty], [null, null, duty]);
+	}
+	const yesterday = planOwner(input({ proposals: [proposal()], duty: { v: 1, briefing: { day: "2026-12-14", at: NOW - DAY, sent: true } } }));
+	assert.equal(yesterday.notice.key, "owner:briefing");
+});
+
+test("briefing: nothing to say: the day is marked sent false and no notice is returned", () => {
+	const out = planOwner(input());
+	assert.equal(out.notice, null);
+	assert.equal(out.briefingMark, null);
+	assert.deepEqual(out.duty, { v: 1, briefing: { day: DAY_KEY, at: NOW, sent: false } });
+});
+
+test("briefing: the mark was not applied (delivery failed): the notice is offered again", () => {
+	const first = planOwner(input({ proposals: [proposal()] }));
+	const again = planOwner(input({ proposals: [proposal()], nowMs: NOW + H, duty: first.duty }));
+	assert.equal(again.notice.key, "owner:briefing");
+	assert.deepEqual(again.briefingMark, { day: DAY_KEY, at: NOW + H, sent: true });
+});
+
+test("the briefing names unplaced owner time from the calendar plan", () => {
+	const calendar = { items: [chiefItem("own-a", local(12, 15, 10), local(12, 15, 10, 30))] };
+	const out = planOwner(input({ goalsByOrg: GOALS, calendar, dockets: [docket("weekplan")] }));
+	assert.ok(out.notice.body.includes("Draft the spec 30"));
+});
+
+// Identity and purity
+
+test("an owner day earlier than the marked one repeats no docket and no briefing", () => {
+	// A rebuilt routine can move the start of the owner's day back past a day that was already served.
+	const later = "2026-12-16";
+	const duty = { v: 1, profile: { day: later, materialAt: 0, docketId: "k" }, weekplan: { day: later, inputs: "old", docketId: "k", failed: null },
+		briefing: { day: later, at: NOW, sent: true } };
+	const out = planOwner(input({ ...material(), goalsByOrg: GOALS, proposals: [proposal()], duty }));
+	assert.deepEqual([kinds(out), out.notice, out.duty], [[], null, duty]);
+});
+
+test("the docket id is equal for an equal day, and for an equal week and inputs", () => {
+	const a = planOwner(input(material()));
+	const b = planOwner(input({ ...material(NOW + H), nowMs: NOW + 2 * H }));
+	assert.equal(a.dockets[0].id, b.dockets[0].id);
+	const c = planOwner(input({ goalsByOrg: GOALS }));
+	const d = planOwner(input({ goalsByOrg: GOALS, nowMs: NOW + H }));
+	assert.equal(c.dockets[0].id, d.dockets[0].id);
+	const other = { product: [{ ...GOALS.product[0], ownerMinutes: 90 }] };
+	assert.notEqual(planOwner(input({ goalsByOrg: other })).dockets[0].id, c.dockets[0].id);
+});
+
+test("equal inputs give deep-equal outputs and the inputs are unchanged", () => {
+	const make = () => input({ ...material(), goalsByOrg: GOALS, proposals: [proposal()], duty: { v: 1, routineAt: ROUTINE.to },
+		calendar: { v: 1, items: [chiefItem("own-a", local(12, 15, 10), local(12, 15, 10, 30))] }, budget: () => REFUSAL });
+	const given = make();
+	const { budget, ...plain } = given;
+	const before = structuredClone(plain);
+	const one = planOwner(given);
+	const two = planOwner(make());
+	assert.deepEqual(one, two);
+	const { budget: _, ...after } = given;
+	assert.deepEqual(after, before);
+	assert.equal(typeof budget, "function");
+	assert.equal(one.duty.routineAt, ROUTINE.to);
+});

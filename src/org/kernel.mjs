@@ -7,14 +7,17 @@ import { canLaunch, level, OVERALL_BUDGET_ID, periodStart, usageOf } from "./bud
 import { renderPersona, scaffold } from "./charter.mjs";
 import { checkActor, docketFacts, proxyDecision } from "./chief.mjs";
 import { buildDigest } from "./digest.mjs";
-import { canChangeRetryBarrier, planDispatch } from "./dispatch.mjs";
+import { budgetRefusal, canChangeRetryBarrier, planDispatch } from "./dispatch.mjs";
 import { buildExport, toSlots, validateImport } from "./export.mjs";
 import { rank, removeGoal, setGoal } from "./goals.mjs";
 import { isDue as improveDue, rollback, runCycle } from "./improve.mjs";
 import { cancel as cancelDraft, CHIEF_ORDER_CODE, CONSULTANT_ORDER_CODE, confirm as confirmDraft, createDraft, revise as reviseDraft } from "./intake.mjs";
 import { normalizePlan, PLAN_LIMITS, planChanges, planDigest, planWording, validatePlan } from "./orgplan.mjs";
+import { mergeProfile, profileKey, profileText, routineSummary, usableRoutine, validateProfile } from "./owner.mjs";
+import { busyOf, checkPlacements, keptOf, ownerGoals, placementItems, planInputs, proposeWeek, remainderOf, weekOf } from "./ownerweek.mjs";
 import { isId, orgPaths } from "./paths.mjs";
 import { loadPolicy, needsTap, policyChangeEffect, policyFor, tappedChanges, tzOffsetMin, validatePolicy, validatePolicyChange } from "./policy.mjs";
+import { ownerView as ownerState, planOwner, PROFILE_LIMITS } from "./proactive.mjs";
 import { addRevision, addSignal, answer, answeredOption, escalate, isStructureDecision, isUnanswered, later, markShown, nextPlanRevision, openOrgplan, openProposal, optionsOf, reopenDue, REPORT_CHOICES, sendBack, validateDecision, validateOptions } from "./proposals.mjs";
 import { createRegistry, personaModelOptions } from "./registry.mjs";
 import { conflicts, importSlots, nextNudgeAt, putItem, removeItem } from "./schedule.mjs";
@@ -31,6 +34,8 @@ import { applyWork, createItem } from "./work.mjs";
  */
 
 const MINUTE_MS = 60000;
+const PROFILE_LISTS = ["preferences", "corrections"];
+const instant = (value) => typeof value === "string" ? Date.parse(value) : value;
 // A tick plans again after a round that changed something, so a routed item's docket launches in the same tick.
 const PLAN_ROUNDS = 4;
 const EXPORT_MAX_BYTES = 64 * 1024;
@@ -72,6 +77,18 @@ const bytesOf = (entry) => (Object.hasOwn(entry, "json") ? `${JSON.stringify(ent
 
 function fail(code, message) {
 	throw new OrgError(code, message ?? code);
+}
+
+/** Whether a stored profile is one `owner.learn` and `owner.forget` could have written. */
+function usableProfile(profile) {
+	return isPlain(profile) && validateProfile(profile).length === 0 && (profile.forgotten === undefined || (Array.isArray(profile.forgotten)
+		&& profile.forgotten.every((item) => isPlain(item) && PROFILE_LISTS.includes(item.list) && typeof item.text === "string")));
+}
+
+/** Whether a stored observation has the lists its readers walk. */
+function usableSummary(summary) {
+	const rows = (list, row = isPlain) => list === undefined || (Array.isArray(list) && list.every(row));
+	return isPlain(summary) && rows(summary.sources) && rows(summary.screens, (screen) => isPlain(screen) && rows(screen.apps) && screen.apps !== undefined);
 }
 
 function isPlain(value) {
@@ -208,6 +225,45 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	};
 	const topicEvents = () => readJsonl(P.topicsEvents).records;
 	const calendarNow = () => readJson(P.calendar, { v: 1, items: [] });
+	// The owner's records are read at every tick and every state query, and the profile is a file the owner can edit.
+	// One that cannot be used counts as absent and is logged once, until it can be read again.
+	const unusable = new Set();
+	function ownerRecord(file, usable = isPlain) {
+		let value = null;
+		let broken = false;
+		try {
+			value = readJson(file, null);
+		} catch (error) {
+			if (!(error instanceof OrgError)) throw error;
+			broken = true;
+		}
+		if (!broken && (value === null || usable(value))) {
+			unusable.delete(file);
+			return value;
+		}
+		if (!unusable.has(file)) {
+			unusable.add(file);
+			log(`org kernel: ${rel(file)} cannot be used and counts as absent`);
+		}
+		return null;
+	}
+	const routineNow = () => ownerRecord(P.routine, usableRoutine);
+	const profileNow = () => ownerRecord(P.profile, usableProfile);
+	const summaryNow = () => ownerRecord(P.observe, usableSummary);
+	const planNow = () => ownerRecord(P.weekplan);
+	const dutyNow = () => ownerRecord(P.duty);
+	/** The stored profile for a write. One that cannot be used is refused and left as it is: the owner may have edited it. */
+	function storedProfile(tx) {
+		let stored;
+		try {
+			stored = tx.read(P.profile, null);
+		} catch (error) {
+			if (!(error instanceof OrgError)) throw error;
+			fail("bad_profile", "the stored profile cannot be used");
+		}
+		if (stored !== null && !usableProfile(stored)) fail("bad_profile", "the stored profile cannot be used");
+		return stored;
+	}
 	const goalsOf = (org) => (isId(org) ? readJson(P.orgGoals(org), []) : []);
 	const goalsByOrg = (registry) => Object.fromEntries(registry.orgs.map((org) => [org.id, goalsOf(org.id)]));
 	const pausedForStop = new Map();
@@ -600,9 +656,15 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		} else if (effect.kind === "definitions") {
 			const paths = new Set(effect.paths);
 			if (effect.scaffold) {
+				const profile = profileNow();
 				const results = scaffold({
 					home,
 					registry: registryData(),
+					owner: {
+						lines: routineSummary(routineNow() ?? { known: false }),
+						preferences: (profile?.preferences ?? []).map(({ text }) => text),
+						corrections: (profile?.corrections ?? []).map(({ text }) => text),
+					},
 					exists: fs.existsSync,
 					read: (file) => fs.readFileSync(file, "utf8"),
 					write: writeTextIfChanged,
@@ -867,6 +929,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		} catch (error) {
 			if (!(error instanceof OrgError)) throw error;
 			const result = { ok: false, code: error.code, message: error.message };
+			if (error.index !== undefined) result.index = error.index;
 			if (error.code === "busy") {
 				for (const key of ["workIds", "sessionIds", "personaIds", "proposalIds"]) if (error[key]) result[key] = error[key];
 			}
@@ -1859,7 +1922,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			// A showing that names no next time (the live page's) gets the one the sweep gives its own showings.
 			const { minGapMin, vetoMin, quiet } = ctx.policy.nudge;
 			const gap = form === "default-veto" && proposal.asked === "chief" ? Math.max(minGapMin, vetoMin) : minGapMin;
-			const nextAt = ctx.args.nextAt ?? nextNudgeAt({ nowMs: at, lastNudgeAt: at, minGapMin: gap, quiet, tzOffsetMin: tzOffsetMin(ctx.policy.tz) });
+			const nextAt = ctx.args.nextAt ?? nextNudgeAt({ nowMs: at, lastNudgeAt: at, minGapMin: gap, quiet, tzOffsetMin: tzOffsetMin(ctx.policy.tz), routine: routineNow() });
 			return markShown(proposal, { at, via: ctx.args.via, nextAt, form });
 		}),
 		"proposal.reopen": proposalVerb((proposal, ctx) => reopenDue(proposal, ctx.at)),
@@ -1931,6 +1994,86 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			return goalChange(ctx, "goal.remove", (goals) => removeGoal(goals, ctx.args.id), ctx.args.id);
 		},
 
+		"owner.learn"({ args, at, tx }) {
+			if (Object.keys(args).some((key) => !PROFILE_LISTS.includes(key))) fail("bad_profile");
+			const fresh = { v: 1, preferences: args.preferences ?? [], corrections: args.corrections ?? [], updatedAt: at };
+			const [error] = validateProfile(fresh);
+			if (error) fail(error.code, error.path);
+			if (fresh.preferences.length + fresh.corrections.length > PROFILE_LIMITS.items) fail("bad_profile");
+			const old = storedProfile(tx) ?? { v: 1, preferences: [], corrections: [], forgotten: [], updatedAt: 0 };
+			const skipped = [];
+			for (const list of PROFILE_LISTS) {
+				fresh[list] = fresh[list].flatMap((item) => {
+					const text = profileText(item.text);
+					// Only the newest references of a filing are kept, so one that was cut off never counts as new again.
+					const evidence = [...new Set(item.evidence)].slice(-PROFILE_LIMITS.evidencePerItem);
+					if (text.length > PROFILE_LIMITS.text || text.includes("://")) fail("bad_text");
+					if (item.evidence.some((ref) => !ref.trim() || ref.length > PROFILE_LIMITS.evidence || ref.includes("://"))) fail("no_evidence");
+					if (old.forgotten?.some((gone) => gone.list === list && profileKey(gone.text) === profileKey(text))) {
+						skipped.push(text);
+						return [];
+					}
+					return [{ text, evidence }];
+				});
+			}
+			const merged = mergeProfile(old, fresh);
+			let added = 0;
+			for (const list of PROFILE_LISTS) {
+				if (merged[list].length > PROFILE_LIMITS.perList) fail("profile_full");
+				added += merged[list].length - old[list].length;
+				for (const item of merged[list]) {
+					if (item.evidence.length > PROFILE_LIMITS.evidencePerItem) item.evidence = item.evidence.slice(-PROFILE_LIMITS.evidencePerItem);
+				}
+			}
+			if (isDeepStrictEqual(merged, old)) return { changed: false, added: 0, skipped };
+			tx.put(P.profile, merged);
+			tx.definitions("owner profile", [rel(P.profile)]);
+			return { changed: true, added, skipped };
+		},
+		"owner.forget"({ args, at, tx }) {
+			const { list, text } = args;
+			if (!PROFILE_LISTS.includes(list)) fail("bad_profile");
+			const old = storedProfile(tx);
+			const key = typeof text === "string" ? profileKey(text) : null;
+			const gone = old?.[list].find((item) => profileKey(item.text) === key);
+			if (!gone) fail("not_found");
+			const forgotten = [...(old.forgotten ?? []), { list, text: gone.text, at }].slice(-PROFILE_LIMITS.forgotten);
+			tx.put(P.profile, { ...old, [list]: old[list].filter((item) => profileKey(item.text) !== key), forgotten, updatedAt: at });
+			tx.definitions("owner profile", [rel(P.profile)]);
+			return { removed: true };
+		},
+		"week.place"(ctx) {
+			const { args, at, policy, registry, tx } = ctx;
+			const week = weekOf(at, policy.tz);
+			if (args.week !== week.key) fail("bad_week");
+			const docket = ctx.actor.kind === "chief" ? launched(ctx, "weekplan") : null;
+			const calendar = tx.read(P.calendar, { v: 1, items: [] });
+			const goals = ownerGoals(registry, goalsByOrg(registry), policy.tz);
+			const routine = routineNow();
+			const limits = policy.owner;
+			const busy = busyOf(calendar, week);
+			const kept = keptOf(calendar, week, at);
+			const placements = Array.isArray(args.placements) ? args.placements.map((p) => isPlain(p)
+				? { org: p.org, goalId: p.goalId, start: instant(p.start), end: instant(p.end) } : p) : args.placements;
+			const [error] = checkPlacements({ placements, kept, goals, routine, busy, week, nowMs: at, tz: policy.tz, limits });
+			if (error) throw new OrgError(error.code, `placement ${error.index}`, { index: error.index });
+
+			const cutoff = at - 14 * 1440 * MINUTE_MS;
+			let next = { ...calendar, items: calendar.items.filter((item) => item.source !== "chief"
+				|| (instant(item.end) >= cutoff && (item.week !== week.key || instant(item.start) < at))) };
+			for (const item of placementItems({ placements, goals, week })) next = putItem(next, item);
+			tx.put(P.calendar, next);
+			tx.put(P.weekplan, {
+				v: 1, week: week.key, inputs: planInputs({ week, goals, busy, routine, limits }),
+				filedAt: at, by: docket?.personaId ?? "system", docketId: docket?.id ?? null,
+			});
+			if (docket) tx.put(P.docketFile(docket.id), { ...docket, state: "done", result: "week.place" });
+			return {
+				week: week.key, placements: placements.length,
+				minutes: placements.reduce((sum, p) => sum + (p.end - p.start) / MINUTE_MS, 0),
+				unplaced: remainderOf({ placements: [...kept, ...placements], goals, routine, limits }),
+			};
+		},
 		"calendar.put"(ctx) {
 			const item = { ...ctx.args.item, source: ctx.actor.kind === "owner" ? "owner" : "head" };
 			ctx.tx.put(P.calendar, putItem(ctx.tx.read(P.calendar, { v: 1, items: [] }), item));
@@ -2203,22 +2346,59 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		await runLogged({ commandId: `import-${org.id}-${at}`, actor: SYSTEM, verb: "calendar.import", args: { org: org.id, export: pulled.value } });
 	}
 
+	async function deliverNotice(notice) {
+		try {
+			return await notify(notice) === true;
+		} catch (error) {
+			log(`org kernel: notice ${notice.key} could not be delivered: ${error?.message ?? String(error)}`);
+			return false;
+		}
+	}
 	async function startupStep(policy, at) {
 		const before = readJson(P.startup, null);
 		const plan = planStartup({ registry: registryData(), proposals: allProposals(), dockets: allDockets(), state: before, nowMs: at });
 		for (const docket of plan.dockets) await runLogged(commandFor({ type: "docket", docket }, at));
 		let state = plan.state;
-		if (plan.notices.length && nextNudgeAt({ nowMs: at, quiet: policy.nudge.quiet, tzOffsetMin: tzOffsetMin(policy.tz) }) <= at) {
-			for (const notice of plan.notices) {
-				try {
-					if (await notify(notice) === true) state = { ...state, noticed: { ...state.noticed, [notice.key]: at } };
-				} catch (error) {
-					log(`org kernel: notice ${notice.key} could not be delivered: ${error?.message ?? String(error)}`);
-				}
-			}
+		for (const notice of plan.notices) {
+			if (nextNudgeAt({ nowMs: at, quiet: policy.nudge.quiet, tzOffsetMin: tzOffsetMin(policy.tz), routine: routineNow(), urgency: notice.urgency }) > at) continue;
+			if (await deliverNotice(notice)) state = { ...state, noticed: { ...state.noticed, [notice.key]: at } };
 		}
 		if (!isDeepStrictEqual(before, state)) writeJsonIfChanged(P.startup, state);
 		observeOwner?.({ force: plan.observe === "force" });
+	}
+	async function ownerStep(policy, at) {
+		const registry = registryData();
+		const proposals = allProposals();
+		const dockets = allDockets();
+		const routine = routineNow();
+		const before = dutyNow();
+		let duty = before;
+		if (routine?.to !== before?.routineAt) {
+			await runEffect({ kind: "definitions", message: "owner routine", paths: [], scaffold: true });
+			duty = { v: 1, ...before, routineAt: routine?.to };
+		}
+		const chief = registry.personas.find((p) => p.kind === "chief" && p.state === "active");
+		const out = planOwner({
+			nowMs: at, policy, registry, items: allItems(), events: allEvents(), proposals, dockets,
+			calendar: calendarNow(), goalsByOrg: goalsByOrg(registry), routine, summary: summaryNow(), plan: planNow(), duty,
+			startup: startupView({ registry, proposals, dockets, state: readJson(P.startup, null) }),
+			budget: () => chief ? budgetRefusal(chief, { orgs: registry.orgs, usage: usageFor(registry, policy, at), policy, chief }) : null,
+		});
+		for (const { verb, args } of out.commands) {
+			await runLogged({ commandId: `owner-${digest([verb, args])}`, actor: SYSTEM, verb, args });
+		}
+		for (const docket of out.dockets) await runLogged(commandFor({ type: "docket", docket }, at));
+		duty = out.duty;
+		if (out.file) {
+			const { week, inputs, placements } = out.file;
+			// The record being replaced is part of the id: the same inputs filed again later in the week are a new command.
+			const replaced = planNow();
+			const commandId = `weekplan-${digest([week, inputs, replaced?.inputs ?? null, replaced?.filedAt ?? null])}`;
+			const filed = await runLogged({ commandId, actor: SYSTEM, verb: "week.place", args: { week, placements } });
+			if (!filed.ok) duty = { v: 1, ...duty, weekplan: { ...duty?.weekplan, failed: inputs } };
+		}
+		if (out.notice && await deliverNotice(out.notice)) duty = { v: 1, ...duty, briefing: out.briefingMark };
+		if (!isDeepStrictEqual(before, duty)) writeJsonIfChanged(P.duty, duty);
 	}
 
 	async function tickOnce() {
@@ -2227,6 +2407,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		const policy = policyNow();
 		await closeFinished();
 		await startupStep(policy, at);
+		await ownerStep(policy, at);
 		await dispatch(policy, at);
 
 		const registry = registryData();
@@ -2241,6 +2422,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			topics: topicEvents(),
 			goalsByOrg: goalsByOrg(registry),
 			calendar: calendarNow(),
+			routine: routineNow(),
 			usage,
 			registry,
 			policy,
@@ -2248,13 +2430,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			last,
 		});
 		let delivered = false;
-		for (const notice of audit.notices) {
-			try {
-				delivered = await notify(notice);
-			} catch (error) {
-				log(`org kernel: notice ${notice.key} could not be delivered: ${error?.message ?? String(error)}`);
-			}
-		}
+		for (const notice of audit.notices) delivered = await deliverNotice(notice);
 		const swept = audit.finish(delivered);
 		for (const command of swept.commands) await runLogged(command);
 		for (const docket of swept.dockets) await runLogged({ commandId: `docket-${docket.id}`, actor: SYSTEM, verb: "docket.create", args: { docket } });
@@ -2290,6 +2466,25 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	}
 
 	// --- queries ---------------------------------------------------------------
+	function ownerContext(registry, policy, nowMs, kind) {
+		const routine = routineNow();
+		const summary = summaryNow();
+		const profile = profileNow();
+		const calendar = calendarNow();
+		const goals = registry ? ownerGoals(registry, goalsByOrg(registry), policy.tz) : [];
+		const owner = ownerState({ routine, summary, profile, plan: planNow(), calendar, goals, nowMs, policy });
+		if (kind === "profile") owner.profile.forgotten = (profile?.forgotten ?? []).map(({ text }) => text);
+		if (kind !== "weekplan") return { owner, summary };
+		const { tz, owner: limits } = policy;
+		const week = weekOf(nowMs, tz);
+		const kept = keptOf(calendar, week, nowMs);
+		const busy = busyOf(calendar, week);
+		const proposal = proposeWeek({ goals, kept, routine, busy, week, nowMs, tz, limits });
+		// Keep titles out of planner inputs. Equal intervals can name different meetings.
+		const meetings = calendar.items.filter((item) => item.source !== "chief" && instant(item.start) < week.end && instant(item.end) > week.start)
+			.sort((a, b) => instant(a.start) - instant(b.start) || instant(a.end) - instant(b.end));
+		return { owner, week, goals, proposal, current: owner.week.placements, limits, tz, busy: meetings };
+	}
 
 	function previousPlan(proposals) {
 		const last = proposals.filter((p) => p.family === "orgplan" && p.state === "accepted" && p.answers.length)
@@ -2302,9 +2497,10 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	const query = {
 		async state() {
 			const registry = registryData();
-			if (!registry) return { paused: false, startup: null, orgs: [], personas: [], counts: {}, openProposals: 0, oldestWaitMs: 0, waiting: [] };
 			const at = now();
 			const policy = policyNow();
+			const { owner, summary } = ownerContext(registry, policy, at);
+			if (!registry) return { paused: false, startup: null, owner, orgs: [], personas: [], counts: {}, openProposals: 0, oldestWaitMs: 0, waiting: [] };
 			const items = allItems();
 			const dockets = allDockets();
 			const usage = usageFor(registry, policy, at);
@@ -2321,7 +2517,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				});
 			return {
 				paused: paused(),
-				startup: view && { ...view, surveyId: latestSurvey()?.id ?? null, observedAt: readJson(P.observe, null)?.at ?? null },
+				startup: view && { ...view, surveyId: latestSurvey()?.id ?? null, observedAt: summary?.at ?? null },
+				owner,
 				orgs: registry.orgs.map((org) => ({
 					...org,
 					goals: goalsOf(org.id),
@@ -2364,10 +2561,11 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			const dockets = allDockets();
 			const proposal = proposals.find((proposal) => proposal.id === docket.proposalId) ?? null;
 			const consult = docket.kind === "consult" || (docket.kind === "revise" && proposal?.family === "orgplan");
+			const at = now();
 			const facts = docketFacts(docket.kind, {
 				docket,
 				registry,
-				usage: usageFor(registry, policy, now()),
+				usage: usageFor(registry, policy, at),
 				running: await runningByPersona(allItems(), dockets),
 				item,
 				events,
@@ -2377,7 +2575,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				proposals,
 				policy,
 				startup: startupView({ registry, proposals, dockets, state: readJson(P.startup, null) }),
-				...(docket.kind === "survey" ? { observe: readJson(P.observe, null), threads: readThreads() } : {}),
+				...(consult || ["survey", "profile", "weekplan"].includes(docket.kind) ? ownerContext(registry, policy, at, docket.kind) : {}),
+				...(docket.kind === "survey" ? { threads: readThreads() } : {}),
 				...(consult ? { survey: latestSurvey(), modelOptions: personaModelOptions(policy), limits: PLAN_LIMITS, previous: previousPlan(proposals) } : {}),
 			});
 			return { ...docket, facts };

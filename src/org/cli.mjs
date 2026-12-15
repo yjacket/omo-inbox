@@ -16,6 +16,8 @@ export const ORG_USAGE = [
 	"org init --chief <id>:<name> [--org <id>:<name>:<headId>:<headName> ...] [--model id] [--thinking level] [--confidential] [--paused]",
 	"org status | doctor | metrics | pause | resume",
 	"org owner observe",
+	"org owner learn --file items.json | forget --list <preferences|corrections> --text <text>",
+	"org week place --file plan.json",
 	"org survey report --file report.json",
 	"org consultant hire --name <name> [--mission <text>]",
 	"org plan propose --file plan.json",
@@ -52,6 +54,9 @@ class Refused extends Error {
 		if (res.json?.code === "busy") {
 			const { workIds, sessionIds, personaIds, proposalIds } = res.json;
 			this.message = json ? JSON.stringify(res.json) : `busy ${JSON.stringify({ workIds, sessionIds, personaIds, proposalIds })}`;
+		} else if (Number.isInteger(res.json?.index)) {
+			// The position of the first placement that broke a rule, so the filer can fix that one.
+			this.message = json ? JSON.stringify(res.json) : `${res.json.code} ${res.json.index}`;
 		}
 		this.exit = res.status === 0 ? 3 : 1;
 	}
@@ -173,10 +178,33 @@ const VERBS = {
 	status: { run: status },
 	doctor: { run: doctor },
 	"owner observe": {
-		run(c) {
-			const summary = runObserve({ agentDir: agentDir(c.env), home: orgHome(c.env) });
+		async run(c) {
+			const summary = await runObserve({ agentDir: agentDir(c.env), home: orgHome(c.env), env: c.env, log: c.err, ...c.deps });
 			const { sessions, ownerMessages, projects } = summary.recent;
-			c.out(c.opts.json ? JSON.stringify(summary) : `ok ${sessions} sessions ${ownerMessages} messages ${projects.length} projects`);
+			// The first source is this PC's sessions; the rest are the screen sources of the sources file.
+			const screens = summary.sources.slice(1);
+			const down = screens.filter(({ state }) => state !== "ok").length;
+			c.out(c.opts.json ? JSON.stringify(summary) :
+				`ok ${sessions} sessions ${ownerMessages} messages ${projects.length} projects ${screens.length} sources ${down} unavailable`);
+		},
+	},
+	"owner learn": {
+		need: ["file"],
+		async run(c) {
+			const items = await c.file();
+			const args = Object.fromEntries(["preferences", "corrections"].filter((list) => items?.[list] !== undefined).map((list) => [list, items[list]]));
+			return c.command("owner.learn", args, (result) => (result.changed ? `ok ${result.added} added` : "ok unchanged"));
+		},
+	},
+	"owner forget": {
+		need: ["list", "text"],
+		run: (c) => c.command("owner.forget", given(c.opts, { list: "list", text: "text" }), ok),
+	},
+	"week place": {
+		need: ["file"],
+		async run(c) {
+			const { week, placements } = await c.file();
+			return c.command("week.place", { week, placements }, (result) => `ok ${result.week} ${result.placements} placements ${result.minutes} minutes`);
 		},
 	},
 	"survey report": {
@@ -397,7 +425,8 @@ function parse(argv) {
 	return { spec, opts: values, pos: positionals };
 }
 
-export async function runOrg(argv, { call, out, err, env, cwd, readFile, uuid, sessionOf }) {
+/** `fetchImpl` and `runImpl` reach only `owner observe`'s screen sources; absent, it uses its defaults. */
+export async function runOrg(argv, { call, out, err, env, cwd, readFile, uuid, sessionOf, fetchImpl, runImpl }) {
 	try {
 		const { spec, opts, pos } = parse(argv);
 		const session = sessionOf(env, new Map(opts.session === undefined ? [] : [["session", opts.session]])).id;
@@ -409,6 +438,10 @@ export async function runOrg(argv, { call, out, err, env, cwd, readFile, uuid, s
 			out: (line) => {
 				out(line);
 			},
+			err: (line) => {
+				err(line);
+			},
+			deps: Object.fromEntries(Object.entries({ fetchImpl, runImpl }).filter(([, value]) => value !== undefined)),
 			session,
 			readFile,
 			async get(route) {

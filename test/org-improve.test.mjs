@@ -75,7 +75,7 @@ test("validateChange: only listed targets, never an invariant, only a usable val
 	const policy = loadPolicy({});
 	const codes = (target, change) => validateChange({ target, change }, policy).map((error) => error.code);
 	assert.deepEqual(ALLOWED_TARGETS, ["policy.nudge.*", "policy.voice.*", "policy.audit.*", "voice.md", "AGENTS.md", "<org>/AGENTS.md"]);
-	for (const [target, change] of [["policy.nudge.maxPerDay", 4], ["policy.nudge.quiet.from", "22:00"], ["policy.voice.rate", 1.2], ["policy.audit.staleHours", 48], ["voice.md", "x"], ["AGENTS.md", "x"], ["dev/AGENTS.md", "x"]]) {
+	for (const [target, change] of [["policy.nudge.maxPerDay", 4], ["policy.voice.rate", 1.2], ["policy.audit.staleHours", 48], ["voice.md", "x"], ["AGENTS.md", "x"], ["dev/AGENTS.md", "x"]]) {
 		assert.deepEqual(codes(target, change), [], target);
 	}
 	for (const target of ["policy.decision", "policy.decision.tap", "policy.export.titles", "policy.confidential", "policy.voice.allowed", "policy.voice.allowed.0"]) {
@@ -88,6 +88,21 @@ test("validateChange: only listed targets, never an invariant, only a usable val
 	assert.deepEqual(codes("policy.nudge.maxPerDay", "4"), ["bad_value"]);
 	assert.deepEqual(codes("voice.md", ""), ["bad_value"]);
 	assert.deepEqual(codes("policy.nudge.minGapMin", 1), ["min_gap"]);
+});
+
+test("the improvement loop can change the start of a stored fixed window", () => {
+	const policy = loadPolicy({ nudge: { quiet: { from: "23:00", to: "08:00" } } });
+	assert.deepEqual(validateChange({ target: "policy.nudge.quiet.from", change: "22:00" }, policy), []);
+});
+
+test("the improvement loop cannot set a fixed start while quiet is auto", () => {
+	const policy = loadPolicy({ nudge: { quiet: "auto" } });
+	assert.deepEqual(validateChange({ target: "policy.nudge.quiet.from", change: "22:00" }, policy).map(({ code }) => code), ["bad_value"]);
+});
+
+test("the improvement loop cannot replace auto with another string", () => {
+	const policy = loadPolicy({ nudge: { quiet: "auto" } });
+	assert.deepEqual(validateChange({ target: "policy.nudge.quiet", change: "off" }, policy).map(({ code }) => code), ["bad_quiet"]);
 });
 
 test("a change is applied, committed alone and stored with its baseline", async () => {
