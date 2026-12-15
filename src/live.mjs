@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { greetingText, liveFacts, overviewCard, overviewSpeech } from "./live-facts.mjs";
+import { createLiveInquiry, INQUIRY_TOOLS, inquiryTurns, storedInquiries } from "./live-inquiry.mjs";
 import { redact } from "./redact.mjs";
 import { shapeSpeech } from "./org/digest.mjs";
 import { dueText, readback } from "./org/intake.mjs";
@@ -54,8 +55,9 @@ const REPLY_MARK = REPLY_FORMAT.slice(0, REPLY_FORMAT.indexOf("]") + 1);
 const BRAIN_RULES = [
 	"## 서버 응답 생성 규칙",
 	"입력은 대화 기록입니다. 마지막 owner 발화에 대한 음성 합성용 JSON을 만드세요. assistant 기록은 이미 읽은 말이며 출력 양식이 아닙니다.",
-	"[나], [조직], [소유자], [실행], [시각]과 도구 결과로 답하고, 거기 없는 것은 모른다고 하세요. 원인, 숫자, 이름을 지어내지 않습니다.",
+	"[나], [조직], [총괄], [소유자], [실행], [시각]과 도구 결과로 답하고, 거기 없는 것은 모른다고 하세요. 원인, 숫자, 이름을 지어내지 않습니다.",
 	"이름과 역할은 [나]에 적힌 그대로이고, 다른 비서나 모델이라고 하지 않습니다. 모델을 물으면 두뇌 모델 줄의 괄호 앞 이름을 그대로 말하세요.",
+	"총괄 본 세션의 모델을 물으면 [총괄]의 본 세션 모델 줄에서 답하세요.",
 	"[나]는 당신(총괄비서)이고 [소유자]는 지금 말하는 상대입니다. 상대를 부를 때 [나]의 이름을 쓰지 않습니다. [소유자]의 이름이 모름이면 이름 없이 말합니다.",
 	"느리다고 하거나 왜 느렸는지 물으면 [실행]의 직전 답 줄에 적힌 대기와 모델 시간을 초 숫자 그대로 말하고, 원인은 기록에 없으니 모른다고 말합니다. 직전 답 줄이 없으면 걸린 시간도 모른다고 말합니다.",
 	"이미지 생성, 파일 생성과 웹 검색은 금지합니다. next_item은 소식, 보고, 기다리는 일을 요청할 때만 씁니다.",
@@ -90,6 +92,7 @@ const TOOLS = [
 	["say_to_session", "Draft a message to an inbox session; only the card sends it.", { thread: str, text: str }, ["thread", "text"]],
 	["show", "Show a card on the screen.", { title: str, lines: { type: "array", items: str }, href: str }, ["title", "lines"]],
 	["proposal_signal", "Record how the owner reacted to a decision.", { proposalId: str, signal: str }, ["proposalId", "signal"]],
+	...INQUIRY_TOOLS,
 ];
 const TOOL_NAMES = TOOLS.map(([name]) => name);
 
@@ -216,7 +219,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	}
 	const turnsFile = (convId) => path.join(convDir(convId), "events.jsonl");
 	const stateFile = (convId) => path.join(convDir(convId), "state.json");
-	const readTurns = (convId) => readJsonl(turnsFile(convId)).records;
+	const readTurns = (convId, state = loadState(convId)) => inquiryTurns(readJsonl(turnsFile(convId)).records, state);
 
 	function loadState(convId) {
 		const state = { vendor: null, draft: null, tools: {}, turns: {}, ...readJson(stateFile(convId), {}) };
@@ -239,6 +242,11 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 
 	const speak = (text) => shapeSpeech(String(text ?? ""), { ...policy().voice, speakable }).speech;
 	const refused = (code, text = SPEECH[code] ?? SPEECH.failed) => ({ ok: false, code, speech: speak(text) });
+	const relay = createLiveInquiry({
+		org, command, now, resumeMs: RESUME_MS, watchMs: WATCH_MS, setTimer, clearTimer, model, policy, speak, refused,
+		replyText: (text) => parseReply(text)?.say ?? looseSay(text),
+		serial, loadState, readTurns, record, saveState: (convId, state) => writeJsonIfChanged(stateFile(convId), state),
+	});
 
 	// A read-back is never shortened: the whole sentence, scrubbed only, or null when voice cannot carry it
 	// (longer than maxChars, or altered by the scrub).
@@ -427,7 +435,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	// Only the last RESUME_MS of talk is carried; `skip` leaves out turns the owner line already holds.
 	async function resumeBlock(convId, state, skip = new Set()) {
 		const from = now() - RESUME_MS;
-		const turns = readTurns(convId).filter((turn) => turn.final && turn.at >= from && !skip.has(turn.turnId)).slice(-RESUME_TURNS);
+		const turns = readTurns(convId, state).filter((turn) => turn.final && turn.at >= from && !skip.has(turn.turnId)).slice(-RESUME_TURNS);
 		if (!turns.length && !state.draft) return "";
 		const lines = ["[이어지는 대화]", ...turns.map((turn) => `${turn.role}: ${turn.text}`)];
 		if (state.draft) {
@@ -516,6 +524,10 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		if (name === "show") return { ok: true, speech: "", card: { title: args.title, lines: args.lines, href: args.href ?? null } };
 		if (!org.exists()) return refused("org_off");
 		switch (name) {
+			case "ask_chief":
+				return relay.ask(convId, id, args.intent);
+			case "chief_status":
+				return relay.status();
 			case "org_status": {
 				const status = await org.query.state();
 				const open = Object.entries(status.counts ?? {}).filter(([key]) => key !== "done" && key !== "cancelled").reduce((sum, [, count]) => sum + count, 0);
@@ -676,7 +688,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			last = await runTool(convId, state, { id: `${turnId}-${hop}`, name: wanted.name, args: wanted.args });
 			if (last.card) cards.push(last.card);
 			closedDecision = last.closedDecision ?? closedDecision;
-			if (last.draft || last.code === "needs_tap" || last.closedDecision) return result(last.speech);
+			if (wanted.name === "ask_chief" || last.draft || last.code === "needs_tap" || last.closedDecision) return result(last.speech);
 			prompt += `\n\ntool ${wanted.name}: ${JSON.stringify(last)}`;
 		}
 	}
@@ -874,6 +886,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 
 	// A server that stops answers every held watch at once, so none keeps its connection open.
 	function close() {
+		relay.close();
 		for (const entry of [...watchers]) entry.settle({ vendorAllowed: stillAllowed(entry) });
 	}
 
@@ -904,8 +917,9 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		const shown = new Set(Object.values(state.tools).map(({ card }) => card?.decision?.id).filter(Boolean));
 		for (const id of Object.keys(state.decisions)) shown.add(id);
 		const decisions = (await Promise.all([...shown].map((id) => decisionCard(id)))).filter(Boolean);
-		return { turns: readTurns(convId), draft: state.draft, topic: await topicOf(), decisions, decision: decisions.at(-1) ?? null };
+		return { turns: readTurns(convId, state), inquiries: storedInquiries(state), draft: state.draft, topic: await topicOf(), decisions, decision: decisions.at(-1) ?? null };
 	}
 
-	return { choose, inputVendors, models, session, sessionEnded, tool, appendTurn, turn, greet, watch, policyChanged, draftClosed, conversation, close };
+	const { inquiries, inquiriesChanged } = relay;
+	return { choose, inputVendors, models, session, sessionEnded, tool, appendTurn, turn, greet, watch, policyChanged, draftClosed, conversation, inquiries, inquiriesChanged, close };
 }

@@ -32,7 +32,7 @@ test("a card voice session uses an allowed vendor without conversation tools or 
 	}
 });
 
-const LIVE_TOOLS = ["get_brief", "org_status", "org_overview", "draft_instruction", "revise_instruction", "confirm_instruction", "cancel_instruction", "next_item", "answer", "later", "topic", "where_are_we", "say_to_session", "show", "proposal_signal"];
+const LIVE_TOOLS = ["get_brief", "org_status", "org_overview", "draft_instruction", "revise_instruction", "confirm_instruction", "cancel_instruction", "next_item", "answer", "later", "topic", "where_are_we", "say_to_session", "show", "proposal_signal", "ask_chief", "chief_status"];
 const START = Date.UTC(2026, 11, 8, 1, 0, 0);
 const MINUTE = 60 * 1000;
 const OPENAI_KEY = "sk-test-openai-0123456789abcdefXYZ";
@@ -73,6 +73,7 @@ function fakeOrg({ on = true, deliver = () => true } = {}) {
 	let next = 0;
 	const ok = (result) => ({ ok: true, result });
 	const handlers = {
+		"inquiry.open": () => ok({ docketId: "k-261208-aaaaaa", state: "queued", existing: false }),
 		"work.draft": (args) => {
 			const draft = createDraft(args, { now: START, makeId: (prefix) => `${prefix}-261208-${String((next += 1)).padStart(6, "0")}`, registry: REGISTRY });
 			drafts.set(draft.id, draft);
@@ -986,6 +987,17 @@ test("turn shapes a five-sentence model answer to at most two sentences", async 
 	const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "어때" });
 	assert.equal(answer.say, "하나입니다. 둘입니다.");
 	ctx.cleanup();
+});
+
+test("ask_chief ends a typed turn with the handoff line and no second model call", async (t) => {
+	const requests = [];
+	const intent = "출시 일정 검토";
+	const text = JSON.stringify({ say: "", tool: { name: "ask_chief", args: { intent } } });
+	const ctx = setup({ model: answering(requests, { text }) });
+	t.after(ctx.cleanup);
+	const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "출시 언제 할지 검토해 줘" });
+	assert.equal(answer.say, `총괄에게 넘겼습니다: ${intent}`);
+	assert.equal(requests.length, 1);
 });
 
 test("turn runs at most two tool hops", async (t) => {

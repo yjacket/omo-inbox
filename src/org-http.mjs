@@ -37,7 +37,7 @@ const FAILED_TICKS = 3;
 const OWNER = { kind: "owner", personaId: null };
 const NOTICES = "_notices";
 const GEMINI_ORIGIN = "wss://generativelanguage.googleapis.com";
-const LIVE_POSTS = new Set(["vendor", "session", "tool", "turns", "turn", "greet", "watch", "end"]);
+const LIVE_POSTS = new Set(["vendor", "session", "tool", "turns", "turn", "greet", "watch", "inquiries", "end"]);
 const STATUS = { forbidden: 403, unknown_actor: 403, not_found: 404, no_org: 404, vendor_unreachable: 502, vendor_refused: 502 };
 
 const liveCsp = (csp) => `${csp.replace("connect-src 'self'", `connect-src 'self' ${GEMINI_ORIGIN}`)}; media-src 'self' blob:`;
@@ -617,6 +617,7 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 			turn: () => live.turn(body),
 			greet: () => live.greet(body),
 			watch: () => live.watch(body),
+			inquiries: () => live.inquiries(body),
 		}[parts[3]];
 		return answer(res, async () => ({ body: await run() }));
 	}
@@ -790,6 +791,7 @@ export function createOrgRuntime({
 			)
 			.catch((error) => log(`pausing after failed ticks failed: ${error && error.stack ? error.stack : error}`))
 			.finally(() => {
+				live.inquiriesChanged();
 				ticking = false;
 				const next = again;
 				again = false;
@@ -837,6 +839,7 @@ export function createOrgRuntime({
 			if (!result.ok) return result;
 			poke();
 			if (command.verb === "policy.set") live.policyChanged();
+			if (command.verb === "inquiry.answer") live.inquiriesChanged();
 			const message = command.verb === "work.confirm" ? result.result?.message : undefined;
 			if (!message) return result;
 			return { ...result, result: { ...result.result, delivered: await deliver(result.result.draftId, message) } };
