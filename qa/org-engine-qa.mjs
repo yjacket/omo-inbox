@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { marker } from "../src/org/charter.mjs";
+import { orgPaths } from "../src/org/paths.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -44,6 +45,22 @@ const planFor = (weekTitle) => ({
 });
 const planTitles = (plan) => plan.teams.flatMap((team) => [team.name, team.head.name, ...team.roles.map(({ name }) => name), ...team.goals.map(({ title }) => title)]);
 const reflectionReply = "QA reflection complete.";
+// The owner's sources (contract 3.2-3.5): a fake Screenpipe on this PC and a fake remote command, each planting marker
+// strings the organization must never store or show.
+const screenKey = "qa-screen-key";
+const machine = "QA-MACHINE";
+const secrets = { title: "QA-SECRET-TITLE", url: "https://qa-secret.example/path", text: "QA-SECRET-TEXT", element: "QA-SECRET-ELEMENT" };
+const privateMarkers = [secrets.title, "qa-secret.example", secrets.text, secrets.element, screenKey, machine, "fake-herdr"];
+const remoteHours = Array.from({ length: 15 }, (_, i) => i + 6);
+const screenHours = Array.from({ length: 9 }, (_, i) => i + 9);
+const learned = {
+	preferences: [{ text: "QA-PREF-ALPHA short status lines first", evidence: ["qa-app: 224 owner messages"] }],
+	corrections: [{ text: "QA-CORR-BETA no meetings before noon", evidence: ["qa-office: QA-Office.exe 600"] }],
+};
+const ownGoal = { id: "qa-own", period: "week", title: "QA owner focus", weight: 2, parent: "m1", ownerMinutes: 60 };
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
 const modelHosts = ["openai.com", "chatgpt.com", "anthropic.com", "claude.ai", "generativelanguage.googleapis.com",
 	"openrouter.ai", "api.x.ai", "api.mistral.ai", "groq.com", "api.deepseek.com", "api.cohere.ai"];
 const runKey = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -242,6 +259,32 @@ function evalCall(commands, summary) {
 	} };
 }
 
+function tryCall(commands, summary) {
+	// Like evalCall, but a refused command is data: each command prints its exit code and its output lines.
+	return { name: "eval", args: {
+		language: "js", summary,
+		code: `for (const [index, argv] of ${JSON.stringify(commands)}.entries()) {
+	const child = Bun.spawn(argv, { cwd: process.cwd(), env: process.env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+	const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+	print(["qa-try " + index + " " + code, ...(out + "\\n" + err).split(/\\r?\\n/).filter(Boolean).map((line) => "qa-out " + index + " " + line)].join("\\n"));
+}`,
+	} };
+}
+
+function tryOutcome(message, index) {
+	const lines = textOf(message).split(/\r?\n/);
+	const head = lines.find((line) => line.startsWith(`qa-try ${index} `));
+	assert(head, `No outcome of try ${index}: ${textOf(message).slice(0, 400)}`);
+	const prefix = `qa-out ${index} `;
+	return { code: Number(head.split(" ")[2]), lines: lines.filter((line) => line.startsWith(prefix)).map((line) => line.slice(prefix.length)) };
+}
+
+function filesUnder(dir) {
+	if (!fs.existsSync(dir)) return [];
+	return fs.readdirSync(dir, { recursive: true, withFileTypes: true })
+		.filter((file) => file.isFile()).map((file) => path.join(file.parentPath, file.name));
+}
+
 function textOf(message) {
 	return typeof message?.content === "string" ? message.content : (message?.content ?? []).map((part) => part.text ?? "").join("");
 }
@@ -372,6 +415,23 @@ async function runQa({ root, paths, env }) {
 	const processReceipt = [];
 	let traceOrder = 0;
 	const children = new Map();
+	const P = orgPaths(org);
+	// The run's policy zone puts its clock at 01:xx local: inside the quiet run of the seeded routine (23-03) and, once the
+	// owner's early hours are added at S6, inside his active hours. "Local" below always means this zone.
+	let offsetHours = ((1 - new Date().getUTCHours()) % 24 + 24) % 24;
+	if (offsetHours > 12) offsetHours -= 24;
+	const tz = `${offsetHours < 0 ? "-" : "+"}${String(Math.abs(offsetHours)).padStart(2, "0")}:00`;
+	const tzMs = offsetHours * HOUR;
+	const local = (ms) => new Date(ms + tzMs);
+	const localMidnight = Math.floor((Date.now() + tzMs) / DAY) * DAY - tzMs;
+	const profileRun = {};
+	const weekRun = {};
+	const snapshot = (file) => fs.existsSync(file) ? { mtimeMs: fs.statSync(file).mtimeMs, text: fs.readFileSync(file, "utf8") } : null;
+	const fakeRemote = path.join(root, "fake-herdr.mjs");
+	const slowStarted = path.join(root, "slow-started");
+	const slowRelease = path.join(root, "slow-release");
+	const screenRequests = [];
+	let screenServer;
 	let fault;
 	let engineServer;
 	let watcher;
@@ -655,6 +715,28 @@ async function runQa({ root, paths, env }) {
 								json(file, planFor(record.kind === "consult" ? "QA release week" : "QA release check week"));
 								action = record.kind === "consult" ? "consult" : "revise-plan";
 								tool = callCli([["plan", "propose", "--file", file], done], "File the organization plan and close the docket");
+							} else if (record.kind === "profile") {
+								const file = path.join(root, `${record.id}-learn.json`);
+								json(file, learned);
+								profileRun.facts = record.facts;
+								action = "profile-learn";
+								tool = callCli([["owner", "learn", "--file", file]], "File what was learned about the owner");
+							} else if (record.kind === "weekplan") {
+								const { week, proposal } = record.facts;
+								const placements = proposal.placements.map(({ org: team, goalId, start, end }) => ({ org: team, goalId, start, end }));
+								// The chief moves one placement into the first quiet hour still ahead in this week.
+								const quiet = readJson(P.routine).quiet;
+								let slot = Math.ceil(Date.now() / HOUR) * HOUR + HOUR;
+								while (!quiet[local(slot).getUTCHours()]) slot += HOUR;
+								assert(slot + 30 * MINUTE <= Date.parse(week.end), "No quiet hour left in this week");
+								const moved = { org: lab, goalId: ownGoal.id, start: new Date(slot).toISOString(), end: new Date(slot + 30 * MINUTE).toISOString() };
+								const bad = path.join(root, `${record.id}-moved.json`);
+								json(bad, { week: week.key, placements: [...placements, moved] });
+								json(path.join(root, `${record.id}-week.json`), { week: week.key, placements });
+								Object.assign(weekRun, { facts: record.facts, placements, moved, movedIndex: placements.length,
+									before: { calendar: snapshot(P.calendar), plan: snapshot(P.weekplan) } });
+								action = "weekplan-moved";
+								tool = tryCall([[node, cli, "org", "week", "place", "--file", bad]], "File the week plan with one placement moved into a quiet hour");
 							} else if (record.kind === "demand") {
 								// The accepted plan gave the team goals, so its head is asked what the goals demand; the fixture asks nothing.
 								action = "demand";
@@ -691,6 +773,28 @@ async function runQa({ root, paths, env }) {
 							assert(!/^(?:error|failed)\b/i.test(textOf(latest)), textOf(latest));
 							action = "done";
 							tool = callCli([["docket", "done", prior.record.id]], "Finish onboarding docket");
+						} else if (prior?.action === "profile-learn") {
+							profileRun.learn = textOf(latest);
+							profileRun.first = snapshot(P.profile);
+							action = "profile-again";
+							tool = callCli([["owner", "learn", "--file", path.join(root, `${prior.record.id}-learn.json`)]], "File the same items again");
+						} else if (prior?.action === "profile-again") {
+							profileRun.again = textOf(latest);
+							profileRun.second = snapshot(P.profile);
+							const file = path.join(root, `${prior.record.id}-bare.json`);
+							json(file, { preferences: [{ text: "QA-PREF-GAMMA without evidence", evidence: [] }] });
+							action = "profile-bare";
+							tool = tryCall([[node, cli, "org", "owner", "learn", "--file", file]], "File an item without evidence");
+						} else if (prior?.action === "profile-bare") {
+							profileRun.bare = tryOutcome(latest, 0);
+							profileRun.third = snapshot(P.profile);
+							action = "profile-done";
+							tool = callCli([["docket", "done", prior.record.id]], "Finish the profile docket");
+						} else if (prior?.action === "weekplan-moved") {
+							weekRun.refused = tryOutcome(latest, 0);
+							weekRun.after = { calendar: snapshot(P.calendar), plan: snapshot(P.weekplan) };
+							action = "weekplan-file";
+							tool = callCli([["week", "place", "--file", path.join(root, `${prior.record.id}-week.json`)]], "File the proposed week plan");
 						} else if (prior?.action === "order-memory") {
 							assert(!/^(?:error|failed)\b/i.test(textOf(latest)), textOf(latest));
 							const { report, args } = reportFor(prior.record, resumed);
@@ -714,14 +818,93 @@ async function runQa({ root, paths, env }) {
 		});
 		const fake = engineServer.url.origin;
 		fs.mkdirSync(modelSink);
-		// One owner session outside the org home, so the observer's summary has a project for the chief's survey.
-		const ownerSession = path.join(agent, "sessions", "qa-app", "qa-owner.jsonl");
-		const seededAt = new Date().toISOString();
-		fs.mkdirSync(path.dirname(ownerSession), { recursive: true });
-		fs.writeFileSync(ownerSession, [
-			{ type: "session", version: 3, engineVersion: "qa", id: randomUUID(), timestamp: seededAt, cwd: path.join(root, "projects", "qa-app") },
-			{ type: "message", timestamp: seededAt, inputSource: "interactive", message: { role: "user", content: [{ type: "text", text: "Prepare the QA app release" }] } },
-		].map((line) => `${JSON.stringify(line)}\n`).join(""));
+		// Owner sessions outside the org home: one file a day, two messages in each given local hour. They give the observer's
+		// summary its project for the chief's survey and the routine its channel here.
+		const days = (n) => Array.from({ length: n }, (_, i) => i + 1);
+		function seedOwner(name, dayList, hours) {
+			let count = 0;
+			for (const day of dayList) {
+				const times = hours.flatMap((hour) => [10, 40].map((minute) => localMidnight - day * DAY + hour * HOUR + minute * MINUTE));
+				const file = path.join(agent, "sessions", "qa-app", `${name}-${day}.jsonl`);
+				fs.mkdirSync(path.dirname(file), { recursive: true });
+				fs.writeFileSync(file, [
+					{ type: "session", version: 3, engineVersion: "qa", id: randomUUID(), timestamp: new Date(times[0]).toISOString(), cwd: path.join(root, "projects", "qa-app") },
+					...times.map((at) => ({ type: "message", timestamp: new Date(at).toISOString(), inputSource: "interactive",
+						message: { role: "user", content: [{ type: "text", text: "Prepare the QA app release" }] } })),
+				].map((line) => `${JSON.stringify(line)}\n`).join(""));
+				count += times.length;
+			}
+			return count;
+		}
+		const seeded = seedOwner("qa-owner", days(28), [4, 5, 21, 22]);
+
+		// Fake Screenpipe of this PC: answers the three fixed queries with counts, and every row also carries a window
+		// title, a URL, screen text and an element name the observer must drop.
+		const machineOffset = -new Date().getTimezoneOffset();
+		const screenShift = Math.round((offsetHours * 60 - machineOffset) / 60);
+		const planted = { window_title: secrets.title, browser_url: secrets.url, text_content: secrets.text, element_name: secrets.element };
+		screenServer = Bun.serve({
+			hostname: "127.0.0.1", port: 0,
+			async fetch(request) {
+				const url = new URL(request.url);
+				if (url.pathname === "/health") return Response.json({ status: "healthy" });
+				const body = request.method === "POST" ? await request.json().catch(() => ({})) : {};
+				const query = typeof body.query === "string" ? body.query : "";
+				const bearer = request.headers.get("authorization") === `Bearer ${screenKey}`;
+				screenRequests.push({ method: request.method, path: url.pathname, bearer, query });
+				if (url.pathname !== "/raw_sql") return new Response("not found", { status: 404 });
+				if (!bearer) return new Response("forbidden", { status: 403 });
+				if (!/\bLIMIT\s+\d+/i.test(query)) return new Response("LIMIT required", { status: 400 });
+				if (/COUNT\(DISTINCT/i.test(query)) return Response.json([{ days: 28, ...planted }]);
+				if (/GROUP BY dow/i.test(query)) {
+					// Rows are in this machine's zone; the observer moves them into the policy zone.
+					return Response.json(Array.from({ length: 7 }, (_, dow) => screenHours.map((hour) => ({
+						dow: String(dow), hour: String(((hour - screenShift) % 24 + 24) % 24).padStart(2, "0"), n: 20, ...planted,
+					}))).flat());
+				}
+				if (/app_name AS name/i.test(query)) return Response.json([{ name: "QA-Screen.exe", n: 900, ...planted }, { name: secrets.url, n: 5 }]);
+				return new Response("unknown query", { status: 400 });
+			},
+		});
+
+		// Fake remote command: checks the transport, answers in the fixed format mixed with lines it was never asked for,
+		// and on its first call waits (on a file event, not a timer) until the script releases it.
+		const b64 = (text) => Buffer.from(text, "utf8").toString("base64");
+		const remoteLines = [
+			"omo-screen 1", `title:${secrets.title}`, `tz:${offsetHours * 60}`, "days:28",
+			...Array.from({ length: 7 }, (_, dow) => remoteHours.map((hour) => `cell:${dow}:${hour}:30`)).flat(),
+			`url:${secrets.url}`, `cell:1:2:3:${secrets.element}`,
+			`app:600:${b64("QA-Office.exe")}`, `app:7:${b64(`C:\\${secrets.title}\\QA-Tool.exe`)}`, `app:3:${b64(secrets.url)}`,
+			`text:${secrets.text}`, "end",
+		];
+		fs.writeFileSync(fakeRemote, `import fs from "node:fs";
+import path from "node:path";
+const [exec, on, target, dash, shell, noProfile, nonInteractive, encoded, script, ...rest] = process.argv.slice(2);
+const ok = exec === "exec" && on === "--on" && dash === "--" && shell === "powershell.exe" && noProfile === "-NoProfile" &&
+	nonInteractive === "-NonInteractive" && encoded === "-EncodedCommand" && script && rest.length === 0;
+const text = ok ? Buffer.from(script, "base64").toString("utf16le") : "";
+if (!text.includes("ui_events") || !text.includes("SCREENPIPE_API_KEY")) process.exit(1);
+if (target !== ${JSON.stringify(machine)}) {
+	console.log("error:refused");
+	process.exit(0);
+}
+const release = ${JSON.stringify(slowRelease)};
+if (!fs.existsSync(release)) {
+	await new Promise((resolve) => {
+		const watcher = fs.watch(path.dirname(release), () => {
+			if (fs.existsSync(release)) watcher.close(), resolve();
+		});
+		fs.writeFileSync(${JSON.stringify(slowStarted)}, "");
+		if (fs.existsSync(release)) watcher.close(), resolve();
+	});
+}
+console.log(${JSON.stringify(remoteLines.join("\n"))});
+`);
+		// The owner's sources file, before init creates the rest of the home. It holds no key.
+		json(P.sources, { v: 1, sources: [
+			{ kind: "remote", id: "qa-office", argv: [node, fakeRemote, "exec", "--on", machine, "--"], timeoutMs: 60000 },
+			{ kind: "screen-here", id: "qa-screen", url: `http://127.0.0.1:${screenServer.port}` },
+		] });
 		Object.assign(env, {
 			INBOX_ORG_TAB_SINK: tabsFile,
 			INBOX_ORG_MODEL_SINK: modelSink,
@@ -732,7 +915,8 @@ async function runQa({ root, paths, env }) {
 			TERM: "xterm-256color",
 			DO_NOT_TRACK: "1",
 			HTTP_PROXY: fake, HTTPS_PROXY: fake,
-			NO_PROXY: `127.0.0.1:${port},127.0.0.1:${engineServer.port}`,
+			NO_PROXY: `127.0.0.1:${port},127.0.0.1:${engineServer.port},127.0.0.1:${screenServer.port}`,
+			SCREENPIPE_API_KEY: screenKey,
 		});
 		const config = { v: 1, port, summary: { enabled: false } };
 		json(path.join(inbox, "config.json"), config);
@@ -768,11 +952,15 @@ async function runQa({ root, paths, env }) {
 		await check("isolated server listening", () => serverRecords.find((r) => r.kind === "listening"));
 		const git = Bun.which("git", { PATH: env.PATH });
 		assert(git, "Requires git on PATH");
-		const commits = async () => {
-			const result = await output([git, "-C", org, "rev-list", "--count", "HEAD"]);
+		const gitOut = async (...args) => {
+			const result = await output([git, "-C", org, ...args]);
 			assert.equal(result.code, 0, result.stderr);
-			return Number(result.stdout);
+			return result.stdout;
 		};
+		// The owner routine and profile commits land on their own schedule (after each observer run, from the chief's
+		// profile docket); the step counts below leave them out and P5 counts the profile commit itself.
+		const ownerSubjects = new Set(["owner routine", "owner profile"]);
+		const commits = async () => (await gitOut("log", "--format=%s")).split(/\r?\n/).filter((subject) => subject && !ownerSubjects.has(subject)).length;
 		const registryNow = () => readJson(path.join(org, "registry.json"));
 		const dockets = () => list(path.join(org, "dockets")).filter((name) => name.endsWith(".json")).map((name) => readJson(path.join(org, "dockets", name)));
 		const orgplans = async () => (await api("/api/org/proposals?family=orgplan")).items;
@@ -790,9 +978,12 @@ async function runQa({ root, paths, env }) {
 		const scopedRead = (docketId, sessionId) => serverRecords.some((record) => record.kind === "read" && record.status === 200 &&
 			record.url === `/api/org/dockets/${docketId}?session=${sessionId}`);
 
-		await cmd("registry.init", { chief: { id: chiefId, name: "QA Chief" }, model });
+		// Paused until the run's zone is set, so the first tick and the observer already read it.
+		await cmd("registry.init", { chief: { id: chiefId, name: "QA Chief" }, model, paused: true });
+		await cmd("policy.set", { key: "tz", value: tz });
 		await cmd("policy.set", { key: "improve.models.decide", value: [model] });
-		await cmd("policy.set", { key: "nudge.quiet", value: null });
+		assert.equal(readJson(P.policy).nudge.quiet, "auto");
+		await cmd("kernel.resume", {});
 		const initial = registryNow();
 		assert.deepEqual(initial.personas.map(({ id, kind }) => [id, kind]), [[chiefId, "chief"]]);
 		assert.equal(initial.orgs.length, 0);
@@ -801,6 +992,14 @@ async function runQa({ root, paths, env }) {
 
 		const surveyDocket = await check("survey docket for the chief", () => dockets().find(({ kind, personaId }) => kind === "survey" && personaId === chiefId));
 		const observers = () => serverRecords.filter(({ kind, args }) => kind === "spawn" && args?.at(-2) === "owner" && args.at(-1) === "observe");
+		const slowChild = await check("the observer child is reading the slow remote source", () => fs.existsSync(slowStarted) && observers()[0]);
+		const healthStart = performance.now();
+		const health = await fetch(endpoint + "/api/health", { signal: AbortSignal.timeout(1000) });
+		const healthMs = performance.now() - healthStart;
+		assert(health.ok && healthMs < 1000, `H08: health answered ${health.status} after ${healthMs} ms`);
+		assert(!serverRecords.some(({ kind, pid }) => kind === "exit" && pid === slowChild.pid), "H08: the observer finished before the health check");
+		fs.writeFileSync(slowRelease, "");
+		pass("H08", `GET /api/health answered ${health.status} in ${Math.round(healthMs)} ms while observer PID ${slowChild.pid} waited on the slow remote source`);
 		const observerExit = await check("server observer child exits", () => {
 			const [child] = observers();
 			return child && serverRecords.find(({ kind, pid }) => kind === "exit" && pid === child.pid);
@@ -810,6 +1009,43 @@ async function runQa({ root, paths, env }) {
 		assert.equal(readJson(path.join(org, "office", "owner", "observe.json"))?.v, 1);
 		assert.equal(dockets().filter(({ kind }) => kind === "survey").length, 1);
 		pass("S2", `one survey docket ${surveyDocket.id} for the chief; observer PID ${observerExit.pid} exited 0 and wrote observe.json`);
+
+		const hoursOf = (mask) => mask.flatMap((on, hour) => on ? [hour] : []);
+		const total = (table) => table.flat().reduce((a, b) => a + b, 0);
+		const routine = readJson(P.routine);
+		assert.deepEqual([routine.known, routine.tz, Object.keys(routine.channels).sort()], [true, tz, ["here", "qa-office", "qa-screen"]]);
+		assert.deepEqual([routine.channels.here.table.length, routine.channels.here.table.every((row) => row.length === 24)], [7, true]);
+		assert.equal(total(routine.channels.here.table), seeded, "P1: channel here does not count every seeded message");
+		assert.deepEqual(hoursOf(routine.channels.here.hours), [4, 5, 21, 22]);
+		assert.deepEqual([hoursOf(routine.channels["qa-office"].hours), hoursOf(routine.channels["qa-screen"].hours)], [remoteHours, screenHours]);
+		// The quiet mask is one circular run of hours active in no channel, as long as the longest such run.
+		const idle = Array.from({ length: 24 }, (_, hour) => !Object.values(routine.channels).some(({ hours }) => hours[hour]));
+		const runFrom = (hour, mask) => {
+			let n = 0;
+			while (n < 24 && mask[(hour + n) % 24]) n += 1;
+			return n;
+		};
+		const longest = Math.max(...idle.map((_, hour) => runFrom(hour, idle)));
+		const quietHours = hoursOf(routine.quiet);
+		assert(longest > 0 && quietHours.length === longest && quietHours.every((hour) => idle[hour]) &&
+			quietHours.some((hour) => runFrom(hour, routine.quiet) === longest), `P1: quiet ${quietHours} is not the longest idle run (${longest})`);
+		assert(routine.quiet[local(Date.now()).getUTCHours()], "P1: the run's clock is not inside the quiet run");
+		pass("P1", `routine known in ${tz}: here counts all ${seeded} seeded messages, active ${hoursOf(routine.channels.here.hours)}; quiet ${quietHours} is the longest run idle in every channel`);
+
+		const observed = readJson(P.observe);
+		assert.deepEqual(observed.sources.map(({ id, kind, state, reason }) => [id, kind, state, reason]),
+			[["here", "sessions", "ok", null], ["qa-office", "remote", "ok", null], ["qa-screen", "screen-here", "ok", null]]);
+		assert.deepEqual(observed.screens.map(({ id }) => id), ["qa-office", "qa-screen"]);
+		for (const row of observed.screens) assert.deepEqual(Object.keys(row).sort(), ["apps", "days", "hours", "id"]);
+		// Only plain program names are kept: the remote name with a path and both URL-shaped names are absent.
+		assert.deepEqual(observed.screens.map(({ apps }) => apps.map(({ name }) => name)), [["QA-Office.exe"], ["QA-Screen.exe"]]);
+		const dataRequests = screenRequests.filter(({ path: route }) => route !== "/health");
+		assert(dataRequests.length >= 3 && dataRequests.every(({ method, path: route, bearer, query }) => method === "POST" && route === "/raw_sql" && bearer &&
+			/\bLIMIT\s+\d+/i.test(query) && /\bui_events\b/.test(query) && !/window|title|url|text|element|ocr/i.test(query)),
+			`P2: a Screenpipe request asked for more than counts: ${JSON.stringify(dataRequests.map(({ path: route, bearer }) => [route, bearer]))}`);
+		pass("P2", `observe.json has here, qa-office and qa-screen ok with screens rows of id, apps, hours, days; ${dataRequests.length} Screenpipe reads were bearer /raw_sql with a LIMIT`);
+		await check("a tick read the known routine", () => readJson(P.duty)?.routineAt === readJson(P.routine)?.to);
+		assert.equal((await status()).owner.now, "quiet");
 		const commitsAtSurvey = await commits();
 
 		await onboard(chiefId, { first: true });
@@ -849,9 +1085,30 @@ async function runQa({ root, paths, env }) {
 		const consultLaunch = serverRecords.find(({ kind, exe, args }) => kind === "spawn" && exe === engine && args.includes(`org-docket ${consultDocket.id}`));
 		assert.equal(consultLaunch?.args[consultLaunch.args.indexOf("--thinking") + 1], "xhigh");
 		pass("S6", `the consultant read the stored survey and opened one owner orgplan ${opened.id} listing every team, person and goal`);
+		const noticeItems = () => list(noticeDir).filter((name) => name.endsWith(".json")).filter((name) => readJson(path.join(noticeDir, name))?.type === "item").length;
+		assert.equal(noticeItems(), 0, "P3: a notice reached the inbox inside the quiet hours");
+		assert.equal(readJson(P.duty)?.briefing, undefined, "P3: the briefing day was marked inside the quiet hours");
+		pass("P3", "nudge.quiet auto with the clock inside the quiet run: the survey and consultant notices and the plan card waited; no notice reached the inbox");
+
+		// The owner also works at 01-03 local: his day begins and the held notices and the briefing may go.
+		const seededEarly = seedOwner("qa-owner-early", days(27), [1, 2, 3]);
+		const reobserved = await output([node, cli, "org", "owner", "observe"]);
+		assert.equal(reobserved.code, 0, reobserved.stderr);
+		const dayRoutine = readJson(P.routine);
+		assert.equal(total(dayRoutine.channels.here.table), seeded + seededEarly);
+		assert(dayRoutine.channels.here.hours[local(Date.now()).getUTCHours()] && !dayRoutine.quiet[local(Date.now()).getUTCHours()]);
 		await cmd("telemetry.record", { event: "qa.tick" });
 		const noticeKeys = [`startup:survey:1`, `startup:consultant:${consultant.id}`, `proposal:${opened.id}`];
-		await check("one notice each for survey, consultant and plan", () => noticeKeys.every((key) => notices(key) === 1));
+		// A start-up notice is offered only while its stage lasts (src/org/startup.mjs:49-50): the survey notice held in the
+		// quiet hours is gone with its stage, the consultant notice and the plan card go once the owner's day begins.
+		await check("one notice each for consultant and plan, none for the past survey stage", () =>
+			noticeKeys.map(notices).join() === "0,1,1");
+		await check("one owner briefing", () => notices("owner:briefing") === 1);
+		const briefed = readJson(P.duty).briefing;
+		const ownerDay = (await status()).owner.day;
+		assert.deepEqual([briefed.sent, briefed.day], [true, ownerDay.key]);
+		assert(ownerDay.due <= briefed.at, "P4: the briefing went before the owner day's due time");
+		pass("P4", `after the owner's day began (due ${new Date(ownerDay.due).toISOString()}) with plan card ${opened.id} waiting, owner:briefing reached the inbox once`);
 
 		const cardShape = ({ state, answers, revisions, plan, cardEpoch }) => ({ state, answers, revisions: revisions.length, plan, cardEpoch });
 		const reviseArgs = { proposalId: opened.id, revision: 1, choice: "revise", text: reviseText };
@@ -1161,9 +1418,120 @@ async function runQa({ root, paths, env }) {
 		assert(!fault, fault?.message);
 		pass(6, `${requests.length} fixed-token persona requests and ${reflections.length} engine reflections; no other request kind`);
 		// The plan card may be shown again for revision 2; the start-up notices are sent once per epoch and consultant.
-		assert.deepEqual(noticeKeys.slice(0, 2).map(notices), [1, 1], "S11: a second survey or consultant notice was sent");
-		pass("S11", `exactly one notice each for ${noticeKeys.join(", ")} after S6; still one survey and one consultant notice at the end`);
-		assert.equal(expectedReceipt.size, 23);
+		assert.deepEqual(noticeKeys.slice(0, 2).map(notices), [0, 1], "S11: a survey notice or a second consultant notice was sent");
+		pass("S11", `after the quiet hours one notice each for ${noticeKeys.slice(1).join(", ")} and none for the past survey stage; still none and one at the end`);
+
+		// The chief's profile docket ran while the start-up went on.
+		await check("the chief finished its profile docket", () => followUp("profile-done"));
+		const profileDockets = dockets().filter(({ kind, personaId }) => kind === "profile" && personaId === chiefId);
+		assert.equal(profileDockets.length, 1);
+		assert.equal(profileDockets[0].state, "done");
+		assert(profileRun.facts.recent && profileRun.facts.routine?.lines?.length, "P5: profile facts lack the recent work or the routine");
+		for (const row of profileRun.facts.screens) assert.deepEqual(Object.keys(row).sort(), ["apps", "hours", "id"]);
+		const profileFile = readJson(P.profile);
+		assert.deepEqual([profileFile.preferences, profileFile.corrections], [learned.preferences, learned.corrections]);
+		assert.match(profileRun.learn, /^ok 2 added$/m);
+		const profileCommits = (await gitOut("log", "--format=%H %s", "--", "office/owner/profile.json")).split(/\r?\n/).filter(Boolean);
+		assert.equal(profileCommits.length, 1, `P5: ${profileCommits.length} commits name profile.json`);
+		assert.match(profileRun.again, /^ok unchanged$/m);
+		assert.deepEqual(profileRun.second, profileRun.first, "P5: the identical filing rewrote profile.json");
+		assert(profileRun.bare.code !== 0 && profileRun.bare.lines.includes("no_evidence"), `P5: an item without evidence was not refused: ${JSON.stringify(profileRun.bare)}`);
+		assert.deepEqual(profileRun.third, profileRun.first, "P5: the refused filing changed profile.json");
+		pass("P5", `one profile docket ${profileDockets[0].id}: two evidenced items in profile.json and commit ${profileCommits[0].split(" ")[0]}; the identical filing was unchanged; an item without evidence was no_evidence`);
+
+		const ownerState = (await status()).owner;
+		const charter = fs.readFileSync(P.chiefAgents, "utf8");
+		assert(ownerState.routine.lines.length > 0 && charter.includes(ownerState.routine.lines.join(" / ")), "P6: the chief's charter lacks the owner routine line");
+		for (const { text } of [...learned.preferences, ...learned.corrections]) assert(charter.includes(text), `P6: the chief's charter lacks ${text}`);
+		pass("P6", "the chief's AGENTS.md holds the routine lines of state.owner and the learned preference and correction");
+
+		const sunk = new Set(list(modelSink));
+		const ask = `QA-LIVE-ASK ${randomUUID()}`;
+		await post("/api/live/turn", { convId: "qa-live", turnId: "qa-live-1", text: ask });
+		const liveRequest = list(modelSink).filter((name) => !sunk.has(name) && name.endsWith(".json")).map((name) => readJson(path.join(modelSink, name)))
+			.find((request) => JSON.stringify(request).includes(ask));
+		assert(liveRequest, "P7: no model request of the live turn reached the sink");
+		const livePrompt = [liveRequest.systemPrompt, liveRequest.system, liveRequest.prompt].filter((part) => typeof part === "string").join("\n");
+		assert(livePrompt.includes("[소유자]"), "P7: the live facts lack the owner block");
+		for (const line of ownerState.routine.lines) assert(livePrompt.includes(line), `P7: the live facts lack the routine line ${line}`);
+		assert(livePrompt.includes(learned.preferences[0].text), "P7: the live facts lack the preference");
+		pass("P7", "the live turn's model request carries the [소유자] block with the routine lines and the preference");
+
+		// Week plan: the owner's own time for a week goal, around a calendar item of his, within 30 minutes a day.
+		await cmd("policy.set", { key: "owner.minutesPerDay", value: 30 });
+		const busyStart = Math.ceil(Date.now() / (30 * MINUTE)) * 30 * MINUTE + 30 * MINUTE;
+		const busy = { id: "qa-owner-busy", org: lab, title: "QA owner meeting", start: new Date(busyStart).toISOString(), end: new Date(busyStart + 2 * HOUR).toISOString() };
+		await cmd("calendar.put", { item: busy });
+		const goalFile = path.join(root, "qa-own-goal.json");
+		json(goalFile, ownGoal);
+		const goalSet = await output([node, cli, "org", "goal", "set", "--org", lab, "--file", goalFile]);
+		assert.deepEqual([goalSet.code, goalSet.stdout], [0, "ok"], goalSet.stderr);
+		const weekDocket = await check("a weekplan docket for the chief", () => dockets().find(({ kind, personaId }) => kind === "weekplan" && personaId === chiefId));
+		await check("the chief files the week plan", () => followUp("weekplan-file"));
+		const moved = local(Date.parse(weekRun.moved.start)).getUTCHours();
+		assert(weekRun.refused.code !== 0 && weekRun.refused.lines.includes(`not_active ${weekRun.movedIndex}`),
+			`P8: the moved filing was not refused at its index: ${JSON.stringify(weekRun.refused)}`);
+		assert.deepEqual(weekRun.after, weekRun.before, "P8: the refused filing changed calendar.json or weekplan.json");
+		pass("P8", `a filing with placement ${weekRun.movedIndex} moved into quiet hour ${moved} was refused "not_active ${weekRun.movedIndex}" and changed no file`);
+
+		assert.equal(dockets().filter(({ kind }) => kind === "weekplan").length, 1);
+		await check("the weekplan docket is done", async () => (await docketRecord(weekDocket.id)).state === "done");
+		const planRecord = readJson(P.weekplan);
+		assert.deepEqual([planRecord.by, planRecord.docketId, planRecord.week], [chiefId, weekDocket.id, weekRun.facts.week.key]);
+		const weekRoutine = readJson(P.routine);
+		const here = weekRoutine.channels.here;
+		const chiefItems = readJson(P.calendar).items.filter(({ source }) => source === "chief");
+		assert(chiefItems.length > 0, "P9: no placement was filed");
+		assert.deepEqual(chiefItems.map(({ org: team, goalId, start, end }) => [team, goalId, Date.parse(start), Date.parse(end)]).sort(),
+			weekRun.placements.map(({ org: team, goalId, start, end }) => [team, goalId, Date.parse(start), Date.parse(end)]).sort());
+		const perDay = new Map();
+		for (const item of chiefItems) {
+			const [start, end] = [Date.parse(item.start), Date.parse(item.end)];
+			assert.deepEqual([item.org, item.goalId, item.title, item.week], [lab, ownGoal.id, ownGoal.title, weekRun.facts.week.key]);
+			for (let t = start; t < end; t = Math.floor(t / HOUR) * HOUR + HOUR) {
+				const at = local(t);
+				assert(here.hours[at.getUTCHours()] && here.weekdays[at.getUTCDay()], `P9: ${item.start} is outside an active hour of here`);
+				assert(!weekRoutine.quiet[at.getUTCHours()], `P9: ${item.start} is in a quiet hour`);
+			}
+			assert(end <= busyStart || start >= busyStart + 2 * HOUR, `P9: ${item.start} overlaps the owner's calendar item`);
+			const dayKey = Math.floor((start + tzMs) / DAY);
+			perDay.set(dayKey, (perDay.get(dayKey) ?? 0) + (end - start) / MINUTE);
+		}
+		assert([...perDay.values()].every((minutes) => minutes <= 30), `P9: a local day holds more than 30 owner minutes: ${JSON.stringify([...perDay])}`);
+		pass("P9", `goal set through the CLI led to weekplan docket ${weekDocket.id}; the chief filed ${chiefItems.length} chief placements inside active, non-quiet hours of here, clear of the owner's item, at most 30 minutes a day`);
+
+		// Privacy: no planted marker anywhere the run stored, logged, sent or committed.
+		const found = [];
+		const scan = (where, text) => {
+			for (const needle of privateMarkers) if (text.includes(needle)) found.push(`${where}: ${needle}`);
+		};
+		for (const file of filesUnder(root)) {
+			if (file === fakeRemote) continue;
+			let text;
+			try {
+				text = fs.readFileSync(file, "latin1");
+			} catch (error) {
+				// An engine database can drop its -shm/-wal file between the listing and the read.
+				if (error.code === "ENOENT") continue;
+				throw error;
+			}
+			// Node's compile cache keeps the compiled fake remote command itself (its string constants), known by its release path.
+			if (file.includes(`${path.sep}node-compile-cache${path.sep}`) && text.includes(slowRelease)) continue;
+			// The sources file names the remote command, as the owner wrote it; it still holds no key and no screen data.
+			if (file === P.sources) {
+				for (const needle of [secrets.title, "qa-secret.example", secrets.text, secrets.element, screenKey]) if (text.includes(needle)) found.push(`sources.json: ${needle}`);
+			} else scan(path.relative(root, file), text);
+		}
+		scan("git log -p", await gitOut("log", "-p"));
+		scan("provider requests", JSON.stringify(requests.map(({ messages }) => messages)));
+		scan("server stderr", serverTail);
+		scan("state", JSON.stringify(await status()));
+		assert.deepEqual(found, [], `P10: planted markers leaked: ${found.join("; ")}`);
+		pass("P10", `no window title, URL, screen text, element, key, machine name or remote command in ${filesUnder(root).length - 2} run files, git history, provider requests, server output or state`);
+
+		assert.equal(notices("owner:briefing"), 1, "P11: a second owner briefing reached the inbox");
+		pass("P11", "still exactly one owner:briefing notice at the end of the run");
+		assert.equal(expectedReceipt.size, 35);
 	} catch (error) {
 		if (error instanceof InboxIsolationError) throw error;
 		console.error(`Recent fake turns: ${JSON.stringify(requests.slice(-5).map(({ token, action, latest }) =>
@@ -1178,6 +1546,7 @@ async function runQa({ root, paths, env }) {
 		watcher?.close();
 		for (const pid of [...spawned.keys()].reverse()) await stop(pid);
 		engineServer?.stop(true);
+		screenServer?.stop(true);
 		if (fault) {
 			const engineLog = readLines(path.join(inbox, "logs", "org-sessions.log"));
 			console.error(`Headless session diagnostics: ${JSON.stringify(engineLog.slice(-4))}`);
@@ -1204,7 +1573,7 @@ async function runQa({ root, paths, env }) {
 			console.log(`Process receipt ${JSON.stringify(processReceipt.map(({ pid, exe, stopped, code }) => ({ pid, exe: path.basename(exe), stopped, code })))}; run folder removed=${!fs.existsSync(root)}`);
 		}
 	}
-	console.log(`${expectedReceipt.size}/23 checks passed`);
+	console.log(`${expectedReceipt.size}/35 checks passed`);
 }
 
 try {
