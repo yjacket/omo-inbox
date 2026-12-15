@@ -238,6 +238,17 @@ test("briefingOf gives the count, the minutes and how many are left when the unp
 	for (let i = 0; i < named; i += 1) assert.ok(line.includes(`${String(i).padStart(2, "0")}-`));
 });
 
+test("briefingOf names every unplaced goal when short titles leave room for the long ones", () => {
+	// 44 one-letter titles and 20 of 80 letters: a cut of three letters names all 64 within 500 characters.
+	const unplaced = manyUnplaced(64, (n) => (Number(n) < 44 ? String.fromCharCode(0xac00 + Number(n)) : `${n}${"나".repeat(78)}`));
+	const body = briefing({ unplaced }).body;
+	assert.ok(body.length <= 500, String(body.length));
+	assert.doesNotMatch(body, /외 \d+건/);
+	const entries = body.slice("못 놓은 내 시간: ".length).split(", ");
+	assert.equal(entries.length, 64);
+	for (const [i, entry] of entries.entries()) assert.ok(entry.startsWith(unplaced[i].title.slice(0, 2)) && entry.endsWith(" 30분"), entry);
+});
+
 test("briefingOf over 3000 seeded inputs: the body fits and every unplaced goal is named or counted", () => {
 	let state = 20261215;
 	const next = () => {
@@ -268,17 +279,33 @@ test("briefingOf over 3000 seeded inputs: the body fits and every unplaced goal 
 			assert.equal(line, undefined, `run ${run}`);
 			continue;
 		}
+		// The room the other lines leave, as they stand in this body and as they would stand in full.
+		const others = out.body.split("\n").filter((text) => text !== line);
+		const room = 500 - others.reduce((sum, text) => sum + text.length + 1, 0);
+		const fullOthers = briefing({ placements, proposals, items, startup })?.body ?? null;
+		const fullRoom = fullOthers === null ? 500 : 500 - fullOthers.length - 1;
+		const counted = fullOthers !== null && others.join("\n") !== fullOthers;
+		const size = (cut) => head.length + unplaced.reduce((sum, { title, minutes }) => sum + Math.min(title.length, cut) + ` ${minutes}분`.length, 0) + 2 * (count - 1);
 		if (line.startsWith(head)) {
 			const entries = line.slice(head.length).split(", ");
 			assert.equal(entries.length, count, `run ${run}`);
 			for (const [i, entry] of entries.entries()) assert.ok(entry.endsWith(` ${unplaced[i].minutes}분`) && entry[0] === unplaced[i].title[0], `run ${run} entry ${i}`);
-			modes.add(entries.every((entry, i) => entry === `${unplaced[i].title} ${unplaced[i].minutes}분`) ? "full" : "cut");
-			if (/^(결정 대기|오늘 내 시간|멈춘 일) \d+건$/mu.test(out.body)) modes.add("counts");
+			const cuts = entries.map((entry, i) => entry.slice(0, -` ${unplaced[i].minutes}분`.length)).filter((shown, i) => shown !== unplaced[i].title).map((shown) => shown.length);
+			modes.add(cuts.length === 0 ? "full" : "cut");
+			// Titles are cut no further than needed: one letter more would not fit.
+			if (cuts.length > 0) assert.ok(new Set(cuts).size === 1 && size(cuts[0] + 1) > room, `run ${run}: cut ${cuts[0]} is not the largest that fits`);
+			// The other lines give way only when six-letter titles do not fit beside their full forms.
+			if (counted) {
+				assert.ok(size(6) > fullRoom, `run ${run}: the other lines were shrunk without need`);
+				modes.add("counts");
+			}
 		} else {
 			const found = /^못 놓은 내 시간 (\d+)건 (\d+)분: (.+?) 외 (\d+)건$/u.exec(line);
 			assert.ok(found, `run ${run}: ${line.slice(0, 60)}`);
 			const total = unplaced.reduce((sum, { minutes }) => sum + minutes, 0);
 			assert.deepEqual([Number(found[1]), Number(found[2]), found[3].split(", ").length + Number(found[4])], [count, total, count], `run ${run}`);
+			// Goals are summed up only when two-letter titles would not all fit beside the other lines' counts.
+			assert.ok(size(2) > room, `run ${run}: ${count} goals were summed up although all fit`);
 			modes.add("sum");
 		}
 	}

@@ -27,17 +27,24 @@ const TITLE_MIN = 6;
 const cutTitle = (title, cut) => (title.length > cut ? `${title.slice(0, cut - 1)}…` : title);
 
 /**
- * Every unplaced goal by title with its minutes, in at most `room` characters: titles in full when they fit, else cut
- * evenly to no fewer than `least` characters. `null` when that does not fit either.
+ * Every unplaced goal by title with its minutes, in at most `room` characters. Titles longer than the cut are cut to
+ * it, and the cut is the largest that fits (a short title leaves its room to the long ones), never under `least`
+ * characters. `null` when even that does not fit.
  */
 function unplacedLine(unplaced, room, least) {
 	const head = "못 놓은 내 시간: ";
-	const line = (cut) => head + unplaced.map(({ title, minutes }) => `${cutTitle(title, cut)} ${minutes}분`).join(", ");
-	const full = line(Infinity);
-	if (full.length <= room) return full;
 	const fixed = head.length + unplaced.reduce((sum, { minutes }) => sum + ` ${minutes}분`.length, 0) + 2 * (unplaced.length - 1);
-	const cut = Math.floor((room - fixed) / unplaced.length);
-	return cut >= least ? line(cut) : null;
+	const size = (cut) => fixed + unplaced.reduce((sum, { title }) => sum + Math.min(title.length, cut), 0);
+	if (size(least) > room) return null;
+	// The size grows with the cut, so the largest cut that fits is found by halving.
+	let cut = least;
+	let high = unplaced.reduce((longest, { title }) => Math.max(longest, title.length), least);
+	while (cut < high) {
+		const middle = Math.ceil((cut + high) / 2);
+		if (size(middle) <= room) cut = middle;
+		else high = middle - 1;
+	}
+	return head + unplaced.map(({ title, minutes }) => `${cutTitle(title, cut)} ${minutes}분`).join(", ");
 }
 
 /** More unplaced goals than `room` can name: their count and minutes, the goals that fit, and how many are left. */
