@@ -306,6 +306,13 @@ test("briefingOf over 3000 seeded inputs: the body fits and every unplaced goal 
 			assert.deepEqual([Number(found[1]), Number(found[2]), found[3].split(", ").length + Number(found[4])], [count, total, count], `run ${run}`);
 			// Goals are summed up only when two-letter titles would not all fit beside the other lines' counts.
 			assert.ok(size(2) > room, `run ${run}: ${count} goals were summed up although all fit`);
+			// The named goals are the first ones, with titles of up to six letters, and the next one would not fit.
+			const six = ({ title, minutes }) => `${title.length > 6 ? `${title.slice(0, 5)}…` : title} ${minutes}분`;
+			const named = found[3].split(", ");
+			assert.deepEqual(named, unplaced.slice(0, named.length).map(six), `run ${run}`);
+			const left = count - named.length;
+			const longer = line.length - ` 외 ${left}건`.length + `, ${six(unplaced[named.length])}`.length + (left > 1 ? ` 외 ${left - 1}건`.length : 0);
+			assert.ok(left > 0 && longer > room, `run ${run}: one more goal would have fit`);
 			modes.add("sum");
 		}
 	}
