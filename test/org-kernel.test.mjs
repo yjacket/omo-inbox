@@ -704,6 +704,20 @@ for (const mode of ["pause", "reject", "restart"]) {
 	});
 }
 
+test("improve: after close a thinking cycle applies nothing, and close waits for the commands already queued", async (t) => {
+	const { w, release } = await thinking(t);
+	const finished = w.kernel.waitForImprovement();
+	const queued = w.exec(OWNER, "work.draft", { to: "개발자", title: "queued before close", body: "b" });
+	await w.kernel.close();
+	assert.ok(w.commandLines().some((line) => line.verb === "work.draft" && line.result?.ok), "close resolved before the queued command finished");
+	await queued;
+	release.resolve();
+	await finished;
+	assert.equal(w.commandLines().some((line) => line.verb === "improve.apply"), false);
+	assert.equal(fs.existsSync(path.join(w.home, "improve/state.json")), false);
+	assert.deepEqual(improvement(w), []);
+});
+
 test("improve: unavailable and unusable answers finish no_change and allow the next due tick", async (t) => {
 	const responses = [{ ok: false }, { ok: true, text: "obs" }, { ok: true, text: "not JSON" }];
 	const w = await setup({ model: { complete: async () => responses.shift() } });

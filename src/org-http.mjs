@@ -747,7 +747,7 @@ export function createOrgRuntime({
 		}
 	}
 
-	/** No tick is armed after this, also not by one in flight; resolves once that tick has finished. */
+	/** No tick is armed after this, also not by one in flight; resolves once that tick and every command already queued have finished. */
 	function close() {
 		if (closed) return inFlight;
 		closed = true;
@@ -755,6 +755,7 @@ export function createOrgRuntime({
 		observer?.kill();
 		live.close();
 		brain.close();
+		inFlight = Promise.all([inFlight, core.close()]);
 		return inFlight;
 	}
 

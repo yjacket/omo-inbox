@@ -797,8 +797,8 @@ An organization of agent personas that takes the owner's instructions and does t
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `v` | 1 | file format version |
-| `nudge.quiet` | `auto` | quiet hours: `auto` follows the owner's routine (23:00 to 08:00 while it's unknown), `{from, to}` is a fixed window, `null` is none. A home made before this version keeps its stored window until the owner sets `auto` |
+| `v` | 2 | file format version |
+| `nudge.quiet` | `auto` | quiet hours: `auto` follows the owner's routine (23:00 to 08:00 while it's unknown), `{from, to}` is a fixed window, `null` is none. A home whose `policy.json` is `v: 1` stored that window as its default: at its next start the file becomes `v: 2` and that exact window becomes `auto`. Any other stored value stays |
 | `nudge.minGapMin` | 45 | minutes between two nudges of one decision (at least 5) |
 | `nudge.maxPerDay` | 6 | pushes a day |
 | `nudge.vetoMin` | 60 | the window of a chief-only default-veto form, in minutes |

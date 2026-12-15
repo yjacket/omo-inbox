@@ -1,4 +1,4 @@
-import { tzOffsetMin as offsetOfTz } from "./policy.mjs";
+import { FIXED_QUIET, tzOffsetMin as offsetOfTz } from "./policy.mjs";
 import { OrgError } from "./store.mjs";
 
 const MINUTE_MS = 60000;
@@ -6,7 +6,7 @@ const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
 const SOURCES = new Set(["owner", "head", "import", "chief"]);
 
-export const FIXED_QUIET = Object.freeze({ from: "23:00", to: "08:00" });
+export { FIXED_QUIET };
 
 function fail(code, message) {
 	throw new OrgError(code, message);

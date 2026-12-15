@@ -5,8 +5,11 @@
 
 import { OrgError } from "./store.mjs";
 
+// The quiet window used while the routine is unknown. Version 1 stored it in every home as the default.
+export const FIXED_QUIET = Object.freeze({ from: "23:00", to: "08:00" });
+
 export const DEFAULT_POLICY = {
-	v: 1,
+	v: 2,
 	tz: "+09:00",
 	confidential: false,
 	decision: {
@@ -78,6 +81,20 @@ function merge(defaults, value) {
 export function loadPolicy(read) {
 	const value = typeof read === "function" ? read() : read;
 	return merge(DEFAULT_POLICY, value);
+}
+
+/**
+ * A stored policy of an older version brought to this one; the same object when there is nothing to do.
+ * Version 1 stored the fixed quiet window as its default, so that exact window becomes "auto". A window the owner
+ * chose, and any window stored at version 2, stays.
+ */
+export function migratePolicy(stored) {
+	if (!isPlain(stored) || stored.v !== 1) return stored;
+	const next = structuredClone(stored);
+	next.v = 2;
+	const quiet = next.nudge?.quiet;
+	if (isPlain(quiet) && quiet.from === FIXED_QUIET.from && quiet.to === FIXED_QUIET.to) next.nudge.quiet = "auto";
+	return next;
 }
 
 export function validatePolicy(policy) {

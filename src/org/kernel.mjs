@@ -16,7 +16,7 @@ import { normalizePlan, PLAN_LIMITS, planChanges, planDigest, planWording, valid
 import { mergeProfile, profileKey, profileText, routineSummary, usableRoutine, validateProfile } from "./owner.mjs";
 import { busyOf, checkPlacements, keptOf, ownerGoals, placementItems, planInputs, proposeWeek, remainderOf, weekOf } from "./ownerweek.mjs";
 import { isId, orgPaths } from "./paths.mjs";
-import { loadPolicy, needsTap, policyChangeEffect, policyFor, tappedChanges, tzOffsetMin, validatePolicy, validatePolicyChange } from "./policy.mjs";
+import { loadPolicy, migratePolicy, needsTap, policyChangeEffect, policyFor, tappedChanges, tzOffsetMin, validatePolicy, validatePolicyChange } from "./policy.mjs";
 import { ownerView as ownerState, planOwner, PROFILE_LIMITS } from "./proactive.mjs";
 import { addRevision, addSignal, answer, answeredOption, escalate, isStructureDecision, isUnanswered, later, markShown, nextPlanRevision, openOrgplan, openProposal, optionsOf, reopenDue, REPORT_CHOICES, sendBack, validateDecision, validateOptions } from "./proposals.mjs";
 import { createRegistry, personaModelOptions } from "./registry.mjs";
@@ -188,6 +188,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	let lastSeq = null;
 	let chain = Promise.resolve();
 	let improvement = null;
+	let closed = false;
 
 
 	/** Commands and ticks run one at a time; the caller still gets every rejection. */
@@ -2153,9 +2154,9 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (plan.result === "hold") return { result: "hold" };
 			// Branch off the queue after the start receipt. Only the apply command rejoins it.
 			improvement = chain.then(plan.think)
-				.then((args) => serial(async () => {
+				.then((args) => closed ? undefined : serial(async () => {
 					await recover();
-					return runLogged({ commandId: `improve-apply-${crypto.randomUUID()}`, actor: SYSTEM, verb: "improve.apply", args });
+					return runLogged({ commandId: `improve-apply-${args.cycleId}-${args.now}`, actor: SYSTEM, verb: "improve.apply", args });
 				}))
 				.catch((error) => log(`org kernel: improvement failed: ${error?.message ?? error}`))
 				.finally(() => { improvement = null; });
@@ -2669,6 +2670,11 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	return {
 		exists,
 		waitForImprovement: () => improvement ?? Promise.resolve(),
+		/** The end of this kernel's work: a cycle that is still thinking applies nothing, and the promise resolves once every command already queued has finished. */
+		close() {
+			closed = true;
+			return chain;
+		},
 		init: (args) => serial(() => init(args)),
 		execute: (command) =>
 			serial(async () => {
@@ -2681,9 +2687,16 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			}),
 		query,
 		/** Brings the charter files of an existing home up to this version's text; a scaffold that changes nothing commits nothing. */
-		// What a newer version changed in a home an older version made: the ignore file and the fixed text of the charters.
-		refreshCharters: () => serial(() => {
+		// What a newer version changed in a home an older version made: the ignore file, the policy's version and the
+		// fixed text of the charters.
+		refreshCharters: () => serial(async () => {
 			git.ignore();
+			const stored = readJson(P.policy, null);
+			const moved = migratePolicy(stored);
+			if (moved !== stored) {
+				writeJsonIfChanged(P.policy, moved);
+				await runEffect({ kind: "definitions", message: `policy version ${moved.v}`, paths: ["policy.json"] });
+			}
 			return runEffect({ kind: "definitions", message: "charters refreshed", paths: [], scaffold: true });
 		}),
 		tick: () =>
