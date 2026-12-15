@@ -3,6 +3,7 @@ import path from "node:path";
 import { DEFAULT_FAST } from "../org-model.mjs";
 import { DEFAULT_POLICY } from "./policy.mjs";
 import { ID_RE, memoryIdFor, orgPaths, personaHome } from "./paths.mjs";
+import { HOME_SKILLS, KIND_PRESETS, SKILL_LIMITS, SKILL_NAME_RE, presetOf } from "./skills.mjs";
 import { OrgError, readJson, writeJsonIfChanged } from "./store.mjs";
 
 export const DEFAULT_BANNED_NAMES = ["페퍼", "pepper"];
@@ -24,6 +25,8 @@ export const RESERVED_ORG_IDS = new Set([
 	...RESERVED_IDS,
 	...Object.values(orgPaths("")).filter((file) => typeof file === "string").map((file) => file.split(path.sep)[0]).filter((name) => ID_RE.test(name)),
 ]);
+// A new organization can't take the owner's skill folder either; one an older version made keeps its id.
+const NEW_TEAM_RESERVED = new Set([...RESERVED_ORG_IDS, HOME_SKILLS]);
 
 function checkReserved(id, reserved = RESERVED_IDS) {
 	if (reserved.has(id)) fail("reserved_id", `id: ${id} is reserved`);
@@ -76,7 +79,7 @@ function checkBase(base) {
 }
 
 export function createRegistry({
-	home, now = Date.now, store, seeds, modelOptions = personaModelOptions(),
+	home, now = Date.now, store, seeds, modelOptions = personaModelOptions(), catalog = null,
 	exists = (file) => Boolean(fs.lstatSync(file, { throwIfNoEntry: false })),
 } = {}) {
 	if (!home) throw new Error("createRegistry: home is required");
@@ -149,8 +152,19 @@ export function createRegistry({
 		}
 	}
 
+	// A new persona stores the skills of a preset; a registry without a catalog (validation only) stores none.
+	function startingSkills(preset, kind) {
+		const id = preset ?? KIND_PRESETS[kind];
+		if (preset !== undefined && (typeof preset !== "string" || !catalog)) fail("bad_preset", `preset: ${preset} is unknown`);
+		if (!catalog) return undefined;
+		const found = presetOf(catalog, id);
+		if (!found) fail("bad_preset", `preset: ${id} is unknown`);
+		return [...found.skills];
+	}
+
 	function buildPersona(input, org, kind) {
 		const homePath = personaHome(root, org, input.id, kind);
+		const skills = startingSkills(input.preset, kind);
 		return {
 			id: input.id,
 			org,
@@ -166,6 +180,7 @@ export function createRegistry({
 			home: homePath,
 			memoryId: memoryIdFor(homePath),
 			budget: isPlainObject(input.budget) ? { ...input.budget } : { period: "week", usd: budgetSeeds[kind] },
+			...(skills === undefined ? {} : { skills }),
 			state: input.state ?? "active",
 			rev: 1,
 			predecessors: [],
@@ -202,7 +217,7 @@ export function createRegistry({
 		for (const org of orgs) {
 			if (!isPlainObject(org)) fail("bad_init", "init: each organization must be an object");
 			if (!ID_RE.test(String(org.id ?? ""))) fail("bad_id", `id: ${org.id} does not match the id pattern`);
-			checkReserved(org.id, RESERVED_ORG_IDS);
+			checkReserved(org.id, NEW_TEAM_RESERVED);
 			if (orgIds.has(org.id) || org.id === chief.id) fail("duplicate_id", `id: ${org.id} is already used`);
 			orgIds.add(org.id);
 			checkName(org.name, bannedNames, "organization name");
@@ -311,6 +326,11 @@ export function createRegistry({
 				}
 			}
 			if (!THINKING_LEVELS.includes(persona.thinking)) errors.push({ code: "effort_floor", path: `${at}.thinking` });
+			const { skills } = persona;
+			if (skills !== undefined && (!Array.isArray(skills) || skills.length > SKILL_LIMITS.persona || new Set(skills).size !== skills.length ||
+				skills.some((name) => typeof name !== "string" || !SKILL_NAME_RE.test(name)))) {
+				errors.push({ code: "bad_skills", path: `${at}.skills` });
+			}
 			if (!RUNTIMES.includes(persona.runtime)) errors.push({ code: "bad_runtime", path: `${at}.runtime` });
 			if ((org || persona.state === "retired") && typeof persona.org === "string" && typeof persona.id === "string") {
 				const expectedHome = personaHome(root, persona.org, persona.id, persona.kind);
@@ -343,7 +363,7 @@ export function createRegistry({
 		return errors;
 	}
 
-	function hire({ id, org: orgId, name, job, mission, model, thinking, budget }) {
+	function hire({ id, org: orgId, name, job, mission, model, thinking, budget, preset }) {
 		ensure();
 		const org = orgOf(orgId);
 		if (org.remote) fail("remote_persona", `organization ${orgId} is remote`);
@@ -351,7 +371,7 @@ export function createRegistry({
 		if (model !== undefined && !modelOptions.models.includes(model)) fail("bad_model", "model: must be an available model");
 		if (thinking !== undefined) checkThinking(thinking);
 		if (budget !== undefined && !Number.isFinite(budget)) fail("bad_budget", "budget: must be a finite number");
-		const input = { id, name, mission, owns: [job.trim()], model, thinking, ...(budget === undefined ? {} : { budget: { period: "week", usd: budget } }) };
+		const input = { id, name, mission, owns: [job.trim()], model, thinking, preset, ...(budget === undefined ? {} : { budget: { period: "week", usd: budget } }) };
 		checkPersonaInput(input);
 		const persona = buildPersona(input, orgId, "role");
 		if (exists(persona.home)) fail("home_exists", "persona home already exists");
@@ -435,12 +455,12 @@ export function createRegistry({
 	function addTeam({ id, name, finalGoals = [], budget = budgetSeeds.org, head }) {
 		ensure();
 		if (!isPlainObject(head)) fail("no_head", `organization ${id} needs a head`);
-		checkIdFree(id, registry, RESERVED_ORG_IDS);
+		checkIdFree(id, registry, NEW_TEAM_RESERVED);
 		checkName(name, registry.bannedNames, "organization name");
 		checkOrgNameFree(name);
-		const { id: headId, name: headName, mission, model, thinking, budget: headBudget = budgetSeeds.head } = head;
+		const { id: headId, name: headName, mission, model, thinking, preset, budget: headBudget = budgetSeeds.head } = head;
 		if (headId === id) fail("duplicate_id", `id: ${id} is already used`);
-		const input = { id: headId, name: headName, mission, model, thinking, budget: { period: "week", usd: headBudget } };
+		const input = { id: headId, name: headName, mission, model, thinking, preset, budget: { period: "week", usd: headBudget } };
 		checkPersonaInput(input);
 		if (model != null && !modelOptions.models.includes(model)) fail("bad_model", "model: must be an available model or null");
 		if (!Number.isFinite(budget) || budget < 0 || !Number.isFinite(headBudget)) fail("bad_budget", "budget: must be a finite non-negative number");
@@ -452,6 +472,17 @@ export function createRegistry({
 		registry.personas.push(persona);
 		persist();
 		return { org, head: persona };
+	}
+
+	function setSkills(id, skills) {
+		ensure();
+		const persona = personaOf(id);
+		if (persona.state === "retired") fail("unknown_persona", `persona ${id} is not on the roster`);
+		if (skills.length > SKILL_LIMITS.persona) fail("too_many_skills", `skills: at most ${SKILL_LIMITS.persona}`);
+		persona.skills = [...skills];
+		persona.rev += 1;
+		persist();
+		return persona;
 	}
 
 	function renameTeam(orgId, name) {
@@ -482,7 +513,7 @@ export function createRegistry({
 
 	function addRemote({ id, name, base } = {}) {
 		ensure();
-		checkIdFree(id, registry, RESERVED_ORG_IDS);
+		checkIdFree(id, registry, NEW_TEAM_RESERVED);
 		checkName(name, registry.bannedNames, "organization name");
 		checkOrgNameFree(name);
 		const canonicalBase = checkBase(base);
@@ -526,6 +557,7 @@ export function createRegistry({
 		fire,
 		rename,
 		update,
+		setSkills,
 		addTeam,
 		renameTeam,
 		removeTeam,

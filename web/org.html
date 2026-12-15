@@ -328,6 +328,8 @@
 		.meta { margin: 0; font-size: var(--fs-cap); color: var(--ink-2); overflow-wrap: anywhere; }
 		.text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 		.id { font-family: var(--mono); font-size: var(--fs-micro); color: var(--ink-2); overflow-wrap: anywhere; }
+		/* 스킬: the list wraps between its names; a name breaks only where it is longer than its line */
+		.skills > span { display: inline-block; max-width: 100%; }
 		.none { color: var(--ink-3); }
 		.dot { flex: none; width: var(--dot); height: var(--dot); border-radius: 50%; background: var(--accent); }
 		.row-actions { display: flex; flex-wrap: wrap; gap: var(--s2); margin-top: var(--s1); }

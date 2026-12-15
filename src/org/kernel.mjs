@@ -20,6 +20,7 @@ import { loadPolicy, migratePolicy, needsTap, policyChangeEffect, policyFor, tap
 import { ownerView as ownerState, planOwner, PROFILE_LIMITS } from "./proactive.mjs";
 import { addRevision, addSignal, answer, answeredOption, escalate, isStructureDecision, isUnanswered, later, markShown, nextPlanRevision, openOrgplan, openProposal, optionsOf, reopenDue, REPORT_CHOICES, sendBack, validateDecision, validateOptions } from "./proposals.mjs";
 import { createRegistry, personaModelOptions } from "./registry.mjs";
+import { catalogView, loadCatalog, presetFacts, presetOf, skillDirs, skillOf, skillsOf } from "./skills.mjs";
 import { conflicts, importSlots, nextNudgeAt, putItem, removeItem } from "./schedule.mjs";
 import { planStartup, startupView } from "./startup.mjs";
 import { OrgError, appendJsonl, makeId, readJson, readJsonl, writeJsonIfChanged, writeTextIfChanged } from "./store.mjs";
@@ -221,6 +222,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	const allReminders = () => listJson(P.reminders);
 	const latestSurvey = () => listJson(P.surveys).sort((a, b) => b.at - a.at)[0] ?? null;
 	const sessionList = () => readJsonl(P.sessions).records;
+	// Read again for every use, so a skill the owner adds needs no restart.
+	const catalogNow = () => loadCatalog({ home });
 	const personaForSession = (sessionId, registry) => {
 		const session = sessionList().find((entry) => entry.sessionId === sessionId);
 		return session ? (registry ?? registryData())?.personas.find((entry) => entry.id === session.personaId) : undefined;
@@ -760,7 +763,9 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			const verdict = canLaunch({ persona, org, personaUsage: usage.personas[persona.id] ?? 0,
 				orgUsage: usage.orgs[persona.org] ?? 0, overallCap: policy.budget.overallUsd, overallUsage: usage.overall });
 			if (!verdict.ok) return { error: verdict.code };
-			const launched = await launcher.launch(intent.launch);
+			const { dirs, missing } = skillDirs(persona, catalogNow());
+			for (const name of missing) log(`org skill ${persona.id} ${name} missing`);
+			const launched = await launcher.launch({ ...intent.launch, skills: dirs });
 			if (launched.error) return launched;
 			appendJsonl(P.sessions, line);
 			return launched;
@@ -932,6 +937,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (!(error instanceof OrgError)) throw error;
 			const result = { ok: false, code: error.code, message: error.message };
 			if (error.index !== undefined) result.index = error.index;
+			if (error.path !== undefined) result.path = error.path;
 			if (error.code === "busy") {
 				for (const key of ["workIds", "sessionIds", "personaIds", "proposalIds"]) if (error[key]) result[key] = error[key];
 			}
@@ -1078,6 +1084,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			isAssignee: Boolean(persona) && work?.assignee === persona.id,
 			isHead: actor.kind === "head" && Boolean(orgRecord) && orgRecord.headId === actor.personaId,
 			isDocketPersona: Boolean(persona && ctx.docket) && ctx.docket.personaId === persona.id,
+			isSelf: Boolean(persona) && (args.personaId ?? persona.id) === persona.id,
 			proposalClass: ctx.proposal?.class ?? (verb === "work.decide" ? roundClass(round) : undefined),
 			asked: ctx.proposal?.asked,
 			family: verb === "proposal.open" ? args.family : ctx.proposal?.family,
@@ -1117,7 +1124,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				return true;
 			},
 		};
-		return createRegistry({ home, now: () => ctx.at, store, seeds: ctx.policy.budget.seeds, modelOptions: personaModelOptions(ctx.policy) });
+		return createRegistry({ home, now: () => ctx.at, store, seeds: ctx.policy.budget.seeds, modelOptions: personaModelOptions(ctx.policy), catalog: catalogNow() });
 	}
 
 	function applyItem(ctx, item, verb, args, actor = ctx.actor, extra = {}) {
@@ -1150,8 +1157,9 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	}
 
 	function requirePlan(ctx, plan) {
-		const [error] = validatePlan(plan, { registry: ctx.registry, policy: ctx.policy, home });
-		if (error) fail(error.code, `${error.path}: ${error.code}`);
+		const [error] = validatePlan(plan, { registry: ctx.registry, policy: ctx.policy, home, catalog: catalogNow() });
+		// The place in the plan goes back to the filer, as a week place's index does.
+		if (error) throw new OrgError(error.code, `${error.path}: ${error.code}`, { path: error.path });
 	}
 
 	function advanced(at, patch = {}) {
@@ -1161,7 +1169,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 
 	function stagePlan(ctx, plan, retire, message) {
 		const { tx, registry, policy, at } = ctx;
-		const changes = planChanges(plan, { registry, policy, home, at, cli, retire });
+		const changes = planChanges(plan, { registry, policy, home, at, cli, retire, catalog: catalogNow() });
 		for (const [key, entry] of changes.writes) {
 			if (Object.hasOwn(entry, "json")) tx.put(abs(key), entry.json);
 			else tx.putText(abs(key), entry.text);
@@ -1285,7 +1293,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				check(isDeepStrictEqual(tx.read(P.proposalFile(proposal.id), null), choice === "revise" ? sendBack(proposal) : proposal));
 				if (choice !== "accept") break;
 				const changes = planChanges(proposal.plan, {
-					registry: registryData(), policy: policyNow(), home, at: tx.at, cli, retire: proposal.planBy,
+					registry: registryData(), policy: policyNow(), home, at: tx.at, cli, retire: proposal.planBy, catalog: catalogNow(),
 				});
 				check(isDeepStrictEqual(tx.structure, { stage: changes.stage, dirs: changes.dirs }));
 				for (const [key, entry] of changes.writes) {
@@ -1738,6 +1746,28 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			const persona = registryOf(ctx).update(ctx.args.personaId, ctx.args.patch);
 			ctx.tx.definitions(`update ${persona.id}`, ["registry.json"]);
 			return { personaId: persona.id, rev: persona.rev };
+		},
+		"persona.skills"(ctx) {
+			const { add, remove, preset } = ctx.args;
+			const change = [add, remove, preset].filter((value) => value !== undefined);
+			const personaId = ctx.args.personaId ?? ctx.actor.personaId;
+			if (change.length !== 1 || typeof change[0] !== "string" || typeof personaId !== "string") {
+				fail("bad_args", "name a persona and exactly one of add, remove or preset");
+			}
+			const persona = ctx.registry.personas.find(({ id }) => id === personaId);
+			if (!persona || persona.state === "retired") fail("unknown_persona", `persona ${personaId} is not on the roster`);
+			const catalog = catalogNow();
+			const current = skillsOf(persona);
+			let next;
+			if (preset !== undefined) next = presetOf(catalog, preset)?.skills ?? fail("bad_preset", `preset ${preset} is unknown`);
+			else if (add !== undefined) {
+				if (!skillOf(catalog, add)) fail("bad_skill", `skill ${add} is not in the catalog`);
+				next = current.includes(add) ? current : [...current, add];
+			} else next = current.filter((name) => name !== remove);
+			if (isDeepStrictEqual(next, current)) return { personaId, skills: current, unchanged: true };
+			const changed = registryOf(ctx).setSkills(personaId, next);
+			ctx.tx.definitions(`skills ${personaId}`, ["registry.json"]);
+			return { personaId, skills: changed.skills };
 		},
 		"work.draft"(ctx) {
 			const draft = createDraft(ctx.args, { now: ctx.at, makeId: ctx.tx.makeId, registry: ctx.registry });
@@ -2281,7 +2311,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 					return true;
 				},
 			};
-			createRegistry({ home, now: () => at, store, seeds: policy.budget.seeds }).init(args);
+			createRegistry({ home, now: () => at, store, seeds: policy.budget.seeds, catalog: catalogNow() }).init(args);
 		} catch (error) {
 			if (!(error instanceof OrgError)) throw error;
 			return { ok: false, code: error.code, message: error.message };
@@ -2559,6 +2589,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 					budgetLevel: level(usage.personas[persona.id] ?? 0, persona.budget.usd).level,
 					running: running[persona.id] ?? 0,
 					memoryReady: memoryExists(persona.memoryId),
+					skills: skillsOf(persona),
 				})),
 				counts,
 				openProposals: waiting.length,
@@ -2605,7 +2636,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				startup: startupView({ registry, proposals, dockets, state: readJson(P.startup, null) }),
 				...(consult || ["survey", "profile", "weekplan"].includes(docket.kind) ? ownerContext(registry, policy, at, docket.kind) : {}),
 				...(docket.kind === "survey" ? { threads: readThreads() } : {}),
-				...(consult ? { survey: latestSurvey(), modelOptions: personaModelOptions(policy), limits: PLAN_LIMITS, previous: previousPlan(proposals) } : {}),
+				...(consult ? { survey: latestSurvey(), modelOptions: personaModelOptions(policy), limits: PLAN_LIMITS, previous: previousPlan(proposals), presets: presetFacts(catalogNow()) } : {}),
 			});
 			return { ...docket, facts };
 		},
@@ -2660,6 +2691,13 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				.filter(Boolean)
 				.map((match) => ({ n: Number(match[1]), ...readJson(path.join(dir, match[0]), {}) }))
 				.sort((left, right) => left.n - right.n);
+		},
+		/** The catalog without folder paths; `mine` is the skills of the persona named by `persona` or by its `session`. */
+		skills({ session, persona } = {}) {
+			const registry = registryData();
+			const found = typeof persona === "string" ? registry?.personas.find(({ id }) => id === persona)
+				: typeof session === "string" ? personaForSession(session, registry) : undefined;
+			return { ...catalogView(catalogNow()), mine: found && found.state !== "retired" ? skillsOf(found) : null };
 		},
 		actorForSession(sessionId) {
 			const persona = personaForSession(sessionId);

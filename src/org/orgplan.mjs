@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { renderOrg, renderPersona } from "./charter.mjs";
 import { normalizeGoal } from "./goals.mjs";
 import { createRegistry, personaModelOptions } from "./registry.mjs";
+import { KIND_PRESETS } from "./skills.mjs";
 import { OrgError } from "./store.mjs";
 
 /**
@@ -26,14 +27,14 @@ export const PLAN_LIMITS = {
 
 const PLAN_KEYS = new Set(["v", "summary", "teams"]);
 const TEAM_KEYS = new Set(["id", "name", "finalGoals", "budget", "head", "roles", "goals"]);
-const HEAD_KEYS = new Set(["id", "name", "mission", "model", "thinking", "budget"]);
+const HEAD_KEYS = new Set(["id", "name", "mission", "model", "thinking", "budget", "preset"]);
 const ROLE_KEYS = new Set([...HEAD_KEYS, "job"]);
 const GOAL_KEYS = new Set(["id", "period", "title", "weight", "parent", "target", "due", "ownerMinutes", "channel"]);
 const PARENT_PERIOD = { year: null, quarter: "year", month: "quarter", week: "month" };
 // The order of the checks; the first error after sorting is the one a verb answers with.
 const CODE_ORDER = [
 	"bad_plan", "no_team", "no_head", "bad_id", "reserved_id", "duplicate_id", "bad_name", "banned_name",
-	"duplicate_name", "bad_job", "bad_model", "effort_floor", "bad_budget", "over_budget", "no_goal",
+	"duplicate_name", "bad_job", "bad_model", "effort_floor", "bad_preset", "bad_budget", "over_budget", "no_goal",
 	"bad_goal", "bad_period", "bad_weight", "bad_parent", "home_exists",
 ];
 
@@ -42,10 +43,10 @@ const trim = (value) => (typeof value === "string" ? value.trim() : value);
 const isBudget = (value) => Number.isFinite(value) && value >= 0;
 const tooLong = (value, limit) => typeof value === "string" && value.trim().length > limit;
 
-function inMemoryRegistry(data, { home, at = 0, policy, exists }) {
+function inMemoryRegistry(data, { home, at = 0, policy, exists, catalog }) {
 	const draft = structuredClone(data);
 	const store = { readJson: () => draft, writeJsonIfChanged() {} };
-	const registry = createRegistry({ home, now: () => at, store, seeds: policy.budget.seeds, modelOptions: personaModelOptions(policy), exists });
+	const registry = createRegistry({ home, now: () => at, store, seeds: policy.budget.seeds, modelOptions: personaModelOptions(policy), exists, catalog });
 	return { draft, registry };
 }
 
@@ -86,6 +87,7 @@ function shapeErrors(plan, seeds) {
 			if (person.mission !== undefined && (typeof person.mission !== "string" || tooLong(person.mission, PLAN_LIMITS.mission))) add("bad_plan", `${path}.mission`);
 			if (person.model != null && typeof person.model !== "string") add("bad_plan", `${path}.model`);
 			if (person.thinking !== undefined && typeof person.thinking !== "string") add("bad_plan", `${path}.thinking`);
+			if (person.preset !== undefined && typeof person.preset !== "string") add("bad_plan", `${path}.preset`);
 			if (keys === ROLE_KEYS && tooLong(person.job, PLAN_LIMITS.job)) add("bad_plan", `${path}.job`);
 			const required = keys === ROLE_KEYS;
 			if ((required || person.budget !== undefined) && !isBudget(person.budget)) add("bad_budget", `${path}.budget`);
@@ -132,9 +134,9 @@ function shapeErrors(plan, seeds) {
 	return errors;
 }
 
-function registryErrors(plan, { registry: data, policy, home, exists }) {
+function registryErrors(plan, { registry: data, policy, home, exists, catalog }) {
 	const errors = [];
-	const { registry } = inMemoryRegistry(data, { home, policy, exists });
+	const { registry } = inMemoryRegistry(data, { home, policy, exists, catalog });
 	const attempt = (path, run) => {
 		try {
 			run();
@@ -161,9 +163,9 @@ function teamInput(team) {
 }
 
 function roleInput(team, role) {
-	const { id, name, job, mission, model, thinking, budget } = role;
+	const { id, name, job, mission, model, thinking, budget, preset } = role;
 	// hire keeps its own model check, which reads a missing model as "the default".
-	return { id, org: team.id, name, job, mission, model: model ?? undefined, thinking, budget };
+	return { id, org: team.id, name, job, mission, model: model ?? undefined, thinking, budget, preset };
 }
 
 const rank = (code) => {
@@ -171,14 +173,14 @@ const rank = (code) => {
 	return index < 0 ? CODE_ORDER.length : index;
 };
 
-export function validatePlan(plan, { registry, policy, home, exists }) {
+export function validatePlan(plan, { registry, policy, home, exists, catalog }) {
 	const seeds = policy.budget.seeds;
 	const errors = shapeErrors(plan, seeds);
 	// The registry pass needs well-formed input; a malformed plan answers with its shape errors only.
 	if (!errors.some(({ code }) => code === "bad_plan" || code === "no_team")) {
 		const normal = normalizePlan(plan, { seeds });
 		normal.teams = normal.teams.filter((_, index) => isObject(plan.teams[index].head));
-		errors.push(...registryErrors(normal, { registry, policy, home, exists }));
+		errors.push(...registryErrors(normal, { registry, policy, home, exists, catalog }));
 	}
 	return errors
 		.map((error, index) => ({ error, index }))
@@ -194,6 +196,8 @@ function normalizePerson(person, seed) {
 		model: trim(person.model) ?? null,
 		thinking: person.thinking ?? "high",
 		budget: person.budget ?? seed,
+		// Absent stays absent, so a plan without presets keeps its digest.
+		...(person.preset === undefined ? {} : { preset: trim(person.preset) }),
 	};
 }
 
@@ -208,8 +212,8 @@ export function normalizePlan(plan, { seeds }) {
 			budget: team.budget,
 			head: isObject(team.head) ? normalizePerson(team.head, seeds.head) : null,
 			roles: (team.roles ?? []).map((role) => {
-				const { id, name, mission, model, thinking, budget } = normalizePerson(role, role.budget);
-				return { id, name, job: trim(role.job), mission, model, thinking, budget };
+				const { id, name, mission, model, thinking, budget, preset } = normalizePerson(role, role.budget);
+				return { id, name, job: trim(role.job), mission, model, thinking, budget, ...(preset === undefined ? {} : { preset }) };
 			}),
 			goals: (team.goals ?? []).map((goal) => ({
 				id: trim(goal.id),
@@ -261,12 +265,15 @@ function goalTree(goals) {
 	return out;
 }
 
+// The preset a person starts with when the plan is accepted: the plan's, or its kind's.
+const presetNote = (person, kind) => (person ? ` · 프리셋 ${person.preset ?? KIND_PRESETS[kind]}` : "");
+
 export function planLines(plan) {
 	const lines = [plan.summary];
 	for (const team of plan.teams ?? []) {
-		lines.push(`${team.name} · 리더 ${team.head?.name ?? "없음"} · 주 $${team.budget}`);
+		lines.push(`${team.name} · 리더 ${team.head?.name ?? "없음"}${presetNote(team.head, "head")} · 주 $${team.budget}`);
 		if ((team.finalGoals ?? []).length > 0) lines.push(`  최종 목표: ${team.finalGoals.join(", ")}`);
-		for (const role of team.roles ?? []) lines.push(`  ${role.name}: ${role.job}`);
+		for (const role of team.roles ?? []) lines.push(`  ${role.name}: ${role.job}${presetNote(role, "role")}`);
 		for (const [goal, depth] of goalTree(team.goals ?? [])) {
 			const ownTime = goal.period === "week" && goal.ownerMinutes > 0 ? ` · 내 시간 ${goal.ownerMinutes}분` : "";
 			lines.push(`${"  ".repeat(depth + 1)}목표: ${goal.title}${ownTime}`);
@@ -289,8 +296,8 @@ export function planWording(plan) {
  * OrgError when it refuses a team or a persona. Equal input gives deep-equal
  * output, and nothing given is mutated.
  */
-export function planChanges(plan, { registry: data, policy, home, at, cli, retire = null, exists }) {
-	const { draft, registry } = inMemoryRegistry(data, { home, at, policy, exists });
+export function planChanges(plan, { registry: data, policy, home, at, cli, retire = null, exists, catalog }) {
+	const { draft, registry } = inMemoryRegistry(data, { home, at, policy, exists, catalog });
 	const added = [];
 	for (const team of plan.teams) {
 		const { org, head } = registry.addTeam(teamInput(team));

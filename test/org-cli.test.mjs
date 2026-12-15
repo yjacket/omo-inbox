@@ -206,6 +206,53 @@ test("org init and status list the organization; doctor reports its first run pe
 	assert.ok(broken.out.split("\n").includes("fail agents dev"), broken.out);
 });
 
+test("org skill lists the catalog, a persona and the owner change skills, and doctor checks them", async (t) => {
+	const ctx = await setup(t);
+	await good(ctx, INIT);
+	seedDev(ctx);
+	const presets = (await good(ctx, ["skill", "presets"])).split("\n").map((line) => line.split("\t"));
+	const common = presets.find(([id]) => id === "common")[3].split(",");
+	assert.ok(presets.some(([id]) => id === "dev"), presets.join("\n"));
+	// The list runs in catalog order (by name); a preset keeps its own order.
+	const marked = (out) => out.split("\n").filter((line) => line.startsWith("*\t")).map((line) => line.split("\t")[1]).sort();
+	assert.deepEqual(marked(await good(ctx, ["skill", "list", "--persona", "dev"])), [...common].sort());
+
+	addSession(ctx, "s-dev", "dev", null);
+	assert.deepEqual(marked(await good(ctx, ["skill", "list"], { session: "s-dev" })), [...common].sort());
+	assert.equal(await good(ctx, ["skill", "add", "worktree-flow"], { session: "s-dev" }), `ok dev ${common.length + 1}`);
+	assert.equal(await good(ctx, ["skill", "add", "worktree-flow", "--persona", "dev"]), "ok dev unchanged");
+	await refused(ctx, ["skill", "add", "nope", "--persona", "dev"], "bad_skill");
+	await refused(ctx, ["skill", "preset", "nope", "--persona", "dev"], "bad_preset");
+	await refused(ctx, ["skill", "add", "worktree-flow", "--persona", "chief"], "forbidden", { session: "s-dev" });
+	const state = JSON.parse(await good(ctx, ["status", "--json"]));
+	assert.deepEqual(state.personas.find(({ id }) => id === "dev").skills, [...common, "worktree-flow"]);
+	const view = await read(ctx, "/api/org/skills?persona=dev");
+	assert.deepEqual(view.mine, [...common, "worktree-flow"]);
+	assert.deepEqual(view.problems, []);
+	assert.deepEqual(JSON.parse(await good(ctx, ["skill", "list", "--persona", "dev", "--json"])).mine, [...common, "worktree-flow"]);
+	assert.deepEqual(JSON.parse(await good(ctx, ["skill", "presets", "--json"])).find(({ id }) => id === "common").skills, common);
+
+	const doctor = JSON.parse(await good(ctx, ["doctor", "--json"]));
+	for (const line of ["ok skills", ...state.personas.map(({ id }) => `ok skills ${id}`)]) assert.ok(doctor.lines.includes(line), doctor.lines.join("\n"));
+	const own = path.join(ctx.orgDir, "skills", "house-rules");
+	fs.mkdirSync(own, { recursive: true });
+	fs.writeFileSync(path.join(own, "SKILL.md"), "---\nname: house-rules\ndescription: 우리 규칙\n---\n# 우리 규칙\n");
+	assert.equal(await good(ctx, ["skill", "add", "house-rules", "--persona", "dev"]), `ok dev ${common.length + 2}`);
+	fs.rmSync(own, { recursive: true });
+	const broken = await org(ctx, ["doctor"]);
+	assert.equal(broken.code, 1);
+	assert.ok(broken.out.split("\n").includes("fail skills dev: missing house-rules"), broken.out);
+
+	// The route shows where a problem is in the catalog, never a folder of this machine.
+	fs.writeFileSync(path.join(ctx.orgDir, "skills.json"), JSON.stringify({ v: 1, paths: ["gone"] }));
+	const shown = await read(ctx, "/api/org/skills");
+	assert.deepEqual(shown.problems, [{ code: "missing_path", path: "skills.json paths[0]" }]);
+	const text = JSON.stringify(shown);
+	for (const folder of [ctx.orgDir, ctx.tmp.home]) {
+		assert.equal(text.includes(JSON.stringify(folder).slice(1, -1)) || text.includes(folder.replaceAll("\\", "/")), false, folder);
+	}
+});
+
 test("an order runs through the CLI under the sessions the organization launched", async (t) => {
 	const ctx = await setup(t);
 	await good(ctx, INIT);
@@ -565,6 +612,13 @@ test("a refused org week place prints the code and the index, and with --json th
 	const raw = await runMapped(["week", "place", "--file", "plan.json", "--json"], { call, readFile });
 	assert.equal(raw.code, 1);
 	assert.deepEqual(JSON.parse(raw.errors[0]), json);
+});
+
+test("a refused org plan propose prints the code and the place in the plan", async () => {
+	const json = { ok: false, code: "bad_preset", message: "teams[0].roles[1]: bad_preset", path: "teams[0].roles[1]" };
+	const call = async () => ({ status: 409, json });
+	const readFile = () => JSON.stringify(PLAN);
+	assert.deepEqual(await runMapped(["plan", "propose", "--file", "plan.json"], { call, readFile }), { code: 1, lines: [], errors: ["bad_preset teams[0].roles[1]"] });
 });
 
 test("org owner observe counts its sources and never shows a secret, the key, the machine or an argv element", async (t) => {

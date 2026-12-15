@@ -117,18 +117,23 @@ function checkSpec(spec, isDir) {
 	if (!THINKING_LEVELS.includes(thinking)) return { error: "bad_thinking" };
 	if (model !== null && (typeof model !== "string" || !MODEL_RE.test(model))) return { error: "bad_model" };
 	const name = safeTitle(spec.name);
-	const args = [resume ? "--session" : "--session-id", sessionId, ...(model === null ? [] : ["--model", model]), "--thinking", thinking, "--name", name, message];
-	return { runtime, cwd, name, args };
+	// The persona's skill folders (README, Organization, Skills); each must be an absolute folder.
+	const skills = spec.skills ?? [];
+	if (!Array.isArray(skills) || skills.some((dir) => typeof dir !== "string" || !path.isAbsolute(dir) || !isDir(dir))) return { error: "bad_skill" };
+	const args = [resume ? "--session" : "--session-id", sessionId, ...(model === null ? [] : ["--model", model]), "--thinking", thinking, "--name", name,
+		...skills.flatMap((dir) => ["--skill", dir]), message];
+	return { runtime, cwd, name, skills, args };
 }
 
 export function planOrgLaunch(spec, { env, exists, isDir }) {
 	const checked = checkSpec(spec, isDir);
 	if (checked.error) return checked;
-	const { runtime, cwd, name, args } = checked;
+	const { runtime, cwd, name, skills, args } = checked;
 	const omo = omoPathFor(env, exists);
 	if (!omo) return { error: "no_launcher" };
 	const shim = /\.cmd$/i.test(omo);
 	if (shim && CMD_UNSAFE_RE.test(name)) return { error: "unsafe_name" };
+	if (shim && skills.some((dir) => CMD_UNSAFE_RE.test(dir))) return { error: "bad_skill" };
 	if (runtime === "tab") {
 		const wt = wtPathFor(env, exists);
 		if (!wt) return { error: "no_launcher" };

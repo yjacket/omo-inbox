@@ -15,7 +15,7 @@ export function runValueName(env = process.env) {
 	return env.INBOX_RUN_VALUE || RUN_VALUE;
 }
 
-const APP_ENTRIES = ["bin", "src", "web", "extension", "skill", "rules", "package.json"];
+const APP_ENTRIES = ["bin", "src", "web", "extension", "skill", "rules", "org-skills", "package.json"];
 const EXT_ENTRY = "omo-inbox.ts";
 const EXT_DIR_NAME = "omo-inbox";
 const EXT_INDEX = "index.ts";

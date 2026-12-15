@@ -227,6 +227,9 @@ test("invalid plans preserve the launched consult docket", async (t) => {
 		assert.deepEqual(w.proposals(), []);
 		assert.equal(byKind(w, "consult")[0].state, "launched");
 	}
+	// The refusal names the place in the plan, so the consultant can fix that field.
+	const refused = await w.exec(actor, "plan.propose", { plan: { ...PLAN, teams: [team, { ...other, head: { ...other.head, preset: "nope" } }] } });
+	assert.deepEqual([refused.code, refused.path], ["bad_preset", "teams[1]"]);
 });
 
 async function proposed(t) {

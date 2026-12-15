@@ -121,6 +121,7 @@ test("VERBS_BY_ACTOR lists the actor kinds of the Contracts for every verb", () 
 		"head role system": "proposal.open",
 		"owner system": "proposal.shown improve.run improve.rollback kernel.pause telemetry.record",
 		chief: "proposal.escalate survey.report owner.learn",
+		"chief consultant head owner role": "persona.skills",
 	};
 	const expected = Object.fromEntries(
 		Object.entries(table).flatMap(([kinds, verbs]) => verbs.split(" ").map((verb) => [verb, kinds.split(" ").sort()])),
@@ -307,6 +308,7 @@ const CONSULT_CONTEXT = {
 	modelOptions: { models: ["decide-model"], thinkingLevels: ["high", "xhigh"] },
 	limits: { teams: 8 },
 	previous: { proposalId: "p-261209-bbbbbb", revision: 1, choice: "reject", ownerText: null, plan: { v: 1 } },
+	presets: [{ id: "head", name: "리더", for: "팀 리더", skills: ["work-routing"] }],
 };
 
 test("survey facts carry observation, threads and the current local roster", () => {
@@ -337,7 +339,7 @@ test("consult facts project the registry and carry survey, policy and previous p
 		survey: CONSULT_CONTEXT.survey,
 		registry: { orgs: [REGISTRY.orgs[0], STARTUP_REGISTRY.orgs[1]], personas: [projected(chief), projected(advisor)], bannedNames: ["Banned"] },
 		seeds: DEFAULT_POLICY.budget.seeds, models: CONSULT_CONTEXT.modelOptions,
-		limits: CONSULT_CONTEXT.limits, previous: CONSULT_CONTEXT.previous,
+		limits: CONSULT_CONTEXT.limits, previous: CONSULT_CONTEXT.previous, presets: CONSULT_CONTEXT.presets,
 		owner: { routine: [], preferences: [], corrections: [], channels: [] },
 	});
 	assert.equal(facts("consult", {}, { ...CONSULT_CONTEXT, survey: null, previous: null }).survey, null);

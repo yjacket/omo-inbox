@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { marker } from "../src/org/charter.mjs";
 import { orgPaths } from "../src/org/paths.mjs";
+import { loadCatalog, skillOf } from "../src/org/skills.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -1162,6 +1163,10 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 		assert.equal(await commits(), commitsBeforeAccept + 1, "S10: a repeated accept added a commit");
 		pass("S10", "tap accept built the team, head, roles, goals and charters in one commit, retired the consultant, stage done; the same command sent again is refused and changes nothing");
 
+		const skills = ["isolated-run", "deterministic-tests"];
+		json(path.join(org, "skills.json"), { v: 1, presets: [{ id: "qa", name: "QA", for: "QA fixtures", skills }] });
+		await cmd("persona.skills", { personaId: firstId, preset: "qa" });
+		assert.deepEqual(personaOf(firstId).skills, skills);
 		const workId = await openOrder("Engine fixture", firstId);
 		const headTab = await onboard(headId);
 		const roleTab = await onboard(firstId);
@@ -1183,6 +1188,25 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 		assert(systemOf(ord).includes(marker("persona", firstId, "role")));
 		assert(systemOf(ord).includes(`AGENT_ID: ${role.memoryId}`));
 		pass(2, "headless role order ran in its home with its charter and memory ID");
+		const catalog = loadCatalog();
+		const chosen = skills.map((name) => skillOf(catalog, name));
+		assert.equal(launched.exe, engine);
+		const folders = launched.args.flatMap((arg, index) => arg === "--skill" ? [launched.args[index + 1]] : []);
+		assert.deepEqual(folders, chosen.map(({ dir }) => dir));
+		console.log(`E13 args ${JSON.stringify(launched.args)}`);
+		const system = systemOf(ord);
+		const listing = system.match(/<available_skills>[\s\S]*?<\/available_skills>/)?.[0];
+		assert(listing, `E13: no skill listing: ${system.split("\n").filter((line) => line.includes("org-skills")).join("\n")}`);
+		for (const { name, description } of chosen) {
+			const entry = listing.match(/<skill>[\s\S]*?<\/skill>/g)?.find((item) => item.includes(`<name>${name}</name>`));
+			assert(entry?.includes(`<description>${description}</description>`), `E13: missing ${name} or description in ${listing}`);
+			console.log(`E13 prompt ${entry}`);
+		}
+		// The engine can abbreviate the org-skills root as r0/ in <location>.
+		assert(!system.replaceAll("\\", "/").includes("org-skills/owner-report"), "E13: default owner-report skill leaked into the order");
+		assert(!listing.includes("<name>owner-report</name>") && !listing.replaceAll("\\", "/").includes("/owner-report/SKILL.md"),
+			"E13: default owner-report skill appeared in the engine listing");
+		pass(13, "the role order passed its skill folders in order and the engine listed each name and description without owner-report");
 		const checked = await check("check docket reads reported order", () => requests.find(({ action, record }) =>
 			action === "check" && record.workId === workId));
 		const prepared = requests.find(({ action, record }) => action === "report" && record.id === workId);
@@ -1534,7 +1558,7 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 
 		assert.equal(notices("owner:briefing"), 1, "P11: a second owner briefing reached the inbox");
 		pass("P11", "still exactly one owner:briefing notice at the end of the run");
-		assert.equal(expectedReceipt.size, 35);
+		assert.equal(expectedReceipt.size, 36);
 	} catch (error) {
 		if (error instanceof InboxIsolationError) throw error;
 		console.error(`Recent fake turns: ${JSON.stringify(requests.slice(-5).map(({ token, action, latest }) =>
@@ -1576,7 +1600,7 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 			console.log(`Process receipt ${JSON.stringify(processReceipt.map(({ pid, exe, stopped, code }) => ({ pid, exe: path.basename(exe), stopped, code })))}; run folder removed=${!fs.existsSync(root)}`);
 		}
 	}
-	console.log(`${expectedReceipt.size}/35 checks passed`);
+	console.log(`${expectedReceipt.size}/36 checks passed`);
 }
 
 try {

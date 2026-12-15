@@ -69,7 +69,7 @@ checkout 에서:
 | # | 단계 | 동작 |
 | --- | --- | --- |
 | 0 | `stop` | `/api/health` 가 응답하면 `/api/shutdown` 을 보내고 health가 실패할 때까지 기다림(최대 5초). |
-| 1 | `app` | `<home>/app` 을 지우고 `bin src web extension skill rules package.json` 을 복사. |
+| 1 | `app` | `<home>/app` 을 지우고 `bin src web extension skill rules org-skills package.json` 을 복사. |
 | 2 | `launcher` | `<home>/launch-hidden.vbs` 작성. node를 `--max-semi-space-size=1 --max-old-space-size=128` 로 `<home>\app\src\server.mjs` 에 대해 숨김 실행. |
 | 3 | `autostart` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 값 `omo-inbox` = `wscript.exe "<home>\launch-hidden.vbs"`. |
 | 4 | `extension` | `<agentDir>/extensions/omo-inbox.ts` 로 복사. 패키지 설치는 대신 그 예전 사본을 지움(`legacy removed\|absent`). |
@@ -142,14 +142,14 @@ checkout 에서:
 | `org week place --file <plan.json>` | `ok <week> <placements> placements <minutes> minutes`; 거부되면 `<code> <index>` | 0; 1; 2 |
 | `org survey report --file <report.json>` | `ok <surveyId>` | 0; 1; 2 |
 | `org consultant hire --name <name> [--mission <text>]` | `ok <personaId>` | 0; 1; 2 |
-| `org plan propose --file <plan.json>` | `ok <proposalId> <revision>` | 0; 1; 2 |
+| `org plan propose --file <plan.json>` | `ok <proposalId> <revision>`; 거절되면 규칙을 어긴 조직안의 위치와 함께 `<code> <path>`(`teams[0].roles[1]`) | 0; 1; 2 |
 | `org team add --name <name> --head <name> [--id <id>] [--budget <usd>]` | `ok <orgId> <headId>` | 0; 1; 2 |
 | `org team rename <orgId> <name>` | `ok <orgId>` | 0; 1; 2 |
 | `org team remove <orgId>` | `ok <orgId>`; `busy`면 `org fire`처럼 작업, 페르소나, 제안, 세션 ID를 출력 | 0; 1; 2 |
 | `org startup resume` | `ok <epoch>` | 0; 1; 2 |
 | `org status [--json]` | 시작 흐름 중에는 첫 줄 `startup\t<stage>\t<held 또는 ->\tround <n>`; 이어서 팀과 페르소나마다 한 줄: id, 상태, 열린 작업, 그리고 USD 기준 사용액/한도와 수준(`ok`, `warn`, `stop`) | 0; 1; 2 |
 | `org rename <id> <name>` | `ok <id>` | 0; 1; 2 |
-| `org hire --org <orgId> --name <name> --job <한 줄> [--model <id>] [--thinking <level>] [--budget <주간 USD>]` | `ok <personaId>` | 0; 1; 2 |
+| `org hire --org <orgId> --name <name> --job <한 줄> [--model <id>] [--thinking <level>] [--budget <주간 USD>] [--preset <id>]` | `ok <personaId>` | 0; 1; 2 |
 | `org fire <personaId>` | `ok <personaId>`(담당자 또는 컨설턴트); `busy`에는 남은 일과 세션 id도 표시 | 0; 1; 2 |
 | `org order show <workId>`, `org order ack <workId>` | JSON 지시서(`--json` 없이도), 또는 `ok` | 0; 1; 2 |
 | `org order progress <workId> --text <text> [--next-check <ISO time>]`, `org order coord <workId> --need --reason`, `org order report <workId> --file <report.json>` | `ok <workId> <state>` | 0; 1; 2 |
@@ -166,10 +166,13 @@ checkout 에서:
 | `org improve run`, `org improve show`, `org improve rollback` | `ok started`, `ok running` 또는 `ok hold`; 마지막 변경 또는 `none`; `ok <cycle>` | 0; 1; 2 |
 | `org add-remote --id <id> --name <name> --base <scheme://host:port>` | `ok <id>` | 0; 1; 2 |
 | `org update <personaId> --file <patch.json>` | `ok <personaId> <rev>` | 0; 1; 2 |
+| `org skill list [--persona <id>] [--json]` | 카탈로그 스킬마다 한 줄: 페르소나가 가졌으면 `*`(아니면 `-`), 이름, 출처(`app`, `home`, `path`), 그 스킬이 든 프리셋, 설명; 페르소나 세션에서는 자기 것을 표시; `--json`은 카탈로그 | 0; 1; 2 |
+| `org skill presets [--json]` | 프리셋마다 한 줄: id, 이름, 출처, 스킬들 | 0; 1; 2 |
+| `org skill add <name>`, `org skill remove <name>`, `org skill preset <id>` (주인은 `--persona <id>`) | `ok <personaId> <개수>` 또는 `ok <personaId> unchanged` | 0; 1; 2 |
 | `org open <workId>` | `ok <via>` (`work.open`은 그 지시서의 세션을 터미널 탭으로 다시 엽니다) | 0; 1; 2 |
 | `org signal <proposalId> <kind>` | `ok` | 0; 1; 2 |
 | `org pause`, `org resume` | `ok paused` 또는 `ok running` | 0; 1 |
-| `org doctor` | `ok` 또는 `fail` 줄: 레지스트리 검증, 모든 페르소나 홈의 AGENTS.md가 표식으로 시작, 팀 홈이 git 저장소, 정책 검증, 페르소나마다 지속 기억 존재(없으면 `first run pending`) | 0; 1 하나라도 실패 |
+| `org doctor` | `ok` 또는 `fail` 줄: 레지스트리 검증, 모든 페르소나 홈의 AGENTS.md가 표식으로 시작, 팀 홈이 git 저장소, 정책 검증, 페르소나마다 지속 기억 존재(없으면 `first run pending`), 스킬 카탈로그에 문제 없음, 활성 페르소나의 스킬이 모두 카탈로그에 있음 | 0; 1 하나라도 실패 |
 
 `inbox org`는 명령 하나를 `POST /api/org/cmd`로 보내거나 GET 경로를 읽으며, 서버에 닿지 못하면 3으로 끝납니다. CLI는 자기 세션 id(위의 `sessionOf` 규칙)를 보내고, 서버가 작업 항목이나 도켓을 거쳐 행동하는 페르소나로 바꿉니다. `--owner`는 주인 명령 표시입니다. 아무에게도 대응하지 않는 세션 id를 `--owner` 없이 보내면 `unknown_actor` 코드로 거부됩니다. 세션 id가 아예 없는 호출은 주인입니다.
 
@@ -298,7 +301,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
 
 ### Organization (`/org`)
 
-팀 보드입니다. 첫 화면에서는 총괄 이름과 홈의 기밀 여부만 정합니다. 조직이 스스로 시작하는 동안 열 위에 단계 줄이 `조사`, `컨설팅`, `조직안`, `끝`을 보여 주고, 흐름이 멈추면 `대기` 표시와 `다시 진행` 버튼이 나옵니다. 조직안 카드는 팀마다 리더, 주 예산, 최종 목표를, 사람마다 맡는 일 한 줄을, 목표는 부모 아래에 모두 나열합니다. 로컬 팀 블록마다 `이름 바꾸기`와 `없애기`(그 자리 확인)가 있고, `busy` 답이면 블록에 ID를 보여 줍니다. 설정 후에는 각 팀의 리더와 예산, 분기·월간·주간 목표 트리가 보입니다. 표시할 목표가 없는 팀은 `설정`에서 추가합니다. 담당자 목록에서는 예산을 보고 모델과 사고 수준을 바꿀 수 있습니다. 그 밖에 내 결정, 열린 일, 일정과 충돌, 음성 업체 설정 및 멈춤·재개를 표시합니다. 폰에서는 열린 결정이 먼저 표시됩니다.
+팀 보드입니다. 첫 화면에서는 총괄 이름과 홈의 기밀 여부만 정합니다. 조직이 스스로 시작하는 동안 열 위에 단계 줄이 `조사`, `컨설팅`, `조직안`, `끝`을 보여 주고, 흐름이 멈추면 `대기` 표시와 `다시 진행` 버튼이 나옵니다. 조직안 카드는 팀마다 리더, 주 예산, 최종 목표를, 사람마다 맡는 일 한 줄을, 목표는 부모 아래에 모두 나열합니다. 로컬 팀 블록마다 `이름 바꾸기`와 `없애기`(그 자리 확인)가 있고, `busy` 답이면 블록에 ID를 보여 줍니다. 설정 후에는 각 팀의 리더와 예산, 분기·월간·주간 목표 트리가 보입니다. 표시할 목표가 없는 팀은 `설정`에서 추가합니다. 담당자 목록에서는 예산과 스킬을 보고 모델과 사고 수준을 바꿀 수 있습니다. 조직안 카드는 사람마다 시작할 프리셋을 보여 줍니다. 조직안이 정한 것, 없으면 종류별 프리셋(리더 `head`, 담당자 `common`)입니다. 채용 양식에는 `프리셋`(기본 `공통`)이 있습니다. 그 밖에 내 결정, 열린 일, 일정과 충돌, 음성 업체 설정 및 멈춤·재개를 표시합니다. 폰에서는 열린 결정이 먼저 표시됩니다.
 
 `나` 구역에는 주인의 일과 줄(일과를 모르면 `아직 모름`), 총괄이 배운 것(선호와 정정마다 `삭제`), 출처마다 상태와 이유, 못 놓은 내 시간 줄이 나옵니다. `일정`에서 주간 계획 항목은 `내 시간` 칩과 목표 제목, 팀 이름을 답니다. 목표 양식에는 주간 목표용 `내 시간(분)`이 있습니다.
 
@@ -395,6 +398,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
   office/owner/routine.json  office/owner/duty.json  office/owner/weekplan.json   일과, 의무 표시, 주간 계획 기록(추적 안 함)
   <org>/AGENTS.md  <org>/goals.json                        2층과 목표
   <org>/<personaId>/AGENTS.md                              3층: 페르소나 홈이자 세션 cwd
+  skills/<name>/SKILL.md  skills.json                      주인의 스킬, 스킬 경로와 프리셋(서버는 쓰지 않음)
   calendar.json
   ledger/work/<id>.json  ledger/events-<YYYY-MM>.jsonl  ledger/commands-<YYYY-MM>.jsonl
   drafts/<id>.json  dockets/<id>.json  proposals/<id>.json
@@ -474,6 +478,7 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 | GET | `/api/items/<itemId>` | read | 상태와 전달된 deliveryId를 담은 항목 |
 | GET | `/live`, `/org` | read | 라이브 페이지, 팀 페이지 |
 | GET | `/api/org/state` | read | `{exists, paused, policy, orgs, personas, personaSessions, counts, openProposals, oldestWaitMs, waiting, startup, owner, modelOptions, inputVendors, liveModels}`: `startup`은 `null` 또는 `{stage, held, epoch, since, round, consultantId, proposalId, surveyId, observedAt}`; 팀마다 `goals`, `usedUsd`, `budgetLevel`, 페르소나마다 `usedUsd`, `budgetLevel`, `running`, `memoryReady`; `owner`는 `{routine: {known, at, lines, quiet, channels}, now, day, sources, profile, week}`: `now`는 `active`, `quiet`, `other`, `unknown`, `sources`는 `{id, kind, state, reason}`, `week`는 이번 주 배치와 못 놓은 것; `modelOptions`는 `{models, thinkingLevels}`로 페르소나와 브라우저 음성 모델의 선택지; `inputVendors`는 지금 카드 음성 입력에 쓸 수 있는 업체; `liveModels`는 유료 업체의 모델 `{"openai-live": {model, backend}, "gemini-live": {model}}`. 개수 표는 들어 있지 않음 |
+| GET | `/api/org/skills` | read | `{defaults, skills: [{name, description, source, presets}], presets: [{id, name, for, source, skills}], problems: [{code, path}], mine}`: `defaults`는 프리셋이 없을 때 종류마다 받는 프리셋, `mine`은 `?session=<sid>` 또는 `?persona=<id>`의 페르소나가 가진 스킬, 없으면 `null` |
 | GET | `/api/org/work` | read | 서버 순위 순서의 `{items}`; `?state=`, `?org=`, `?assignee=`로 거름 |
 | GET | `/api/org/work/<id>` | read | 작업 항목 하나; `?session=<sid>`이면 그 기록의 세션에만 답하고 아니면 403 |
 | GET | `/api/org/dockets/<id>` | read | 도켓; `?session=<sid>`는 위와 같음 |
@@ -485,7 +490,7 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 | GET | `/api/org/metrics` | read | 지표; `?from=`, `?to=`는 epoch ms |
 | GET | `/api/org/cycles` | read | 개선 주기 `{items}` |
 | GET | `/api/live/conversation/<id>` | feedback | 이어 가기용 대화 이벤트 |
-| POST | `/api/org/cmd` | feedback | `{commandId, sessionId?, owner?, verb, args, confirm?}` -> `{ok: true, result}` or `{ok: false, code, message}`. 확정된 세션 메시지는 서버가 한 번 보내며 결과에 `delivered`가 들어 있습니다. 시작 흐름 동사: `survey.report {report}` -> `{surveyId}`, `consultant.hire {name, mission?}` -> `{personaId}`, `plan.propose {plan}` -> `{proposalId, revision}`, `team.add {name, head: {name, id?, mission?, model?, thinking?, budget?}, id?, finalGoals?, budget?}` -> `{orgId, headId}`, `team.rename {org, name}` -> `{orgId}`, `team.remove {org}` -> `{orgId, headId}`, `startup.resume {}` -> `{epoch}`. 조직안의 `proposal.answer`는 표시된 `cardEpoch`의 확인 토큰이 필요합니다 주인 동사: `owner.learn {preferences?, corrections?}`(총괄) -> `{changed, added, skipped}`, `owner.forget {list, text}`(주인) -> `{removed}`, `week.place {week, placements: [{org, goalId, start, end}]}`(실행 중인 weekplan 도켓이 있는 총괄, 또는 시스템) -> `{week, placements, minutes, unplaced}`; 거부된 `week.place`에는 `index`가 있음. `goal.set`은 주간 목표에 `ownerMinutes`, `channel`을 받고, `policy.set`은 `nudge.quiet`, `owner.minutesPerDay`, `owner.slotMinutes`를 받음 |
+| POST | `/api/org/cmd` | feedback | `{commandId, sessionId?, owner?, verb, args, confirm?}` -> `{ok: true, result}` or `{ok: false, code, message}`, 거절된 week place에는 `index`, 거절된 조직안에는 `path`가 더 붙습니다. 확정된 세션 메시지는 서버가 한 번 보내며 결과에 `delivered`가 들어 있습니다. 시작 흐름 동사: `survey.report {report}` -> `{surveyId}`, `consultant.hire {name, mission?}` -> `{personaId}`, `plan.propose {plan}` -> `{proposalId, revision}`, `team.add {name, head: {name, id?, mission?, model?, thinking?, budget?}, id?, finalGoals?, budget?}` -> `{orgId, headId}`, `team.rename {org, name}` -> `{orgId}`, `team.remove {org}` -> `{orgId, headId}`, `startup.resume {}` -> `{epoch}`. 조직안의 `proposal.answer`는 표시된 `cardEpoch`의 확인 토큰이 필요합니다 주인 동사: `owner.learn {preferences?, corrections?}`(총괄) -> `{changed, added, skipped}`, `owner.forget {list, text}`(주인) -> `{removed}`, `week.place {week, placements: [{org, goalId, start, end}]}`(실행 중인 weekplan 도켓이 있는 총괄, 또는 시스템) -> `{week, placements, minutes, unplaced}`; 거부된 `week.place`에는 `index`가 있음. `goal.set`은 주간 목표에 `ownerMinutes`, `channel`을 받고, `policy.set`은 `nudge.quiet`, `owner.minutesPerDay`, `owner.slotMinutes`를 받음 |
 | POST | `/api/org/confirm` | feedback | `{subject: {type, id}, revision, choice}` -> `{token, expiresAt}`; 세션 id가 있으면 거부 |
 | POST | `/api/live/vendor` | feedback | `{convId}` -> `{vendor, limits, fallback}` (선택만 알려 주며 업체에 연결하지 않음; `fallback`은 `{from, reason}` 또는 `null`) |
 | POST | `/api/live/session` | feedback | `{convId, vendor, sdp?}`: openai-live는 answer SDP, gemini-live는 `token`, `wsUrl`, `setup`을 받습니다; 현재 선택이 아닌 업체는 `vendor_changed`로 거부하고, 유료 업체는 그 대화에 대해 최근 90초 안에 `/api/live/watch`가 호출되지 않았으면 `no_watch`로 거부합니다 |
@@ -793,7 +798,7 @@ pi.events.on("inbox:action", (event) => {
 주인의 지시를 받아 일하는 에이전트 페르소나 팀입니다. `<org home>/registry.json`이 생기기 전에는 아무것도 하지 않습니다: `/org`는 시작 패널을 보여 주고 `/live`는 inbox 데이터(브리핑, 세션)로 계속 동작합니다. 새 조직에는 총괄만 있습니다. 로컬 팀이 없으면 조직이 스스로 시작합니다(시작 흐름 참고).
 
 ### Org home
-`OMO_ORG_HOME`; 없으면 inbox 홈이 기본값(`~/.omo-inbox`)일 때 `~/.omo-org`; 아니면 `<inbox home>/org`. 그래서 임시 inbox 홈의 서버는 실제 팀 홈을 건드리지 않습니다. 비공개 로컬 git 저장소입니다(데이터 구조 참고). `inbox org init`이 만듭니다. id: 팀과 페르소나 `^[a-z][a-z0-9-]{1,30}$`; 팀은 팀 홈이 맨 위에 두는 이름(`office`, `ledger`, `drafts`, `dockets`, `proposals`, `reminders`, `topics`, `telemetry`, `improve`, `imports`, `paused`)를 쓸 수 없음; 조사 `s-YYMMDD-xxxxxx`; 작업 `w-YYMMDD-xxxxxx`; 주제 `t-`, 제안 `p-`, 초안 `d-`, 도켓 `k-`. `paused` 파일이 있으면 tick이 멈춥니다: 실행도, 점검도, 알림도 없습니다. 주인의 명령은 그대로 되고, 페르소나의 명령은 `paused`로 거부됩니다.
+`OMO_ORG_HOME`; 없으면 inbox 홈이 기본값(`~/.omo-inbox`)일 때 `~/.omo-org`; 아니면 `<inbox home>/org`. 그래서 임시 inbox 홈의 서버는 실제 팀 홈을 건드리지 않습니다. 비공개 로컬 git 저장소입니다(데이터 구조 참고). `inbox org init`이 만듭니다. id: 팀과 페르소나 `^[a-z][a-z0-9-]{1,30}$`; 팀은 팀 홈이 맨 위에 두는 이름(`office`, `ledger`, `drafts`, `dockets`, `proposals`, `reminders`, `topics`, `telemetry`, `improve`, `imports`, `paused`)를 쓸 수 없고, 새 팀은 주인의 스킬 폴더인 `skills`도 쓸 수 없음; 조사 `s-YYMMDD-xxxxxx`; 작업 `w-YYMMDD-xxxxxx`; 주제 `t-`, 제안 `p-`, 초안 `d-`, 도켓 `k-`. `paused` 파일이 있으면 tick이 멈춥니다: 실행도, 점검도, 알림도 없습니다. 주인의 명령은 그대로 되고, 페르소나의 명령은 `paused`로 거부됩니다.
 
 `policy.json` 기본값(`DEFAULT_POLICY`; 빠진 키는 기본값을 씀):
 
@@ -876,15 +881,61 @@ pi.events.on("inbox:action", (event) => {
 총괄은 주인의 하루에 `profile` 도켓을 많아야 하나 받고, 새 재료가 있을 때만 받습니다: 마지막 프로필 도켓이 본 메시지보다 뒤에 주인이 글을 썼을 때입니다. `profile`이나 `survey` 도켓이 대기 중이거나 실행 중이면 열리지 않습니다. 사실에는 최근 요약, 일과, 출처와 상태, 앱 개수, 지금의 프로필이 들어 있습니다.
 
 ### Personas
-페르소나는 고정된 `id`(디렉터리)와 바꿀 수 있는 `name`, 종류(`chief`, `head`, `role`, `consultant`), 역할, 임무, 맡는 것과 맡지 않는 것, 모델, 사고 수준(`high`, `xhigh`, `max`; 더 낮으면 거부), 런타임(`tab` 또는 `headless`, 기본 headless), 주간 예산를 가집니다. 홈 `<org home>/<org>/<id>`가 세션 cwd이고, 기억 id는 `<dirname>-<절대 홈 경로 sha256의 앞 8자리 hex>`라서 이름을 바꿔도 기억을 잃지 않습니다. AGENTS.md는 세 층이 적용됩니다: 모든 페르소나, 그 팀, 자기 자신. 금지 목록의 이름은 거부됩니다. 주인은 `/org`에서 모델과 사고 수준을 바꿀 수 있습니다. 변경은 다음 실행부터 적용되며 실행 중인 세션에는 영향을 주지 않습니다. 목록에 없는 모델과 사고 수준은 거부합니다.
+페르소나는 고정된 `id`(디렉터리)와 바꿀 수 있는 `name`, 종류(`chief`, `head`, `role`, `consultant`), 역할, 임무, 맡는 것과 맡지 않는 것, 모델, 사고 수준(`high`, `xhigh`, `max`; 더 낮으면 거부), 런타임(`tab` 또는 `headless`, 기본 headless), 주간 예산, 스킬(스킬 절 참고)을 가집니다. 홈 `<org home>/<org>/<id>`가 세션 cwd이고, 기억 id는 `<dirname>-<절대 홈 경로 sha256의 앞 8자리 hex>`라서 이름을 바꿔도 기억을 잃지 않습니다. AGENTS.md는 세 층이 적용됩니다: 모든 페르소나, 그 팀, 자기 자신. 금지 목록의 이름은 거부됩니다. 주인은 `/org`에서 모델과 사고 수준을 바꿀 수 있습니다. 변경은 다음 실행부터 적용되며 실행 중인 세션에는 영향을 주지 않습니다. 목록에 없는 모델과 사고 수준은 거부합니다.
 
-담당자는 주인만 직접 채용하고 해고할 수 있습니다. 총괄은 컨설턴트만 채용할 수 있고, 리더와 담당자는 아무도 채용하지 못합니다. `/org`의 `담당자`에서 `채용`을 누르고 로컬 팀, 이름, 맡는 일 한 줄, 모델, 생각 깊이, 주 예산(기본 $25)을 고릅니다. HTTP에서는 `POST /api/org/cmd`의 `persona.hire`에 `{org, name, job, model?, thinking?, budget?}`를 보냅니다. 채용하면 팀 리더가 일을 배정할 수 있는 담당자 한 명이 생깁니다. 새 기억 id를 담은 등록부 항목과 생성된 `AGENTS.md`가 든 홈을 커널 저널이 함께 반영합니다. 없거나 원격인 팀, 금지됐거나 이미 쓰는 이름, 목록에 없는 모델이나 생각 깊이, 이미 있는 홈 경로는 거부하며 명단과 홈은 바뀌지 않습니다.
+담당자는 주인만 직접 채용하고 해고할 수 있습니다. 총괄은 컨설턴트만 채용할 수 있고, 리더와 담당자는 아무도 채용하지 못합니다. `/org`의 `담당자`에서 `채용`을 누르고 로컬 팀, 이름, 맡는 일 한 줄, 모델, 생각 깊이, 주 예산(기본 $25), 프리셋(기본 `common`)을 고릅니다. HTTP에서는 `POST /api/org/cmd`의 `persona.hire`에 `{org, name, job, model?, thinking?, budget?, preset?}`를 보냅니다. 채용하면 팀 리더가 일을 배정할 수 있는 담당자 한 명이 생깁니다. 새 기억 id를 담은 등록부 항목과 생성된 `AGENTS.md`가 든 홈을 커널 저널이 함께 반영합니다. 없거나 원격인 팀, 금지됐거나 이미 쓰는 이름, 목록에 없는 모델이나 생각 깊이, 이미 있는 홈 경로는 거부하며 명단과 홈은 바뀌지 않습니다.
 
 펼친 `담당자` 행에서 `해고`를 누른 뒤 다시 `해고`를 누르거나 `취소`합니다. HTTP에서는 `persona.fire`에 `{personaId}`를 보냅니다. 총괄과 팀 리더는 `not_fireable`로 거부합니다. 배정된 일이 남았거나 실행 중이거나 종료가 증명되지 않은 세션이 있으면 `busy`로 거부하고, `workIds`와 `sessionIds`를 HTTP 응답, CLI 기본 출력과 `--json`, 담당자 행에서 보여 줍니다. 해고 명령은 세션을 멈추거나 실행하거나 일을 재배정하지 않습니다. 담당자는 명단, 배정, 브리핑, `/org`, `/live`에서 빠집니다. 홈과 기억은 그대로 두며 기억은 별도로 관리합니다. 감사 커밋이 실패하면 해고는 성공하고 경고만 표시합니다.
 
 지난 일과 대화는 계속 읽을 수 있습니다. 해고된 담당자의 지난 일을 열거나 세션을 다시 열면 `persona_fired`로 거부됩니다. 해고된 담당자가 받는 이로 남은 초안은 받는 이를 바꿔야 확정할 수 있습니다. `/live`에서 명단을 새로 읽을 때 선택한 담당자가 해고됐다면 선택을 해제해, 다음 초안의 받는 이를 덮어쓰지 않습니다.
 
 컨설턴트는 `office`에 있는, 조언만 하는 페르소나이고 홈은 `office/<id>`입니다. `improve.models.decide`의 첫 모델과 생각 깊이 `xhigh`를 씁니다. 한 번에 한 명만 활동합니다(`consultant_exists`). 주인은 `consultant.hire`로 채용할 수 있고, 총괄은 조사 중 보고를 올린 뒤에 채용할 수 있습니다. 작업 지시를 받지 않고(`consultant_cannot_receive_work`), 어느 팀에도 속하지 않으며, 조직안을 올리고 자기 도켓을 끝내는 일만 합니다. `work.confirm`은 활동 중인 컨설턴트의 세션을 받는 이로 지정한 초안도 같은 코드로 거부하며, 초안을 그대로 두고 메시지를 반환하지 않습니다. 조직안이 승인되면 은퇴하고, 주인이 해고할 수도 있습니다. 홈과 기억은 남습니다. 다른 페르소나처럼 첫 실행은 온보딩 탭입니다.
+
+### 스킬
+페르소나는 스킬 목록을 가지고, 그 세션은 엔진 기본 스킬 위에 정확히 그 스킬만 `--skill <폴더>`로 받아 시작합니다. 스킬은 `SKILL.md`가 든 폴더이고, 그 머리말에는 폴더 이름과 같은 `name`(`^[a-z0-9][a-z0-9-]{1,63}$`)과 `description`(한 줄, 1자에서 1024자)이 있습니다.
+
+카탈로그. 스킬은 이 순서로 모이고, 같은 이름은 먼저 것이 이깁니다:
+1. `app`: 앱과 함께 오는 `<app>/org-skills/`.
+2. `home`: 주인 것인 `<org home>/skills/`.
+3. `path`: `<org home>/skills.json`의 `paths` 항목마다. `SKILL.md`가 든 폴더는 스킬 하나이고, 다른 폴더는 `SKILL.md`가 든 하위 폴더를 하나씩 더합니다.
+
+이미 있는 이름의 뒤 스킬은 `duplicate_skill`로 건너뜁니다. `SKILL.md`를 읽을 수 없거나 형식이 틀렸거나, 경로에 `< > ( ) & | ^ % ! "` 중 하나가 있는 폴더는 `bad_skill`로 건너뜁니다. 없거나 읽을 수 없는 경로는 `missing_path`이고, `paths`의 상대 경로는 조직 홈에서 읽습니다. 문제의 `path`는 디스크의 폴더가 아니라 카탈로그 안의 자리입니다: `app/<name>`, `skills/<name>`, `skills.json paths[i]`(안의 스킬이면 `/<name>`을 붙임), `skills.json`, `presets.json`, `presets.json presets[i]`, `skills.json presets[i]: <name>`. 예전 버전이 만든 로컬 팀의 id가 `skills`이면 그 폴더는 팀의 것이라 카탈로그가 읽지 않고, 주인의 스킬은 `paths`로 들입니다. 스킬은 300개까지 읽고 나머지는 `catalog_full`입니다. 카탈로그는 실행과 스킬 명령마다 다시 읽으므로 바꿔도 재시작이 필요 없습니다.
+
+프리셋. 프리셋은 스킬 1개에서 14개에 이름을 붙인 묶음 `{id, name, for, skills}`입니다. `id`는 페르소나 id 형식이고 `name`과 `for`는 한 줄입니다. `<app>/org-skills/presets.json`과 `skills.json`의 `presets`에서 옵니다. 이미 쓰는 id의 프리셋은 `duplicate_preset`, 형식이 틀린 것은 `bad_preset`으로 건너뛰고, 카탈로그에 없는 스킬 이름은 그 프리셋에서 `missing_skill`로 뺍니다. 앱 프리셋은 모두 `common`의 스킬을 전부 담습니다. 앱에 들어 있는 프리셋:
+
+| 프리셋 | 대상 |
+| --- | --- |
+| `common` | 모든 페르소나: 보고, 주인에게 묻기, 근거, 비밀, 비용 |
+| `chief` | 총괄 |
+| `consultant` | 컨설턴트 |
+| `head` | 팀 리더 |
+| `dev` | worktree 개발 |
+| `omo-maint` | omo 확장 유지 |
+| `service-ops` | 운영 중인 서비스 |
+| `backlog` | 답을 기다리는 스레드와 멈춘 프로젝트 |
+| `infra` | 서버와 클라우드 |
+| `accounting` | 회계와 세무 |
+| `bizplan` | 사업기획 |
+| `marketing` | 마케팅과 광고 |
+| `docs` | 회의와 문서 |
+
+`skills.json`은 없어도 됩니다:
+```json
+{ "v": 1,
+  "paths": ["C:/Users/<user>/.omo/memory/agents/<agent>/repo/skills/<skill>"],
+  "presets": [{ "id": "my-ops", "name": "운영 확장", "for": "운영 담당", "skills": ["service-health-check", "<skill>"] }] }
+```
+`{v: 1}`에 경로 문자열 목록 `paths`와 목록 `presets`를 (있으면) 가진 모양이 아니면 파일 전체를 `bad_skills_config`로 무시합니다. 서버는 `skills/`와 `skills.json`을 쓰지 않습니다.
+
+페르소나의 스킬. 등록부의 `skills`는 이름을 20개까지 담습니다. 이 필드가 없는 페르소나(예전 버전이 만든 것)는 종류별 프리셋을 가집니다: 총괄 `chief`, 컨설턴트 `consultant`, 리더 `head`, 담당자 `common`. 새 페르소나는 모두 한 프리셋의 스킬을 저장합니다: `persona.hire`와 조직안의 `head`, `roles` 항목마다 `preset`을 줄 수 있고, 주지 않았을 때와 팀 리더, 컨설턴트, `org init`의 총괄은 종류별 프리셋입니다. 모르는 프리셋은 `bad_preset`으로 거절합니다. consult와 revise 도켓의 사실에는 `presets`(각각 `{id, name, for, skills}`)가 들어 있습니다.
+
+`persona.skills`가 스킬을 바꿉니다: `{personaId?, add | remove | preset}`에서 `add`(이름), `remove`(이름), `preset`(id, 목록을 통째로 바꿈) 중 정확히 하나를 줍니다. `personaId`가 없으면 명령을 낸 페르소나입니다. 주인과 그 페르소나 자신(자기 세션에서)만 쓸 수 있습니다(`forbidden`). 카탈로그에 없는 이름을 더하면 `bad_skill`(카탈로그에서 사라진 이름도 뺄 수는 있음), 모르는 프리셋은 `bad_preset`, 20개를 넘으면 `too_many_skills`, 바꿀 것이 없거나 둘 이상이면 `bad_args`, 해고된 페르소나는 `unknown_persona`입니다. 바뀌면 등록부와 그 페르소나 헌장의 사실을 커밋 하나(`skills <personaId>`)로 씁니다. 바뀌는 것이 없으면 아무것도 쓰지 않고 `unchanged: true`로 답합니다. 다음 실행부터 적용되고, 이미 실행 중인 세션은 그대로입니다.
+
+실행. 페르소나 세션을 띄울 때마다(headless, 탭, 다시 열기) 카탈로그에 있는 스킬마다 목록 순서대로 `--skill <폴더>`를 넘깁니다. 카탈로그에서 사라진 스킬은 빼고 서버 로그에 한 줄(`org skill <personaId> <name> missing`)을 남깁니다.
+
+헌장. 페르소나 헌장의 사실에 `- 스킬: <이름들>`(없으면 `없음`)이 있습니다. 공통 헌장은 스킬을 찾고 바꾸는 법을 모든 페르소나에게 알려 주고, onboard 도켓은 먼저 자기 일에 맞는 스킬을 고르게 합니다. 컨설턴트 헌장은 `preset`을 설명합니다.
+
+`GET /api/org/skills`와 `inbox org skill list|presets`가 카탈로그를 보여 줍니다. `/api/org/state`는 페르소나마다 `skills`를 줍니다. `org doctor`는 카탈로그 문제와, 활성 페르소나마다 카탈로그에 없는 스킬을 알립니다.
 
 ### 팀
 주인은 `inbox org team add`, `team rename`, `team remove`로 팀을 관리합니다. 추가는 팀 폴더, 팀 헌장, 리더와 리더 헌장을 한 단계, 커밋 하나로 만듭니다. 이름 바꾸기는 등록부와 팀 헌장의 사실을 바꿉니다. 열린 일, 활동 중인 담당자, 답 없는 제안, 종료가 증명되지 않은 리더 세션이 있으면 없애기는 `busy`이고 그 ID를 알려 줍니다. 없애면 리더는 은퇴하고 그 팀의 대기 도켓은 실패 처리되며 폴더는 모두 남습니다. 마지막 로컬 팀을 없애면 조사가 새 epoch로 다시 시작되고, 알림과 회차도 새로 셉니다.
@@ -985,7 +1036,7 @@ Inbox 차례 흐름 브라우저 QA: `bun qa/turn-list-qa.mjs`(포트 4395), `bu
 
 Inbox 페이지 브라우저 QA: `bun qa/inbox-qa.mjs`(포트 4394)도 같은 방식입니다.
 
-라이브 음성과 팀의 브라우저 QA: `bun qa/live-qa.mjs`(포트 4406), `bun qa/org-qa.mjs`(포트 4407, 4409), `bun qa/org-engine-qa.mjs`(포트 4408과 임시 포트의 가짜 제공자). `fake` 음성 업체와 임시 inbox, 팀 홈을 쓰고, 유료 API는 절대 부르지 않습니다. `org-engine-qa`는 시작 흐름으로 조직을 만듭니다: 조사 도켓, 조사 보고, 컨설턴트 채용, 조직안, 수정 요청 한 번, `stale_revision` 확인, 승인. `org-qa`는 총괄만 묻는 시작 양식, 단계 줄, 조직안 카드, 팀 블록 버튼을 폰과 데스크톱 너비에서 확인합니다. `org-engine-qa`는 임시 포트의 가짜 Screenpipe와 가짜 원격 실행 스크립트도 씁니다. 프로필과 주간 계획 흐름을 확인하고, 창 제목, URL, 화면 글, 키, 기계 이름이 새지 않는지 확인합니다.
+라이브 음성과 팀의 브라우저 QA: `bun qa/live-qa.mjs`(포트 4406), `bun qa/org-qa.mjs`(포트 4407, 4409), `bun qa/org-engine-qa.mjs`(포트 4408과 임시 포트의 가짜 제공자). `fake` 음성 업체와 임시 inbox, 팀 홈을 쓰고, 유료 API는 절대 부르지 않습니다. `org-engine-qa`는 시작 흐름으로 조직을 만듭니다: 조사 도켓, 조사 보고, 컨설턴트 채용, 조직안, 수정 요청 한 번, `stale_revision` 확인, 승인. 페르소나의 스킬이 엔진에 전달되는지 세션 실행 인자와 엔진의 시스템 프롬프트에서 확인합니다. `org-qa`는 총괄만 묻는 시작 양식, 단계 줄, 사람마다 프리셋이 붙은 조직안 카드, 팀 블록 버튼, 담당자 행의 스킬, 채용 양식의 프리셋을 폰과 데스크톱 너비에서 확인합니다. `org-engine-qa`는 임시 포트의 가짜 Screenpipe와 가짜 원격 실행 스크립트도 씁니다. 프로필과 주간 계획 흐름을 확인하고, 창 제목, URL, 화면 글, 키, 기계 이름이 새지 않는지 확인합니다.
 
 ## 개발
 - git worktree의 브랜치에서 작업하고 `main` 으로 PR을 엽니다. `main` 에 직접 푸시, 강제 푸시, 브랜치 삭제는 막혀 있고, PR은 `test` 검사(`.github/workflows/test.yml`, windows-latest, `npm test`)를 통과해야 병합됩니다.
@@ -1025,4 +1076,5 @@ Inbox 페이지 브라우저 QA: `bun qa/inbox-qa.mjs`(포트 4394)도 같은 �
 - 접수 두뇌와 개선 루프의 모델 호출은 `model.maxCallsPerHour`(120)로 제한되고 예산에 세지 않습니다.
 - 하루 재촉 한도는 PC마다 셉니다.
 - 페르소나의 경계는 샌드박스가 아니라 헌장으로 지킵니다.
+- 스킬은 엔진이 페르소나에게 보여 주는 안내일 뿐, 도구나 권한을 주지 않습니다.
 - 서버에 닿지 않으면 `/live`를 열 수 없습니다. 그 전에 입력한 글은 브라우저에 남았다가 페이지를 다시 열 때 보냅니다.

@@ -1,0 +1,18 @@
+{
+	"v": 1,
+	"presets": [
+		{ "id": "common", "name": "공통", "for": "모든 페르소나", "skills": ["owner-report", "owner-ask", "evidence-first", "privacy-guard", "cost-guard"] },
+		{ "id": "chief", "name": "총괄", "for": "총괄: 일정, 먼저 알리기, 정책 안의 대리 판단", "skills": ["owner-report", "owner-ask", "evidence-first", "privacy-guard", "cost-guard", "org-survey", "owner-profile-learn", "owner-week-time", "decision-relay", "flow-watch"] },
+		{ "id": "consultant", "name": "컨설턴트", "for": "컨설턴트: 조사에서 목표와 조직안", "skills": ["owner-report", "owner-ask", "evidence-first", "privacy-guard", "cost-guard", "org-design", "goal-tree", "plan-revise"] },
+		{ "id": "head", "name": "리더", "for": "팀 리더: 배정, 검사, 목표, 예산", "skills": ["owner-report", "owner-ask", "evidence-first", "privacy-guard", "cost-guard", "work-routing", "evidence-check", "team-goals", "team-budget", "coord-handling"] },
+		{ "id": "dev", "name": "개발", "for": "서비스와 내부 도구 개발", "skills": ["owner-report", "owner-ask", "evidence-first", "privacy-guard", "cost-guard", "worktree-flow", "failing-first", "deterministic-tests", "isolated-run", "review-gate", "windows-pitfalls", "deploy-verify", "doc-handoff"] },
+		{ "id": "omo-maint", "name": "omo 유지", "for": "omo 확장의 호환성, 이슈, 설치 유지", "skills": ["owner-report", "owner-ask", "evidence-first", "privacy-guard", "cost-guard", "worktree-flow", "failing-first", "isolated-run", "omo-compat-check", "omo-config-change", "extension-update-verify", "issue-autofix", "session-usage-study", "worktree-triage"] },
+		{ "id": "service-ops", "name": "서비스 운영", "for": "운영 중인 서비스의 점검과 만료 관리", "skills": ["owner-report", "owner-ask", "evidence-first", "privacy-guard", "cost-guard", "service-health-check", "expiry-watch", "stale-recheck", "incident-report", "deploy-verify"] },
+		{ "id": "backlog", "name": "대기 정리", "for": "답을 기다리는 스레드와 멈춘 프로젝트", "skills": ["owner-report", "owner-ask", "evidence-first", "privacy-guard", "cost-guard", "thread-triage", "decision-bundle", "project-fate", "stale-recheck"] },
+		{ "id": "infra", "name": "인프라", "for": "서버와 클라우드 운영, 보안 감시", "skills": ["owner-report", "owner-ask", "evidence-first", "privacy-guard", "cost-guard", "server-health-check", "security-log-review", "cloud-cost-check", "backup-check", "incident-report", "expiry-watch", "deploy-verify"] },
+		{ "id": "accounting", "name": "회계", "for": "회계와 세무: 계산서, 입금, 신고 자료", "skills": ["owner-report", "owner-ask", "evidence-first", "privacy-guard", "cost-guard", "kr-tax-calendar", "tax-invoice", "payment-reconcile", "card-expense", "filing-pack"] },
+		{ "id": "bizplan", "name": "사업기획", "for": "지원사업, 시장조사, 새 사업 제안", "skills": ["owner-report", "owner-ask", "evidence-first", "privacy-guard", "cost-guard", "gov-support-scan", "grant-application", "market-research", "business-proposal"] },
+		{ "id": "marketing", "name": "마케팅", "for": "광고 운영과 잠재고객 전환", "skills": ["owner-report", "owner-ask", "evidence-first", "privacy-guard", "cost-guard", "ad-performance", "ad-change-proposal", "ko-ad-copy", "lead-conversion", "search-ad-keywords", "market-research"] },
+		{ "id": "docs", "name": "문서", "for": "회의 할 일, 소개 자료, 인수인계", "skills": ["owner-report", "owner-ask", "evidence-first", "privacy-guard", "cost-guard", "meeting-todos", "slide-outline", "doc-handoff", "weekly-summary"] }
+	]
+}

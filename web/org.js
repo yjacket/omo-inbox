@@ -85,6 +85,7 @@ const REFUSALS = {
 	bad_budget: "주 예산은 0 이상이어야 합니다",
 	bad_model: "선택할 수 없는 모델입니다",
 	effort_floor: "선택할 수 없는 생각 깊이입니다",
+	bad_preset: "선택할 수 없는 프리셋입니다",
 	home_exists: "담당자의 홈이 이미 있습니다",
 	not_fireable: "총괄과 리더는 해고할 수 없습니다",
 	busy: "남은 일과 세션을 먼저 끝내 주세요",
@@ -106,10 +107,11 @@ const URLS = {
 	digest: () => "/api/org/digest",
 	work: () => "/api/org/work",
 	calendar: () => `/api/org/calendar?from=${encodeURIComponent(new Date().toISOString())}`,
+	skills: () => "/api/org/skills",
 };
-const BOARD_READS = ["proposals", "digest", "work", "calendar"];
+const BOARD_READS = ["proposals", "digest", "work", "calendar", "skills"];
 
-const data = { state: null, proposals: null, digest: null, work: null, calendar: null };
+const data = { state: null, proposals: null, digest: null, work: null, calendar: null, skills: null };
 const failed = new Set();
 const asked = {};
 const drawn = {};
@@ -200,6 +202,8 @@ function refusalText(code) {
 const personaOf = (id) => data.state.personas.find((persona) => persona.id === id);
 const nameOf = (id) => personaOf(id)?.name ?? id;
 const orgName = (id) => data.state.orgs.find((org) => org.id === id)?.name ?? id;
+/** A preset by the catalog's name for it; its id stands in until the catalog is read and for a preset the catalog lacks. */
+const presetName = (id) => data.skills?.presets.find((preset) => preset.id === id)?.name ?? id;
 
 /** An event names who acted by persona id, or as owner or system. */
 function actorName(by) {
@@ -616,6 +620,8 @@ function openHire() {
 	const teams = orgs.filter(({ remote }) => !remote).map(({ id, name }) => [id, name]);
 	if (!teams.length) return;
 	const { models, thinkingLevels } = modelOptions;
+	// A catalog that could not be read leaves the field out, and the server gives the hire its default preset.
+	const presets = (data.skills?.presets ?? []).map(({ id, name }) => [id, name]);
 	editSettings("채용", "hire", [
 		["팀", selectOf("org", teams)],
 		["이름", h("input", { name: "name", required: true })],
@@ -623,9 +629,11 @@ function openHire() {
 		["모델", selectOf("model", [["", "기본 모델"], ...models.map((id) => [id, id])])],
 		["생각 깊이", selectOf("thinking", thinkingLevels.map((level) => [level, level]), "high")],
 		["주 예산 (USD)", h("input", { name: "budget", type: "number", min: "0", step: "any", required: true, value: policy.budget.seeds.role })],
+		...(presets.length ? [["프리셋", selectOf("preset", presets, data.skills.defaults.role)]] : []),
 	], (fields) => command("persona.hire", {
 		org: fields.org.value, name: fields.name.value.trim(), job: fields.job.value.trim(),
 		model: fields.model.value || undefined, thinking: fields.thinking.value, budget: fields.budget.valueAsNumber,
+		preset: fields.preset?.value,
 	}), "채용");
 }
 
@@ -672,6 +680,9 @@ async function firePersona(id) {
 	await refresh();
 }
 
+/** A persona's skills by name, comma separated; a name keeps its comma and stays whole on its line (.skills). */
+const skillList = (names) => h("span", { class: "id skills" }, ...names.map((name, index) => [index ? " " : null, h("span", null, index < names.length - 1 ? `${name},` : name)]));
+
 function personRow(persona) {
 	const key = `person:${persona.id}`;
 	const facts = [
@@ -700,6 +711,7 @@ function personRow(persona) {
 		h(
 			"div",
 			{ class: "detail" },
+			h("dl", { class: "facts", "data-skills": true }, fact("스킬", persona.skills.length ? skillList(persona.skills) : none())),
 			h(
 				"div",
 				{ class: "row-actions" },
@@ -718,7 +730,8 @@ function drawPeople() {
 	const { orgs } = data.state;
 	const personas = data.state.personas.filter((persona) => persona.state === "active");
 	$("peopleSum").textContent = `${personas.length}명`;
-	$("hire").disabled = !orgs.some(({ remote }) => !remote);
+	// 채용 waits for the catalog's first answer, so its form is never opened before its presets are known.
+	$("hire").disabled = !orgs.some(({ remote }) => !remote) || (data.skills === null && !failed.has("skills"));
 	const place = (persona) => (persona.kind === "head" ? 0 : 1);
 	const rowsOf = (list) => h("div", { class: "rows" }, ...list.map(personRow));
 	const groups = [rowsOf(personas.filter((persona) => persona.kind === "chief" || persona.kind === "consultant"))];
@@ -750,6 +763,12 @@ function planGoals(goals) {
 	return tree(null);
 }
 
+/** The preset a person starts with when the plan is accepted: the plan's, or its kind's (`defaults` of the catalog). */
+function planPreset(person, kind) {
+	const id = person.preset ?? data.skills?.defaults[kind];
+	return id ? h("span", { class: "meta", "data-plan-preset": id }, ` · 프리셋 ${presetName(id)}`) : null;
+}
+
 /** An organization plan as the teams it makes: who leads each, its weekly budget, its people and its goals. */
 function planView(plan) {
 	return h(
@@ -763,11 +782,11 @@ function planView(plan) {
 			h(
 				"dl",
 				{ class: "facts" },
-				fact("리더", h("span", { "data-plan-person": team.head.id }, team.head.name)),
+				fact("리더", h("span", { "data-plan-person": team.head.id }, team.head.name, planPreset(team.head, "head"))),
 				fact("예산", `주 ${usd(team.budget)}`),
 				team.finalGoals.length ? fact("최종 목표", plainList(team.finalGoals)) : null,
 				team.roles.length
-					? fact("담당자", h("ul", { class: "plain" }, ...team.roles.map((role) => h("li", { "data-plan-person": role.id }, role.name, h("span", { class: "meta" }, ` · ${role.job}`)))))
+					? fact("담당자", h("ul", { class: "plain" }, ...team.roles.map((role) => h("li", { "data-plan-person": role.id }, role.name, h("span", { class: "meta" }, ` · ${role.job}`), planPreset(role, "role")))))
 					: null,
 				fact("목표", planGoals(team.goals) ?? none()),
 			),

@@ -6,6 +6,7 @@ import { runObserve } from "./observe.mjs";
 import { orgHome, orgPaths } from "./paths.mjs";
 import { DEFAULT_POLICY, loadPolicy, validatePolicy } from "./policy.mjs";
 import { createRegistry } from "./registry.mjs";
+import { loadCatalog, skillOf, skillsOf } from "./skills.mjs";
 
 /**
  * `inbox org` (plan todo 28): each verb builds one COMMAND for POST /api/org/cmd or reads a GET route.
@@ -25,7 +26,9 @@ export const ORG_USAGE = [
 	"org team rename <orgId> <name> | remove <orgId>",
 	"org startup resume",
 	"org rename <id> <name> | update <personaId> --file patch.json",
-	"org hire --org <orgId> --name <name> --job <one line> [--model id] [--thinking level] [--budget USD/week]",
+	"org hire --org <orgId> --name <name> --job <one line> [--model id] [--thinking level] [--budget USD/week] [--preset id]",
+	"org skill list [--persona id] | presets",
+	"org skill add <name> | remove <name> | preset <id> [--persona id]",
 	"org fire <personaId>",
 	"org order show|ack <workId>",
 	"org order progress <workId> --text t [--next-check iso] | coord <workId> --need t --reason t | report <workId> --file report.json",
@@ -57,6 +60,9 @@ class Refused extends Error {
 		} else if (Number.isInteger(res.json?.index)) {
 			// The position of the first placement that broke a rule, so the filer can fix that one.
 			this.message = json ? JSON.stringify(res.json) : `${res.json.code} ${res.json.index}`;
+		} else if (typeof res.json?.path === "string") {
+			// The place in the plan that broke a rule, so the consultant can fix that field.
+			this.message = json ? JSON.stringify(res.json) : `${res.json.code} ${res.json.path}`;
 		}
 		this.exit = res.status === 0 ? 3 : 1;
 	}
@@ -132,6 +138,16 @@ async function doctor(c) {
 		const data = JSON.parse(await c.readFile(P.registry));
 		return checked("registry", createRegistry({ home, seeds: DEFAULT_POLICY.budget.seeds }).validate(data)) ? data : null;
 	});
+	const catalog = await attempt("skills", async () => {
+		const loaded = loadCatalog({ home });
+		const problems = loaded.problems.map(({ code, path: where }) => `${code} ${where}`);
+		report(problems.length === 0, problems.length === 0 ? "skills" : `skills: ${problems.join(", ")}`);
+		return loaded;
+	});
+	for (const persona of catalog ? registry?.personas.filter((entry) => entry.state !== "retired") ?? [] : []) {
+		const missing = skillsOf(persona).filter((name) => !skillOf(catalog, name));
+		report(missing.length === 0, missing.length === 0 ? `skills ${persona.id}` : `skills ${persona.id}: missing ${missing.join(", ")}`);
+	}
 	for (const persona of registry?.personas.filter((entry) => entry.state !== "retired") ?? []) {
 		const name = `agents ${persona.id}`;
 		await attempt(name, async () => {
@@ -158,8 +174,18 @@ async function doctor(c) {
 	return passed ? 0 : 1;
 }
 
+/** One `persona.skills` change; without `--persona` the server takes the persona of the calling session. */
+function skillChange(op) {
+	return {
+		pos: 1,
+		may: ["persona"],
+		run: (c) => c.command("persona.skills", { ...given(c.opts, { persona: "personaId" }), [op]: c.pos[0] },
+			(result) => `ok ${result.personaId} ${result.unchanged ? "unchanged" : result.skills.length}`),
+	};
+}
+
 // pos: positional count; need: flags with a value that must be given; may: optional ones; bool: switches.
-const VERBS = {
+export const VERBS = {
 	init: {
 		need: ["chief"],
 		may: ["org", "model", "thinking"],
@@ -241,11 +267,11 @@ const VERBS = {
 	"startup resume": { run: (c) => c.command("startup.resume", {}, (result) => `ok ${result.epoch}`) },
 	hire: {
 		need: ["org", "name", "job"],
-		may: ["model", "thinking", "budget"],
+		may: ["model", "thinking", "budget", "preset"],
 		run(c) {
 			const budget = c.opts.budget === undefined ? undefined : Number(c.opts.budget);
 			if (budget !== undefined && (!Number.isFinite(budget) || budget < 0)) throw new Usage("--budget needs a non-negative USD amount");
-			const args = { ...given(c.opts, { org: "org", name: "name", job: "job", model: "model", thinking: "thinking" }), budget };
+			const args = { ...given(c.opts, { org: "org", name: "name", job: "job", model: "model", thinking: "thinking", preset: "preset" }), budget };
 			return c.command("persona.hire", args, (result) => `ok ${result.personaId}`);
 		},
 	},
@@ -262,6 +288,29 @@ const VERBS = {
 		need: ["file"],
 		run: async (c) => c.command("registry.update", { personaId: c.pos[0], patch: await c.file() }, (result) => `ok ${result.personaId} ${result.rev}`),
 	},
+	"skill list": {
+		may: ["persona"],
+		async run(c) {
+			const query = c.opts.persona !== undefined ? `?persona=${encodeURIComponent(c.opts.persona)}`
+				: c.session && !c.opts.owner ? `?session=${encodeURIComponent(c.session)}` : "";
+			const catalog = await c.get(`/api/org/skills${query}`);
+			if (c.opts.json) return c.out(JSON.stringify(catalog));
+			const mine = new Set(catalog.mine ?? []);
+			for (const skill of catalog.skills) {
+				c.out([mine.has(skill.name) ? "*" : "-", skill.name, skill.source, skill.presets.join(",") || "-", skill.description].join("\t"));
+			}
+		},
+	},
+	"skill presets": {
+		async run(c) {
+			const { presets } = await c.get("/api/org/skills");
+			if (c.opts.json) return c.out(JSON.stringify(presets));
+			for (const preset of presets) c.out([preset.id, preset.name, preset.source, preset.skills.join(",")].join("\t"));
+		},
+	},
+	"skill add": skillChange("add"),
+	"skill remove": skillChange("remove"),
+	"skill preset": skillChange("preset"),
 	"order show": { pos: 1, run: (c) => show(c, "work") },
 	"order ack": { pos: 1, run: (c) => c.command("work.ack", { workId: c.pos[0] }, ok) },
 	"order progress": {

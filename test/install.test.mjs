@@ -42,7 +42,7 @@ function sha256Tree(root) {
 /** A fixture repo root with every entry install copies. */
 function makeRepo(root) {
 	const repo = path.join(root, "repo");
-	for (const dir of ["bin", "src", "web", "extension", path.join("extension", "inbox"), path.join("skill", "example"), "rules"]) {
+	for (const dir of ["bin", "src", "web", "extension", path.join("extension", "inbox"), path.join("skill", "example"), "rules", "org-skills"]) {
 		fs.mkdirSync(path.join(repo, dir), { recursive: true });
 	}
 	fs.writeFileSync(path.join(repo, "bin", "inbox.mjs"), "#!/usr/bin/env node\n");
@@ -53,6 +53,8 @@ function makeRepo(root) {
 	fs.writeFileSync(path.join(repo, "skill", "SKILL.md"), "# visual-board\n");
 	fs.writeFileSync(path.join(repo, "skill", "example", "board.json"), "{}\n");
 	fs.writeFileSync(path.join(repo, "rules", "visual-board.md"), "# rules\n");
+	fs.mkdirSync(path.join(repo, "org-skills", "owner-report"), { recursive: true });
+	fs.writeFileSync(path.join(repo, "org-skills", "owner-report", "SKILL.md"), "# owner-report\n");
 	fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "omo-inbox", version: "0.1.0" }));
 	return repo;
 }
@@ -205,6 +207,7 @@ test("fresh install writes every step and copies the app", async () => {
 
 		assert.ok(fs.existsSync(path.join(s.home, "app", "src", "server.mjs")));
 		assert.ok(fs.existsSync(path.join(s.home, "app", "package.json")));
+		assert.equal(fs.readFileSync(path.join(s.home, "app", "org-skills", "owner-report", "SKILL.md"), "utf8"), "# owner-report\n");
 		assert.ok(fs.existsSync(path.join(s.agent, "extensions", "omo-inbox", "index.ts")));
 		assert.ok(fs.existsSync(path.join(s.agent, "extensions", "omo-inbox", "inbox", "core.ts")));
 		assert.equal(fs.existsSync(path.join(s.agent, "extensions", "omo-inbox.ts")), false);

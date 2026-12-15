@@ -320,6 +320,8 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 			}
 			case "cycles":
 				return { body: { items: kernel.query.cycles() } };
+			case "skills":
+				return { body: kernel.query.skills({ session: q("session"), persona: q("persona") }) };
 			default:
 				return missing;
 		}

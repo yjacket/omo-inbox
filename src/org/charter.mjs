@@ -1,12 +1,16 @@
 import path from "node:path";
 import { memoryIdFor, personaHome } from "./paths.mjs";
+import { skillsOf } from "./skills.mjs";
 
 export const FACTS_START = "<!-- org:facts:start -->";
 export const FACTS_END = "<!-- org:facts:end -->";
 
 // A layer's version goes up when its text must replace what an existing home holds (see place).
+// A persona layer is versioned by its kind.
+const VERSIONS = { global: 2, org: 2, voice: 3, chief: 3, consultant: 2 };
+
 export function marker(layer, id, kind) {
-	const version = layer === "voice" || (layer === "persona" && kind === "chief") ? 3 : layer === "org" ? 2 : 1;
+	const version = VERSIONS[layer === "persona" ? kind : layer] ?? 1;
 	return `<!-- omo-org layer=${layer} v=${version} id=${id} -->`;
 }
 
@@ -31,7 +35,7 @@ export function renderGlobal({ cli }) {
 - \`org-docket <id>\`: \`${cli} org docket show <id>\`로 안건을 읽고 종류에 맞게 처리합니다.
 
 ## 안건 종류
-- onboard: 내 헌장(이 파일들)을 읽고, 내 역할을 적은 첫 메모를 메모리에 저장하고 끝냅니다.
+- onboard: 내 헌장(이 파일들)을 읽고, 맡는 일에 맞게 스킬을 고른 뒤(아래 '일하는 방법'), 내 역할과 고른 스킬을 적은 첫 메모를 메모리에 저장하고 끝냅니다.
 - route: 일을 맡깁니다. 소유자가 담당자를 지목했으면 그 담당자에게 맡깁니다. 그 담당자가 맡을 수 없는 일이면 다른 담당자에게 맡기고 이유를 메모로 남깁니다. 나눠도 기존 담당자 중 맡을 사람이 없으면 배정하지 말고 \`${cli} org docket done <id> --ask "질문"\`으로 소유자에게 묻습니다.
 - route에서 안건의 목표 가운데 이 일이 받드는 목표가 있으면, 맡길 때 그 목표를 함께 적습니다.
 - check: 근거가 갖춰졌으면 받아들입니다. 모자라면 빠진 것을 적어 돌려보냅니다.
@@ -57,6 +61,7 @@ export function renderGlobal({ cli }) {
 - 서로 기대지 않는 부분은 서브에이전트로 나눠 맡기고, 끝날 때까지 앞에서 기다립니다.
 - 바깥 일을 기다려야 하면 \`${cli} org order progress <id> --text ... --next-check <ISO time>\`을 남기고 끝냅니다. 그 시각에 세션이 다시 깨어납니다.
 - 일에 맞는 스킬과 도구를 골라 씁니다.
+- 내 스킬은 사실의 \`스킬\`입니다. 일에 더 맞는 스킬은 \`${cli} org skill list\`와 \`${cli} org skill presets\`로 찾아 \`${cli} org skill add <name>\`이나 \`${cli} org skill preset <id>\`로 바꾸고, 쓰지 않는 스킬은 \`${cli} org skill remove <name>\`으로 뺍니다. 바꾼 스킬은 다음 세션부터 쓰입니다.
 - 오래 쓸 배움은 메모리 도구로 저장합니다.
 `;
 }
@@ -90,6 +95,7 @@ function factsBlock(persona, org, owner) {
 - 리더: ${org?.headId ?? "없음"}
 - 모델: ${persona.model ?? "기본값"}
 - 생각 깊이: ${persona.thinking}
+- 스킬: ${list(skillsOf(persona))}
 - 앞사람의 메모리: ${list(persona.predecessorMemory)}${ownerFacts}
 ${FACTS_END}`;
 }
@@ -136,6 +142,7 @@ const consultantRules = (cli) => `
 - consult와 revise는 \`${cli} org docket show <id>\`의 사실만 바탕으로 처리합니다. revise는 \`plan\`을 보고 \`ownerText\`에 따라 고칩니다.
 - 조직안은 \`{v:1, summary, teams:[{id, name, finalGoals, budget, head, roles, goals}]}\` 모양입니다. 팀은 하나 이상, 팀마다 리더와 목표가 필요합니다.
 - \`head\`는 \`{id, name, mission, model, thinking, budget}\`, \`roles\`의 각 항목은 같은 필드에 한 줄짜리 \`job\`을 더합니다. id는 짧은 ASCII 슬러그로 씁니다.
+- \`head\`와 \`roles\`의 항목마다 안건의 \`presets\`에서 맡을 일에 가장 가까운 \`preset\`을 고릅니다. 맞는 것이 없으면 넣지 않습니다. 그러면 리더는 \`head\`, 담당자는 \`common\`으로 시작하고 일을 받은 뒤 스스로 스킬을 더합니다.
 - 목표는 \`{id, period, title, weight, parent, target, due}\`입니다. 주 목표는 월 아래, 월 목표는 분기 아래, 분기 목표는 필요하면 연 아래에 둡니다.
 - \`period\`는 \`year\`, \`quarter\`, \`month\`, \`week\` 중 하나입니다. \`weight\`는 1에서 5의 정수이고 5가 가장 중요합니다. \`parent\`는 같은 팀 목표의 id 또는 null, \`target\`은 글 또는 null, \`due\`는 \`YYYY-MM-DD\` 또는 null입니다.
 - 소유자 시간이 필요한 주 목표에 \`ownerMinutes\`(분)와 안건의 \`owner.channels\`에서 고른 \`channel\`을 넣습니다.
