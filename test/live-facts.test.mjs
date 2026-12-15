@@ -246,10 +246,12 @@ const ownerBlock = (text) => {
 	const lines = text.split("\n");
 	const first = lines.indexOf("[소유자]");
 	assert.ok(first > lines.indexOf("[조직]") && first < lines.indexOf("[실행]"));
-	return lines.slice(first + 1, lines.indexOf("[실행]"));
+	// The block opens with the owner's name line, which says the name is not stored; what follows is returned.
+	assert.equal(lines[first + 1], "이름: 모름");
+	return lines.slice(first + 2, lines.indexOf("[실행]"));
 };
 
-test("the owner block starts with the supplied routine lines", () => {
+test("the owner block opens with the name line and then the supplied routine lines", () => {
 	assert.deepEqual(ownerBlock(render(makeState({ owner: OWNER }))).slice(0, 2), OWNER.routine.lines);
 });
 
