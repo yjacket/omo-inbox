@@ -281,7 +281,7 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 			if (!kernel.exists()) return { body: { exists: false } };
 			const state = await kernel.query.state();
 			const modelOptions = personaModelOptions(state.policy);
-			return { body: { exists: true, ...state, modelOptions, inputVendors: live.inputVendors?.() ?? [] } };
+			return { body: { exists: true, ...state, modelOptions, inputVendors: live.inputVendors?.() ?? [], liveModels: live.models?.() ?? {} } };
 		}
 		if (!kernel.exists()) return { status: 404, body: { ok: false, code: "no_org" } };
 		const q = (key) => query.get(key) ?? undefined;

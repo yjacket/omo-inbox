@@ -9,10 +9,11 @@ import { fileURLToPath } from "node:url";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 import { PLAN } from "./helpers/org-world.mjs";
 import { createServer } from "../src/server.mjs";
+import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import { createPusher } from "../src/push.mjs";
 import { createScheduler } from "../src/policy.mjs";
 import { createThreads } from "../src/threads.mjs";
-import { QA_HOOKS, createMemoryUsageReader, createOrgRuntime, createUsageReader, moduleEnv } from "../src/org-http.mjs";
+import { QA_HOOKS, createMemoryUsageReader, createOrgHttp, createOrgRuntime, createUsageReader, moduleEnv } from "../src/org-http.mjs";
 
 const START = Date.UTC(2026, 11, 7, 1, 0);
 const MIN = 60000;
@@ -219,6 +220,32 @@ test("state is exists:false before init; an owner init answers exists:true and a
 	assert.deepEqual(state.orgs.map((org) => org.id), ["vlay"]);
 	assert.equal(pendingTick(ctx).atMs, ctx.clock.at);
 	assert.ok(fs.existsSync(path.join(ctx.orgDir, "registry.json")));
+});
+
+test("org state exposes live models even without keys", async (t) => {
+	const ctx = await withOrg(t);
+	await ok(ctx, "registry.init", INIT);
+	const { body } = await getJson(ctx, "/api/org/state");
+	assert.deepEqual(body.liveModels, {
+		"openai-live": { model: "gpt-live-1.1", backend: "gpt-6-luna" },
+		"gemini-live": { model: "gemini-4-live" },
+	});
+});
+
+test("org state returns empty live models for a facade without models", async (t) => {
+	const { home, cleanup } = makeTmpHome("org-state-");
+	t.after(cleanup);
+	const http = createOrgHttp({
+		home,
+		kernel: { exists: () => true, query: { state: () => ({ policy: DEFAULT_POLICY }) } },
+		live: {},
+		allow: () => true,
+		sendJson: (res, status, body) => Object.assign(res, { status, body }),
+	});
+	const res = {};
+	await http.handleGet(res, ["", "api", "org", "state"], new URLSearchParams(), "local");
+	assert.equal(res.status, 200);
+	assert.deepEqual(res.body.liveModels, {});
 });
 
 test("a server on a temp inbox home without OMO_ORG_HOME keeps its organization in <inbox home>/org", async (t) => {

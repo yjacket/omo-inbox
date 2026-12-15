@@ -81,10 +81,18 @@ export function liveFacts({ state, runtime, timing, nowMs, tz }) {
 	lines.push("[조직]", ...organizationLines(state));
 	// The owner's name is not stored anywhere: saying so keeps the brain from lending him its own.
 	if (state?.owner) lines.push("[소유자]", "이름: 모름", ...ownerLines(state.owner, nowMs, tz));
-	const { model, thinking } = runtime.brain;
-	const slash = model.lastIndexOf("/");
-	const name = slash < 0 ? model : `${model.slice(slash + 1)} (${model.slice(0, slash)})`;
-	lines.push("[실행]", `음성: ${VENDOR_LABEL[runtime.vendor]}`, `두뇌 모델: ${name}, 생각 깊이 ${thinking}`);
+	lines.push("[실행]", `음성: ${VENDOR_LABEL[runtime.vendor]}`);
+	if (runtime.liveModel) {
+		const { model, backend } = runtime.liveModel;
+		const provider = runtime.vendor === "openai-live" ? "OpenAI" : "Google";
+		lines.push(`두뇌 모델: ${model} (${provider})`);
+		if (backend != null) lines.push(`도구 처리 모델: ${backend} (${provider})`);
+	} else {
+		const { model, thinking } = runtime.brain;
+		const slash = model.lastIndexOf("/");
+		const name = slash < 0 ? model : `${model.slice(slash + 1)} (${model.slice(0, slash)})`;
+		lines.push(`두뇌 모델: ${name}, 생각 깊이 ${thinking}`);
+	}
 	for (const { kind, state: paidState, reason } of runtime.paid) lines.push(`${VENDOR_LABEL[kind]}: ${PAID_STATE[paidState](reason)}`);
 	if (timing) {
 		const seconds = (ms) => (ms / 1000).toFixed(1);
