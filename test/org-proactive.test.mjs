@@ -184,11 +184,23 @@ test("briefingOf lists today's owner time that has not ended", () => {
 test("briefingOf names every unplaced goal title", () => {
 	const unplaced = ["Alpha", "Beta", "Gamma"].map((title, i) => ({ org: "product", goalId: `w${i}`, title, minutes: 30 * (i + 1), reason: "no_time" }));
 	const out = briefing({ unplaced });
-	for (const { title, minutes } of unplaced) assert.ok(out.body.includes(`${title} ${minutes}`));
-	const many = Array.from({ length: 14 }, (_, i) => ({ org: "product", goalId: `g${i}`, title: `Goal-${String(i).padStart(2, "0")}`, minutes: 30, reason: "no_time" }));
+	for (const { title, minutes } of unplaced) assert.ok(out.body.includes(`${title} ${minutes}분`));
+	// Fourteen goals with titles of 28 characters: every one in full with its minutes, none summed up as "외 N건".
+	const many = Array.from({ length: 14 }, (_, i) => ({ org: "product", goalId: `g${i}`, title: `Goal-${String(i).padStart(2, "0")} longer than 24 chars`, minutes: 30 + i, reason: "no_time" }));
 	const body = briefing({ unplaced: many }).body;
-	assert.equal(many.filter(({ title }) => body.includes(title)).length, 12);
-	assert.match(body, /\b2건$/);
+	for (const { title, minutes } of many) assert.ok(body.includes(`${title} ${minutes}분`), title);
+	assert.doesNotMatch(body, /외 \d+건/);
+});
+
+test("briefingOf shortens titles evenly instead of leaving a goal out when the notice would be too long", () => {
+	const many = Array.from({ length: 20 }, (_, i) => ({ org: "product", goalId: `g${i}`, title: `${String(i).padStart(2, "0")}-${"가".repeat(70)}`, minutes: 30, reason: "no_time" }));
+	const waiting = briefing({ unplaced: many, proposals: [{ id: "p1", asked: "owner", state: "open", question: "조직안을 승인할까요?", revisions: [] }] });
+	for (const body of [briefing({ unplaced: many }).body, waiting.body]) {
+		assert.ok(body.length <= 500, String(body.length));
+		for (const { title } of many) assert.ok(body.includes(`${title.slice(0, 4)}`), title);
+		assert.equal(body.match(/ 30분/g).length, 20);
+		assert.doesNotMatch(body, /외 \d+건/);
+	}
 });
 
 test("briefingOf counts held, overdue and stale items as stalled", () => {

@@ -22,6 +22,16 @@ const BUSY_WORK = new Set(["assigned", "active"]);
 const STARTUP_LABELS = { survey: "조사", consult: "컨설팅", plan: "조직안" };
 const BODY_MAX = 500;
 
+/** Every unplaced goal by title with its minutes. Titles are cut evenly only when the line would not fit in `room`; no goal is left out. */
+function unplacedLine(unplaced, room) {
+	const head = "못 놓은 내 시간: ";
+	const line = (cut) => head + unplaced.map(({ title, minutes }) => `${title.length > cut ? `${title.slice(0, cut - 1)}…` : title} ${minutes}분`).join(", ");
+	const full = line(Infinity);
+	if (full.length <= room) return full;
+	const fixed = head.length + unplaced.reduce((sum, { minutes }) => sum + ` ${minutes}분`.length, 0) + 2 * (unplaced.length - 1);
+	return line(Math.max(2, Math.floor((room - fixed) / unplaced.length)));
+}
+
 export const PROFILE_LIMITS = Object.freeze({ items: 20, text: 160, evidence: 200, evidencePerItem: 10, perList: 60, forgotten: 50 });
 
 const atMs = (value) => typeof value === "string" ? Date.parse(value) : value;
@@ -96,7 +106,8 @@ export function briefingOf({ nowMs, tz, day, proposals, items, events, policy, p
 		.toSorted((a, b) => a.start - b.start);
 	if (today.length > 0) lines.push(`오늘 내 시간: ${listed(today, 3, ({ start, end, title }) => `${hhmm(start)}-${hhmm(end)} ${title}`)}`);
 
-	if (unplaced.length > 0) lines.push(`못 놓은 내 시간: ${listed(unplaced, 12, ({ title, minutes }) => `${title.slice(0, 24)} ${minutes}분`)}`);
+	// Its text is made last: it gets the room the other lines leave.
+	const unplacedAt = unplaced.length > 0 ? lines.push(null) - 1 : -1;
 
 	const newest = new Map();
 	for (const event of events) newest.set(event.workId, Math.max(newest.get(event.workId) ?? -Infinity, event.at));
@@ -111,6 +122,10 @@ export function briefingOf({ nowMs, tz, day, proposals, items, events, policy, p
 	if (lines.length === 0) return null;
 	if (startup && startup.stage !== "done") lines.push(`조직 준비: ${STARTUP_LABELS[startup.stage]}${startup.held ? " (대기)" : ""}`);
 
+	if (unplacedAt >= 0) {
+		const others = lines.reduce((sum, line) => sum + (line?.length ?? 0), 0) + lines.length - 1;
+		lines[unplacedAt] = unplacedLine(unplaced, BODY_MAX - others);
+	}
 	return { title: "오늘 브리핑", body: lines.join("\n").slice(0, BODY_MAX) };
 }
 

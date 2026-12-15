@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
+import { clockHours,
 	buildRoutine, isActive, isDominant, isQuiet, mergeProfile, routineSummary, routineTable, validateProfile,
 } from "../src/org/owner.mjs";
 
@@ -63,6 +63,15 @@ test("known requires seven distinct local dates on here", () => {
 	assert.equal(six.known, false);
 	assert.equal(seven.channels.here.activeDays, 7);
 	assert.equal(seven.known, true);
+});
+
+test("clockHours gives the start and every local hour boundary inside a range, also in a zone with a half-hour offset", () => {
+	const utc = (time) => Date.parse(`2026-12-14T${time}:00Z`);
+	// 09:00 to 10:30 at +05:30 is 03:30Z to 05:00Z: local hours 9 and 10 begin at 03:30Z and 04:30Z.
+	assert.deepEqual(clockHours({ tz: "+05:30" }, utc("03:30"), utc("05:00")), [utc("03:30"), utc("04:30")]);
+	// 09:40 to 10:20 at +09:00: hour 9 from the start, hour 10 from 10:00.
+	assert.deepEqual(clockHours({ tz: "+09:00" }, utc("00:40"), utc("01:20")), [utc("00:40"), utc("01:00")]);
+	assert.deepEqual(clockHours({ tz: "+09:00" }, utc("00:00"), utc("00:30")), [utc("00:00")]);
 });
 
 test("the synthetic owner's quiet time is the longest inactive run", () => {

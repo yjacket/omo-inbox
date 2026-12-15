@@ -3,6 +3,8 @@ import { tzOffsetMin } from "./policy.mjs";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PROFILE_LISTS = ["preferences", "corrections"];
 
+const HOUR_MS = 60 * 60 * 1000;
+
 function offsetMs(tz) {
 	return tzOffsetMin(tz) * 60000;
 }
@@ -75,6 +77,14 @@ export function buildRoutine({ channels, nowMs, tz, days = 28, minDays = 7, hour
 	}));
 	const known = (byChannel.here?.activeDays ?? 0) >= minDays;
 	return { v: 1, tz, from, to: nowMs, known, channels: byChannel, quiet: quietHours(Object.values(byChannel), known) };
+}
+
+/** Where each local clock hour touched by [start, end) begins inside it: the start, then every local hour boundary. */
+export function clockHours(routine, start, end) {
+	const offset = offsetMs(routine.tz);
+	const out = [];
+	for (let at = start; at < end; at = (Math.floor((at + offset) / HOUR_MS) + 1) * HOUR_MS - offset) out.push(at);
+	return out;
 }
 
 export function isActive(routine, channel, atMs) {
