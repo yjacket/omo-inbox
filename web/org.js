@@ -1052,9 +1052,10 @@ function drawMe() {
 		unplaced.length
 			? h("p", { class: "meta", "data-unplaced": true }, `못 놓은 내 시간: ${unplaced.map((entry) => `${entry.title} ${entry.minutes}분`).join(", ")}`)
 			: null,
-		owner.routine.lines.length
-			? meGroup("일과", h("ul", { class: "rows" }, ...owner.routine.lines.map((line) => h("li", { class: "row", "data-routine": true }, line))))
-			: null,
+		// Under its own heading an unknown routine reads 아직 모름; its labelled line is for the facts and the charter.
+		meGroup("일과", owner.routine.known
+			? h("ul", { class: "rows" }, ...owner.routine.lines.map((line) => h("li", { class: "row", "data-routine": true }, line)))
+			: h("div", { class: "rows" }, h("div", { class: "row" }, h("span", { class: "none", "data-routine-none": true }, "아직 모름")))),
 		meGroup("알게 된 것", items.length ? h("div", { class: "rows" }, ...items) : h("div", { class: "rows" }, h("div", { class: "row" }, h("span", { class: "none", "data-profile-none": true }, "없음")))),
 		owner.sources.length
 			? meGroup("자료원", h("div", { class: "rows" }, ...owner.sources.map((source) => {

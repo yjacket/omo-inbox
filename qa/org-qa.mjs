@@ -319,6 +319,7 @@ const meDrawn = () => ev(`(() => {
 		nav: document.querySelector('.jump a[href="#me"]')?.textContent ?? null,
 		shown: me ? me.getBoundingClientRect().height > 0 : false,
 		routine: all("[data-routine]").map((node) => node.textContent),
+		routineNone: body?.querySelector("[data-routine-none]")?.textContent ?? null,
 		items: all("[data-profile-item]").map((node) => ({ list: node.dataset.list, text: node.querySelector("[data-profile-text]")?.textContent ?? null, remove: node.querySelector("[data-forget]")?.textContent ?? null })),
 		none: body?.querySelector("[data-profile-none]")?.textContent ?? null,
 		sources: all("[data-source]").map((node) => ({ id: node.dataset.source, text: node.textContent })),
@@ -423,8 +424,8 @@ try {
 		await boardDrawn();
 		meEmpty.push({ width: next.width, ...(await meDrawn()) });
 	}
-	check("I10 me empty: at 390 and 1440 an unknown routine with empty lists draws its routine line, 없음, the sources it has and no unplaced line, and nothing breaks", meEmpty.every((entry) => entry.owner?.routine.known === false && entry.owner.profile.preferences.length === 0 && entry.owner.profile.corrections.length === 0 && entry.owner.week.unplaced.length === 0
-		&& entry.shown && fmt(entry.routine) === fmt(entry.owner.routine.lines) && entry.items.length === 0 && entry.none === "없음" && fmt(entry.sources.map((source) => source.id)) === fmt(entry.owner.sources.map((source) => source.id))
+	check("I10 me empty: at 390 and 1440 an unknown routine with empty lists draws 아직 모름 under 일과 and no routine line, 없음, the sources it has and no unplaced line, and nothing breaks", meEmpty.every((entry) => entry.owner?.routine.known === false && entry.owner.profile.preferences.length === 0 && entry.owner.profile.corrections.length === 0 && entry.owner.week.unplaced.length === 0
+		&& entry.shown && entry.routine.length === 0 && entry.routineNone === "아직 모름" && entry.items.length === 0 && entry.none === "없음" && fmt(entry.sources.map((source) => source.id)) === fmt(entry.owner.sources.map((source) => source.id))
 		&& entry.unplaced === null && entry.tables === 0 && entry.numeric === 0 && !entry.overflow), fmt(meEmpty.map(({ owner, ...rest }) => ({ ...rest, known: owner?.routine.known, lines: owner?.routine.lines }))));
 
 	// Notices at any hour and as many a day as the run makes.
