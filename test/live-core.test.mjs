@@ -161,6 +161,32 @@ test("a tool_call while an interim is open closes the owner turn first", () => {
 	assert.equal(only(effects, "call_tool").length, 1);
 });
 
+test("the owner's sentence closed by the first words of its answer cuts nothing, and words said during the answer still do", () => {
+	// GPT-Live reports speaking before the reply's first transcript, while the question is still interim.
+	const asked = reduce(listening(), { type: "vendor", event: { type: "user_text", text: "무슨 결정", final: false } }).state;
+	const speaking = reduce(asked, { type: "vendor", event: { type: "state", state: "speaking" } }).state;
+	const { state: next, effects } = reduce(speaking, { type: "vendor", event: { type: "assistant_text", text: "확인", final: false } });
+	assert.equal(types(effects).includes("speak_stop"), false);
+	assert.deepEqual(next.turns.map((turn) => [turn.role, turn.text, turn.interrupted]), [["owner", "무슨 결정", false], ["assistant", "확인", false]]);
+	assert.equal(next.phase, "speaking");
+	const cut = reduce(next, { type: "vendor", event: { type: "user_text", text: "잠깐", final: false } });
+	assert.ok(types(cut.effects).includes("speak_stop"));
+	assert.equal(cut.state.turns[1].interrupted, true);
+});
+
+test("a tick or a tool call that closes the owner's sentence while its answer already plays cuts nothing", () => {
+	// Gemini plays the reply's audio before its transcript.
+	let asked = reduce(listening(), { type: "tick", nowMs: 1000 }).state;
+	asked = reduce(asked, { type: "vendor", event: { type: "user_text", text: "팀 보여 줘", final: false } }).state;
+	const speaking = reduce(asked, { type: "vendor", event: { type: "state", state: "speaking" } }).state;
+	for (const event of [{ type: "tick", nowMs: 2500 }, { type: "vendor", event: { type: "tool_call", id: "call-1", name: "org_overview", args: {} } }]) {
+		const { state: next, effects } = reduce(speaking, event);
+		assert.equal(types(effects).includes("speak_stop"), false, event.type);
+		assert.deepEqual(next.turns.map((turn) => [turn.role, turn.text]), [["owner", "팀 보여 줘"]]);
+		assert.equal(next.phase, "speaking");
+	}
+});
+
 test("a typed turn during reconnect waits for a sendable vendor state, then sends once", () => {
 	const typed = reduce(started(), { type: "typed", text: "queued while connecting", turnId: "turn-q" });
 	assert.equal(typed.state.phase, "connecting");

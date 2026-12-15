@@ -196,7 +196,8 @@ function restartVendor(state, effects) {
 }
 
 function appendOwnerTurn(state, effects, options) {
-	bargeIn(state, effects);
+	// An owner already heard talking barged in at the first words; closing that sentence cuts nothing, least of all its answer.
+	if (!options.heard) bargeIn(state, effects);
 	const turn = {
 		seq: null,
 		role: "owner",
@@ -234,6 +235,7 @@ function finalizeInterim(state, effects, extraText, extra) {
 		via: "speech",
 		turnId: interim.turnId || turnId,
 		needsSend: interim.needsSend || needsSend,
+		heard: true,
 	});
 }
 
