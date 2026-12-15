@@ -79,7 +79,8 @@ export function liveFacts({ state, runtime, timing, nowMs, tz }) {
 		lines.push("역할: 소유자의 음성비서");
 	}
 	lines.push("[조직]", ...organizationLines(state));
-	if (state?.owner) lines.push("[소유자]", ...ownerLines(state.owner, nowMs, tz));
+	// The owner's name is not stored anywhere: saying so keeps the brain from lending him its own.
+	if (state?.owner) lines.push("[소유자]", "이름: 모름", ...ownerLines(state.owner, nowMs, tz));
 	const { model, thinking } = runtime.brain;
 	const slash = model.lastIndexOf("/");
 	const name = slash < 0 ? model : `${model.slice(slash + 1)} (${model.slice(0, slash)})`;
