@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { periodStart } from "./budget.mjs";
-import { clockHours, isActive, isDominant, isQuiet } from "./owner.mjs";
+import { clockHours, dominantHours, isActive, isDominant, isQuiet } from "./owner.mjs";
 import { tzOffsetMin } from "./policy.mjs";
 import { planWeek } from "./weekplan.mjs";
 
@@ -52,13 +52,20 @@ export function keptOf(calendar, week, nowMs) {
 		.map(({ org, goalId, start, end }) => ({ org, goalId, start: atMs(start), end: atMs(end) }));
 }
 
+/**
+ * Everything the judgement of a placement reads (`checkPlacements`): the week is planned again when any of it changes,
+ * and not when only the size of the routine's counts does.
+ */
 export function planInputs({ week, goals, busy, routine, limits }) {
 	return digest(JSON.stringify([
-		week.key,
+		week.key, week.start,
 		goals.map((g) => [g.org, g.id, g.title, g.ownerMinutes, g.channel, g.due, g.weight]),
 		busy.map((b) => [b.start, b.end]),
 		routine?.known === true
-			? [routine.quiet, Object.keys(routine.channels).sort().map((id) => [id, routine.channels[id].hours, routine.channels[id].weekdays])]
+			? [routine.tz, routine.quiet, Object.keys(routine.channels).sort().map((id) => {
+				const { hours, weekdays } = routine.channels[id];
+				return [id, hours, weekdays, dominantHours(routine, id)];
+			})]
 			: null,
 		[limits.minutesPerDay, limits.slotMinutes],
 	]), 32);
