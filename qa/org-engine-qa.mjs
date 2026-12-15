@@ -1031,6 +1031,7 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 			quietHours.some((hour) => runFrom(hour, routine.quiet) === longest), `P1: quiet ${quietHours} is not the longest idle run (${longest})`);
 		assert(routine.quiet[local(Date.now()).getUTCHours()], "P1: the run's clock is not inside the quiet run");
 		pass("P1", `routine known in ${tz}: here counts all ${seeded} seeded messages, active ${hoursOf(routine.channels.here.hours)}; quiet ${quietHours} is the longest run idle in every channel`);
+		console.log(`Routine receipt ${JSON.stringify(routine)}`);
 
 		const observed = readJson(P.observe);
 		assert.deepEqual(observed.sources.map(({ id, kind, state, reason }) => [id, kind, state, reason]),
@@ -1438,6 +1439,7 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 		assert(profileRun.bare.code !== 0 && profileRun.bare.lines.includes("no_evidence"), `P5: an item without evidence was not refused: ${JSON.stringify(profileRun.bare)}`);
 		assert.deepEqual(profileRun.third, profileRun.first, "P5: the refused filing changed profile.json");
 		pass("P5", `one profile docket ${profileDockets[0].id}: two evidenced items in profile.json and commit ${profileCommits[0].split(" ")[0]}; the identical filing was unchanged; an item without evidence was no_evidence`);
+		console.log(`Profile receipt ${JSON.stringify(readJson(P.profile))}`);
 
 		const ownerState = (await status()).owner;
 		const charter = fs.readFileSync(P.chiefAgents, "utf8");
@@ -1499,6 +1501,7 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 		}
 		assert([...perDay.values()].every((minutes) => minutes <= 30), `P9: a local day holds more than 30 owner minutes: ${JSON.stringify([...perDay])}`);
 		pass("P9", `goal set through the CLI led to weekplan docket ${weekDocket.id}; the chief filed ${chiefItems.length} chief placements inside active, non-quiet hours of here, clear of the owner's item, at most 30 minutes a day`);
+		console.log(`Calendar receipt ${JSON.stringify(chiefItems)}`);
 
 		// Privacy: no planted marker anywhere the run stored, logged, sent or committed.
 		const found = [];
