@@ -242,9 +242,10 @@ test("placementItems produces reproducible chief calendar items using the goal t
 	assert.equal(placementItems(input)[0].id, item.id);
 });
 
-for (const [name, hours, quietHour, code] of [
+for (const [name, hours, quietHour, code, office] of [
 	["an inactive clock hour", { 9: 1 }, null, "not_active"],
 	["a quiet clock hour", { 9: 1, 10: 1 }, 10, "quiet_hour"],
+	["a clock hour in which another channel is busier", { 9: 1, 10: 1 }, null, "not_dominant", { 10: 5 }],
 ]) {
 	test(`checkPlacements refuses a placement that reaches into ${name} in a zone with a half-hour offset`, () => {
 		const zone = "+05:30";
@@ -254,7 +255,7 @@ for (const [name, hours, quietHour, code] of [
 		const zoneWeek = weekOf(local("12:00"), zone);
 		const input = {
 			goals: [goal({ ownerMinutes: 90 })], kept: [], busy: [], week: zoneWeek, nowMs: zoneWeek.start, tz: zone, limits,
-			routine: { known: true, tz: zone, channels: { here: channel(hours) }, quiet, to: zoneWeek.start },
+			routine: { known: true, tz: zone, channels: { here: channel(hours), ...(office ? { office: channel(office) } : {}) }, quiet, to: zoneWeek.start },
 		};
 		// 09:00 to 10:30 touches the local hours 9 and 10; hour 9 alone is fine.
 		assert.deepEqual(checkPlacements({ ...input, placements: [{ org: "studio", goalId: "g", start: local("09:00"), end: local("10:00") }] }), []);

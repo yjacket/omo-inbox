@@ -484,15 +484,42 @@ for (const [argv, verb, args, result, line, input] of [
 	});
 }
 
+const registryOf = (ctx) => JSON.parse(fs.readFileSync(path.join(ctx.orgDir, "registry.json"), "utf8"));
+
 test("org init without teams creates just the chief; status prints startup first", async (t) => {
 	const ctx = await setup(t);
 	assert.equal(await good(ctx, ["init", "--chief", "chief:총괄"]), `ok ${ctx.orgDir}`);
+	const registry = registryOf(ctx);
+	assert.equal(registry.personas.length, 1);
+	assert.equal(registry.orgs.length, 0);
 	const state = JSON.parse(await good(ctx, ["status", "--json"]));
 	assert.deepEqual(state.orgs, []);
 	assert.deepEqual(state.personas.map(({ id, kind }) => [id, kind]), [["chief", "chief"]]);
 	const lines = (await good(ctx, ["status"])).split("\n");
 	assert.deepEqual(lines[0].split("\t"), ["startup", "survey", "-", "round 1"]);
 	assert.equal(lines[1].split("\t")[0], "chief");
+});
+
+test("org team add, rename and remove persist the team, charter and head lifecycle", async (t) => {
+	const ctx = await setup(t);
+	await good(ctx, ["init", "--chief", "chief:총괄"]);
+	const before = registryOf(ctx).orgs.length;
+	const [, orgId, headId] = (await good(ctx, ["team", "add", "--name", "제품", "--head", "윤"])).split(" ");
+	const added = registryOf(ctx);
+	assert.equal(added.orgs.length, before + 1);
+	const team = added.orgs.find(({ id }) => id === orgId);
+	assert.deepEqual([team.name, team.headId], ["제품", headId]);
+	const heads = added.personas.filter((p) => p.org === orgId && p.kind === "head");
+	assert.deepEqual(heads.map((p) => [p.id, p.name, p.state]), [[headId, "윤", "active"]]);
+
+	await good(ctx, ["team", "rename", orgId, "개발본부"]);
+	assert.equal(registryOf(ctx).orgs.find(({ id }) => id === orgId).name, "개발본부");
+	assert.ok(fs.readFileSync(path.join(ctx.orgDir, orgId, "AGENTS.md"), "utf8").includes("개발본부"));
+
+	await good(ctx, ["team", "remove", orgId]);
+	const removed = registryOf(ctx);
+	assert.equal(removed.orgs.some(({ id }) => id === orgId), false);
+	assert.equal(removed.personas.find(({ id }) => id === headId).state, "retired");
 });
 
 test("org team remove includes all four busy lists in text and JSON", async () => {

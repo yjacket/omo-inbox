@@ -148,6 +148,17 @@ async function consulting(t) {
 	return result;
 }
 
+test("the first tick after hire creates one consult docket with the stored survey", async (t) => {
+	const { w } = await hired(t);
+	const [survey] = w.surveys();
+	assert.ok(survey);
+	await w.tick();
+	const consult = byKind(w, "consult");
+	assert.equal(consult.length, 1);
+	assert.ok(["queued", "launched"].includes(consult[0].state));
+	assert.deepEqual((await w.kernel.query.docket(consult[0].id)).facts.survey, survey);
+});
+
 test("consult docket carries the stored survey and policy facts", async (t) => {
 	const { w, actor } = await consulting(t);
 	await w.tick();
@@ -181,8 +192,11 @@ test("three fruitless rounds hold until owner resumes", async (t) => {
 		await w.ok(CHIEF, "docket.done", { docketId: docket.id });
 		w.clock += MIN;
 	}
+	const afterThird = w.allNotices.length;
 	await w.tick();
 	await w.tick();
+	assert.equal(w.allNotices.slice(afterThird).filter(({ key }) => key.startsWith("startup:")).length, 1);
+	assert.equal(byKind(w, "survey").length, 3);
 	assert.equal(w.startup().held, "stalled");
 	assert.equal(w.noticesFor("startup:stalled:1").length, 1);
 	assert.equal(w.dockets().length, 3);

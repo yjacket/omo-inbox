@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { buildRoutine, routineTable } from "../src/org/owner.mjs";
 import { runObserve } from "../src/org/observe.mjs";
+import { chiefOnly } from "./helpers/org-world.mjs";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 
 const NOW = Date.parse("2026-12-14T12:00:00Z");
@@ -57,6 +58,26 @@ test("three session files are tallied in two projects", async (t) => {
 		{ key: project("large"), name: "large", sessions: 2, ownerMessages: 3, firstAt: AT, lastAt: AT + 2 },
 		{ key: project("small"), name: "small", sessions: 1, ownerMessages: 1, firstAt: AT, lastAt: AT },
 	]);
+});
+
+test("survey docket counts three session files by project and weekday-hour over 30 days", async (t) => {
+	const { project, session, scan } = fixture(t);
+	session("one", project("large"), msg("first") + msg("second", { at: NOW - 30 * DAY }));
+	session("two", project("small"), msg("first") + msg("outside", { at: NOW - 31 * DAY }));
+	session("three", project("large"), msg("first"));
+	const w = await chiefOnly();
+	t.after(w.cleanup);
+	w.clock = NOW;
+	w.writeSummary(await scan());
+	await w.tick();
+	const survey = w.dockets().find(({ kind }) => kind === "survey");
+	const { recent, routine } = (await w.kernel.query.docket(survey.id)).facts;
+	assert.equal(recent.projects.reduce((sum, p) => sum + p.sessions, 0), 3);
+	assert.deepEqual(recent.projects.map((p) => [p.name, p.sessions, p.ownerMessages]), [["large", 2, 3], ["small", 1, 1]]);
+	assert.equal(recent.ownerMessages, 4);
+	assert.equal(routine.table.length, 7);
+	assert.ok(routine.table.every((row) => row.length === 24));
+	assert.equal(routine.table.flat().reduce((sum, count) => sum + count, 0), recent.ownerMessages);
 });
 
 test("with more than 30 projects 30 rows are listed and the totals and the routine still count every message", async (t) => {
