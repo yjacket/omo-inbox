@@ -26,6 +26,9 @@ const DONE_SHOWN_MS = 24 * 60 * 60000;
 const GOAL_STATES = { met: "달성", missed: "미달", dropped: "접음" };
 const LEVELS = { ok: "정상", warn: "곧 한도", stop: "한도 도달" };
 const KINDS = { chief: "총괄", head: "리더", consultant: "컨설턴트" };
+const PROFILE_LISTS = [["preferences", "선호"], ["corrections", "정정"]];
+// Why a source cannot be read, by the observer's reason code.
+const SOURCE_REASONS = { no_key: "키 없음", refused: "키 거부", timeout: "응답 없음", unreachable: "연결 안 됨", bad_answer: "답을 읽지 못함", no_events: "기록 없음" };
 const WORK_GROUPS = [
 	["decide", "결정 대기"],
 	["check", "점검 중"],
@@ -92,6 +95,9 @@ const REFUSALS = {
 	remote_org: "다른 PC의 팀입니다",
 	publication_failed: "만들지 못했습니다 · 바뀐 것은 없습니다",
 	bad_choice: "수정 요청 내용을 적어 주세요",
+	not_found: "이미 없는 항목입니다",
+	bad_goal: "목표 내용을 확인해 주세요",
+	bad_profile: "지울 수 없는 항목입니다",
 };
 
 const URLS = {
@@ -111,6 +117,7 @@ const busy = new Set();
 const refused = new Map();
 const openPeople = new Set();
 const fireReceipts = new Map();
+const forgetReceipts = new Map();
 const teamReceipts = new Map();
 const openWork = new Set();
 const openGroups = new Set();
@@ -120,6 +127,7 @@ let pendingHash = location.hash;
 let renaming = null;
 let firing = null;
 let removingTeam = null;
+let forgetting = null;
 let timer = null;
 let boardShown = false;
 // The stylesheet's breakpoint for the aside beside the main column.
@@ -442,8 +450,11 @@ const fact = (label, value) => h("div", null, h("dt", null, label), h("dd", null
 const none = () => h("span", { class: "none" }, "없음");
 const plainList = (entries) => (entries.length ? h("ul", { class: "plain" }, ...entries.map((entry) => h("li", null, entry))) : none());
 
+/** A week goal's own minutes: the owner's time the week plan places for it. */
+const ownTime = (goal) => (goal.period === "week" && goal.ownerMinutes > 0 ? `· 내 시간 ${goal.ownerMinutes}분` : null);
+
 function goalLine(goal) {
-	const parts = [goal.title, goal.target == null ? null : `(${goal.target})`, goal.due ? `~${monthDay(new Date(goal.due))}` : null];
+	const parts = [goal.title, goal.target == null ? null : `(${goal.target})`, goal.due ? `~${monthDay(new Date(goal.due))}` : null, ownTime(goal)];
 	return [parts.filter(Boolean).join(" "), GOAL_STATES[goal.state] ? [" ", h("span", { class: "chip chip-ended" }, GOAL_STATES[goal.state])] : null];
 }
 
@@ -499,14 +510,26 @@ function openGoalSetup(orgId) {
 	const org = data.state.orgs.find((entry) => entry.id === orgId && !entry.remote);
 	if (!org) return;
 	const title = h("input", { name: "title", required: true });
+	const period = selectOf("period", [...PERIODS], "quarter");
+	const minutes = h("input", { name: "ownerMinutes", type: "number", min: "1", max: "10080", step: "1", inputmode: "numeric" });
 	editSettings(`${org.name} 목표 설정`, `goals:${org.id}`, [
-		["기간", selectOf("period", [...PERIODS], "quarter")],
+		["기간", period],
 		["목표", title],
+		["내 시간(분)", minutes],
 	], (fields) => {
 		const text = fields.title.value.trim();
 		if (!text) return { ok: false, code: "bad_goal" };
-		return command("goal.set", { org: org.id, goal: { id: commandId(), title: text, period: fields.period.value, weight: 3 } });
+		const goal = { id: commandId(), title: text, period: fields.period.value, weight: 3 };
+		// Only a week goal is planned in the owner's own time.
+		if (goal.period === "week" && fields.ownerMinutes.valueAsNumber >= 1) goal.ownerMinutes = fields.ownerMinutes.valueAsNumber;
+		return command("goal.set", { org: org.id, goal });
 	});
+	const field = minutes.closest("label");
+	const showMinutes = () => {
+		field.hidden = period.value !== "week";
+	};
+	period.addEventListener("input", showMinutes);
+	showMinutes();
 }
 
 function openTeamRename(orgId) {
@@ -722,7 +745,7 @@ function planGoals(goals) {
 		children.get(key).push(goal);
 	}
 	const tree = (id) => children.has(id) ? h("ul", { class: "goal-tree" }, ...children.get(id).map((goal) =>
-		h("li", { "data-plan-goal": goal.id }, h("span", { class: "meta" }, PLAN_PERIODS.get(goal.period) ?? goal.period), " ", goal.title, tree(goal.id)),
+		h("li", { "data-plan-goal": goal.id }, h("span", { class: "meta" }, PLAN_PERIODS.get(goal.period) ?? goal.period), " ", goal.title, ownTime(goal) ? ` ${ownTime(goal)}` : null, tree(goal.id)),
 	)) : null;
 	return tree(null);
 }
@@ -963,13 +986,88 @@ function drawCalendar() {
 			...items.map((item) =>
 				h(
 					"div",
-					{ class: "row", "data-id": item.id, "data-clash": clash.has(item.id) },
-					h("div", { class: "row-head" }, h("span", { class: "title" }, item.title || "바쁜 시간"), clash.has(item.id) ? h("span", { class: "chip chip-blocked" }, "겹침") : null),
+					// A chief item is the owner's own time, placed by the week plan.
+					{ class: "row", "data-id": item.id, "data-clash": clash.has(item.id), "data-owner-time": item.source === "chief" },
+					h(
+						"div",
+						{ class: "row-head" },
+						h("span", { class: "title" }, item.title || "바쁜 시간"),
+						item.source === "chief" ? h("span", { class: "chip chip-working" }, "내 시간") : null,
+						clash.has(item.id) ? h("span", { class: "chip chip-blocked" }, "겹침") : null,
+					),
 					h("div", { class: "meta" }, `${slot(item)} · ${orgName(item.org)}`),
 				),
 			),
 		),
 	];
+}
+
+// --- 나 -------------------------------------------------------------------------------------------------
+
+const profileKey = (list, text) => `forget:${list}:${text}`;
+
+/** 삭제 asks inside the row, as 해고 does; a refusal stays in the row's status line. */
+function profileRow(list, label, entry) {
+	const id = profileKey(list, entry.text);
+	const attrs = { type: "button", class: "ctl", "aria-disabled": lock(id) };
+	const status = h("p", { class: "status is-error", role: "status" });
+	const receipt = forgetReceipts.get(id);
+	if (receipt) setStatus(status, receipt.code);
+	return h(
+		"div",
+		{ class: "row", "data-profile-item": true, "data-list": list, "data-text": entry.text },
+		h("div", { class: "row-head" }, h("span", { class: "chip chip-working" }, label), h("span", { class: "title", "data-profile-text": true }, entry.text)),
+		forgetting === id ? null : h("span", { class: "side" }, h("button", { ...attrs, "data-forget": true, "data-fk": id }, "삭제")),
+		entry.evidence.length
+			? h("details", { class: "evidence" }, h("summary", null, `근거 ${entry.evidence.length}`), h("ul", { class: "plain" }, ...entry.evidence.map((line) => h("li", null, line))))
+			: null,
+		forgetting === id
+			? h("div", { class: "row-actions" },
+				h("span", null, "삭제할까요?"),
+				h("button", { ...attrs, "data-forget-confirm": true, "data-fk": id }, "삭제"),
+				h("button", { ...attrs, "data-forget-cancel": true }, "취소"))
+			: null,
+		status,
+	);
+}
+
+async function forgetItem(list, text) {
+	const id = profileKey(list, text);
+	if (forgetting !== id) return;
+	const receipt = await confirmed(id, forgetReceipts, id, () => command("owner.forget", { list, text }));
+	if (!receipt) return;
+	if (forgetting === id) forgetting = null;
+	await refresh();
+}
+
+const meGroup = (title, ...body) => h("div", { class: "group" }, h("div", { class: "group-head" }, h("h3", null, title)), ...body);
+
+/** The owner as the organization knows him: his routine, what the chief learned, where it was read, and the time that did not fit. */
+function drawMe() {
+	const { owner } = data.state;
+	if (!owner) return [];
+	const unplaced = owner.week.unplaced;
+	const items = PROFILE_LISTS.flatMap(([list, label]) => owner.profile[list].map((entry) => profileRow(list, label, entry)));
+	return [
+		unplaced.length
+			? h("p", { class: "meta", "data-unplaced": true }, `못 놓은 내 시간: ${unplaced.map((entry) => `${entry.title} ${entry.minutes}분`).join(", ")}`)
+			: null,
+		owner.routine.lines.length
+			? meGroup("일과", h("ul", { class: "rows" }, ...owner.routine.lines.map((line) => h("li", { class: "row", "data-routine": true }, line))))
+			: null,
+		meGroup("알게 된 것", items.length ? h("div", { class: "rows" }, ...items) : h("div", { class: "rows" }, h("div", { class: "row" }, h("span", { class: "none", "data-profile-none": true }, "없음")))),
+		owner.sources.length
+			? meGroup("자료원", h("div", { class: "rows" }, ...owner.sources.map((source) => {
+				const usable = source.state === "ok";
+				return h(
+					"div",
+					{ class: "row", "data-source": source.id },
+					h("div", { class: "row-head" }, h("span", { class: "title" }, source.id === "here" ? "여기" : source.id)),
+					h("span", { class: "side" }, h("span", { class: usable ? "chip chip-ok" : "chip chip-blocked" }, usable ? "사용 가능" : (SOURCE_REASONS[source.reason] ?? "사용 불가"))),
+				);
+			})))
+			: null,
+	].filter(Boolean);
 }
 
 // --- 개선 -----------------------------------------------------------------------------------------------
@@ -1137,6 +1235,7 @@ function render() {
 	if (!line.hidden) paint("startup", drawStartup(startup));
 	paint("orgs", drawOrgs());
 	paint("people", drawPeople());
+	paint("me", drawMe());
 	paint("settings", drawSettings());
 	placeDecide();
 	for (const section of SECTIONS) renderSection(section);
@@ -1210,6 +1309,17 @@ $("app").addEventListener("click", (event) => {
 	if (remove || cancelRemove) {
 		removingTeam = remove?.dataset.teamRemove ?? null;
 		if (cancelRemove) teamReceipts.delete(cancelRemove.dataset.teamRemoveCancel);
+		return render();
+	}
+	const confirmForget = hit("[data-forget-confirm]");
+	const forget = hit("[data-forget]");
+	const cancelForget = hit("[data-forget-cancel]");
+	const profileItem = (confirmForget ?? forget ?? cancelForget)?.closest("[data-profile-item]");
+	if (confirmForget) return void forgetItem(profileItem.dataset.list, profileItem.dataset.text);
+	if (forget || cancelForget) {
+		const id = profileKey(profileItem.dataset.list, profileItem.dataset.text);
+		forgetting = forget ? id : null;
+		if (cancelForget) forgetReceipts.delete(id);
 		return render();
 	}
 	const teamRename = hit("[data-team-rename]");

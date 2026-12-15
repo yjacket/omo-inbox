@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { buildRoutine } from "../src/org/owner.mjs";
 import { seedPersona } from "../test/helpers/org-persona.mjs";
 /*
  * Browser QA for the organization page (plan todo 35): bun qa/org-qa.mjs [screens dir]
@@ -24,7 +25,7 @@ const PHONE = { width: 390, height: 844, deviceScaleFactor: 2, mobile: true };
 const DESK = { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false };
 const SIZES = [PHONE, DESK];
 const POST = { "content-type": "application/json", "x-inbox": "1" };
-const SECTION_TITLES = ["팀", "담당자", "내 결정", "일", "일정", "설정"];
+const SECTION_TITLES = ["팀", "담당자", "내 결정", "일", "일정", "나", "설정"];
 const HOUR = 3600000;
 // JSON for code run in the page and for messages: the characters that could end a script or a line in it are escaped.
 const UNSAFE = { "<": "\\u003C", ">": "\\u003E", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\0": "\\0", "\u2028": "\\u2028", "\u2029": "\\u2029" };
@@ -262,7 +263,7 @@ const orgPlan = (weekTitle) => ({
 			goals: [
 				{ id: "q-2", period: "quarter", title: "파트너 계약", weight: 4 },
 				{ id: "m-2", period: "month", title: "제안서 보내기", weight: 3, parent: "q-2" },
-				{ id: "w-2", period: "week", title: weekTitle, weight: 2, parent: "m-2" },
+				{ id: "w-2", period: "week", title: weekTitle, weight: 2, parent: "m-2", ownerMinutes: 30 },
 			],
 		},
 	],
@@ -305,6 +306,36 @@ async function pageErrors() {
 	return [...(await ev("window.__errors || []")), ...logged.map((entry) => `${entry.source}: ${entry.text} ${entry.url}`)];
 }
 const exists = (selector) => ev(`document.querySelector(${fmt(selector)}) !== null`);
+/** The 나 section as drawn, with the state.owner the page drew it from (its last state answer). */
+const meDrawn = () => ev(`(() => {
+	const me = document.getElementById("me");
+	const body = document.getElementById("meBody");
+	const all = (selector) => (body ? [...body.querySelectorAll(selector)] : []);
+	const state = window.__requests.findLast((entry) => entry.url === "/api/org/state" && entry.answer)?.answer ?? null;
+	const numeric = me ? [...me.querySelectorAll("*")].filter((node) => node.children.length >= 24 && [...node.children].every((cell) => /^\\s*\\d+\\s*$/.test(cell.textContent))).length : 0;
+	return {
+		owner: state?.owner ?? null,
+		title: document.getElementById("meTitle")?.textContent ?? null,
+		nav: document.querySelector('.jump a[href="#me"]')?.textContent ?? null,
+		shown: me ? me.getBoundingClientRect().height > 0 : false,
+		routine: all("[data-routine]").map((node) => node.textContent),
+		items: all("[data-profile-item]").map((node) => ({ list: node.dataset.list, text: node.querySelector("[data-profile-text]")?.textContent ?? null, remove: node.querySelector("[data-forget]")?.textContent ?? null })),
+		none: body?.querySelector("[data-profile-none]")?.textContent ?? null,
+		sources: all("[data-source]").map((node) => ({ id: node.dataset.source, text: node.textContent })),
+		unplaced: body?.querySelector("[data-unplaced]")?.textContent ?? null,
+		tables: me ? me.querySelectorAll("table").length : 0,
+		numeric,
+		overflow: document.documentElement.scrollWidth > innerWidth,
+	};
+})()`);
+/** A part of a scenario whose failure is its own check and does not end the run. */
+async function part(name, task) {
+	try {
+		await task();
+	} catch (error) {
+		check(name, false, error && error.message ? error.message : String(error));
+	}
+}
 const setValue = (selector, value) => ev(`(() => { const el = document.querySelector(${fmt(selector)}); el.value = ${fmt(value)}; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
 
 async function click(selector) {
@@ -384,6 +415,17 @@ try {
 	check("S1: 만들기 posts one registry.init with the chief's name and no team, and is accepted", inits.length === 1 && init.status === 200 && init.body.args.chief.name === "하늘" && !init.body.args.orgs?.length, fmt(init && { status: init.status, args: init.body.args }));
 	const created = await get("/api/org/state");
 	check("S1: the state holds the chief alone", created.exists && created.orgs.length === 0 && fmt(created.personas.map((persona) => persona.kind)) === fmt(["chief"]), fmt(created.personas.map((persona) => [persona.id, persona.kind])));
+
+	// 나 before anything is known: an unknown routine, no profile, nothing to place.
+	const meEmpty = [];
+	for (const next of SIZES) {
+		await open(next);
+		await boardDrawn();
+		meEmpty.push({ width: next.width, ...(await meDrawn()) });
+	}
+	check("I10 me empty: at 390 and 1440 an unknown routine with empty lists draws its routine line, 없음, the sources it has and no unplaced line, and nothing breaks", meEmpty.every((entry) => entry.owner?.routine.known === false && entry.owner.profile.preferences.length === 0 && entry.owner.profile.corrections.length === 0 && entry.owner.week.unplaced.length === 0
+		&& entry.shown && fmt(entry.routine) === fmt(entry.owner.routine.lines) && entry.items.length === 0 && entry.none === "없음" && fmt(entry.sources.map((source) => source.id)) === fmt(entry.owner.sources.map((source) => source.id))
+		&& entry.unplaced === null && entry.tables === 0 && entry.numeric === 0 && !entry.overflow), fmt(meEmpty.map(({ owner, ...rest }) => ({ ...rest, known: owner?.routine.known, lines: owner?.routine.lines }))));
 
 	// Notices at any hour and as many a day as the run makes.
 	await ok(main, "policy.set", { key: "nudge.quiet", value: null });
@@ -480,8 +522,15 @@ try {
 				goals: [...card.querySelectorAll("[data-plan-goal]")].map((node) => [node.dataset.planGoal, node.parentElement.closest("[data-plan-goal]")?.dataset.planGoal ?? null]),
 				placeholder: card.querySelector("[data-decision-text]").placeholder, overflow: document.documentElement.scrollWidth > innerWidth };
 		})()`));
+		// A goal's own line, without the goals listed under it.
+		planDrawn.at(-1).ownTime = await ev(`[...document.querySelectorAll(${fmt(`${planCard} [data-plan-goal]`)})].map((node) => {
+			const own = node.cloneNode(true);
+			own.querySelector(".goal-tree")?.remove();
+			return [node.dataset.planGoal, own.textContent];
+		}).filter(([, line]) => line.includes("내 시간"))`);
 		await shot("s1-plan");
 	}
+	check("I10 plan minutes: at 390 and 1440 the organization-plan card shows 내 시간 30분 on its week goal only", planDrawn.every((entry) => entry.ownTime.length === 1 && entry.ownTime[0][0] === "w-2" && entry.ownTime[0][1].includes("내 시간 30분")), fmt(planDrawn.map((entry) => entry.ownTime)));
 	check("D03: at 390 and 1440 the plan card lists both teams, both heads and every goal, each goal under its parent", planDrawn.every((entry) => planWords.every((word) => entry.text.includes(word)) && fmt(entry.teams) === fmt(["org-1", "org-2"]) && fmt(entry.people) === fmt(["head-1", "head-2"]) && fmt(entry.goals) === fmt([["y-1", null], ["q-2", null], ["m-2", "q-2"], ["w-2", "m-2"]]) && entry.placeholder === "수정 요청 내용" && !entry.overflow), fmt(planDrawn.map(({ text, ...rest }) => rest)));
 	const direct = await cmd(main, "proposal.answer", { proposalId: planId, revision: 1, choice: "accept", via: "screen" });
 	check("D04: proposal.answer without a confirm token is needs_tap", direct.body.code === "needs_tap", fmt(direct.body));
@@ -587,7 +636,7 @@ try {
 		await open(next);
 		await boardDrawn();
 		const titles = await ev("[...document.querySelectorAll('#board .sec > .sec-head h2')].map((node) => node.textContent)");
-		check(`S1 ${next.width}: the six sections appear`, fmt(titles) === fmt(SECTION_TITLES), fmt(titles));
+		check(`S1 ${next.width}: the seven sections appear`, fmt(titles) === fmt(SECTION_TITLES), fmt(titles));
 		await shot("s1");
 	}
 
@@ -1052,6 +1101,149 @@ try {
 		await shot("s5");
 	}
 	await resize(PHONE);
+
+	// ===== S16: 나, what the chief learned and the owner's own time ==================================
+	console.log("\n== S16 owner");
+	const ownerDir = path.join(orgDir, "office", "owner");
+	const observeFile = path.join(ownerDir, "observe.json");
+	// The observer child of the survey docket has written its run, so it does not overwrite these fixtures for a day.
+	await until(() => fs.existsSync(observeFile), "the observer's summary", 60000);
+	// In the last hours of the local week no slot is left, so the policy moves to -03:00 as the engine QA does.
+	const policyFile = path.join(orgDir, "policy.json");
+	const weekLeftHours = (tz) => {
+		const [, sign, hh, mm] = /^([+-])(\d\d):(\d\d)$/.exec(tz);
+		const local = new Date(Date.now() + (sign === "-" ? -1 : 1) * (Number(hh) * 60 + Number(mm)) * 60000);
+		const daysIn = (local.getUTCDay() + 6) % 7;
+		const msIn = ((daysIn * 24 + local.getUTCHours()) * 60 + local.getUTCMinutes()) * 60000;
+		return (7 * 24 * HOUR - msIn) / HOUR;
+	};
+	if (weekLeftHours(readJson(policyFile).tz) < 3) await ok(main, "policy.set", { key: "tz", value: "-03:00" });
+	const tz = readJson(policyFile).tz;
+	const samples = Array.from({ length: 8 * 24 }, (_, index) => Date.now() - (index + 1) * HOUR);
+	writeJson(path.join(ownerDir, "routine.json"), buildRoutine({ channels: { here: samples }, nowMs: Date.now(), tz }));
+	const observed = readJson(observeFile);
+	const here = observed.sources?.find((source) => source.id === "here") ?? { id: "here", kind: "sessions", files: 0, read: 0 };
+	writeJson(observeFile, { ...observed, sources: [
+		{ ...here, state: "ok", reason: null },
+		{ id: "qa-office", kind: "remote", state: "ok", reason: null, at: Date.now() },
+		{ id: "qa-bad", kind: "screen-here", state: "unavailable", reason: "timeout", at: Date.now() },
+	] });
+	const sourceText = (entry, id) => entry.sources.find((source) => source.id === id)?.text ?? "";
+
+	await part("I10 me: the 나 section draws", async () => {
+		const meAt = [];
+		for (const next of SIZES) {
+			await open(next);
+			await boardDrawn();
+			meAt.push({ width: next.width, ...(await meDrawn()) });
+		}
+		check("I10 me section: at 390 and 1440 #me shows with the title 나 and the nav links it", meAt.every((entry) => entry.shown && entry.title === "나" && entry.nav === "나"), fmt(meAt.map(({ width, title, nav, shown }) => ({ width, title, nav, shown }))));
+		check("I10 me routine: at 390 and 1440 the routine lines are state.owner.routine.lines and no table or row of 24 numbers is drawn", meAt.every((entry) => entry.owner?.routine.known === true && entry.routine.length > 0 && fmt(entry.routine) === fmt(entry.owner.routine.lines) && entry.tables === 0 && entry.numeric === 0), fmt(meAt.map(({ width, routine, tables, numeric, owner }) => ({ width, routine, lines: owner?.routine.lines, tables, numeric }))));
+		check("I10 me sources: here reads 여기 and 사용 가능, qa-office 사용 가능, qa-bad 응답 없음, and no reason code shows", meAt.every((entry) => fmt(entry.sources.map((source) => source.id)) === fmt(["here", "qa-office", "qa-bad"])
+			&& sourceText(entry, "here").includes("여기") && sourceText(entry, "here").includes("사용 가능") && sourceText(entry, "qa-office").includes("사용 가능") && sourceText(entry, "qa-bad").includes("응답 없음")
+			&& !entry.sources.some((source) => /timeout|unavailable|\bok\b/.test(source.text))), fmt(meAt.map(({ width, sources }) => ({ width, sources }))));
+	});
+
+	const learnedItems = {
+		preferences: [{ text: "오전 회의는 피하기", evidence: ["세션 3건: 오전 일정을 미룸"] }, { text: "보고는 짧게", evidence: ["세션 2건: 요약을 다시 요청"] }],
+		corrections: [{ text: "금요일은 가볍게", evidence: ["금요일 메시지 9건"] }],
+	};
+	const profileFile = path.join(ownerDir, "profile.json");
+	await part("I10 me profile: what the chief learned is drawn", async () => {
+		const chiefSession = sessions().findLast((entry) => entry.personaId === "chief")?.sessionId;
+		const learned = await cmd(main, "owner.learn", learnedItems, { sessionId: chiefSession });
+		const drawnItems = [];
+		for (const next of SIZES) {
+			await open(next);
+			await boardDrawn();
+			drawnItems.push({ width: next.width, items: (await meDrawn()).items });
+		}
+		const texts = [...learnedItems.preferences, ...learnedItems.corrections].map((entry) => entry.text);
+		check("I10 me profile: after the chief's owner.learn, at 390 and 1440 three [data-profile-item] rows show their text and 삭제", learned.status === 200 && learned.body.result?.added === 3 && drawnItems.every((entry) => entry.items.length === 3 && fmt(entry.items.map((row) => row.text).sort()) === fmt([...texts].sort()) && entry.items.every((row) => row.remove === "삭제")), fmt({ learned: learned.body, drawnItems }));
+	});
+
+	await part("I10 me forget: 삭제 removes an item", async () => {
+		await open(PHONE);
+		await boardDrawn();
+		const row = '#meBody [data-profile-item][data-list="preferences"]';
+		const target = await ev(`document.querySelector(${fmt(row)}).dataset.text`);
+		mark = (await posts()).length;
+		await click(`${row} [data-forget]`);
+		const asked = await ev(`({ confirm: document.querySelector(${fmt(`${row} [data-forget-confirm]`)})?.textContent ?? null, dialog: document.querySelector("dialog[open]") !== null })`);
+		const before = (await posts(mark)).length;
+		await click(`${row} [data-forget-confirm]`);
+		await waitFor(`![...document.querySelectorAll("#meBody [data-profile-item]")].some((node) => node.dataset.text === ${fmt(target)})`, "the forgotten row leaves");
+		made = await posts(mark);
+		const profile = readJson(profileFile);
+		check("I10 me forget: 삭제 asks inline with no dialog and posts nothing; its confirm sends one owner.forget, the row is gone and profile.json no longer lists it", asked.confirm === "삭제" && !asked.dialog && before === 0 && made.length === 1 && made[0].body.verb === "owner.forget" && fmt(made[0].body.args) === fmt({ list: "preferences", text: target }) && made[0].status === 200
+			&& !profile.preferences.some((entry) => entry.text === target) && profile.forgotten.some((entry) => entry.text === target), fmt({ target, asked, before, made: made.map((entry) => [entry.body.verb, entry.body.args, entry.status]) }));
+	});
+
+	const formTitle = "설계 검토";
+	await part("I10 goal form: 내 시간(분)", async () => {
+		// 목표 설정 shows on a team without a quarter, month or week goal.
+		for (const goal of (await get("/api/org/state")).orgs.find((org) => org.id === "org-1").goals.filter((entry) => entry.period !== "year")) {
+			await ok(main, "goal.remove", { org: "org-1", id: goal.id });
+		}
+		for (const next of [DESK, PHONE]) {
+			await open(next);
+			await boardDrawn();
+			await click('[data-goal-setup="org-1"]');
+			await setValue("dialog[open] [name=period]", "week");
+			await setValue("dialog[open] [name=title]", formTitle);
+			await setValue("dialog[open] [name=ownerMinutes]", "30");
+			// The sheet is fixed: at the top of the page its box is where the picture is cut.
+			await ev("(() => { scrollTo(0, 0); return true; })()");
+			await shot("me-goal-form", "dialog[open]");
+			if (next === DESK) await click("dialog[open] button[type=button]");
+		}
+		mark = (await posts()).length;
+		await click("dialog[open] [type=submit]");
+		await waitFor("!document.querySelector('dialog[open]') && document.querySelector('[data-org=org-1] [data-goal]') !== null", "the week goal line");
+		made = (await posts(mark)).filter((entry) => entry.body.verb === "goal.set");
+		const line = await ev("document.querySelector('[data-org=org-1] [data-goal]').textContent");
+		check("I10 goal form: 주간 목표 with 내 시간(분) 30 sends one goal.set whose goal has ownerMinutes 30, and the goal line shows 내 시간 30분", made.length === 1 && made[0].status === 200 && made[0].body.args.goal.period === "week" && made[0].body.args.goal.ownerMinutes === 30 && made[0].body.args.goal.title === formTitle && line.includes(formTitle) && line.includes("내 시간 30분"), fmt({ made: made.map((entry) => [entry.status, entry.body.args]), line }));
+	});
+
+	await part("I10 placement: the chief's placements in 일정", async () => {
+		const weekplan = await docketSession("chief", "weekplan", "the chief's weekplan docket launches");
+		await until(() => launches().some((line) => line.message === `org-docket ${weekplan.docket.id}`), "the launch line of the weekplan docket");
+		const { facts } = await get(`/api/org/dockets/${weekplan.docket.id}?session=${encodeURIComponent(weekplan.session)}`);
+		const placements = facts.proposal.placements.map(({ org, goalId, start, end }) => ({ org, goalId, start, end }));
+		const filed = await cmd(main, "week.place", { week: facts.week.key, placements }, { sessionId: weekplan.session });
+		const state = await get("/api/org/state");
+		const chiefItems = (await get("/api/org/calendar")).items.filter((entry) => entry.source === "chief");
+		const teamName = (id) => state.orgs.find((org) => org.id === id)?.name;
+		const rows = [];
+		for (const next of SIZES) {
+			await open(next);
+			await boardDrawn();
+			rows.push({ width: next.width, rows: await ev(`[...document.querySelectorAll("#calendarBody [data-owner-time]")].map((row) => ({ id: row.dataset.id, chip: [...row.querySelectorAll(".chip")].map((chip) => chip.textContent), title: row.querySelector(".title")?.textContent ?? null, meta: row.querySelector(".meta")?.textContent ?? null }))`) });
+			await shot("me-calendar", "#calendar");
+		}
+		const matches = (row) => {
+			const entry = chiefItems.find((candidate) => candidate.id === row.id);
+			return entry && row.chip.includes("내 시간") && row.title === entry.title && row.meta?.includes(teamName(entry.org));
+		};
+		check("I10 placement: the chief's week.place with the proposal is accepted and at 390 and 1440 each placement is a [data-owner-time] row with 내 시간, its goal title and its team", filed.status === 200 && placements.length > 0 && chiefItems.length === placements.length && chiefItems.every((entry) => entry.goalId && entry.week === facts.week.key)
+			&& rows.every((entry) => entry.rows.length === placements.length && entry.rows.every(matches)), fmt({ filed: filed.body, placements: placements.length, chiefItems: chiefItems.map(({ id, org, goalId, title }) => ({ id, org, goalId, title })), rows }));
+	});
+
+	await part("I10 unplaced: the line names what did not fit", async () => {
+		const bigTitle = "긴 자료 정리";
+		await ok(main, "goal.set", { org: "org-1", goal: { id: "qa-owner-big", period: "week", title: bigTitle, weight: 2, ownerMinutes: 6000 } });
+		await until(async () => (await get("/api/org/state")).owner.week.unplaced.some((entry) => entry.goalId === "qa-owner-big"), "the long goal is unplaced");
+		const lines = [];
+		for (const next of SIZES) {
+			await open(next);
+			await boardDrawn();
+			const drawnMe = await meDrawn();
+			lines.push({ width: next.width, unplaced: drawnMe.unplaced, overflow: drawnMe.overflow, routine: drawnMe.routine.length });
+			await shot("me", "#me");
+		}
+		check("I10 unplaced: with a 6000-minute week goal, at 390 and 1440 [data-unplaced] names its title", lines.every((entry) => entry.unplaced?.startsWith("못 놓은 내 시간: ") && entry.unplaced.includes(bigTitle)), fmt(lines));
+		check("I10 width: at 390 the page does not scroll sideways with 나 drawn", lines[0].width === 390 && lines[0].routine > 0 && !lines[0].overflow, fmt(lines[0]));
+	});
 
 	// ===== S15: no console error at either width =====================================================
 	console.log("\n== S15 console errors");
