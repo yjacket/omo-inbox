@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
+import { surveyFixture } from "./helpers/org-observe.mjs";
 import { OWNER, PLAN, REPORT, setup as setupKernel } from "./helpers/org-world.mjs";
 import * as client from "../src/client.mjs";
 import { runOrg } from "../src/org/cli.mjs";
@@ -45,16 +46,16 @@ function fakeTimers(clock) {
 	};
 }
 
-async function setup(t) {
+async function setup(t, { orgHome, at = START } = {}) {
 	const tmp = makeTmpHome("org-cli-");
 	const home = path.join(tmp.home, "inbox");
 	const webDir = path.join(tmp.home, "web");
-	const orgDir = path.join(tmp.home, "org");
+	const orgDir = orgHome ?? path.join(tmp.home, "org");
 	const modelSink = path.join(tmp.home, "model");
 	const launchSink = path.join(tmp.home, "launches.jsonl");
 	fs.mkdirSync(webDir, { recursive: true });
 	fs.mkdirSync(modelSink, { recursive: true });
-	const clock = { at: START };
+	const clock = { at };
 	const timers = fakeTimers(clock);
 	const server = createServer({
 		home,
@@ -626,4 +627,20 @@ test("org docket show reads survey projects and its seven-by-24 routine", async 
 	assert.equal(kind, "survey");
 	assert.deepEqual(facts.recent.projects, [project]);
 	assert.deepEqual(facts.routine.table, table);
+});
+
+test("org docket show prints the chief survey from three observed session files", async (t) => {
+	const { w, survey } = await surveyFixture(t);
+	const { sessionId } = w.launches.find(({ message }) => message === `org-docket ${survey.id}`);
+	const ctx = await setup(t, { orgHome: w.home, at: w.clock });
+	const { code, stdout, stderr } = await bin(ctx, ["org", "docket", "show", survey.id], { INBOX_SESSION: sessionId });
+	assert.equal(code, 0, stderr);
+	const { id, kind, facts: { recent, routine } } = JSON.parse(stdout);
+	assert.equal(id, survey.id);
+	assert.equal(kind, "survey");
+	assert.equal(recent.projects.reduce((sum, { sessions }) => sum + sessions, 0), 3);
+	assert.equal(routine.table.length, 7);
+	assert.ok(routine.table.every((row) => row.length === 24));
+	// Four owner messages fall inside the fixture's 30-day window; the fifth does not.
+	assert.equal(routine.table.flat().reduce((sum, count) => sum + count, 0), 4);
 });
