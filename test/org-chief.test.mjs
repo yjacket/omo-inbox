@@ -106,9 +106,9 @@ const proxy = (extra = {}, { item = ITEM, usage = USAGE, choice = "yes" } = {}) 
 
 test("VERBS_BY_ACTOR lists the actor kinds of the Contracts for every verb", () => {
 	const table = {
-		owner: "registry.init registry.addRemote registry.rename registry.update persona.hire persona.fire team.add team.rename team.remove startup.resume work.draft work.revise work.confirm work.cancel work.heard work.open reminder.heard proposal.later proposal.signal topic.move calendar.sync policy.set kernel.resume owner.forget",
+		owner: "registry.init registry.addRemote registry.rename registry.update persona.hire persona.fire team.add team.rename team.remove startup.resume work.draft work.revise work.confirm work.cancel work.heard work.open reminder.heard proposal.later proposal.signal topic.move calendar.sync policy.set kernel.resume owner.forget inquiry.open inquiry.heard",
 		"owner head": "goal.set goal.remove calendar.put calendar.remove budget.set",
-		system: "work.route work.deliver work.remind work.overdue work.reassign work.join proposal.reopen calendar.import docket.create docket.launched docket.fail",
+		system: "work.route work.deliver work.remind work.overdue work.reassign work.join proposal.reopen calendar.import docket.create docket.launched docket.fail inquiry.expire inquiry.noticed",
 		head: "work.assign work.split work.check",
 		"head role": "work.ack work.progress work.coord work.report proposal.revise",
 		"chief head role": "work.note",
@@ -120,7 +120,7 @@ test("VERBS_BY_ACTOR lists the actor kinds of the Contracts for every verb", () 
 		"chief head owner system": "work.hold work.resume",
 		"head role system": "proposal.open",
 		"owner system": "proposal.shown improve.run improve.rollback kernel.pause telemetry.record",
-		chief: "proposal.escalate survey.report owner.learn",
+		chief: "proposal.escalate survey.report owner.learn inquiry.answer",
 		"chief consultant head owner role": "persona.skills",
 	};
 	const expected = Object.fromEntries(

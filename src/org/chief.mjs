@@ -100,6 +100,11 @@ export const VERBS_BY_ACTOR = {
 	"improve.rollback": OWNER_SYSTEM,
 	"kernel.pause": OWNER_SYSTEM,
 	"kernel.resume": OWNER,
+	"inquiry.open": OWNER,
+	"inquiry.answer": { chief: always },
+	"inquiry.expire": SYSTEM,
+	"inquiry.heard": OWNER,
+	"inquiry.noticed": SYSTEM,
 	"docket.done": { chief: docketPersona, head: docketPersona, role: docketPersona, consultant: docketPersona },
 	"docket.create": SYSTEM,
 	"docket.launched": SYSTEM,
@@ -201,6 +206,10 @@ function consultFacts({ survey, registry, policy, modelOptions, limits, previous
 }
 
 const FACTS = {
+	inquiry({ docket, owner }) {
+		const { intent, talk } = docket.facts;
+		return { intent, talk, askedAt: docket.createdAt, routine: routineFacts(owner), profile: profileTexts(owner) };
+	},
 	profile({ docket, summary, owner }) {
 		return {
 			day: docket.facts.day,

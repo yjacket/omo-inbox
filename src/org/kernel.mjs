@@ -11,6 +11,7 @@ import { budgetRefusal, canChangeRetryBarrier, planDispatch } from "./dispatch.m
 import { buildExport, toSlots, validateImport } from "./export.mjs";
 import { rank, removeGoal, setGoal } from "./goals.mjs";
 import { applyCycle, isDue as improveDue, prepareCycle, rollback } from "./improve.mjs";
+import { changeInquiry, chiefView, conversationInquiries, openInquiry, planInquiries } from "./inquiry.mjs";
 import { cancel as cancelDraft, CHIEF_ORDER_CODE, CONSULTANT_ORDER_CODE, confirm as confirmDraft, createDraft, revise as reviseDraft } from "./intake.mjs";
 import { normalizePlan, PLAN_LIMITS, planChanges, planDigest, planWording, validatePlan } from "./orgplan.mjs";
 import { mergeProfile, profileKey, profileText, routineSummary, usableRoutine, validateProfile } from "./owner.mjs";
@@ -219,6 +220,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	const exists = () => fs.existsSync(P.registry);
 	const paused = () => fs.existsSync(P.paused);
 	const registryData = () => readJson(P.registry, null);
+	const activeChief = (registry) => registry.personas.find((p) => p.kind === "chief" && p.state === "active");
 	const policyNow = () => loadPolicy(readJson(P.policy, {}));
 	const recordOf = (fileOf, id) => (typeof id === "string" && RECORD_ID.test(id) ? readJson(fileOf(id), null) : null);
 	const itemOf = (id) => recordOf(P.workFile, id);
@@ -953,12 +955,15 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (error.code === "busy") {
 				for (const key of ["workIds", "sessionIds", "personaIds", "proposalIds"]) if (error[key]) result[key] = error[key];
 			}
-			if (DAMAGE.has(error.code)) return result;
+			// A rejected answer must not write even a receipt or telemetry.
+			if (DAMAGE.has(error.code) || command.verb === "inquiry.answer") return result;
 			receipt(command, at, result);
 			recordTelemetry(command, at, tx.meta, result, []);
 			return result;
 		}
 		const result = { ok: true, result: outcome };
+		// Matching an already open intent is a lookup, not another command on the docket.
+		if (command.verb === "inquiry.open" && outcome.existing) return result;
 		if (LIFECYCLE.has(command.verb)) return publishStructure(tx, result);
 		if (command.verb === "proposal.answer") {
 			const stoppedSessionIds = [];
@@ -1115,6 +1120,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		const handler = Object.hasOwn(HANDLERS, verb) ? HANDLERS[verb] : null;
 		if (!handler) fail("bad_verb", `unknown verb ${verb}`);
 		const registry = tx.read(P.registry, null);
+		if (!registry && verb === "inquiry.open" && actor.kind === "owner") fail("no_chief");
 		if (!registry) fail("no_registry", "registry.json does not exist");
 		if (PERSONA_KINDS.has(actor.kind) && paused()) fail("paused", "the organization is paused");
 		const ctx = { tx, actor, args, at: tx.at, policy: policyNow(), registry, sessionId: typeof tx.command.sessionId === "string" ? tx.command.sessionId : null };
@@ -1632,6 +1638,16 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				await (isRunning ?? launcher.isRunning)(sessionId)) sessionIds.push(sessionId);
 		}
 		return sessionIds;
+	}
+
+	function inquiryVerb(ctx) {
+		const { verb } = ctx.tx.command;
+		const next = changeInquiry(verb, ctx.docket, ctx);
+		const docketId = next.id;
+		if (next !== ctx.docket) ctx.tx.put(P.docketFile(docketId), next);
+		if (verb === "inquiry.heard") return { docketId, toldAt: next.toldAt };
+		if (verb === "inquiry.noticed") return { docketId };
+		return { docketId, state: next.state };
 	}
 
 	const HANDLERS = {
@@ -2250,8 +2266,31 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			return { paused: false };
 		},
 
+		async "inquiry.open"({ args, registry, at, policy, tx }) {
+			const chief = activeChief(registry);
+			const refusal = chief && budgetRefusal(chief, { orgs: registry.orgs, usage: usageFor(registry, policy, at), policy, chief });
+			const decision = openInquiry(args, {
+				id: tx.makeId("k"), at, chief, paused: paused(), dockets: allDockets(), refusal,
+				proposals: refusal ? allProposals() : [], period: periodStart(at, tzOffsetMin(policy.tz)),
+			});
+			if ("card" in decision) {
+				const card = decision.card;
+				if (card) await runLogged({ commandId: `owner-${digest(["proposal.open", card])}`, actor: SYSTEM, verb: "proposal.open", args: card });
+				fail("chief_budget");
+			}
+			const { docket, existing } = decision;
+			if (!existing) tx.put(P.docketFile(docket.id), docket);
+			tx.meta.org = docket.org;
+			return { docketId: docket.id, state: docket.state, existing };
+		},
+		"inquiry.answer": inquiryVerb,
+		"inquiry.expire": inquiryVerb,
+		"inquiry.heard": inquiryVerb,
+		"inquiry.noticed": inquiryVerb,
+
 		"docket.create"(ctx) {
 			const docket = ctx.args.docket;
+			if (docket?.kind === "inquiry") fail("bad_docket");
 			if (!isPlain(docket) || typeof docket.id !== "string" || !RECORD_ID.test(docket.id)) fail("bad_docket", "a docket with an id is required");
 			if (!docketOf(docket.id)) ctx.tx.put(P.docketFile(docket.id), docket);
 			ctx.tx.meta = { ...ctx.tx.meta, org: docket.org, workId: docket.workId ?? null, proposalId: docket.proposalId ?? null };
@@ -2266,8 +2305,12 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (ctx.args.launch !== undefined) launchIn(ctx, ctx.args.launch, docket.personaId, { docketId: docket.id });
 			return { docketId: docket.id, state: next.state };
 		},
-		"docket.fail": docketVerb(() => ({ state: "failed" })),
+		"docket.fail": docketVerb((docket) => {
+			if (docket.kind === "inquiry" && docket.state !== "launched") fail("bad_state");
+			return { state: "failed" };
+		}),
 		"docket.done": docketVerb((docket, ctx) => {
+			if (docket.kind === "inquiry") fail("bad_state");
 			if (ctx.args.ask !== undefined) {
 				if (docket.kind !== "route" || ctx.actor.kind !== "head") fail("bad_state");
 				askForRoute(ctx, itemOf(docket.workId), ctx.args.ask);
@@ -2424,13 +2467,16 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			return false;
 		}
 	}
+	function noticeDue(policy, at, urgency) {
+		return nextNudgeAt({ nowMs: at, quiet: policy.nudge.quiet, tzOffsetMin: tzOffsetMin(policy.tz), routine: routineNow(), urgency }) <= at;
+	}
 	async function startupStep(policy, at) {
 		const before = readJson(P.startup, null);
 		const plan = planStartup({ registry: registryData(), proposals: allProposals(), dockets: allDockets(), state: before, nowMs: at });
 		for (const docket of plan.dockets) await runLogged(commandFor({ type: "docket", docket }, at));
 		let state = plan.state;
 		for (const notice of plan.notices) {
-			if (nextNudgeAt({ nowMs: at, quiet: policy.nudge.quiet, tzOffsetMin: tzOffsetMin(policy.tz), routine: routineNow(), urgency: notice.urgency }) > at) continue;
+			if (!noticeDue(policy, at, notice.urgency)) continue;
 			if (await deliverNotice(notice)) state = { ...state, noticed: { ...state.noticed, [notice.key]: at } };
 		}
 		if (!isDeepStrictEqual(before, state)) writeJsonIfChanged(P.startup, state);
@@ -2447,7 +2493,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			await runEffect({ kind: "definitions", message: "owner routine", paths: [], scaffold: true });
 			duty = { v: 1, ...before, routineAt: routine?.to };
 		}
-		const chief = registry.personas.find((p) => p.kind === "chief" && p.state === "active");
+		const chief = activeChief(registry);
 		const out = planOwner({
 			nowMs: at, policy, registry, items: allItems(), events: allEvents(), proposals, dockets,
 			calendar: calendarNow(), goalsByOrg: goalsByOrg(registry), routine, summary: summaryNow(), plan: planNow(), duty,
@@ -2471,6 +2517,18 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		if (!isDeepStrictEqual(before, duty)) writeJsonIfChanged(P.duty, duty);
 	}
 
+	async function inquiryStep(policy, at) {
+		const { commands, notices } = planInquiries({ nowMs: at, dockets: allDockets() });
+		for (const { verb, args } of commands) {
+			await runLogged({ commandId: `inquiry-${digest([verb, args])}`, actor: SYSTEM, verb, args });
+		}
+		for (const { docketId, notice } of notices) {
+			if (!noticeDue(policy, at, notice.urgency) || !await deliverNotice(notice)) continue;
+			// A late answer has a different notice key from the timeout on the same docket.
+			await runLogged({ commandId: `noticed-${notice.key}`, actor: SYSTEM, verb: "inquiry.noticed", args: { docketId } });
+		}
+	}
+
 	async function tickOnce() {
 		if (!exists() || paused()) return;
 		const at = now();
@@ -2478,6 +2536,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		await closeFinished();
 		await startupStep(policy, at);
 		await ownerStep(policy, at);
+		await inquiryStep(policy, at);
 		await dispatch(policy, at);
 
 		const registry = registryData();
@@ -2570,7 +2629,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			const at = now();
 			const policy = policyNow();
 			const { owner, summary } = ownerContext(registry, policy, at);
-			if (!registry) return { paused: false, startup: null, owner, orgs: [], personas: [], counts: {}, openProposals: 0, oldestWaitMs: 0, waiting: [] };
+			if (!registry) return { paused: false, startup: null, owner, chief: null, orgs: [], personas: [], counts: {}, openProposals: 0, oldestWaitMs: 0, waiting: [] };
 			const items = allItems();
 			const dockets = allDockets();
 			const usage = usageFor(registry, policy, at);
@@ -2589,6 +2648,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				paused: paused(),
 				startup: view && { ...view, surveyId: latestSurvey()?.id ?? null, observedAt: summary?.at ?? null },
 				owner,
+				chief: chiefView({ chief: activeChief(registry), nowMs: at, dockets }),
 				orgs: registry.orgs.map((org) => ({
 					...org,
 					goals: goalsOf(org.id),
@@ -2651,6 +2711,9 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			const item = itemOf(id);
 			return item ? { ...item, events: eventsOf(id) } : null;
 		},
+		inquiries({ convId }) {
+			return conversationInquiries({ convId, nowMs: now(), dockets: allDockets() });
+		},
 		async docket(id) {
 			const docket = docketOf(id);
 			if (!docket) return null;
@@ -2676,7 +2739,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				proposals,
 				policy,
 				startup: startupView({ registry, proposals, dockets, state: readJson(P.startup, null) }),
-				...(consult || ["survey", "profile", "weekplan"].includes(docket.kind) ? ownerContext(registry, policy, at, docket.kind) : {}),
+				...(consult || ["survey", "profile", "weekplan", "inquiry"].includes(docket.kind) ? ownerContext(registry, policy, at, docket.kind) : {}),
 				...(docket.kind === "survey" ? { threads: readThreads() } : {}),
 				...(consult ? { survey: latestSurvey(), modelOptions: personaModelOptions(policy), limits: PLAN_LIMITS, previous: previousPlan(proposals), presets: presetFacts(catalogNow()) } : {}),
 			});
