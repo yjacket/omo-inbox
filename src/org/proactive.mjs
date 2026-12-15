@@ -22,6 +22,46 @@ const BUSY_WORK = new Set(["assigned", "active"]);
 const STARTUP_LABELS = { survey: "조사", consult: "컨설팅", plan: "조직안" };
 const BODY_MAX = 500;
 
+const TITLE_MIN = 6;
+
+const cutTitle = (title, cut) => (title.length > cut ? `${title.slice(0, cut - 1)}…` : title);
+
+/**
+ * Every unplaced goal by title with its minutes, in at most `room` characters. Titles longer than the cut are cut to
+ * it, and the cut is the largest that fits (a short title leaves its room to the long ones), never under `least`
+ * characters. `null` when even that does not fit.
+ */
+function unplacedLine(unplaced, room, least) {
+	const head = "못 놓은 내 시간: ";
+	const fixed = head.length + unplaced.reduce((sum, { minutes }) => sum + ` ${minutes}분`.length, 0) + 2 * (unplaced.length - 1);
+	const size = (cut) => fixed + unplaced.reduce((sum, { title }) => sum + Math.min(title.length, cut), 0);
+	if (size(least) > room) return null;
+	// The size grows with the cut, so the largest cut that fits is found by halving.
+	let cut = least;
+	let high = unplaced.reduce((longest, { title }) => Math.max(longest, title.length), least);
+	while (cut < high) {
+		const middle = Math.ceil((cut + high) / 2);
+		if (size(middle) <= room) cut = middle;
+		else high = middle - 1;
+	}
+	return head + unplaced.map(({ title, minutes }) => `${cutTitle(title, cut)} ${minutes}분`).join(", ");
+}
+
+/** More unplaced goals than `room` can name: their count and minutes, the goals that fit, and how many are left. */
+function unplacedSum(unplaced, room) {
+	const total = unplaced.reduce((sum, { minutes }) => sum + minutes, 0);
+	let text = `못 놓은 내 시간 ${unplaced.length}건 ${total}분`;
+	let shown = 0;
+	for (const { title, minutes } of unplaced) {
+		const next = `${text}${shown ? ", " : ": "}${cutTitle(title, TITLE_MIN)} ${minutes}분`;
+		const left = unplaced.length - shown - 1;
+		if (next.length + (left ? ` 외 ${left}건`.length : 0) > room) break;
+		text = next;
+		shown += 1;
+	}
+	return shown > 0 && shown < unplaced.length ? `${text} 외 ${unplaced.length - shown}건` : text;
+}
+
 export const PROFILE_LIMITS = Object.freeze({ items: 20, text: 160, evidence: 200, evidencePerItem: 10, perList: 60, forgotten: 50 });
 
 const atMs = (value) => typeof value === "string" ? Date.parse(value) : value;
@@ -81,22 +121,28 @@ export function briefingOf({ nowMs, tz, day, proposals, items, events, policy, p
 	const hhmm = (ms) => new Date(ms + offset).toISOString().slice(11, 16);
 	const listed = (entries, max, show) => entries.slice(0, max).map(show).join(", ")
 		+ (entries.length > max ? ` 외 ${entries.length - max}건` : "");
-	const lines = [];
+	// Each line but the unplaced one (null here) has a short form, its count, which leaves room when the unplaced goals need it.
+	const parts = [];
 
 	const waiting = proposals.filter((proposal) => proposal.asked === "owner" && isUnanswered(proposal));
 	if (waiting.length > 0) {
 		const firstShown = (proposal) => Math.min(...(proposal.revisions ?? []).flatMap((revision) => (revision.shown ?? []).map(({ at }) => at)));
 		// Never shown is Infinity; two of them compare as NaN and fall to the id.
 		const [first] = waiting.toSorted((a, b) => firstShown(a) - firstShown(b) || byId(a, b));
-		lines.push(`결정 대기 ${waiting.length}건: ${first.question.slice(0, 40)}`);
+		parts.push({ full: `결정 대기 ${waiting.length}건: ${first.question.slice(0, 40)}`, short: `결정 대기 ${waiting.length}건` });
 	}
 
 	const today = placements.map(asPlacement)
 		.filter(({ start, end }) => start >= day.start && start < day.start + DAY_MS && end > nowMs)
 		.toSorted((a, b) => a.start - b.start);
-	if (today.length > 0) lines.push(`오늘 내 시간: ${listed(today, 3, ({ start, end, title }) => `${hhmm(start)}-${hhmm(end)} ${title}`)}`);
+	if (today.length > 0) {
+		parts.push({
+			full: `오늘 내 시간: ${listed(today, 3, ({ start, end, title }) => `${hhmm(start)}-${hhmm(end)} ${title.slice(0, 40)}`)}`,
+			short: `오늘 내 시간 ${today.length}건`,
+		});
+	}
 
-	if (unplaced.length > 0) lines.push(`못 놓은 내 시간: ${listed(unplaced, 12, ({ title, minutes }) => `${title.slice(0, 24)} ${minutes}분`)}`);
+	if (unplaced.length > 0) parts.push(null);
 
 	const newest = new Map();
 	for (const event of events) newest.set(event.workId, Math.max(newest.get(event.workId) ?? -Infinity, event.at));
@@ -105,13 +151,25 @@ export function briefingOf({ nowMs, tz, day, proposals, items, events, policy, p
 		item.state === "hold"
 		|| (item.due != null && atMs(item.due) < nowMs)
 		|| (BUSY_WORK.has(item.state) && (newest.get(item.id) ?? item.updatedAt) < staleBefore)));
-	if (stalled.length > 0) lines.push(`멈춘 일 ${stalled.length}건: ${stalled[0].title.slice(0, 40)}`);
+	if (stalled.length > 0) parts.push({ full: `멈춘 일 ${stalled.length}건: ${stalled[0].title.slice(0, 40)}`, short: `멈춘 일 ${stalled.length}건` });
 
 	// Every stage change of the start-up has its own notice: its line goes with a briefing, it never makes one.
-	if (lines.length === 0) return null;
-	if (startup && startup.stage !== "done") lines.push(`조직 준비: ${STARTUP_LABELS[startup.stage]}${startup.held ? " (대기)" : ""}`);
+	if (parts.length === 0) return null;
+	if (startup && startup.stage !== "done") {
+		const line = `조직 준비: ${STARTUP_LABELS[startup.stage]}${startup.held ? " (대기)" : ""}`;
+		parts.push({ full: line, short: line });
+	}
 
-	return { title: "오늘 브리핑", body: lines.join("\n").slice(0, BODY_MAX) };
+	// No unplaced goal is left out without the line saying so: it takes the room the other lines leave, then the room
+	// their counts leave. The other lines are bounded, so the body stays within BODY_MAX.
+	const title = "오늘 브리핑";
+	const body = (form, unplacedText) => parts.map((part) => part?.[form] ?? unplacedText).join("\n");
+	if (unplaced.length === 0) return { title, body: body("full") };
+	const roomWith = (form) => BODY_MAX - parts.reduce((sum, part) => sum + (part ? part[form].length + 1 : 0), 0);
+	const roomy = unplacedLine(unplaced, roomWith("full"), TITLE_MIN);
+	if (roomy !== null) return { title, body: body("full", roomy) };
+	const tight = roomWith("short");
+	return { title, body: body("short", unplacedLine(unplaced, tight, 2) ?? unplacedSum(unplaced, tight)) };
 }
 
 /** One tick of the chief's proactive duties (5.5). `budget` is called at most once. */

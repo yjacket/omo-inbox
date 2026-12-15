@@ -533,6 +533,14 @@ test("a speech entry 59 s old is still sent", () => {
 	assert.equal(sends[0].text, "old 0");
 });
 
+test("a queued speech entry 61 s old is marked handled and not sent", () => {
+	const queued = queuedSpeech(1, T0);
+	assert.equal(queued.outbox[0].handled, false);
+	const live = reduce(queued, { type: "vendor", event: { type: "state", state: "listening" }, nowMs: T0 + 61_000 });
+	assert.equal(only(live.effects, "send_text").length, 0);
+	assert.deepEqual(live.state.outbox.map((entry) => entry.handled), [true]);
+});
+
 test("a restored outbox with three speech entries 5 minutes old sends only the new utterance", () => {
 	const outbox = [speechEntry("conv-o-t1", T0), speechEntry("conv-o-t2", T0), speechEntry("conv-o-t3", T0)];
 	const restored = initialState("conv-o", { outbox, nowMs: T0 + 5 * MIN });

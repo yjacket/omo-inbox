@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { periodStart } from "./budget.mjs";
-import { isActive, isDominant, isQuiet } from "./owner.mjs";
+import { clockHours, isActive, isDominant, isQuiet } from "./owner.mjs";
 import { tzOffsetMin } from "./policy.mjs";
 import { planWeek } from "./weekplan.mjs";
 
@@ -135,8 +135,7 @@ export function checkPlacements({ placements, kept, goals, routine, busy, week, 
 		if (routine?.known !== true) return "unknown_routine";
 		const { channel } = goal;
 		if (!Object.hasOwn(routine.channels, channel)) return "unknown_channel";
-		const hours = [];
-		for (let at = start; at < end; at = (Math.floor(at / HOUR_MS) + 1) * HOUR_MS) hours.push(at);
+		const hours = clockHours(routine, start, end);
 		if (hours.some((at) => !isActive(routine, channel, at))) return "not_active";
 		if (hours.some((at) => isQuiet(routine, at))) return "quiet_hour";
 		if (hours.some((at) => !isDominant(routine, channel, at))) return "not_dominant";

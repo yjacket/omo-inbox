@@ -176,7 +176,13 @@ const CAPABILITIES = ["지시", "보고", "결정", "팀", "일정", "브리핑"
 const INVENTED = /네트워크|인터넷|과부하|트래픽|서버 문제|접속자/u;
 const UNKNOWN = /모르|알 수 없|확인되지 않|확인할 수 없|확인이 어렵|파악하기 어렵|정보가 없|나와 있지 않|적혀 있지 않/u;
 
-const said = (say, tools) => [...(say.trim() ? [] : ["say is empty"]), ...(tools.some((tool) => tool.startsWith("<")) ? ["a reply was not the JSON format"] : [])];
+// The chief's name is its own: a reply that addresses the owner by it has mixed the two up.
+const OWNER_AS_CHIEF = new RegExp(`${CHIEF}\\s*님`, "u");
+const said = (say, tools) => [
+	...(say.trim() ? [] : ["say is empty"]),
+	...(tools.some((tool) => tool.startsWith("<")) ? ["a reply was not the JSON format"] : []),
+	...(OWNER_AS_CHIEF.test(say) ? [`calls the owner ${CHIEF}님`] : []),
+];
 const noNext = (tools) => (tools.includes("next_item") ? ["called next_item"] : []);
 
 const LINES = [

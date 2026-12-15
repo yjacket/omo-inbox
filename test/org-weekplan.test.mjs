@@ -169,3 +169,15 @@ test("rounds a goal's owner time up to whole slots", () => {
 		unplaced: [],
 	});
 });
+
+test("a slot that reaches into an inactive clock hour is not used in a zone with a half-hour offset", () => {
+	const zone = "+05:30";
+	const weekStart = Date.parse(`2026-12-14T00:00:00${zone}`);
+	const base = { busy: [], weekStartMs: weekStart, nowMs: weekStart, tz: zone, ownerMinutesPerDay: 90, slotMinutes: 90 };
+	const zoned = (hours) => ({ v: 1, tz: zone, from: weekStart - 28 * DAY_MS, to: weekStart, known: true, channels: { here: channel(hours) }, quiet: Array(24).fill(false) });
+	// Slots of 90 minutes from local midnight: 09:00 to 10:30 touches the hours 9 and 10.
+	const half = planWeek({ ...base, goals: [goal("a", { ownerMinutes: 90 })], routine: zoned({ 9: 1 }) });
+	assert.deepEqual([half.placements.length, half.unplaced.map(({ minutes }) => minutes)], [0, [90]]);
+	const whole = planWeek({ ...base, goals: [goal("a", { ownerMinutes: 90 })], routine: zoned({ 9: 1, 10: 1 }) });
+	assert.equal(whole.placements.length, 1);
+});

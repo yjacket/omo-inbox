@@ -23,7 +23,10 @@ test("a finding needs nonempty evidence", () => {
 	assert.deepEqual(validateReport(report), [{ code: "bad_survey", path: "findings.0.evidence" }]);
 });
 
-for (const key of ["TEXT", "ocr", "Url"]) {
+for (const key of ["text", "TEXT", "ocr", "OCR", "url", "Url", "URL"]) {
+	test(`a survey cannot include ${key} at the top level`, () => {
+		assert.deepEqual(validateReport({ ...REPORT, [key]: "data" }), [{ code: "bad_survey", path: key }]);
+	});
 	test(`a survey cannot include ${key} even in nested extra fields`, () => {
 		const report = { ...REPORT, extra: [{ details: { [key]: "data" } }] };
 		assert.deepEqual(validateReport(report), [{ code: "bad_survey", path: `extra.0.details.${key}` }]);

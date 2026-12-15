@@ -1,4 +1,4 @@
-import { isActive, isDominant, isQuiet } from "./owner.mjs";
+import { clockHours, isActive, isDominant, isQuiet } from "./owner.mjs";
 import { tzOffsetMin } from "./policy.mjs";
 
 /**
@@ -23,10 +23,7 @@ function overlaps(start, end, ranges) {
 
 /** Every clock hour the slot touches is the channel's own time: active, not quiet, and no other channel busier. */
 function usable(routine, channel, start, end) {
-	for (let at = start; at < end; at = (Math.floor(at / HOUR_MS) + 1) * HOUR_MS) {
-		if (!isActive(routine, channel, at) || isQuiet(routine, at) || !isDominant(routine, channel, at)) return false;
-	}
-	return true;
+	return clockHours(routine, start, end).every((at) => isActive(routine, channel, at) && !isQuiet(routine, at) && isDominant(routine, channel, at));
 }
 
 export function planWeek({ goals, routine, busy, weekStartMs, nowMs, tz, ownerMinutesPerDay = 90, slotMinutes = 30 }) {

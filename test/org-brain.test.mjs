@@ -1,6 +1,7 @@
 // Kept-alive voice brain (contract G2 section C): fake rpc child, injected timers and clock, no real model or wall clock.
 // Run: node --test test/org-brain.test.mjs
 import { EventEmitter, once } from "node:events";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -22,7 +23,7 @@ function fakeOmo(reply = () => {}) {
 	fake.children = [];
 	fake.impl = (cmd, args, options) => {
 		const child = new EventEmitter();
-		Object.assign(child, { cmd, args, options, sent: [], killed: false, pid: 4000 + fake.children.length });
+		Object.assign(child, { cmd, args, options, sent: [], killed: false, killCalls: 0, pid: 4000 + fake.children.length });
 		child.stdin = new EventEmitter();
 		child.stdin.write = (data) => {
 			for (const line of String(data).split("\n").filter(Boolean)) {
@@ -35,6 +36,7 @@ function fakeOmo(reply = () => {}) {
 		};
 		child.stdout = new EventEmitter();
 		child.kill = () => {
+			child.killCalls += 1;
 			child.killed = true;
 		};
 		child.line = (value) => child.stdout.emit("data", `${typeof value === "string" ? value : JSON.stringify(value)}\n`);
@@ -431,14 +433,10 @@ test("the log carries model and outcome but never the prompt, system text or pat
 	}
 });
 
-test("a warm brain whose process is killed is answered through the one-shot run", async (t) => {
-	const tmp = makeTmpHome("org-brain-");
-	t.after(tmp.cleanup);
-	const fake = fakeOmo((child) => process.nextTick(() => child.emit("exit", 1)));
-	const oneShots = [];
-	const spawnImpl = (cmd, args, options) => {
+function spawnWithOneShot(fake, record) {
+	return (cmd, args, options) => {
 		if (args.includes("rpc")) return fake.impl(cmd, args, options);
-		oneShots.push(args);
+		record(args);
 		const child = new EventEmitter();
 		child.stdout = new EventEmitter();
 		child.kill = () => {};
@@ -448,6 +446,14 @@ test("a warm brain whose process is killed is answered through the one-shot run"
 		});
 		return child;
 	};
+}
+
+test("a warm brain whose process is killed is answered through the one-shot run", async (t) => {
+	const tmp = makeTmpHome("org-brain-");
+	t.after(tmp.cleanup);
+	const fake = fakeOmo((child) => process.nextTick(() => child.emit("exit", 1)));
+	const oneShots = [];
+	const spawnImpl = spawnWithOneShot(fake, (args) => oneShots.push(args));
 	const model = createOrgModel({ env: ENV, exists: EXISTS, spawnImpl, tmpDir: tmp.home, now: () => 0, brain: brain(fake), log: () => {} });
 	const result = await model.complete({ purpose: "intake", warm: true, systemPrompt: SYSTEM, prompt: PROMPT, models: [MODEL], thinking: "off" });
 	assert.deepEqual(result, { ok: true, text: "one-shot answer", model: MODEL, ms: 0, warm: false });
@@ -455,4 +461,53 @@ test("a warm brain whose process is killed is answered through the one-shot run"
 	assert.equal(fake.children[0].killed, true);
 	assert.equal(oneShots.length, 1);
 	assert.equal(oneShots[0][0], "-p");
+});
+
+test("when the reused warm child exits on a later ask, only that turn runs one-shot once", async (t) => {
+	const tmp = makeTmpHome("org-brain-");
+	t.after(tmp.cleanup);
+	const later = "later prompt";
+	const fake = fakeOmo((child, msg) => {
+		if (msg.type === "prompt" && msg.message === later) {
+			process.nextTick(() => {
+				child.line(ok("prompt"));
+				child.line(delta("unfinished warm answer"));
+				child.emit("exit", 1);
+			});
+		} else {
+			autoReply(child, msg);
+		}
+	});
+	const oneShots = [];
+	const spawnImpl = spawnWithOneShot(fake, (args) => {
+		const fileArg = args.find((arg) => arg.startsWith("@"));
+		oneShots.push([args[0], readFileSync(fileArg.slice(1), "utf8")]);
+	});
+	const { setTimer, clearTimer } = fakeTimers();
+	const keptAlive = brain(fake, { setTimer, clearTimer, now: () => 0 });
+	t.after(keptAlive.close);
+	const model = createOrgModel({ env: ENV, exists: EXISTS, spawnImpl, tmpDir: tmp.home, now: () => 0, setTimer, clearTimer, brain: keptAlive, log: () => {} });
+	const request = { purpose: "intake", warm: true, systemPrompt: SYSTEM, models: [MODEL], thinking: "off" };
+	await model.warm(request);
+	assert.deepEqual(await model.complete({ ...request, prompt: PROMPT }), { ok: true, text: `answer: ${PROMPT}`, model: MODEL, ms: 0, warm: true });
+	assert.deepEqual(oneShots, []);
+	assert.deepEqual(await model.complete({ ...request, prompt: later }), { ok: true, text: "one-shot answer", model: MODEL, ms: 0, warm: false });
+	assert.equal(fake.children.length, 1);
+	assert.deepEqual(fake.children[0].sent.filter(({ type }) => type === "prompt").map(({ message }) => message), [PROMPT, later]);
+	assert.deepEqual(oneShots, [["-p", later]]);
+});
+
+test("the default idle timer stops the child after 600000 ms with one kill call", async (t) => {
+	const fake = fakeOmo(autoReply);
+	const { timers, setTimer, clearTimer } = fakeTimers();
+	const b = brain(fake, { setTimer, clearTimer });
+	t.after(b.close);
+	const answer = await ask(b);
+	assert.equal(answer.ok, true);
+	const [child] = fake.children;
+	const active = timers.filter((timer) => !timer.cleared);
+	assert.deepEqual(active.map(({ ms }) => ms), [600000]);
+	assert.equal(child.killCalls, 0);
+	active[0].fn();
+	assert.equal(child.killCalls, 1);
 });
