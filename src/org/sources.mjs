@@ -90,7 +90,7 @@ export function readSources({ text }) {
 				!argv.every((part) => typeof part === "string" && part.trim() !== "" && /^[\x20-\x7e]+$/.test(part))) return refuse("bad_source", "argv");
 			if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 120000) return refuse("bad_source", "timeoutMs");
 			// The id is the owner's name for the source and travels into records, charters and facts: no part of the command may be it.
-			if (argv.some((part) => part.toLowerCase().split(/[@.:/\\=,]/).includes(folded))) return refuse("id_is_machine", "id");
+			if (argv.some((part) => part.toLowerCase().split(/[@.:/\\=,\s]/).includes(folded))) return refuse("id_is_machine", "id");
 			source = { kind, id, argv: [...argv], timeoutMs };
 		} else {
 			const url = loopbackOrigin(entry.url ?? DEFAULT_URL);

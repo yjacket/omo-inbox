@@ -861,7 +861,7 @@ Sources. The owner writes `office/owner/sources.json`. It isn't tracked.
 ```
 - `remote` runs `argv` on this PC with a fixed PowerShell script after it (`powershell.exe -NoProfile -NonInteractive -EncodedCommand <base64>`). The script asks that machine's own Screenpipe. `argv` is 2 to 16 ASCII strings; `timeoutMs` is 1000 to 120000 (default 60000).
 - `screen-here` asks a Screenpipe on this PC. `url` must be `http` on `127.0.0.1`, `localhost` or `[::1]` (default `http://127.0.0.1:3030`).
-- `id` is the owner's name for the source: up to 20 letters, digits, spaces, `_` or `-`. It names the routine channel and the label on screen. `here` is reserved. An id can't be any part of an `argv` entry (the parts between `@ . : / \ = ,`), so a machine name never becomes one.
+- `id` is the owner's name for the source: up to 20 letters, digits, spaces, `_` or `-`. It names the routine channel and the label on screen. `here` is reserved. An id can't be any part of an `argv` entry (the parts between `@ . : / \ = ,` and spaces), so a machine name never becomes one.
 - The file holds no key. Each machine's key stays in that machine's `SCREENPIPE_API_KEY`: the remote script reads it there, and `screen-here` reads it from the observer's environment. A key goes only to the Screenpipe of its own machine.
 - A bad entry is left out and the others stay. Codes: `bad_sources`, `bad_source`, `bad_id`, `reserved_id`, `duplicate_id`, `id_is_machine`, `bad_url`.
 

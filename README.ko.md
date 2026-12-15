@@ -861,7 +861,7 @@ pi.events.on("inbox:action", (event) => {
 ```
 - `remote`는 이 PC에서 `argv` 뒤에 고정된 PowerShell 스크립트(`powershell.exe -NoProfile -NonInteractive -EncodedCommand <base64>`)를 붙여 실행합니다. 스크립트는 그 기계의 Screenpipe에 묻습니다. `argv`는 ASCII 문자열 2개에서 16개, `timeoutMs`는 1000에서 120000(기본 60000)입니다.
 - `screen-here`는 이 PC의 Screenpipe에 묻습니다. `url`은 `127.0.0.1`, `localhost`, `[::1]`의 `http`여야 합니다(기본 `http://127.0.0.1:3030`).
-- `id`는 주인이 붙인 출처 이름입니다: 글자, 숫자, 빈칸, `_`, `-`로 20자까지. 일과의 채널 이름이자 화면 표시입니다. `here`는 쓸 수 없습니다. `argv` 항목의 어느 부분(`@ . : / \ = ,` 사이)과도 같을 수 없어서, 기계 이름은 id가 되지 못합니다.
+- `id`는 주인이 붙인 출처 이름입니다: 글자, 숫자, 빈칸, `_`, `-`로 20자까지. 일과의 채널 이름이자 화면 표시입니다. `here`는 쓸 수 없습니다. `argv` 항목의 어느 부분(`@ . : / \ = ,`와 빈칸 사이)과도 같을 수 없어서, 기계 이름은 id가 되지 못합니다.
 - 파일에는 키가 없습니다. 기계마다 키는 그 기계의 `SCREENPIPE_API_KEY`에 있습니다: 원격 스크립트는 그곳에서, `screen-here`는 관찰기 환경에서 읽습니다. 키는 자기 기계의 Screenpipe로만 갑니다.
 - 잘못된 항목은 빠지고 나머지는 남습니다. 코드: `bad_sources`, `bad_source`, `bad_id`, `reserved_id`, `duplicate_id`, `id_is_machine`, `bad_url`.
 

@@ -85,6 +85,12 @@ function usableProfile(profile) {
 		&& profile.forgotten.every((item) => isPlain(item) && PROFILE_LISTS.includes(item.list) && typeof item.text === "string")));
 }
 
+/** Whether a stored observation has the lists its readers walk. */
+function usableSummary(summary) {
+	const rows = (list, row = isPlain) => list === undefined || (Array.isArray(list) && list.every(row));
+	return isPlain(summary) && rows(summary.sources) && rows(summary.screens, (screen) => isPlain(screen) && rows(screen.apps) && screen.apps !== undefined);
+}
+
 function isPlain(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -243,7 +249,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	}
 	const routineNow = () => ownerRecord(P.routine, usableRoutine);
 	const profileNow = () => ownerRecord(P.profile, usableProfile);
-	const summaryNow = () => ownerRecord(P.observe);
+	const summaryNow = () => ownerRecord(P.observe, usableSummary);
 	const planNow = () => ownerRecord(P.weekplan);
 	const dutyNow = () => ownerRecord(P.duty);
 	/** The stored profile for a write. One that cannot be used is refused and left as it is: the owner may have edited it. */

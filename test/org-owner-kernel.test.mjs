@@ -89,6 +89,22 @@ for (const [name, text] of [
 	});
 }
 
+for (const [name, value] of [
+	["sources that are no list", { v: 1, at: 1, sources: "x" }],
+	["a source that is no object", { v: 1, at: 1, sources: [null] }],
+	["a screen row without its applications", { v: 1, at: 1, screens: [{ id: "work" }] }],
+]) {
+	test(`an observation file with ${name} counts as absent for the state and for docket facts`, async (t) => {
+		const w = await start(t, chiefOnly);
+		plant(w, "observe.json", JSON.stringify(value));
+		await threeTicks(w);
+		const state = await w.kernel.query.state();
+		assert.deepEqual([state.paused, state.owner.sources, state.startup.observedAt], [false, [], null]);
+		assert.equal((await w.kernel.query.docket(byKind(w, "survey")[0].id)).facts.observedAt, null);
+		assert.equal(w.logs.filter((line) => line.includes("office/owner/observe.json")).length, 1);
+	});
+}
+
 test("the same learn with more references than an item keeps changes nothing the second time", async (t) => {
 	const w = await start(t);
 	const evidence = Array.from({ length: 12 }, (_, i) => `e${i}`);

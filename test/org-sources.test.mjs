@@ -60,6 +60,7 @@ for (const [name, entry, code, at] of [
 	["an id equal to the machine", { kind: "remote", id: "QA-SECRET-PC", argv: [EXEC, "--on", "qa-secret-pc"] }, "id_is_machine", "sources[1].id"],
 	["an id that is one part of a machine address", { kind: "remote", id: "QA-SECRET-PC", argv: [EXEC, "me@qa-secret-pc.tail.example"] }, "id_is_machine", "sources[1].id"],
 	["an id given as an option value", { kind: "remote", id: "QA-SECRET-PC", argv: [EXEC, "--on=qa-secret-pc"] }, "id_is_machine", "sources[1].id"],
+	["an id inside a command part that holds spaces", { kind: "remote", id: "QA-SECRET-PC", argv: [EXEC, "me@qa-secret-pc -p 22"] }, "id_is_machine", "sources[1].id"],
 	["a remote url", { kind: "screen-here", id: "기타", url: "http://qa-secret.example:3030" }, "bad_url", "sources[1].url"],
 	["an https url", { kind: "screen-here", id: "기타", url: "https://127.0.0.1:3030" }, "bad_url", "sources[1].url"],
 	["a url that is no url", { kind: "screen-here", id: "기타", url: "QA-SECRET" }, "bad_url", "sources[1].url"],
