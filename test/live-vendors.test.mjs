@@ -290,6 +290,35 @@ function outputDelta(delta, startMs, endMs) {
 	return { type: "session.output_transcript.delta", delta, start_ms: startMs, end_ms: endMs };
 }
 
+function inputDelta(delta, startMs, endMs) {
+	return { type: "session.input_transcript.delta", delta, start_ms: startMs, end_ms: endMs };
+}
+
+/** The page's loop (web/live.js): vendor events go through the reducer one at a time, and a speak_stop interrupts the vendor. */
+function wire(vendor) {
+	const page = { state: reduce(initialState("c1"), { type: "start" }).state, stops: 0 };
+	const queue = [];
+	let draining = false;
+	vendor.on((event) => {
+		queue.push(event);
+		if (draining) return;
+		draining = true;
+		while (queue.length) {
+			const next = reduce(page.state, { type: "vendor", event: queue.shift() });
+			page.state = next.state;
+			for (const effect of next.effects) {
+				if (effect.type !== "speak_stop") continue;
+				page.stops += 1;
+				vendor.interrupt();
+			}
+		}
+		draining = false;
+	});
+	return page;
+}
+
+const turnsOf = (page, role) => page.state.turns.filter((entry) => entry.role === role);
+
 test("openai-live keeps the microphone enabled and owner speech interrupts playback", async () => {
 	const { vendor, events, channel, peer } = await startOpenAi();
 	assert.deepEqual(vendor.capabilities, { fullDuplex: true, bargeIn: true });
@@ -355,6 +384,46 @@ test("openai-live emits owner speech before the listening state", async () => {
 	channel.receive({ type: "session.input_transcript.delta", delta: "wait", start_ms: 100, end_ms: 300 });
 	const at = events.findIndex((event) => event.type === "user_text");
 	assert.deepEqual(events[at + 1], { type: "state", state: "listening" });
+});
+
+test("openai-live: pieces of a question that arrive after its answer started never cut it, in any order; words begun during the answer do", async () => {
+	let seed = 1;
+	const pick = (n) => {
+		seed = (seed * 48271) % 2147483647;
+		return seed % n;
+	};
+	for (let run = 0; run < 200; run += 1) {
+		const barge = run % 2 === 1;
+		const { vendor, channel, clock } = await startOpenAi();
+		const page = wire(vendor);
+		const question = Array.from({ length: 1 + pick(4) }, (_, i) => inputDelta(`q${i} `, i * 400, i * 400 + 300));
+		const answer = Array.from({ length: 2 + pick(4) }, (_, i) => outputDelta(`a${i} `, 2000 + i * 300, 2300 + i * 300));
+		const early = 1 + pick(question.length);
+		const rest = answer.slice(1);
+		let at = 0;
+		for (const piece of question.slice(early)) {
+			at += pick(rest.length - at + 1);
+			rest.splice(at, 0, piece);
+			at += 1;
+		}
+		// The owner talks over the answer until after its last words, so the server stops it there.
+		if (barge) rest.splice(pick(rest.length + 1), 0, inputDelta("잠깐 ", 2100, 5000));
+		const sequence = [...question.slice(0, early), answer[0], ...rest];
+		for (const message of sequence) channel.receive(message);
+		const label = `run ${run}: ${sequence.map((message) => message.delta.trim()).join(" ")}`;
+		const heard = [answer[0], ...rest.slice(0, rest.findIndex((message) => message.delta === "잠깐 "))].filter((message) => message.type === "session.output_transcript.delta");
+		if (barge) {
+			assert.equal(page.stops, 1, label);
+			assert.equal(FakeAudio.last.muted, true, label);
+			assert.deepEqual(turnsOf(page, "assistant").map((entry) => [entry.text, entry.interrupted]), [[heard.map((message) => message.delta).join(""), true]], label);
+			continue;
+		}
+		clock.advance(10000);
+		assert.equal(page.stops, 0, label);
+		assert.equal(FakeAudio.last.muted, false, label);
+		assert.deepEqual(turnsOf(page, "assistant").map((entry) => [entry.text, entry.final, entry.interrupted]), [[answer.map((message) => message.delta).join(""), true, false]], label);
+		assert.equal(turnsOf(page, "owner").map((entry) => entry.text).join(""), question.map((message) => message.delta).join(""), label);
+	}
 });
 
 test("openai-live stop during ICE gathering creates no session", async () => {
@@ -575,6 +644,22 @@ test("gemini-live opens the gate at the owner's next speech or typed text withou
 		assert.deepEqual(assistantTexts(events), ["A", "C"], resume);
 		assert.deepEqual(context.sources.map((source) => source.stopped), [true, false], resume);
 	}
+});
+
+test("gemini-live: owner words transcribed while an answer plays were said before it and never cut it", async () => {
+	const { vendor } = await startGemini();
+	const page = wire(vendor);
+	const socket = FakeSocket.all[0];
+	const context = FakeAudioContext.last;
+	const chunk = Buffer.from(new Int16Array([1, 2]).buffer).toString("base64");
+	socket.receive({ serverContent: { inputTranscription: { text: "팀 " } } });
+	socket.receive({ serverContent: { modelTurn: { parts: [{ inlineData: { data: chunk } }] } } });
+	socket.receive({ serverContent: { inputTranscription: { text: "보여 줘" } } });
+	socket.receive({ serverContent: { outputTranscription: { text: "화면에 띄웠습니다." } } });
+	assert.equal(page.stops, 0);
+	assert.deepEqual(context.sources.map((source) => source.stopped), [false]);
+	assert.equal(socket.sent.some((message) => message.clientContent), false);
+	assert.deepEqual(page.state.turns.map((entry) => [entry.role, entry.text, entry.interrupted]), [["owner", "팀 보여 줘", false], ["assistant", "화면에 띄웠습니다.", false]]);
 });
 
 test("gemini-live toolResult sends a toolResponse and sendText a realtime text", async () => {
