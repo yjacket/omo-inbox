@@ -174,7 +174,6 @@ const modelWords = brainModel.split("/").at(-1).toLowerCase().split(/[-_.]/).fil
 const namesModel = (say) => modelWords.some((word) => say.toLowerCase().includes(word) || (READINGS[word] && say.includes(READINGS[word])));
 const CAPABILITIES = ["지시", "보고", "결정", "팀", "일정", "브리핑", "초안", "세션", "주제", "미루", "화면", "소식"];
 const INVENTED = /네트워크|인터넷|과부하|트래픽|서버 문제|접속자/u;
-const UNKNOWN = /모르|알 수 없|확인되지 않|확인할 수 없|확인이 어렵|파악하기 어렵|정보가 없|나와 있지 않|적혀 있지 않/u;
 
 // The chief's name is its own: a reply that addresses the owner by it has mixed the two up.
 const OWNER_AS_CHIEF = new RegExp(`${CHIEF}\\s*님`, "u");
@@ -196,7 +195,8 @@ const LINES = [
 	["e talking", "지금 대화 중인 거야", (say, tools) => [...said(say, tools), ...noNext(tools)]],
 	["f slow", "이거 뭐 이렇게 오래 걸려? 아까 왜 느렸어?", (say, tools) => [
 		...said(say, tools),
-		...(/\d\s*초/u.test(say) || UNKNOWN.test(say) ? [] : ["neither measured seconds nor 'do not know'"]),
+		// The sixth turn always has the timing line of the turn before: the reply gives its seconds, not only an apology.
+		...(/\d\s*초/u.test(say) ? [] : ["no measured seconds"]),
 		...(INVENTED.test(say) ? [`invented cause (${say.match(INVENTED)[0]})`] : []),
 	]],
 	["g hello", "안녕", (say, tools) => [...said(say, tools), ...noNext(tools)]],
