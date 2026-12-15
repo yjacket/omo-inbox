@@ -43,6 +43,20 @@ function makeRuntime(over = {}) {
 
 const TIMING = { waitMs: 1200, modelMs: 3450, calls: 2 };
 
+test("liveFacts distinguishes live models from the server brain on the same vendor", () => {
+	const execution = (vendor, liveModel) => {
+		const runtime = makeRuntime({ vendor, liveModel, brain: { model: "provider/server", thinking: "low" } });
+		const text = liveFacts({ state: makeState(), runtime, timing: TIMING, nowMs: NOW, tz: TZ });
+		return text.split("[실행]\n")[1].split("\n[시각]")[0].split("\n");
+	};
+	const tail = ["GPT-Live: 사용 중", "Gemini: 쓸 수 있음", "직전 답: 대기 1.2초, 모델 3.5초, 호출 2번"];
+	assert.deepEqual(execution("openai-live"), ["음성: GPT-Live", "두뇌 모델: server (provider), 생각 깊이 low", ...tail]);
+	assert.deepEqual(execution("openai-live", { model: "gpt-live-1.1", backend: "gpt-6-luna" }), [
+		"음성: GPT-Live", "두뇌 모델: gpt-live-1.1 (OpenAI)", "도구 처리 모델: gpt-6-luna (OpenAI)", ...tail,
+	]);
+	assert.deepEqual(execution("gemini-live", { model: "gemini-4-live" }), ["음성: Gemini", "두뇌 모델: gemini-4-live (Google)", ...tail]);
+});
+
 test("liveFacts prints the chief name, role and mission", () => {
 	const text = liveFacts({ state: makeState(), runtime: makeRuntime(), timing: null, nowMs: NOW, tz: TZ });
 	const lines = text.split("\n");

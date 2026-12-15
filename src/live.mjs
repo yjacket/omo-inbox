@@ -18,8 +18,6 @@ import { say as topicSay } from "./org/topics.mjs";
 const OPENAI_SESSIONS_URL = "https://api.openai.com/v1/live/sessions";
 const GEMINI_TOKENS_URL = "https://generativelanguage.googleapis.com/v1beta/auth_tokens";
 const GEMINI_WS_URL = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
-// Responses delegation: "Start with gpt-6-luna" (developers.openai.com/api/docs/guides/live-delegation).
-const OPENAI_BACKEND_MODEL = "gpt-6-luna";
 const PAID = ["openai-live", "gemini-live"];
 const KEY_OF = { "openai-live": "openai", "gemini-live": "gemini" };
 const ORDER = ["openai-live", "gemini-live", "webspeech"];
@@ -296,6 +294,14 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		};
 	}
 
+	function models() {
+		const live = config.live ?? {};
+		return {
+			"openai-live": { model: live.openaiModel ?? "gpt-live-1.1", backend: live.openaiBackendModel ?? "gpt-6-luna" },
+			"gemini-live": { model: live.geminiModel ?? "gemini-4-live" },
+		};
+	}
+
 	function inputVendors() {
 		if (env.INBOX_LIVE_FAKE === "1" || usedMinutes(now()) >= policy().voice.maxMinutesPerDay) return [];
 		const { allowed } = policy().voice;
@@ -320,9 +326,10 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return org.exists() ? org.query.state() : null;
 	}
 
-	async function factsFor(state, vendor) {
+	async function factsFor(state, vendor, liveModel) {
 		const { voice, tz } = policy();
-		const runtime = { vendor, brain: { model: voice.brain.models[0], thinking: voice.brain.thinking }, paid: paidOf(state) };
+		const runtime = { vendor, liveModel, paid: paidOf(state) };
+		if (!liveModel) runtime.brain = { model: voice.brain.models[0], thinking: voice.brain.thinking };
 		return liveFacts({ state: await orgState(), runtime, timing: state.timing ?? null, nowMs: now(), tz });
 	}
 
@@ -700,12 +707,12 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			writeJsonIfChanged(stateFile(convId), state);
 			const { limits } = current;
 			if (!PAID.includes(vendor)) return { vendor, limits };
-			const instructions = dictation === true ? "Listen and transcribe only. Do not answer or call any tools." : [voiceText(), await factsFor(state, vendor), await resumeBlock(convId, state)].filter(Boolean).join("\n\n");
-			const live = config.live ?? {};
+			const liveModel = models()[vendor];
+			const instructions = dictation === true ? "Listen and transcribe only. Do not answer or call any tools." : [voiceText(), await factsFor(state, vendor, liveModel), await resumeBlock(convId, state)].filter(Boolean).join("\n\n");
 			const key = keys()[KEY_OF[vendor]];
 			let answer;
 			try {
-				answer = await paidStart(vendor, { instructions, sdp, dictation, live, key, limits });
+				answer = await paidStart(vendor, { instructions, sdp, dictation, liveModel, key, limits });
 			} catch (error) {
 				if (error.code === "vendor_refused" || error.code === "vendor_unreachable") {
 					state.fallback = { from: vendor, reason: fallbackReason(error.status), at: now() };
@@ -722,15 +729,15 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	}
 
 	/** Mints the paid vendor's short-lived session; the key goes to the vendor and nowhere else. */
-	async function paidStart(vendor, { instructions, sdp, dictation, live, key, limits }) {
+	async function paidStart(vendor, { instructions, sdp, dictation, liveModel, key, limits }) {
 		if (vendor === "openai-live") {
 			const tools = dictation === true ? [] : toolSchemas().map((tool) => ({ type: "function", ...tool }));
 			const result = await post(OPENAI_SESSIONS_URL, { authorization: `Bearer ${key}` }, {
 				session: {
-					model: live.openaiModel ?? "gpt-live-1.1",
+					model: liveModel.model,
 					instructions,
-					audio: { output: { voice: live.openaiVoice ?? "noeul" } },
-					delegation: { type: "responses", responses: { model: live.openaiBackendModel ?? OPENAI_BACKEND_MODEL, instructions, tools, tool_choice: "auto" } },
+					audio: { output: { voice: config.live?.openaiVoice ?? "noeul" } },
+					delegation: { type: "responses", responses: { model: liveModel.backend, instructions, tools, tool_choice: "auto" } },
 				},
 				transport: { type: "webrtc", sdp },
 			}, key);
@@ -744,7 +751,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		}, key);
 		const setup = {
 			setup: {
-				model: `models/${live.geminiModel ?? "gemini-4-live"}`,
+				model: `models/${liveModel.model}`,
 				generationConfig: { responseModalities: ["AUDIO"] },
 				systemInstruction: { parts: [{ text: instructions }] },
 				...(dictation === true ? {} : { tools: [{ functionDeclarations: toolSchemas() }] }),
@@ -900,5 +907,5 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return { turns: readTurns(convId), draft: state.draft, topic: await topicOf(), decisions, decision: decisions.at(-1) ?? null };
 	}
 
-	return { choose, inputVendors, session, sessionEnded, tool, appendTurn, turn, greet, watch, policyChanged, draftClosed, conversation, close };
+	return { choose, inputVendors, models, session, sessionEnded, tool, appendTurn, turn, greet, watch, policyChanged, draftClosed, conversation, close };
 }

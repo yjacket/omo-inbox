@@ -1119,10 +1119,11 @@ function drawSettings() {
 				{ class: "rows" },
 				...VENDORS.map((vendor) => {
 					const on = allowed.includes(vendor.kind);
+					const liveModel = data.state.liveModels?.[vendor.kind]?.model;
 					return h(
 						"label",
 						{ class: "row ctl-row" },
-						h("span", { class: "title" }, vendor.label),
+						h("span", { class: "title" }, vendor.label, liveModel ? h("span", { class: "meta" }, ` · ${liveModel}`) : null),
 						h(
 							"span",
 							{ class: "switch" },
@@ -1136,7 +1137,7 @@ function drawSettings() {
 		),
 		noteLine(key),
 		h("div", { class: "rows" },
-			h("label", { class: "row" }, h("span", { class: "title" }, "대화 모델"), model)),
+			h("label", { class: "row" }, h("span", { class: "title" }, "브라우저 음성 모델"), model)),
 		noteLine(modelAction),
 		...pauseGroup(),
 	];

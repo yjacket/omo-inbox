@@ -1251,6 +1251,33 @@ test("D7 the resume block holds only turns of the last 30 minutes", async (t) =>
 	assert.deepEqual(roleLines(resumeOf(ctx.completes[0].prompt)), ["owner: 29분 전", "owner: 새말"]);
 });
 
+for (const [scenario, live, model, backend] of [
+	["defaults", {}, "gpt-live-1.1", "gpt-6-luna"],
+	["overrides", { openaiModel: "custom-live", openaiBackendModel: "custom-tools" }, "custom-live", "custom-tools"],
+]) {
+	test(`D8 GPT-Live ${scenario} match the instructions while typed turns keep the server brain`, async (t) => {
+		const ctx = setup({ keys: { openai: OPENAI_KEY }, config: { live } });
+		t.after(ctx.cleanup);
+		await start(ctx, "c1", "openai-live", { sdp: "v=0" });
+		const { session } = ctx.fetches[0].body;
+		assert.equal(session.model, model);
+		assert.equal(session.delegation.responses.model, backend);
+		await ctx.live.turn({ convId: "c1", turnId: "typed", text: "안녕" });
+		assert.ok(ctx.completes[0].prompt.includes("음성: GPT-Live\n두뇌 모델: gpt-6-luna-fast (chatgpt-subscription), 생각 깊이 off"));
+		assert.ok(session.instructions.includes(`두뇌 모델: ${model} (OpenAI)\n도구 처리 모델: ${backend} (OpenAI)`), session.instructions);
+		assert.doesNotMatch(session.instructions, /gpt-6-luna-fast|생각 깊이/);
+	});
+}
+
+test("D8 Gemini setup and instructions share the configured live model", async (t) => {
+	const ctx = setup({ keys: { gemini: GEMINI_KEY }, config: { live: { geminiModel: "custom-gemini" } } });
+	t.after(ctx.cleanup);
+	const answer = await start(ctx, "c1", "gemini-live");
+	const frame = answer.setup.setup;
+	assert.equal(frame.model, "models/custom-gemini");
+	assert.match(frame.systemInstruction.parts[0].text, /음성: Gemini\n두뇌 모델: custom-gemini \(Google\)\n/);
+});
+
 test("D8 a paid start answered 402 records the fallback, leaves the vendor out for 10 minutes and never shows the key", async (t) => {
 	const ctx = setup({ keys: { openai: OPENAI_KEY }, fetchImpl: async () => ({ ok: false, status: 402, json: async () => ({ error: `no credit on ${OPENAI_KEY}` }) }) });
 	t.after(ctx.cleanup);

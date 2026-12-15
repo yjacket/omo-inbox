@@ -959,6 +959,16 @@ try {
 	for (const next of SIZES) {
 		await open(next, "#settings");
 		await boardDrawn();
+		const labels = await ev(`(() => {
+			const title = (field) => field?.closest("label").querySelector(".title").innerText.trim();
+			const vendor = (kind) => title(document.querySelector('#settingsBody input[data-vendor="' + kind + '"]'));
+			return {
+				model: title(${voiceModelNode}), openai: vendor("openai-live"), gemini: vendor("gemini-live"),
+				overflow: document.documentElement.scrollWidth > innerWidth,
+			};
+		})()`);
+		check(`S12 ${next.width}: browser voice selector and paid model labels fit without sideways overflow`,
+			labels.model === "브라우저 음성 모델" && labels.openai === "GPT-Live · gpt-live-1.1" && labels.gemini === "Gemini · gemini-4-live" && !labels.overflow, fmt(labels));
 		const { modelOptions, policy } = await get("/api/org/state");
 		const before = policy.voice.brain.models;
 		const chosen = modelOptions.models.find((id) => id !== before[0]);
