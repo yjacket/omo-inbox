@@ -618,6 +618,152 @@ test("a restarted kernel does not repeat a once-rule of the sweep", async (t) =>
 	assert.equal(w.notices.filter((notice) => notice.key === `report:${workId}`).length, 1);
 });
 
+const changeGap = { target: "policy.nudge.minGapMin", change: 60, metric: "blocked_on_owner_ms", expect: "down", guardrails: [], rationale: "gap" };
+const improveState = (w) => JSON.parse(fs.readFileSync(path.join(w.home, "improve/state.json"), "utf8"));
+const improvement = (w) => jsonDir(path.join(w.home, "improve/cycles"));
+
+async function thinking(t, stage = "decide") {
+	const hit = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	const w = await setup({ model: { async complete(request) {
+		w.modelCalls.push(request);
+		if (request.purpose === stage && w.modelCalls.length <= 2) {
+			hit.resolve();
+			await release.promise;
+		}
+		return { ok: true, text: request.purpose === "gather" ? "observations" : JSON.stringify(changeGap) };
+	} } });
+	t.after(w.cleanup);
+	await w.ok(OWNER, "policy.set", { key: "improve.minEvents", value: 1, tap: true });
+	w.clock += MIN;
+	const tick = w.tick();
+	await hit.promise;
+	assert.ok(w.commandLines().some((line) => line.verb === "improve.run" && line.result?.ok), "tick released improve.run before thinking");
+	await tick;
+	return { w, release };
+}
+
+for (const stage of ["gather", "decide"]) {
+	test(`improve: during ${stage} commands and ticks dispatch a docket and deliver a notice`, async (t) => {
+		const { w, release } = await thinking(t, stage);
+		const docketId = await queueDocket(w, "dev");
+		const { proposalId } = await w.ok(HEAD, "goal.set", { org: "vlay", goal: GOAL });
+		w.clock += 20 * MIN;
+		await w.tick();
+		assert.ok(w.launches.some(({ message }) => message === `org-docket ${docketId}`));
+		assert.equal(w.noticesFor(`proposal:${proposalId}`).length, 1);
+		await w.ok(DEV, "docket.done", { docketId });
+		assert.deepEqual(await w.ok(OWNER, "improve.run", {}), { result: "running" });
+		assert.equal(w.commandLines().filter((line) => line.verb === "improve.run" && line.result).length, 2);
+		assert.equal(w.modelCalls.length, stage === "gather" ? 1 : 2);
+		assert.equal(fs.existsSync(path.join(w.home, "improve/state.json")), false);
+		const finished = w.kernel.waitForImprovement();
+		release.resolve();
+		await finished;
+		assert.equal(improveState(w).active, 1);
+		assert.deepEqual(improvement(w), [{ target: changeGap.target, before: 45, after: 60, commit: "abc",
+			metric: changeGap.metric, expect: "down", guardrails: [], baseline: { blocked_on_owner_ms: 0 } }]);
+		const applied = w.commandLines().filter((line) => line.verb === "improve.apply");
+		assert.deepEqual(applied.map((line) => line.actor?.kind ?? line.result.result.result), ["system", "changed"]);
+	});
+}
+
+test("improve: owner policy edits during decide win and outsiders cannot submit an apply", async (t) => {
+	const { w, release } = await thinking(t);
+	assert.equal((await w.exec(OWNER, "improve.apply", {})).ok, false);
+	assert.equal((await w.exec(SYSTEM, "improve.apply", {})).code, "forbidden");
+	await w.ok(OWNER, "policy.set", { key: "nudge.minGapMin", value: 90, tap: true });
+	release.resolve();
+	await w.kernel.waitForImprovement();
+	assert.equal(improveState(w).active, null);
+	assert.equal(JSON.parse(fs.readFileSync(path.join(w.home, "policy.json"))).nudge.minGapMin, 90);
+	assert.deepEqual(improvement(w), []);
+});
+
+for (const mode of ["pause", "reject", "restart"]) {
+	test(`improve: ${mode} while thinking leaves no partial state or lock`, async (t) => {
+		const { w, release } = await thinking(t);
+		if (mode === "restart") {
+			w.restart(); // The dead process never returns its decision.
+		} else {
+			if (mode === "pause") {
+				await w.ok(OWNER, "kernel.pause", {});
+				release.resolve();
+			} else release.reject(new Error("decision failed"));
+			await w.kernel.waitForImprovement();
+			assert.equal(w.logs.filter((line) => line.includes(mode === "pause" ? "paused" : "decision failed")).length, 1);
+			if (mode === "pause") await w.ok(OWNER, "kernel.resume", {});
+		}
+		assert.equal(fs.existsSync(path.join(w.home, "improve/state.json")), false);
+		assert.deepEqual(improvement(w), []);
+		w.clock += MIN;
+		await w.tick();
+		await w.kernel.waitForImprovement();
+		assert.equal(improveState(w).active, 1);
+		assert.equal(w.modelCalls.length, 4);
+	});
+}
+
+test("improve: after close a thinking cycle applies nothing, and close waits for the commands already queued", async (t) => {
+	const { w, release } = await thinking(t);
+	const finished = w.kernel.waitForImprovement();
+	const queued = w.exec(OWNER, "work.draft", { to: "개발자", title: "queued before close", body: "b" });
+	await w.kernel.close();
+	assert.ok(w.commandLines().some((line) => line.verb === "work.draft" && line.result?.ok), "close resolved before the queued command finished");
+	await queued;
+	release.resolve();
+	await finished;
+	assert.equal(w.commandLines().some((line) => line.verb === "improve.apply"), false);
+	assert.equal(fs.existsSync(path.join(w.home, "improve/state.json")), false);
+	assert.deepEqual(improvement(w), []);
+});
+
+test("after close a command is refused closed and a tick does nothing", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const docketId = await queueDocket(w, "dev");
+	await w.kernel.close();
+	const lines = w.commandLines().length;
+	assert.equal((await w.exec(OWNER, "work.draft", { to: "개발자", title: "late", body: "b" })).code, "closed");
+	w.clock += 20 * MIN;
+	await w.tick();
+	assert.equal(w.commandLines().length, lines);
+	assert.equal(w.launches.some(({ message }) => message === `org-docket ${docketId}`), false);
+});
+
+test("a policy file that cannot be read does not keep the charters from their refresh", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const voice = path.join(w.home, "voice.md");
+	const text = fs.readFileSync(voice, "utf8");
+	// The file as an older version wrote it: the same text under a lower version mark.
+	const older = text.replace(/ v=(\d+) /, (mark, version) => ` v=${Number(version) - 1} `);
+	assert.notEqual(older, text);
+	fs.writeFileSync(voice, older);
+	fs.writeFileSync(path.join(w.home, "policy.json"), "{");
+	await w.kernel.refreshCharters();
+	assert.equal(fs.readFileSync(voice, "utf8"), text);
+	assert.equal(w.logs.filter((line) => line.includes("policy version")).length, 1);
+});
+
+test("improve: unavailable and unusable answers finish no_change and allow the next due tick", async (t) => {
+	const responses = [{ ok: false }, { ok: true, text: "obs" }, { ok: true, text: "not JSON" }];
+	const w = await setup({ model: { complete: async () => responses.shift() } });
+	t.after(w.cleanup);
+	await w.ok(OWNER, "policy.set", { key: "improve.minEvents", value: 1, tap: true });
+	for (const cycle of [1, 2]) {
+		w.clock += MIN;
+		await w.ok(OWNER, "work.draft", { to: "개발자", title: "test", body: "b" });
+		w.clock += 1440 * MIN;
+		await w.tick();
+		await w.kernel.waitForImprovement();
+		assert.equal(improveState(w).cycle, cycle);
+		assert.equal(improveState(w).active, null);
+		assert.deepEqual(improvement(w), []);
+	}
+	assert.equal(responses.length, 0);
+});
+
 test("improve.run creates no work item and passes only records dated before the run", async (t) => {
 	const prompts = [];
 	const w = await setup({ model: { complete: async (request) => (prompts.push(request), { ok: false, code: "no_model" }) } });
@@ -628,7 +774,9 @@ test("improve.run creates no work item and passes only records dated before the 
 	w.feedback = [{ at: runAt - 1000, text: "느림" }, { at: runAt + 1000, text: "나중" }];
 	const items = w.items().length;
 	const out = await w.ok(OWNER, "improve.run", {});
-	assert.equal(out.result, "no_change");
+	assert.equal(out.result, "started");
+	await w.kernel.waitForImprovement();
+	assert.equal(w.commandLines().find((line) => line.verb === "improve.apply" && line.result).result.result.result, "no_change");
 	assert.equal(w.items().length, items);
 	const records = JSON.parse(prompts[0].prompt).records;
 	assert.ok(records.length >= 22);
@@ -940,6 +1088,7 @@ test("round 2 D1: an export answer without a body is logged, asked again only af
 	await w.tick();
 	assert.equal(w.fetches.length, 1);
 	assert.ok(w.logs.some((line) => line.includes("corp") && line.includes("bad_json")));
+	await w.kernel.waitForImprovement();
 	assert.ok(w.modelCalls.length > 0);
 	await w.tick();
 	assert.equal(w.fetches.length, 1);

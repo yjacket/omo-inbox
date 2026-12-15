@@ -236,6 +236,7 @@ export function world({ fetchImpl, model, notify, notifyBriefing } = {}) {
 				}),
 			git: {
 				init: async () => ({ ok: true, sha: null }),
+			ignore: () => false,
 				commit: async (message, paths) => {
 					w.commits.push({ message, paths });
 					return { ok: true, sha: "abc" };

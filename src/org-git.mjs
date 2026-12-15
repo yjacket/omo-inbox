@@ -53,14 +53,32 @@ export function createOrgGit({ home, spawnImpl = spawn, setTimer = setTimeout, c
 
 	const refused = ({ code }) => ({ ok: false, code });
 
+	/**
+	 * Writes the ignore file when it differs. A home an older version made gets the lines of the newer records, and
+	 * lines the owner added stay, after ours.
+	 */
+	function ignore() {
+		if (!fs.existsSync(path.join(home, ".git"))) return false;
+		const file = orgPaths(home).gitignore;
+		const ours = ignoreText(home);
+		const had = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+		const known = new Set(ours.split("\n"));
+		const added = had.split(/\r?\n/).filter((line) => line.trim() && !known.has(line));
+		const text = ours + added.map((line) => `${line}\n`).join("");
+		if (had === text) return false;
+		fs.writeFileSync(file, text);
+		return true;
+	}
+
 	return {
 		async init() {
 			fs.mkdirSync(home, { recursive: true });
 			const made = await run(["init", "--quiet"]);
 			if (!made.ok) return refused(made);
-			fs.writeFileSync(orgPaths(home).gitignore, ignoreText(home));
+			ignore();
 			return { ok: true, sha: null };
 		},
+		ignore,
 		async commit(message, paths) {
 			// An empty path list would make git take everything that is staged.
 			if (!paths.length) return { ok: true, sha: null };

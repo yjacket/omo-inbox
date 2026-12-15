@@ -163,7 +163,7 @@ checkout 에서:
 | `org calendar put --file`, `org calendar rm <id>`, `org calendar sync --org <id>` | `ok` (`sync`는 그 원격 팀의 내보내기를 바로 가져옴) | 0; 1; 2 |
 | `org export --org <id>` | 내보내기 JSON | 0; 1; 2 |
 | `org metrics [--json]` | 지표마다 한 줄 | 0; 1 |
-| `org improve run`, `org improve show`, `org improve rollback` | `ok <cycle>`, 또는 마지막 주기 | 0; 1; 2 |
+| `org improve run`, `org improve show`, `org improve rollback` | `ok started`, `ok running` 또는 `ok hold`; 마지막 변경 또는 `none`; `ok <cycle>` | 0; 1; 2 |
 | `org add-remote --id <id> --name <name> --base <scheme://host:port>` | `ok <id>` | 0; 1; 2 |
 | `org update <personaId> --file <patch.json>` | `ok <personaId> <rev>` | 0; 1; 2 |
 | `org open <workId>` | `ok <via>` (`work.open`은 그 지시서의 세션을 터미널 탭으로 다시 엽니다) | 0; 1; 2 |
@@ -405,7 +405,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
   paused                   있으면 tick 없음
   .gitignore
 ```
-git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.md`, `goals.json`, `improve/`)과 조사 보고(`office/survey/`), 주인 프로필(`office/owner/profile.json`)만 추적합니다. `.gitignore`에 기록 경로가 들어 있고, 커밋마다 경로를 명시합니다. 새 홈의 `.gitignore`에는 `office/startup.json`과 추적하지 않는 `office/owner/` 파일도 들어 있습니다. `source: "chief"`인 일정 항목은 주간 계획이 놓은 주인의 시간이고 `goalId`, `week`도 답니다.
+git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.md`, `goals.json`, `improve/`)과 조사 보고(`office/survey/`), 주인 프로필(`office/owner/profile.json`)만 추적합니다. `.gitignore`에 기록 경로가 들어 있고, 커밋마다 경로를 명시합니다. `office/startup.json`과 추적하지 않는 `office/owner/` 파일도 들어 있습니다. 서버는 시작할 때마다 `.gitignore`를 최신으로 맞춥니다. 그래서 옛 버전이 만든 홈에서도 이 파일들이 무시됩니다. 주인이 넣은 줄은 그대로 둡니다. `source: "chief"`인 일정 항목은 주간 계획이 놓은 주인의 시간이고 `goalId`, `week`도 답니다.
 
 헌장 층 파일마다 버전 표시가 있습니다. 새 앱의 버전이 더 높으면 파일을 새 글로 다시 쓰고, 옛 글은 git에 남습니다. 버전이 같으면 사실만 합칩니다. 서버는 조직이 시작될 때 한 번 이 점검을 합니다.
 
@@ -797,8 +797,8 @@ pi.events.on("inbox:action", (event) => {
 
 | 키 | 기본값 | 뜻 |
 | --- | --- | --- |
-| `v` | 1 | 파일 형식 버전 |
-| `nudge.quiet` | `auto` | 조용한 시간: `auto`는 주인의 일과를 따름(일과를 모르면 23:00에서 08:00), `{from, to}`는 고정 창, `null`은 없음. 이 버전 전에 만든 홈은 주인이 `auto`로 바꿀 때까지 저장된 창을 씀 |
+| `v` | 2 | 파일 형식 버전 |
+| `nudge.quiet` | `auto` | 조용한 시간: `auto`는 주인의 일과를 따름(일과를 모르면 23:00에서 08:00), `{from, to}`는 고정 창, `null`은 없음. `policy.json`이 `v: 1`인 홈은 그 창을 기본값으로 저장해 둔 것이라, 다음 시작 때 파일이 `v: 2`가 되고 바로 그 창은 `auto`가 됨. 다른 저장값은 그대로 둠 |
 | `nudge.minGapMin` | 45 | 한 결정의 두 재촉 사이 분(최소 5) |
 | `nudge.maxPerDay` | 6 | 하루 푸시 수 |
 | `nudge.vetoMin` | 60 | 총괄에게만 적용되는 기본 거부 시간(분) |
@@ -946,6 +946,10 @@ pi.events.on("inbox:action", (event) => {
 `telemetry/<YYYY-MM>.jsonl`은 id와 열거값만 기록하고 주인의 글은 절대 넣지 않습니다: 명령마다 이벤트 하나, 그리고 `intake.confirmed`, `proposal.answered`, `budget.level` 같은 지표 이벤트. `inbox org metrics`와 `/api/org/metrics`가 읽습니다.
 
 ### Improvement loop
+`inbox org improve run`은 바로 답합니다. `ok started`는 주기를 시작했다는 뜻이고, `ok running`은 이미 진행 중이라는 뜻이며, `ok hold`는 새 텔레메트리 이벤트가 `improve.minEvents`개 미만이라는 뜻입니다. 모델이 작업하는 동안에도 명령과 틱은 계속 처리됩니다. `improve show`와 `improve rollback`은 마지막으로 기록된 변경을 대상으로 합니다.
+
+모델이 답하면 시스템 명령 하나가 먼저 적용 중인 변경을 유지하거나 되돌린 뒤, 그 결과로 정해진 정책에 따라 제안을 검증합니다. 모델에 보여 준 값이 그대로인 대상만 바꿉니다. 값이 달라졌거나 모델에 보여 주지 않은 파일이거나 답을 쓸 수 없으면 `no_change`로 끝납니다. 일시 정지 중에는 적용하지 않습니다. 모델이 작업하는 동안 재시작해도 미완성 변경은 남지 않고, 다음 실행 시점에 틱이 다시 시작할 수 있습니다.
+
 루프는 텔레메트리를 읽고 주기마다 정의 파일 하나를 팀 홈의 커밋으로 바꾸며, 되돌릴 수 있습니다. 연속 3주기가 되돌림 없이 지나기 전까지는 매일, 그 뒤로는 매주 돕니다. 4번째 주기마다 탐색할 수 있고, 이벤트가 최소 20개 필요합니다. 싼 모델이 모으고 최상위 모델이 정합니다. 권한 관문, 개인정보, 예산 상한, 모델 하한, 역할 분리는 루프 밖입니다: `decision`, `export`, `confidential`, `voice.allowed`는 절대 바꾸지 못합니다. `nudge.quiet`가 `"auto"`이면 루프는 `nudge.quiet`를 바꾸지 못합니다.
 
 ### Two PCs

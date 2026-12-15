@@ -5,6 +5,7 @@ import {
 	DEFAULT_POLICY,
 	INVARIANT_KEYS,
 	loadPolicy,
+	migratePolicy,
 	needsTap,
 	policyChangeEffect,
 	policyFor,
@@ -60,7 +61,7 @@ test("loadPolicy returns a fresh copy", () => {
 });
 
 test("DEFAULT_POLICY holds the fixed decision and model values", () => {
-	assert.equal(DEFAULT_POLICY.v, 1);
+	assert.equal(DEFAULT_POLICY.v, 2);
 	assert.equal(DEFAULT_POLICY.tz, "+09:00");
 	assert.equal(DEFAULT_POLICY.confidential, false);
 	assert.deepEqual(DEFAULT_POLICY.decision.owner, ["spend", "irreversible", "public", "hire", "retire", "merge", "goal_change", "budget_change"]);
@@ -225,6 +226,22 @@ test("the default policy follows the routine", () => {
 
 test("the default policy sets 90 owner minutes with 30-minute slots", () => {
 	assert.deepEqual(DEFAULT_POLICY.owner, { minutesPerDay: 90, slotMinutes: 30 });
+});
+
+test("migratePolicy moves a version 1 policy to version 2 once: only the window version 1 stored as its default becomes auto", () => {
+	const v1 = (quiet) => ({ v: 1, tz: "+09:00", nudge: { minGapMin: 45, quiet } });
+	const window = { from: "23:00", to: "08:00" };
+	const input = v1(window);
+	assert.deepEqual(migratePolicy(input), { v: 2, tz: "+09:00", nudge: { minGapMin: 45, quiet: "auto" } });
+	assert.deepEqual(input, v1(window));
+	assert.deepEqual(migratePolicy(v1({ from: "22:00", to: "07:00" })), { v: 2, tz: "+09:00", nudge: { minGapMin: 45, quiet: { from: "22:00", to: "07:00" } } });
+	assert.deepEqual(migratePolicy(v1(null)), { v: 2, tz: "+09:00", nudge: { minGapMin: 45, quiet: null } });
+	// A window chosen in version 2 stays, and a new policy is not version 1.
+	const chosen = { v: 2, nudge: { quiet: window } };
+	assert.equal(migratePolicy(chosen), chosen);
+	const fresh = loadPolicy({});
+	assert.equal(migratePolicy(fresh), fresh);
+	for (const other of [null, "x", { nudge: { quiet: window } }]) assert.equal(migratePolicy(other), other);
 });
 
 test("old policies gain owner defaults without losing a stored fixed window", () => {

@@ -10,13 +10,13 @@ import { buildDigest } from "./digest.mjs";
 import { budgetRefusal, canChangeRetryBarrier, planDispatch } from "./dispatch.mjs";
 import { buildExport, toSlots, validateImport } from "./export.mjs";
 import { rank, removeGoal, setGoal } from "./goals.mjs";
-import { isDue as improveDue, rollback, runCycle } from "./improve.mjs";
+import { applyCycle, isDue as improveDue, prepareCycle, rollback } from "./improve.mjs";
 import { cancel as cancelDraft, CHIEF_ORDER_CODE, CONSULTANT_ORDER_CODE, confirm as confirmDraft, createDraft, revise as reviseDraft } from "./intake.mjs";
 import { normalizePlan, PLAN_LIMITS, planChanges, planDigest, planWording, validatePlan } from "./orgplan.mjs";
 import { mergeProfile, profileKey, profileText, routineSummary, usableRoutine, validateProfile } from "./owner.mjs";
 import { busyOf, checkPlacements, keptOf, ownerGoals, placementItems, planInputs, proposeWeek, remainderOf, weekOf } from "./ownerweek.mjs";
 import { isId, orgPaths } from "./paths.mjs";
-import { loadPolicy, needsTap, policyChangeEffect, policyFor, tappedChanges, tzOffsetMin, validatePolicy, validatePolicyChange } from "./policy.mjs";
+import { loadPolicy, migratePolicy, needsTap, policyChangeEffect, policyFor, tappedChanges, tzOffsetMin, validatePolicy, validatePolicyChange } from "./policy.mjs";
 import { ownerView as ownerState, planOwner, PROFILE_LIMITS } from "./proactive.mjs";
 import { addRevision, addSignal, answer, answeredOption, escalate, isStructureDecision, isUnanswered, later, markShown, nextPlanRevision, openOrgplan, openProposal, optionsOf, reopenDue, REPORT_CHOICES, sendBack, validateDecision, validateOptions } from "./proposals.mjs";
 import { createRegistry, personaModelOptions } from "./registry.mjs";
@@ -187,6 +187,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	const abs = (key) => path.join(home, key);
 	let lastSeq = null;
 	let chain = Promise.resolve();
+	let improvement = null;
+	let closed = false;
 
 
 	/** Commands and ticks run one at a time; the caller still gets every rejection. */
@@ -1026,6 +1028,12 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 
 	function admit(ctx, verb) {
 		const { actor, args, registry } = ctx;
+		if (verb === "improve.apply") {
+			// Only our in-process continuation, never a caller-supplied actor or snapshot.
+			if (actor !== SYSTEM) fail("forbidden");
+			if (paused()) fail("paused", "the organization is paused");
+			return;
+		}
 		if (!ACTOR_KINDS.has(actor.kind)) fail("forbidden", `unknown actor kind ${actor.kind}`);
 		let persona = null;
 		if (PERSONA_KINDS.has(actor.kind)) {
@@ -2134,6 +2142,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		},
 
 		async "improve.run"(ctx) {
+			if (improvement) return { result: "running" };
 			const seams = improveSeams();
 			const state = seams.read("improve/state.json", null);
 			const before = ctx.at - 1;
@@ -2141,16 +2150,30 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			const since = state?.lastRunAt ?? 0;
 			const feedback = (await readFeedback(since)).filter((entry) => entry.at <= before);
 			const records = [...lines, ...allEvents().filter((event) => event.at <= before), ...feedback];
-			const out = await runCycle({ state, metrics: metrics(lines), records, model, policy: ctx.policy, ...seams, now: ctx.at });
-			const touched = [];
-			if (out.result !== "hold") touched.push("improve/state.json");
+			const plan = prepareCycle({ state, metrics: metrics(lines), records, model, policy: ctx.policy, read: seams.read, now: ctx.at });
+			if (plan.result === "hold") return { result: "hold" };
+			// Branch off the queue after the start receipt. Only the apply command rejoins it.
+			improvement = chain.then(plan.think)
+				.then((args) => closed ? undefined : serial(async () => {
+					await recover();
+					return runLogged({ commandId: `improve-apply-${args.cycleId}-${args.now}`, actor: SYSTEM, verb: "improve.apply", args });
+				}))
+				.catch((error) => log(`org kernel: improvement failed: ${error?.message ?? error}`))
+				.finally(() => { improvement = null; });
+			return { result: "started" };
+		},
+		async "improve.apply"(ctx) {
+			const seams = improveSeams();
+			const state = seams.read("improve/state.json", null);
+			const out = await applyCycle(ctx.args, { state, policy: ctx.policy, ...seams });
+			const touched = ["improve/state.json"];
 			if (out.cycle) touched.push(`improve/cycles/${out.cycleId}.json`);
 			if (out.evaluation) {
 				const file = `improve/cycles/${out.evaluation.cycleId}.json`;
 				seams.write(file, { ...seams.read(file, {}), result: out.evaluation.result });
 				touched.push(file);
 			}
-			ctx.tx.definitions(`improve cycle ${out.cycleId ?? "hold"}`, touched, false);
+			ctx.tx.definitions(`improve cycle ${out.cycleId}`, touched, false);
 			return { result: out.result, cycleId: out.cycleId, evaluation: out.evaluation };
 		},
 		async "improve.rollback"(ctx) {
@@ -2458,7 +2481,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		const chief = registry.personas.find((persona) => persona.kind === "chief");
 		const chiefLevel = level(usage.personas[chief.id] ?? 0, chief.budget.usd).level;
 		const overallCap = policy.budget.overallUsd;
-		if (improveDue(state, at) && chiefLevel !== "stop" && (overallCap == null || level(usage.overall, overallCap).level !== "stop")) {
+		if (!improvement && improveDue(state, at) && chiefLevel !== "stop" && (overallCap == null || level(usage.overall, overallCap).level !== "stop")) {
 			// A held cycle writes nothing, so the tick asks only once enough new events exist.
 			const fresh = telemetry.read(-Infinity, at - 1).filter((line) => state?.lastRunAt == null || line.at > state.lastRunAt);
 			if (fresh.length >= policy.improve.minEvents) await runLogged({ commandId: `improve-${at}`, actor: SYSTEM, verb: "improve.run", args: {} });
@@ -2644,11 +2667,28 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 
 	serial(recover).catch((error) => log(`org kernel: recovery failed: ${error.message}`));
 
+	/** After close nothing new is taken: a command is refused, and a tick or a start-up update does nothing. */
+	const refusedClosed = () => Promise.resolve({ ok: false, code: "closed", message: "the organization is closing" });
+	/** A start-up update stands alone: one that fails is logged and the next still runs. */
+	const step = async (name, task) => {
+		try {
+			await task();
+		} catch (error) {
+			log(`org kernel: ${name} failed: ${error?.message ?? error}`);
+		}
+	};
+
 	return {
 		exists,
-		init: (args) => serial(() => init(args)),
+		waitForImprovement: () => improvement ?? Promise.resolve(),
+		/** The end of this kernel's work: a cycle that is still thinking applies nothing, and the promise resolves once every command already queued has finished. */
+		close() {
+			closed = true;
+			return chain;
+		},
+		init: (args) => (closed ? refusedClosed() : serial(() => init(args))),
 		execute: (command) =>
-			serial(async () => {
+			closed ? refusedClosed() : serial(async () => {
 				if (command?.verb === "registry.init" && command.actor?.kind === "owner") return init(command.args);
 				if (typeof command?.verb === "string" && !Object.hasOwn(HANDLERS, command.verb)) {
 					return { ok: false, code: "bad_verb", message: `unknown verb ${command.verb}` };
@@ -2658,9 +2698,21 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			}),
 		query,
 		/** Brings the charter files of an existing home up to this version's text; a scaffold that changes nothing commits nothing. */
-		refreshCharters: () => serial(() => runEffect({ kind: "definitions", message: "charters refreshed", paths: [], scaffold: true })),
+		// What a newer version changed in a home an older version made: the ignore file, the policy's version and the
+		// fixed text of the charters.
+		refreshCharters: () => (closed ? Promise.resolve() : serial(async () => {
+			await step("ignore file update", () => git.ignore());
+			await step("policy version update", async () => {
+				const stored = readJson(P.policy, null);
+				const moved = migratePolicy(stored);
+				if (moved === stored) return;
+				writeJsonIfChanged(P.policy, moved);
+				await runEffect({ kind: "definitions", message: `policy version ${moved.v}`, paths: ["policy.json"] });
+			});
+			return runEffect({ kind: "definitions", message: "charters refreshed", paths: [], scaffold: true });
+		})),
 		tick: () =>
-			serial(async () => {
+			closed ? Promise.resolve() : serial(async () => {
 				await recover();
 				return tickOnce();
 			}),

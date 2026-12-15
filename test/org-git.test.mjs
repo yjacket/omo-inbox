@@ -53,6 +53,32 @@ test("a new home ignores the seven untracked owner files and can commit the owne
 	assert.equal(run("show", "--name-only", "--format=", "HEAD"), "office/owner/profile.json");
 });
 
+test("ignore brings the ignore file of an older home up to date once, and does nothing without a repository", async (t) => {
+	const { git, run, put, paths } = await setup(t);
+	const fresh = fs.readFileSync(paths.gitignore, "utf8");
+	// The file as an older version wrote it: no line for the owner's records.
+	fs.writeFileSync(paths.gitignore, "/ledger/\n/paused\n");
+	put("office/owner/sources.json", "{}");
+	assert.match(run("status", "--porcelain", "--untracked-files=all"), /sources\.json/);
+	assert.equal(git.ignore(), true);
+	assert.equal(fs.readFileSync(paths.gitignore, "utf8"), fresh);
+	assert.doesNotMatch(run("status", "--porcelain", "--untracked-files=all"), /sources\.json/);
+	assert.equal(git.ignore(), false);
+	const bare = makeTmpHome("org-git-none-");
+	t.after(bare.cleanup);
+	assert.equal(createOrgGit({ home: path.join(bare.home, "org") }).ignore(), false);
+	assert.equal(fs.existsSync(path.join(bare.home, "org", ".gitignore")), false);
+});
+
+test("ignore keeps the lines the owner added to the ignore file, after its own", async (t) => {
+	const { git, paths } = await setup(t);
+	const fresh = fs.readFileSync(paths.gitignore, "utf8");
+	fs.writeFileSync(paths.gitignore, "/ledger/\n/notes/\n\n*.bak\n");
+	assert.equal(git.ignore(), true);
+	assert.equal(fs.readFileSync(paths.gitignore, "utf8"), `${fresh}/notes/\n*.bak\n`);
+	assert.equal(git.ignore(), false);
+});
+
 test("a commit holds only the named paths, and no change gives no commit", async (t) => {
 	const { git, run, put } = await setup(t);
 	put("policy.json", "{}\n");

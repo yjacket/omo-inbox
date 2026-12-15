@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
-import { PLAN, REPORT } from "./helpers/org-world.mjs";
+import { OWNER, PLAN, REPORT, setup as setupKernel } from "./helpers/org-world.mjs";
 import * as client from "../src/client.mjs";
 import { runOrg } from "../src/org/cli.mjs";
 import { planStartup } from "../src/org/startup.mjs";
@@ -321,6 +321,42 @@ test("the owner's verbs reach their commands and routes", async (t) => {
 	assert.equal(await good(ctx, ["improve", "show"]), "none");
 	assert.equal(await good(ctx, ["improve", "run"]), "ok hold");
 	await refused(ctx, ["improve", "rollback"], "bad_cycle");
+});
+
+test("improve run prints hold, started and running; show and rollback use the completed cycle", async (t) => {
+	const hit = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	const w = await setupKernel({ model: { async complete({ purpose }) {
+		if (purpose === "gather") return { ok: true, text: "observations" };
+		hit.resolve();
+		await release.promise;
+		return { ok: true, text: JSON.stringify({ target: "policy.nudge.minGapMin", change: 60, metric: "blocked_on_owner_ms", expect: "down", guardrails: [], rationale: "gap" }) };
+	} } });
+	t.after(w.cleanup);
+	async function improve(action) {
+		const lines = [];
+		const code = await runOrg(["improve", action], {
+			sessionOf: () => ({}), uuid: () => crypto.randomUUID(), out: (line) => lines.push(line), err: assert.fail,
+			call: async (method, route, body) => ({ status: 200, json: method === "GET"
+				? { items: w.kernel.query.cycles() } : await w.kernel.execute({ ...body, actor: OWNER }) }),
+		});
+		assert.equal(code, 0);
+		return lines.join("\n");
+	}
+	assert.equal(await improve("run"), "ok hold");
+	await w.ok(OWNER, "policy.set", { key: "improve.minEvents", value: 1, tap: true });
+	w.clock += MIN;
+	const started = improve("run");
+	await hit.promise;
+	assert.equal(w.commandLines().filter((line) => line.verb === "improve.run" && line.result).length, 2);
+	assert.equal(await started, "ok started");
+	assert.equal(await improve("run"), "ok running");
+	assert.equal(await improve("show"), "none");
+	release.resolve();
+	await w.kernel.waitForImprovement();
+	assert.equal(JSON.parse(await improve("show")).after, 60);
+	assert.equal(await improve("rollback"), "ok 1");
+	assert.equal(JSON.parse(await improve("show")).result, "rolled_back");
 });
 
 test("a usage error exits 2 with the usage and sends nothing", async () => {

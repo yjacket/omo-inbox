@@ -514,6 +514,67 @@ test("D9 POST /api/live/greet answers the chief's greeting once and a bad conver
 	assert.deepEqual([bad.status, bad.body.code], [400, "bad_conv"]);
 });
 
+test("the runtime start brings the ignore file of an older organization home up to date", async (t) => {
+	const tmp = makeTmpHome("server-live-");
+	const home = path.join(tmp.home, "inbox");
+	fs.mkdirSync(home, { recursive: true });
+	let ctx = null;
+	t.after(async () => {
+		await ctx?.server.close();
+		tmp.cleanup();
+	});
+	const ignore = path.join(tmp.home, "org", ".gitignore");
+	ctx = await boot(tmp, home);
+	await initOrg(ctx);
+	await ctx.server.close();
+	const fresh = fs.readFileSync(ignore, "utf8");
+	// The home as an older version left it: no line for the records under office.
+	fs.writeFileSync(ignore, fresh.split("\n").filter((line) => !line.startsWith("/office/")).join("\n"));
+	assert.notEqual(fs.readFileSync(ignore, "utf8"), fresh);
+	ctx = await boot(tmp, home);
+	// Kernel commands run one at a time, so a refused command answers after the start's work.
+	assert.equal((await postJson(ctx, "/api/org/cmd", { commandId: "x1", verb: "no.such.verb", args: {} })).body.code, "bad_verb");
+	assert.equal(fs.readFileSync(ignore, "utf8"), fresh);
+});
+
+test("the runtime start moves a version 1 policy to version 2 with one commit and leaves a version 2 policy alone", async (t) => {
+	const tmp = makeTmpHome("server-live-");
+	const home = path.join(tmp.home, "inbox");
+	fs.mkdirSync(home, { recursive: true });
+	let ctx = null;
+	t.after(async () => {
+		await ctx?.server.close();
+		tmp.cleanup();
+	});
+	const orgDir = path.join(tmp.home, "org");
+	const file = path.join(orgDir, "policy.json");
+	const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
+	const commits = () => Number(execFileSync("git", ["-C", orgDir, "rev-list", "--count", "HEAD"], { encoding: "utf8" }).trim());
+	const store = (value) => {
+		fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
+		execFileSync("git", ["-C", orgDir, "-c", "core.autocrlf=false", "-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "--quiet", "-m", "stored policy", "--", "policy.json"]);
+	};
+	// Kernel commands run one at a time, so a refused command answers after the start's work.
+	const settled = async (id) => assert.equal((await postJson(ctx, "/api/org/cmd", { commandId: id, verb: "no.such.verb", args: {} })).body.code, "bad_verb");
+	const window = { from: "23:00", to: "08:00" };
+	ctx = await boot(tmp, home);
+	await initOrg(ctx);
+	await ctx.server.close();
+	// The home as version 1 left it: the fixed window stored as its default.
+	store({ ...read(), v: 1, nudge: { ...read().nudge, quiet: window } });
+	const made = commits();
+	ctx = await boot(tmp, home);
+	await settled("x1");
+	assert.deepEqual([read().v, read().nudge.quiet, commits()], [2, "auto", made + 1]);
+	await ctx.server.close();
+	// The same window chosen in version 2 is the owner's choice.
+	store({ ...read(), nudge: { ...read().nudge, quiet: window } });
+	const kept = commits();
+	ctx = await boot(tmp, home);
+	await settled("x2");
+	assert.deepEqual([read().v, read().nudge.quiet, commits()], [2, window, kept]);
+});
+
 test("D11 the runtime start rewrites an older voice.md with one commit and a start with nothing to change commits nothing", async (t) => {
 	const tmp = makeTmpHome("server-live-");
 	const home = path.join(tmp.home, "inbox");

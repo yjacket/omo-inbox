@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ALLOWED_TARGETS, isDue, planCycle, rollback, runCycle, validateChange } from "../src/org/improve.mjs";
+import { ALLOWED_TARGETS, applyCycle, isDue, planCycle, prepareCycle, rollback, validateChange } from "../src/org/improve.mjs";
 import { loadPolicy } from "../src/org/policy.mjs";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -48,9 +48,12 @@ function world(answers = []) {
 	};
 }
 
-function run(w, { state, metrics = METRICS, now = T0, records = events(20, now - 1) }) {
-	const { model, policy, read, write, git } = w;
-	return runCycle({ state, metrics, records, model, policy, read, write, git, now });
+async function run(w, { state, metrics = METRICS, now = T0, records = events(20, now - 1) }) {
+	const { model, read, write, git } = w;
+	const policy = read("policy.json");
+	const plan = prepareCycle({ state, metrics, records, model, policy, read, now });
+	if (plan.result === "hold") return plan;
+	return applyCycle(await plan.think(), { state, policy: read("policy.json"), read, write, git });
 }
 
 const gap = (w) => w.files.get("policy.json").nudge.minGapMin;
@@ -180,7 +183,57 @@ for (const [name, guardrail, worse] of [
 		assert.deepEqual(w.commits.slice(1), [["policy.json"]]);
 		assert.deepEqual(w.writes.slice(writtenBefore).filter((file) => !file.startsWith("improve/")), ["policy.json"]);
 		assert.deepEqual([outcome.state.stableRun, outcome.state.cadence, outcome.state.active], [0, "daily", null]);
-		assert.equal(JSON.parse(w.calls.at(-1).prompt).current.policy.nudge.minGapMin, 45);
+		assert.equal(JSON.parse(w.calls.at(-1).prompt).current.policy.nudge.minGapMin, 60);
+	});
+}
+
+test("a policy key the stored file lacks is changed from the default the model was shown", async () => {
+	const w = world([answerFor({ target: "policy.nudge.laterMin", change: 200 })]);
+	// The file as an older version stored it; the kernel hands the cycle the policy with the defaults filled in.
+	delete w.files.get("policy.json").nudge.laterMin;
+	const policy = () => loadPolicy(w.read("policy.json"));
+	const plan = prepareCycle({ state: undefined, metrics: METRICS, records: events(20, T0 - 1), model: w.model, policy: policy(), read: w.read, now: T0 });
+	const out = await applyCycle(await plan.think(), { state: undefined, policy: policy(), read: w.read, write: w.write, git: w.git });
+	assert.equal(out.result, "changed");
+	assert.deepEqual([out.cycle.before, out.cycle.after, w.files.get("policy.json").nudge.laterMin], [180, 200, 200]);
+});
+
+test("a rollback makes a proposal about the same target stale", async () => {
+	const w = world([answerFor(), answerFor({ change: 75 })]);
+	const first = await run(w, {});
+	const out = await run(w, { state: first.state, now: T0 + DAY });
+	assert.equal(out.evaluation.result, "rolled_back");
+	assert.equal(out.result, "no_change");
+	assert.equal(gap(w), 45);
+	assert.equal(w.commits.length, 2);
+});
+
+test("validation sees a legacy value restored by rollback, not the valid pre-rollback policy", async () => {
+	const w = world([answerFor(), answerFor({ target: "policy.audit.staleHours", change: 72 })]);
+	const first = await run(w, {});
+	w.files.get("improve/cycles/1.json").before = 1;
+	const out = await run(w, { state: first.state, now: T0 + DAY });
+	assert.equal(out.evaluation.result, "rolled_back");
+	assert.equal(gap(w), 1);
+	assert.equal(out.result, "no_change");
+	assert.equal(w.commits.length, 2);
+});
+
+for (const target of ["voice.md", "qa/AGENTS.md"]) {
+	test(`a changed or unseen file is never overwritten: ${target}`, async () => {
+		const w = world([answerFor({ target, change: "replace" })]);
+		w.files.set(target, "original");
+		const complete = w.model.complete;
+		w.model.complete = (request) => {
+			if (request.purpose === "decide") {
+				assert.equal(JSON.parse(request.prompt).current.files[target], target === "voice.md" ? "original" : undefined);
+				w.files.set(target, "owner edit");
+			}
+			return complete(request);
+		};
+		assert.equal((await run(w, {})).result, "no_change");
+		assert.equal(w.files.get(target), "owner edit");
+		assert.deepEqual(w.commits, []);
 	});
 }
 

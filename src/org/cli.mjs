@@ -381,7 +381,7 @@ const VERBS = {
 			for (const [name, value] of Object.entries(found)) c.out(`${name}\t${JSON.stringify(value)}`);
 		},
 	},
-	"improve run": { run: (c) => c.command("improve.run", {}, (result) => `ok ${result.cycleId ?? result.result}`) },
+	"improve run": { run: (c) => c.command("improve.run", {}, (result) => `ok ${result.result}`) },
 	"improve show": {
 		async run(c) {
 			const last = (await c.get("/api/org/cycles")).items.at(-1);
