@@ -27,10 +27,16 @@ export function weekOf(nowMs, tz) {
 	return { key: localIso(start, tz).slice(0, 10), start, end: start + 7 * DAY_MS };
 }
 
-export function ownerGoals(registry, goalsByOrg) {
+/** A goal's due as an instant. A date without a time lasts until that local day ends. */
+function dueMs(due, tz) {
+	if (typeof due === "string" && /^\d{4}-\d{2}-\d{2}$/.test(due)) return Date.parse(`${due}T00:00:00Z`) + DAY_MS - tzOffsetMin(tz) * MINUTE_MS;
+	return atMs(due) ?? null;
+}
+
+export function ownerGoals(registry, goalsByOrg, tz) {
 	return registry.orgs.flatMap(({ id: org, remote }) => remote == null
 		? (goalsByOrg[org] ?? []).filter((g) => g.state === "open" && g.period === "week" && g.ownerMinutes >= 1)
-			.map(({ id, title, channel, ownerMinutes, due, weight }) => ({ id, org, channel, title, ownerMinutes, due: atMs(due) ?? null, weight }))
+			.map(({ id, title, channel, ownerMinutes, due, weight }) => ({ id, org, channel, title, ownerMinutes, due: dueMs(due, tz), weight }))
 		: []);
 }
 

@@ -13,7 +13,7 @@ import { rank, removeGoal, setGoal } from "./goals.mjs";
 import { isDue as improveDue, rollback, runCycle } from "./improve.mjs";
 import { cancel as cancelDraft, CHIEF_ORDER_CODE, CONSULTANT_ORDER_CODE, confirm as confirmDraft, createDraft, revise as reviseDraft } from "./intake.mjs";
 import { normalizePlan, PLAN_LIMITS, planChanges, planDigest, planWording, validatePlan } from "./orgplan.mjs";
-import { mergeProfile, routineSummary, validateProfile } from "./owner.mjs";
+import { mergeProfile, profileKey, profileText, routineSummary, usableRoutine, validateProfile } from "./owner.mjs";
 import { busyOf, checkPlacements, keptOf, ownerGoals, placementItems, planInputs, proposeWeek, remainderOf, weekOf } from "./ownerweek.mjs";
 import { isId, orgPaths } from "./paths.mjs";
 import { loadPolicy, needsTap, policyChangeEffect, policyFor, tappedChanges, tzOffsetMin, validatePolicy, validatePolicyChange } from "./policy.mjs";
@@ -77,6 +77,12 @@ const bytesOf = (entry) => (Object.hasOwn(entry, "json") ? `${JSON.stringify(ent
 
 function fail(code, message) {
 	throw new OrgError(code, message ?? code);
+}
+
+/** Whether a stored profile is one `owner.learn` and `owner.forget` could have written. */
+function usableProfile(profile) {
+	return isPlain(profile) && validateProfile(profile).length === 0 && (profile.forgotten === undefined || (Array.isArray(profile.forgotten)
+		&& profile.forgotten.every((item) => isPlain(item) && PROFILE_LISTS.includes(item.list) && typeof item.text === "string")));
 }
 
 function isPlain(value) {
@@ -213,11 +219,45 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	};
 	const topicEvents = () => readJsonl(P.topicsEvents).records;
 	const calendarNow = () => readJson(P.calendar, { v: 1, items: [] });
-	const routineNow = () => readJson(P.routine, null);
-	const profileNow = () => readJson(P.profile, null);
-	const summaryNow = () => readJson(P.observe, null);
-	const planNow = () => readJson(P.weekplan, null);
-	const dutyNow = () => readJson(P.duty, null);
+	// The owner's records are read at every tick and every state query, and the profile is a file the owner can edit.
+	// One that cannot be used counts as absent and is logged once, until it can be read again.
+	const unusable = new Set();
+	function ownerRecord(file, usable = isPlain) {
+		let value = null;
+		let broken = false;
+		try {
+			value = readJson(file, null);
+		} catch (error) {
+			if (!(error instanceof OrgError)) throw error;
+			broken = true;
+		}
+		if (!broken && (value === null || usable(value))) {
+			unusable.delete(file);
+			return value;
+		}
+		if (!unusable.has(file)) {
+			unusable.add(file);
+			log(`org kernel: ${rel(file)} cannot be used and counts as absent`);
+		}
+		return null;
+	}
+	const routineNow = () => ownerRecord(P.routine, usableRoutine);
+	const profileNow = () => ownerRecord(P.profile, usableProfile);
+	const summaryNow = () => ownerRecord(P.observe);
+	const planNow = () => ownerRecord(P.weekplan);
+	const dutyNow = () => ownerRecord(P.duty);
+	/** The stored profile for a write. One that cannot be used is refused and left as it is: the owner may have edited it. */
+	function storedProfile(tx) {
+		let stored;
+		try {
+			stored = tx.read(P.profile, null);
+		} catch (error) {
+			if (!(error instanceof OrgError)) throw error;
+			fail("bad_profile", "the stored profile cannot be used");
+		}
+		if (stored !== null && !usableProfile(stored)) fail("bad_profile", "the stored profile cannot be used");
+		return stored;
+	}
 	const goalsOf = (org) => (isId(org) ? readJson(P.orgGoals(org), []) : []);
 	const goalsByOrg = (registry) => Object.fromEntries(registry.orgs.map((org) => [org.id, goalsOf(org.id)]));
 	const pausedForStop = new Map();
@@ -1954,13 +1994,16 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			const [error] = validateProfile(fresh);
 			if (error) fail(error.code, error.path);
 			if (fresh.preferences.length + fresh.corrections.length > PROFILE_LIMITS.items) fail("bad_profile");
-			const old = tx.read(P.profile, { v: 1, preferences: [], corrections: [], forgotten: [], updatedAt: 0 });
+			const old = storedProfile(tx) ?? { v: 1, preferences: [], corrections: [], forgotten: [], updatedAt: 0 };
 			const skipped = [];
 			for (const list of PROFILE_LISTS) {
-				fresh[list] = fresh[list].flatMap(({ text, evidence }) => {
+				fresh[list] = fresh[list].flatMap((item) => {
+					const text = profileText(item.text);
+					// Only the newest references of a filing are kept, so one that was cut off never counts as new again.
+					const evidence = [...new Set(item.evidence)].slice(-PROFILE_LIMITS.evidencePerItem);
 					if (text.length > PROFILE_LIMITS.text || text.includes("://")) fail("bad_text");
-					if (evidence.some((ref) => !ref.trim() || ref.length > PROFILE_LIMITS.evidence || ref.includes("://"))) fail("no_evidence");
-					if (old.forgotten?.some((item) => item.list === list && item.text === text)) {
+					if (item.evidence.some((ref) => !ref.trim() || ref.length > PROFILE_LIMITS.evidence || ref.includes("://"))) fail("no_evidence");
+					if (old.forgotten?.some((gone) => gone.list === list && profileKey(gone.text) === profileKey(text))) {
 						skipped.push(text);
 						return [];
 					}
@@ -1984,10 +2027,12 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		"owner.forget"({ args, at, tx }) {
 			const { list, text } = args;
 			if (!PROFILE_LISTS.includes(list)) fail("bad_profile");
-			const old = tx.read(P.profile, null);
-			if (!old?.[list].some((item) => item.text === text)) fail("not_found");
-			const forgotten = [...(old.forgotten ?? []), { list, text, at }].slice(-PROFILE_LIMITS.forgotten);
-			tx.put(P.profile, { ...old, [list]: old[list].filter((item) => item.text !== text), forgotten, updatedAt: at });
+			const old = storedProfile(tx);
+			const key = typeof text === "string" ? profileKey(text) : null;
+			const gone = old?.[list].find((item) => profileKey(item.text) === key);
+			if (!gone) fail("not_found");
+			const forgotten = [...(old.forgotten ?? []), { list, text: gone.text, at }].slice(-PROFILE_LIMITS.forgotten);
+			tx.put(P.profile, { ...old, [list]: old[list].filter((item) => profileKey(item.text) !== key), forgotten, updatedAt: at });
 			tx.definitions("owner profile", [rel(P.profile)]);
 			return { removed: true };
 		},
@@ -1997,7 +2042,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (args.week !== week.key) fail("bad_week");
 			const docket = ctx.actor.kind === "chief" ? launched(ctx, "weekplan") : null;
 			const calendar = tx.read(P.calendar, { v: 1, items: [] });
-			const goals = ownerGoals(registry, goalsByOrg(registry));
+			const goals = ownerGoals(registry, goalsByOrg(registry), policy.tz);
 			const routine = routineNow();
 			const limits = policy.owner;
 			const busy = busyOf(calendar, week);
@@ -2420,7 +2465,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		const summary = summaryNow();
 		const profile = profileNow();
 		const calendar = calendarNow();
-		const goals = registry ? ownerGoals(registry, goalsByOrg(registry)) : [];
+		const goals = registry ? ownerGoals(registry, goalsByOrg(registry), policy.tz) : [];
 		const owner = ownerState({ routine, summary, profile, plan: planNow(), calendar, goals, nowMs, policy });
 		if (kind === "profile") owner.profile.forgotten = (profile?.forgotten ?? []).map(({ text }) => text);
 		if (kind !== "weekplan") return { owner, summary };

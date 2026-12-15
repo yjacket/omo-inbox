@@ -119,6 +119,27 @@ export function routineSummary(routine) {
 	return lines;
 }
 
+/** A profile text as it is stored: one line, trimmed, with single spaces. */
+export const profileText = (text) => text.normalize("NFC").trim().replace(/\s+/g, " ");
+/** Texts with one key are one item, whatever their spacing or case. */
+export const profileKey = (text) => profileText(text).toLowerCase();
+
+/** Whether a stored routine holds every part its readers use. */
+export function usableRoutine(routine) {
+	const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+	const flags = (list, length) => Array.isArray(list) && list.length === length && list.every((flag) => typeof flag === "boolean");
+	if (!isObject(routine) || typeof routine.known !== "boolean" || !Number.isFinite(routine.to) || !flags(routine.quiet, 24) || !isObject(routine.channels)) return false;
+	try {
+		offsetMs(routine.tz);
+	} catch {
+		// tzOffsetMin throws for anything that is no offset.
+		return false;
+	}
+	return Object.values(routine.channels).every((channel) => isObject(channel) && Number.isFinite(channel.total) && Number.isInteger(channel.activeDays)
+		&& flags(channel.hours, 24) && flags(channel.weekdays, 7) && Array.isArray(channel.table) && channel.table.length === 7
+		&& channel.table.every((row) => Array.isArray(row) && row.length === 24 && row.every(Number.isFinite)));
+}
+
 export function validateProfile(profile) {
 	const errors = [];
 	if (profile?.v !== 1) errors.push({ code: "bad_profile", path: "v" });
@@ -150,7 +171,7 @@ export function mergeProfile(old, fresh) {
 	for (const key of PROFILE_LISTS) {
 		const items = [...old[key]];
 		for (const item of fresh[key]) {
-			const index = items.findIndex(({ text }) => text === item.text);
+			const index = items.findIndex(({ text }) => profileKey(text) === profileKey(item.text));
 			if (index === -1) {
 				items.push({ ...item, evidence: [...new Set(item.evidence)] });
 				changed = true;

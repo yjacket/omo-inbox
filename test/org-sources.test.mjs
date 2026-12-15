@@ -58,6 +58,8 @@ for (const [name, entry, code, at] of [
 	["the reserved id", { kind: "screen-here", id: "Here" }, "reserved_id", "sources[1].id"],
 	["a duplicate id", { kind: "screen-here", id: "first" }, "duplicate_id", "sources[1].id"],
 	["an id equal to the machine", { kind: "remote", id: "QA-SECRET-PC", argv: [EXEC, "--on", "qa-secret-pc"] }, "id_is_machine", "sources[1].id"],
+	["an id that is one part of a machine address", { kind: "remote", id: "QA-SECRET-PC", argv: [EXEC, "me@qa-secret-pc.tail.example"] }, "id_is_machine", "sources[1].id"],
+	["an id given as an option value", { kind: "remote", id: "QA-SECRET-PC", argv: [EXEC, "--on=qa-secret-pc"] }, "id_is_machine", "sources[1].id"],
 	["a remote url", { kind: "screen-here", id: "기타", url: "http://qa-secret.example:3030" }, "bad_url", "sources[1].url"],
 	["an https url", { kind: "screen-here", id: "기타", url: "https://127.0.0.1:3030" }, "bad_url", "sources[1].url"],
 	["a url that is no url", { kind: "screen-here", id: "기타", url: "QA-SECRET" }, "bad_url", "sources[1].url"],
@@ -130,14 +132,14 @@ test("PRIVACY: lines the script never asks for do not reach the result", async (
 	assert.deepEqual(Object.keys(result), ["id", "kind", "state", "reason", "table", "days", "apps"]);
 });
 
-test("an application name is cut to its last path segment, first line and 60 characters", async () => {
-	// A 100-character name keeps its line within the 200 characters a line may have.
-	const names = ["C:\\Program Files\\QA-SECRET-DIR\\Code.exe", "/usr/QA-SECRET/bin/slack", "Notes\nQA-SECRET-SECOND", "a".repeat(100),
-		"https://secret.example/app", "   ", "\nQA-SECRET-AFTER-BLANK"];
-	const result = await remote(output("omo-screen 1", "cell:0:0:1", ...names.map((name, i) => `app:${10 - i}:${b64(name)}`), "end"));
-	assert.deepEqual(result.apps, [
-		{ name: "Code.exe", count: 10 }, { name: "slack", count: 9 }, { name: "Notes", count: 8 }, { name: "a".repeat(60), count: 7 },
-	]);
+test("only a plain program name is kept: a path, a title, an address or a file name is dropped whole", async () => {
+	const kept = ["Code.exe", "Google Chrome", "ms-teams.exe", "Notes.app"];
+	const dropped = ["C:\\Users\\QA-SECRET\\Desktop\\QA-SECRET-salary.xlsx", "/usr/QA-SECRET/bin/slack", "QA-SECRET-salary.xlsx", "www.QA-SECRET.example - Login",
+		"mailto:QA-SECRET@corp.example", "Inbox (3) - QA-SECRET@corp.example - Gmail", "QA-SECRET report - Word", "Notes\nQA-SECRET-SECOND",
+		"https://QA-SECRET.example/app", "a".repeat(61), "   "];
+	const names = [...dropped, ...kept];
+	const result = await remote(output("omo-screen 1", "cell:0:0:1", ...names.map((name, i) => `app:${20 - i}:${b64(name)}`), "end"));
+	assert.deepEqual(result.apps.map(({ name }) => name), kept);
 	assert.ok(!JSON.stringify(result).includes("QA-SECRET"));
 });
 
@@ -235,6 +237,20 @@ test("PRIVACY: screen-here rows with window titles, URLs, text and element names
 	assert.equal(result.state, "ok");
 	const json = JSON.stringify(result);
 	for (const secret of ["QA-SECRET", "secret.example", "window_title", "browser_url", "text_content", "element_name"]) assert.ok(!json.includes(secret), secret);
+});
+
+test("screen-here stops reading an answer that passes 256 KB and gives bad_answer", async () => {
+	let sent = 0;
+	const chunk = new Uint8Array(64 * 1024).fill(32);
+	const fetchImpl = async () => new Response(new ReadableStream({
+		pull(controller) {
+			sent += 1;
+			if (sent > 64) controller.close();
+			else controller.enqueue(chunk);
+		},
+	}), { status: 200 });
+	assert.equal((await local(fetchImpl)).reason, "bad_answer");
+	assert.ok(sent < 16, `${sent} chunks of 64 KB were read`);
 });
 
 function fakeChild() {

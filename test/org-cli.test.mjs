@@ -512,8 +512,10 @@ test("org owner observe counts its sources and never shows a secret, the key, th
 	const sources = path.join(env.OMO_ORG_HOME, "office", "owner", "sources.json");
 	fs.mkdirSync(path.dirname(sources), { recursive: true });
 	fs.writeFileSync(sources, JSON.stringify({ v: 1, sources: [{ kind: "remote", id: "회사", argv }, { kind: "screen-here", id: "화면" }] }));
-	const name = Buffer.from("C:\\QA-SECRET\\Code.exe").toString("base64");
-	const stdout = ["omo-screen 1", "title:QA-SECRET-TITLE", "url:https://secret.example/x", "cell:2:9:5", `app:5:${name}`, "end"].join("\n");
+	const b64 = (text) => Buffer.from(text).toString("base64");
+	// A name that holds a path is dropped whole; the plain program name is kept.
+	const stdout = ["omo-screen 1", "title:QA-SECRET-TITLE", "url:https://secret.example/x", "cell:2:9:5",
+		`app:9:${b64("C:\\QA-SECRET\\Notes.exe")}`, `app:5:${b64("Code.exe")}`, "end"].join("\n");
 	const runImpl = async () => ({ code: 0, stdout, timedOut: false });
 	const fetchImpl = async (url, init) => {
 		assert.equal(init.headers.authorization, `Bearer ${key}`);

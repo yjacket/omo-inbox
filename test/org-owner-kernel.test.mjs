@@ -47,6 +47,77 @@ test("owner.learn commits the evidenced profile and chief charter together", asy
 	for (const item of [pref, fix]) assert.ok(charter(w).includes(item.text));
 });
 
+const ownerFile = (w, name) => path.join(w.home, "office", "owner", name);
+function plant(w, name, text) {
+	fs.mkdirSync(path.dirname(ownerFile(w, name)), { recursive: true });
+	fs.writeFileSync(ownerFile(w, name), text);
+}
+
+for (const [name, text] of [
+	["is not JSON", "{ not json"],
+	["holds a list that is no list", JSON.stringify({ v: 1, preferences: "x", corrections: [], updatedAt: 1 })],
+	["holds an item without evidence", JSON.stringify({ v: 1, preferences: [{ text: "목록 우선", evidence: [] }], corrections: [], updatedAt: 1 })],
+]) {
+	test(`a profile file that ${name} counts as absent, is logged once and is never overwritten`, async (t) => {
+		const w = await start(t);
+		plant(w, "profile.json", text);
+		w.writeRoutine(ROUTINE);
+		await threeTicks(w);
+		const state = await w.kernel.query.state();
+		assert.equal(state.paused, false);
+		assert.deepEqual([state.owner.profile.preferences, state.owner.profile.corrections], [[], []]);
+		assert.equal((await w.exec(CHIEF, "owner.learn", learn)).code, "bad_profile");
+		assert.equal((await w.exec(OWNER, "owner.forget", { list: "preferences", text: pref.text })).code, "bad_profile");
+		assert.equal(fs.readFileSync(ownerFile(w, "profile.json"), "utf8"), text);
+		assert.equal(w.logs.filter((line) => line.includes("office/owner/profile.json")).length, 1);
+	});
+}
+
+for (const [name, text] of [
+	["is not JSON", "{ not json"],
+	["lacks its channels", JSON.stringify({ v: 1, tz: "+09:00", to: START, known: true, quiet: null })],
+	["holds a short hour list", JSON.stringify({ ...ROUTINE, channels: { here: { ...ROUTINE.channels.here, hours: [true] } } })],
+]) {
+	test(`a routine file that ${name} counts as an unknown routine and the ticks go on`, async (t) => {
+		const w = await start(t);
+		await goal(w);
+		plant(w, "routine.json", text);
+		await threeTicks(w);
+		const state = await w.kernel.query.state();
+		assert.deepEqual([state.paused, state.owner.routine.known, state.owner.now], [false, false, "unknown"]);
+		assert.equal(w.logs.filter((line) => line.includes("office/owner/routine.json")).length, 1);
+	});
+}
+
+test("the same learn with more references than an item keeps changes nothing the second time", async (t) => {
+	const w = await start(t);
+	const evidence = Array.from({ length: 12 }, (_, i) => `e${i}`);
+	const args = { preferences: [{ text: pref.text, evidence }] };
+	assert.equal((await w.ok(CHIEF, "owner.learn", args)).changed, true);
+	const commits = w.commits.length;
+	assert.deepEqual(await w.ok(CHIEF, "owner.learn", args), { changed: false, added: 0, skipped: [] });
+	assert.equal(w.commits.length, commits);
+	assert.deepEqual(w.profile().preferences, [{ text: pref.text, evidence: evidence.slice(-10) }]);
+});
+
+test("a learned text is stored trimmed with single spaces, and the same words in another spacing or case are one item", async (t) => {
+	const w = await start(t);
+	await w.ok(CHIEF, "owner.learn", { preferences: [{ text: "  Lists   first ", evidence: ["r1"] }] });
+	assert.deepEqual(w.profile().preferences, [{ text: "Lists first", evidence: ["r1"] }]);
+	assert.deepEqual(await w.ok(CHIEF, "owner.learn", { preferences: [{ text: "lists first", evidence: ["r2"] }] }), { changed: true, added: 0, skipped: [] });
+	assert.deepEqual(w.profile().preferences, [{ text: "Lists first", evidence: ["r1", "r2"] }]);
+});
+
+test("a forgotten text does not come back in another spacing or case", async (t) => {
+	const w = await start(t);
+	await w.ok(CHIEF, "owner.learn", { preferences: [{ text: "No early calls", evidence: ["r1"] }] });
+	await w.ok(OWNER, "owner.forget", { list: "preferences", text: "no  early calls " });
+	assert.deepEqual(w.profile().preferences, []);
+	const again = await w.ok(CHIEF, "owner.learn", { preferences: [{ text: " NO early  calls", evidence: ["r2"] }] });
+	assert.deepEqual([again.changed, again.added, again.skipped.length], [false, 0, 1]);
+	assert.deepEqual(w.profile().preferences, []);
+});
+
 test("owner.learn merges evidence and retains only the newest ten", async (t) => {
 	const w = await start(t);
 	w.writeProfile(profile);

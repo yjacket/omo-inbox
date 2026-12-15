@@ -62,6 +62,17 @@ test("ownerGoals filters to open weeks with owner time in local org and file ord
 	]);
 });
 
+test("a date-only due lasts until that local day ends in the given zone; an instant stays as it is", () => {
+	const registry = { orgs: [{ id: "studio", remote: null }] };
+	const open = { ...goal(), state: "open", period: "week" };
+	const due = (value, tz) => ownerGoals(registry, { studio: [{ ...open, due: value }] }, tz)[0].due;
+	assert.equal(due("2026-12-18", "+09:00"), Date.parse("2026-12-19T00:00:00+09:00"));
+	assert.equal(due("2026-12-18", "-05:00"), Date.parse("2026-12-19T00:00:00-05:00"));
+	assert.equal(due("2026-12-18T10:00:00+09:00", "+09:00"), Date.parse("2026-12-18T10:00:00+09:00"));
+	assert.equal(due(Date.parse("2026-12-18T01:00:00Z"), "+09:00"), Date.parse("2026-12-18T01:00:00Z"));
+	assert.equal(due(null, "+09:00"), null);
+});
+
 test("busyOf sorts overlapping non-chief intervals, including imported slots", () => {
 	const calendar = { items: [
 		calendarItem(16, "12:00", "14:00", "manual"),

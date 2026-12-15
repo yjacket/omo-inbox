@@ -89,7 +89,8 @@ export function readSources({ text }) {
 			if (!Array.isArray(argv) || argv.length < 2 || argv.length > 16 ||
 				!argv.every((part) => typeof part === "string" && part.trim() !== "" && /^[\x20-\x7e]+$/.test(part))) return refuse("bad_source", "argv");
 			if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 120000) return refuse("bad_source", "timeoutMs");
-			if (argv.some((part) => part.toLowerCase() === id.toLowerCase())) return refuse("id_is_machine", "id");
+			// The id is the owner's name for the source and travels into records, charters and facts: no part of the command may be it.
+			if (argv.some((part) => part.toLowerCase().split(/[@.:/\\=,]/).includes(folded))) return refuse("id_is_machine", "id");
 			source = { kind, id, argv: [...argv], timeoutMs };
 		} else {
 			const url = loopbackOrigin(entry.url ?? DEFAULT_URL);
@@ -167,10 +168,15 @@ function shifted(cells, shift) {
 	return table;
 }
 
+// A program name and nothing else: letters, digits, spaces and a few marks, with at most a trailing .exe or .app.
+const APP_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} _+#&'()-]*$/u;
+
+/** A title, an address, a path or a file name is dropped whole: cutting one down would keep a part of it. */
 function appName(raw) {
-	if (typeof raw !== "string" || raw.includes("://")) return null;
-	const name = raw.split(/\r\n|\r|\n|\u2028|\u2029/, 1)[0].split(/[\\/]/).at(-1).trim().slice(0, 60).trim();
-	return name === "" ? null : name;
+	if (typeof raw !== "string") return null;
+	const name = raw.trim();
+	const stem = name.replace(/\.(?:exe|app)$/i, "");
+	return name.length <= 60 && APP_NAME_RE.test(stem) && !stem.includes(" - ") ? name : null;
 }
 
 function appList(entries) {
@@ -261,13 +267,30 @@ async function rowsOf(source, key, query, fetchImpl) {
 	if (res.status !== 200) throw new Unavailable("bad_answer");
 	let body;
 	try {
-		body = JSON.parse(await res.text());
+		body = JSON.parse(await cappedText(res));
 	} catch (error) {
 		throw new Unavailable(error?.name === "TimeoutError" || error?.name === "AbortError" ? "timeout" : "bad_answer");
 	}
 	const rows = Array.isArray(body) ? body : isObject(body) ? ["rows", "data", "result"].map((field) => body[field]).find(Array.isArray) : undefined;
 	if (!rows) throw new Unavailable("bad_answer");
 	return rows.filter(isObject);
+}
+
+/** The answer's text, read no further than the size a remote answer may have. */
+async function cappedText(res) {
+	const reader = res.body.getReader();
+	const chunks = [];
+	let size = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) return Buffer.concat(chunks).toString("utf8");
+		size += value.byteLength;
+		if (size > MAX_STDOUT) {
+			await reader.cancel();
+			throw new Unavailable("bad_answer");
+		}
+		chunks.push(value);
+	}
 }
 
 async function observeHere(source, { nowMs, tzOffsetMin, env, fetchImpl }) {

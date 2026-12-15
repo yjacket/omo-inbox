@@ -454,6 +454,15 @@ test("the briefing names unplaced owner time from the calendar plan", () => {
 
 // Identity and purity
 
+test("an owner day earlier than the marked one repeats no docket and no briefing", () => {
+	// A rebuilt routine can move the start of the owner's day back past a day that was already served.
+	const later = "2026-12-16";
+	const duty = { v: 1, profile: { day: later, materialAt: 0, docketId: "k" }, weekplan: { day: later, inputs: "old", docketId: "k", failed: null },
+		briefing: { day: later, at: NOW, sent: true } };
+	const out = planOwner(input({ ...material(), goalsByOrg: GOALS, proposals: [proposal()], duty }));
+	assert.deepEqual([kinds(out), out.notice, out.duty], [[], null, duty]);
+});
+
 test("the docket id is equal for an equal day, and for an equal week and inputs", () => {
 	const a = planOwner(input(material()));
 	const b = planOwner(input({ ...material(NOW + H), nowMs: NOW + 2 * H }));

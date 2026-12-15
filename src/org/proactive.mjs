@@ -131,6 +131,8 @@ export function planOwner({ nowMs, policy, registry, items, events, proposals, d
 		}
 		return refusal;
 	};
+	// A rebuilt routine can move the start of the owner's day back, so a mark of a later day also counts as served.
+	const served = (mark) => mark?.day >= day.key;
 	const out = { duty: duty ?? null, dockets: [], commands: [], file: null, notice: null, briefingMark: null };
 	const mark = (key, value) => {
 		out.duty = { ...(out.duty ?? { v: 1 }), [key]: value };
@@ -142,7 +144,7 @@ export function planOwner({ nowMs, policy, registry, items, events, proposals, d
 
 	// Profile: once an owner day, only for material newer than the last docket saw.
 	const material = summary?.recent?.lastAt ?? 0;
-	if (chief !== null && material > (duty?.profile?.materialAt ?? 0) && duty?.profile?.day !== day.key
+	if (chief !== null && material > (duty?.profile?.materialAt ?? 0) && !served(duty?.profile)
 		&& !open("profile") && !open("survey") && blocked() === null) {
 		const id = makeId("k", day.start, () => sha256(["profile", day.key]));
 		out.dockets.push(newDocket("profile", id, { day: day.key, materialAt: material }));
@@ -151,7 +153,7 @@ export function planOwner({ nowMs, policy, registry, items, events, proposals, d
 
 	// Week plan: ask the chief when it can judge, else the system files the planner's own proposal.
 	const week = weekOf(nowMs, tz);
-	const goals = ownerGoals(registry, goalsByOrg);
+	const goals = ownerGoals(registry, goalsByOrg, tz);
 	const cal = calendar ?? { items: [] };
 	const busy = busyOf(cal, week);
 	const kept = keptOf(cal, week, nowMs);
@@ -163,7 +165,7 @@ export function planOwner({ nowMs, policy, registry, items, events, proposals, d
 	if (need && record?.inputs !== inputs && duty?.weekplan?.failed !== inputs) {
 		const id = makeId("k", week.start, () => sha256(["weekplan", week.key, inputs]));
 		const waiting = open("weekplan");
-		const want = chief !== null && routine?.known === true && duty?.weekplan?.day !== day.key && !dockets.some((docket) => docket.id === id);
+		const want = chief !== null && routine?.known === true && !served(duty?.weekplan) && !dockets.some((docket) => docket.id === id);
 		if ((waiting || want) && blocked() === null) {
 			if (!waiting) {
 				out.dockets.push(newDocket("weekplan", id, { week: week.key, inputs, reason: record ? "changed" : "week_start" }));
@@ -182,7 +184,7 @@ export function planOwner({ nowMs, policy, registry, items, events, proposals, d
 	}
 
 	// Briefing: once an owner day, when a non-urgent notice may go.
-	if (duty?.briefing?.day !== day.key && nowMs >= day.due
+	if (!served(duty?.briefing) && nowMs >= day.due
 		&& nextNudgeAt({ nowMs, quiet, tzOffsetMin, routine, urgency: "soon" }) <= nowMs) {
 		const placements = (cal.items ?? []).filter((item) => item.source === "chief");
 		const unplaced = remainderOf({ placements: current.map(asPlacement), goals, routine, limits });
