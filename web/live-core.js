@@ -79,6 +79,7 @@ export function initialState(convId, options = {}) {
 		draft: null,
 		interim: null,
 		cards: [],
+		announcements: [],
 		topic: null,
 		wake: false,
 		outbox: outbox.map((entry) => ({ turn: byId.get(entry.turn.turnId), stored: entry.stored, handled: entry.handled })),
@@ -421,6 +422,31 @@ function handleGreeting(state, event) {
 	state.turns.push({ seq: null, role: "assistant", via: "greet", text, final: true, interrupted: false, turnId: nextTurnId(state, event.turnId) });
 }
 
+function chiefItem(state, effects, { item, restore }) {
+	const { id, turnId, say, card } = item;
+	const prior = state.cards.find((entry) => entry.inquiryId === id);
+	if (prior) {
+		// A late answer supersedes the timeout under the same docket and turn id.
+		if (prior.inquiryState !== "unanswered" || item.state !== "answered") return;
+		state.cards = state.cards.filter((entry) => entry !== prior);
+		state.announcements = state.announcements.filter((entry) => entry.id !== id);
+	}
+	state.cards.push({ ...card, inquiryId: id, inquiryState: item.state });
+	effects.push({ type: "show_card", card, inquiryId: id });
+	const saved = state.turns.find((turn) => turn.turnId === turnId);
+	if (saved) saved.text = say;
+	else state.turns.push({ seq: null, role: "assistant", via: "chief", text: say, final: true, interrupted: false, turnId });
+	if (restore) return;
+	state.announcements = [...state.announcements, { id, text: say }];
+	offerAnnouncement(state, effects);
+}
+
+function offerAnnouncement(state, effects) {
+	if (!state.vendorRunning || state.phase !== "listening" || state.interim || state.pendingTools.length) return;
+	const first = state.announcements[0];
+	if (first) effects.push({ type: "announce", id: first.id, text: first.text });
+}
+
 function applyToolResult(state, effects, event) {
 	const result = event.result && typeof event.result === "object" ? event.result : {};
 	effects.push({ type: "tool_reply", id: event.id, result: event.result });
@@ -468,6 +494,8 @@ export function reduce(state, event) {
 			break;
 		case "vendor":
 			handleVendor(next, effects, event.event);
+			// Barge-in also sets listening, but the owner's own turn is not a pause.
+			if (event.event?.type !== "user_text" && (event.event?.type === "state" || state.phase !== next.phase)) offerAnnouncement(next, effects);
 			break;
 		case "typed":
 			appendOwnerTurn(next, effects, {
@@ -499,6 +527,15 @@ export function reduce(state, event) {
 		case "greeting":
 			handleGreeting(next, event);
 			break;
+		case "chief_item":
+			chiefItem(next, effects, event);
+			break;
+		case "announce_result":
+			if (event.taken) next.announcements = next.announcements.slice(1);
+			break;
+		case "chief_heard":
+			next.announcements = next.announcements.map((entry) => entry.id === event.id ? { ...entry, heard: true } : entry);
+			break;
 		case "stop":
 			next.stopped = true;
 			next.phase = "ended";
@@ -511,5 +548,6 @@ export function reduce(state, event) {
 			break;
 		default:
 	}
+	if (!next.vendorRunning && next.announcements.length) next.announcements = next.announcements.filter((entry) => !entry.heard);
 	return { state: next, effects };
 }

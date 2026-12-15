@@ -126,6 +126,7 @@ const nodes = new Map();
 let interimNode = null;
 const seen = new Set();
 const posted = new Set();
+const deliveries = new Map();
 const unsent = new Set();
 const pageCalls = new Set();
 const commandIds = new Map();
@@ -160,13 +161,15 @@ function postJson(path, body, signal) {
 	return fetch(path, { method: "POST", headers: POST_HEADERS, body: JSON.stringify(body), signal });
 }
 
-/** A post nobody waits for; `keepalive` lets it outlive the page. */
+/** A background post; `keepalive` lets it outlive the page. */
 async function leave(path, body) {
 	try {
 		const res = await fetch(path, { method: "POST", headers: POST_HEADERS, body: JSON.stringify(body), keepalive: true });
 		if (!res.ok) throw new Error(`HTTP ${res.status}`);
+		return true;
 	} catch (error) {
 		console.error(`live: ${body.verb || path} not recorded`, error);
+		return false;
 	}
 }
 
@@ -228,6 +231,11 @@ function dispatch(event) {
 	} finally {
 		draining = false;
 	}
+	// History must not clear the tab's resume marker before restore reads it.
+	if (restoring) {
+		if (restoreFailed) render();
+		return;
+	}
 	// The core releases the screen on a stop; a talk the vendor ended by itself (idle, time limit) ends here.
 	if (conversationOn()) sessionStorage.setItem(ON_KEY, onMark(vendorKind === "text"));
 	else {
@@ -246,7 +254,7 @@ function noteTurns() {
 			log.push({ kind: "turn", id: turn.turnId });
 			if (turn.role === "owner" && resumedUtterances !== null) resumedUtterances += 1;
 		}
-		if (turn.role !== "assistant" || posted.has(turn.turnId) || !turn.text || !(turn.final || turn.interrupted)) continue;
+		if (turn.role !== "assistant" || turn.via === "chief" || posted.has(turn.turnId) || !turn.text || !(turn.final || turn.interrupted)) continue;
 		posted.add(turn.turnId);
 		postTurn(turn);
 	}
@@ -273,12 +281,20 @@ function runEffect(effect) {
 			restart();
 			return;
 		case "show_card":
-			if (effect.card.decision) removeDecision(effect.card.decision.id);
-			log.push({ kind: "card", card: effect.card });
+			if (effect.card.decision) removeCard((entry) => entry.card?.decision?.id === effect.card.decision.id);
+			if (effect.inquiryId) removeCard((entry) => entry.inquiryId === effect.inquiryId);
+			log.push({ kind: "card", card: effect.card, inquiryId: effect.inquiryId });
 			return;
 		case "close_decision":
-			removeDecision(effect.id);
+			removeCard((entry) => entry.card?.decision?.id === effect.id);
 			return;
+		case "announce": {
+			const taken = vendor && !vendor.playing?.() && vendor.announce(effect.text);
+			// A synchronous vendor may already have queued its next listening event.
+			queue.unshift({ type: "announce_result", taken });
+			if (taken) acknowledgeInquiries(effect.id);
+			return;
+		}
 		case "wake_acquire":
 			wakeWanted = true;
 			void acquireWake();
@@ -631,6 +647,47 @@ function stopWatch() {
 	watching = null;
 }
 
+// Only held responses need a receipt, even if history already showed the card.
+function receiveInquiry(item) {
+	const prior = deliveries.get(item.id);
+	if (prior && (prior.state === item.state || prior.state === "answered")) return;
+	deliveries.set(item.id, { state: item.state, heard: false, claimed: false });
+	dispatch({ type: "chief_item", item });
+	acknowledgeInquiries();
+}
+
+function acknowledgeInquiries(spokenId) {
+	for (const [id, delivery] of deliveries) {
+		if (delivery.claimed) continue;
+		if (id === spokenId || document.visibilityState === "visible") delivery.heard = true;
+		if (!delivery.heard) continue;
+		delivery.claimed = true;
+		void leave("/api/org/cmd", orgCommand("inquiry.heard", { docketId: id })).then((ok) => {
+			if (deliveries.get(id) !== delivery) return;
+			if (!ok) delivery.claimed = false;
+			else dispatch({ type: "chief_heard", id });
+		});
+	}
+}
+
+// Independent of the microphone. Start the first hold alongside resume, but apply history first.
+async function watchInquiries(resume) {
+	for (;;) {
+		let items;
+		try {
+			const res = await postJson("/api/live/inquiries", { convId }, AbortSignal.timeout(REQUEST_TIMEOUT_MS));
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			items = (await res.json()).items;
+		} catch (error) {
+			console.error("live: inquiry watch failed", error);
+			await new Promise((resolve) => setTimeout(resolve, WATCH_RETRY_MS));
+			continue;
+		}
+		await resume;
+		for (const item of items) receiveInquiry(item);
+	}
+}
+
 /** The vendor is no longer allowed: its microphone and connection close at once and the talk goes on typed. */
 function goTyped() {
 	if (!vendor || vendorKind === "text") return;
@@ -853,10 +910,11 @@ async function restore() {
 		return;
 	}
 	state = restored(saved);
-	restoring = false;
 	for (const turn of saved.turns) if (turn.role === "assistant") posted.add(turn.turnId);
 	noteTurns();
 	for (const card of state.cards) runEffect({ type: "show_card", card });
+	for (const item of saved.inquiries ?? []) dispatch({ type: "chief_item", item, restore: true });
+	restoring = false;
 	if (saved.turns.length > 0) resumedUtterances = 0;
 	els.send.disabled = els.text.value.trim() === "";
 	render();
@@ -987,8 +1045,8 @@ async function runSheet() {
 	els.sheetOk.disabled = false;
 }
 
-function removeDecision(id) {
-	const index = log.findIndex((entry) => entry.card?.decision?.id === id);
+function removeCard(matches) {
+	const index = log.findIndex(matches);
 	if (index === -1) return;
 	const [entry] = log.splice(index, 1);
 	const node = nodes.get(entry);
@@ -1421,6 +1479,7 @@ function loadRoster() {
 }
 
 document.addEventListener("visibilitychange", () => {
+	acknowledgeInquiries();
 	if (conversationOn()) dispatch({ type: "visibility", state: document.visibilityState });
 	if (document.visibilityState !== "visible") return;
 	loadRoster();
@@ -1445,7 +1504,7 @@ setTimeout(() => {
 applyWide();
 render();
 loadRoster();
-if (restoring) void restore();
+void watchInquiries(restoring ? restore() : null);
 // The vendor in use is shown before the talk starts; nothing is contacted and no microphone is opened for it.
 chooseVendor().then(
 	(choice) => {
