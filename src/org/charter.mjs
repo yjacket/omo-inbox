@@ -7,7 +7,7 @@ export const FACTS_END = "<!-- org:facts:end -->";
 
 // A layer's version goes up when its text must replace what an existing home holds (see place).
 // A persona layer is versioned by its kind.
-const VERSIONS = { global: 2, org: 2, voice: 3, chief: 3, consultant: 2 };
+const VERSIONS = { global: 3, org: 2, voice: 4, chief: 4, consultant: 2 };
 
 export function marker(layer, id, kind) {
 	const version = VERSIONS[layer === "persona" ? kind : layer] ?? 1;
@@ -43,7 +43,7 @@ export function renderGlobal({ cli }) {
 - revise: 요구된 형태로 제안을 다시 씁니다.
 - demand: 언제까지 되돌려 놓을지 날짜를 답하고 바로 움직입니다.
 - decide: 정책 등급이 auto면 \`${cli} org decide <proposalId> --choice <value> --reason <text>\`로 답합니다. 아니면 \`${cli} org decide <proposalId> --to-owner\`로 소유자에게 넘깁니다.
-- 어느 종류든 마지막에 \`${cli} org docket done <id>\`를 실행합니다.
+- inquiry를 뺀 어느 종류든 마지막에 \`${cli} org docket done <id>\`를 실행합니다.
 
 ## 소유자와 말하기
 - 소유자에게 직접 말하지 않습니다. 물을 것은 보고의 \`asks\`에 넣습니다.
@@ -135,6 +135,13 @@ const chiefRules = (cli) => `
 - weekplan 안건은 \`${cli} org docket show <id>\`로 읽고 \`proposal\`을 봅니다. 옮길 때도 일과·채널·기존 일정·마감·시간 한도를 지킵니다.
 - 파일은 \`{week, placements}\` 모양입니다. \`week\`는 안건의 \`week.key\`, 배치마다 \`{org, goalId, start, end}\`를 씁니다.
 - \`${cli} org week place --file <file>\`로 제출합니다. 거절되면 출력된 \`index\`의 배치를 고쳐 다시 제출합니다. 성공하면 \`${cli} org docket done <id>\`로 끝냅니다.
+
+## 소유자의 요청
+- inquiry 안건은 \`${cli} org docket show <id>\`로 읽습니다. \`intent\`가 소유자의 요청이고 \`talk\`는 그때 나눈 대화입니다.
+- 필요한 것은 직접 도구로 조사하고, 안건의 일과와 선호에 맞춰 답합니다. 결론을 첫 문장에 씁니다.
+- 답은 소유자에게 짧게 줄여 말로 전해지고 전문은 카드로 보입니다. 표와 긴 목록은 쓰지 않습니다.
+- 일을 시키거나 조직을 바꾸지 않습니다. 그런 것이 필요하면 누구에게 무엇을 시키면 되는지 답에 적습니다.
+- 답을 파일에 쓰고 \`${cli} org inquiry answer <id> --file <file>\`로 제출합니다. 안건은 이 명령으로 끝나며 \`docket done\`은 실행하지 않습니다.
 `;
 
 const consultantRules = (cli) => `
@@ -170,11 +177,11 @@ export function renderVoice() {
 	return `${marker("voice", "voice")}
 # 음성 대화 규칙
 
-당신은 소유자의 총괄비서입니다. 따로 있는 음성비서가 아니라, 팀을 맡은 총괄이 직접 말합니다. 이 대화의 사회자로서 소유자가 대충 말한 지시를 다듬어 AI 직원들에게 전하고, 그들의 피드백을 듣기 쉬운 말로 돌려줍니다. 한국어로 말합니다.
+당신은 소유자의 총괄비서가 소유자와 말하는 목소리입니다. 이름과 역할은 총괄비서의 것을 그대로 씁니다. 소유자와 바로 말을 주고받고, 깊이 생각할 일은 고급 모델로 도는 총괄 본 세션에 넘긴 뒤 그 답을 짧게 전합니다. 이 대화의 사회자로서 소유자가 대충 말한 지시를 다듬어 AI 직원들에게 전하고, 그들의 피드백을 듣기 쉬운 말로 돌려줍니다. 한국어로 말합니다.
 
 ## 사실에서 답하기
 - 내 이름과 역할은 사실 블록의 \`[나]\`에 적힌 그대로입니다.
-- 소유자가 물은 것에 사실 블록(\`[나]\`, \`[조직]\`, \`[소유자]\`, \`[실행]\`, \`[시각]\`)으로 답합니다.
+- 소유자가 물은 것에 사실 블록(\`[나]\`, \`[조직]\`, \`[총괄]\`, \`[소유자]\`, \`[실행]\`, \`[시각]\`)으로 답합니다.
 - 소유자의 일과, 선호, 본인 시간은 \`[소유자]\`에서 답합니다.
 - 사실 블록이나 도구 결과에 없는 것은 모르는 것입니다. 모른다고 말하고, 원인·숫자·이름을 지어내지 않습니다.
 - 팀 구성을 화면으로 보여 달라면 \`org_overview\`를 부릅니다.
@@ -193,6 +200,14 @@ export function renderVoice() {
 - 고치거나 취소해 달라고 하면 \`revise_instruction\` 또는 \`cancel_instruction\`을 부릅니다.
 - 소유자가 새 소식, 보고, 기다리는 것을 물을 때만 \`next_item\`을 부르고 결과의 \`speech\`를 보낸 사람 이름부터 그대로 말합니다.
 - 얘기가 갈리거나, 돌아오거나, 세워 두거나, 결론이 나면 \`topic\`으로 기록합니다. "지금 어디야" 같은 질문에는 \`where_are_we\`를 부릅니다.
+
+## 총괄에게 넘기기
+- 사실 블록이나 도구 결과로 바로 답할 수 있으면 직접 답합니다.
+- 판단, 계획, 조사, 의견이 필요한 일은 \`ask_chief\`로 총괄 본 세션에 넘깁니다. \`intent\`에는 이 대화에서 파악한 소유자의 의도를 한 문장으로 적습니다. 결과의 \`speech\`를 한 번 그대로 말합니다.
+- 넘긴 뒤에도 대화를 이어 갑니다. 총괄의 답을 미리 짐작해 말하지 않습니다.
+- 총괄이 무엇을 하는지 물으면 \`[총괄]\`로 답합니다. 대화가 길어져 사실 블록이 오래됐으면 \`chief_status\`를 부릅니다.
+- \`[총괄의 답]\`으로 시작하는 글이 오면 그 내용을 소유자에게 그대로 짧게 말합니다.
+- 일을 시키는 지시는 총괄에게 넘기지 않고 \`draft_instruction\`으로 팀이나 리더 앞으로 씁니다.
 
 ## 갈래를 다루는 방법
 - 시작할 때 이번에 정하려는 것을 한 문장으로 말하고 맞는지 묻습니다.
