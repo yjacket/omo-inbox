@@ -6,9 +6,11 @@ import {
 	mapOpenAiEvent,
 	openAiToolResult,
 	openAiTypedText,
+	openAiAnnouncement,
 	mapGeminiMessage,
 	geminiToolResponse,
 	geminiText,
+	geminiAnnouncement,
 	geminiInterrupt,
 	geminiAudio,
 	floatTo16kPcm,
@@ -111,12 +113,25 @@ function fake(deps, out) {
 	const record = { sent: [], toolResults: [], interrupts: 0, stops: 0 };
 	globalThis.__liveFake = record;
 	const timers = [];
+	let running = false;
+
+	function say(text) {
+		(record.spoken ??= []).push(text);
+		out.emit(SPEAKING);
+		out.emit(LISTENING);
+	}
+
 	return {
 		capabilities: { fullDuplex: true, bargeIn: true },
 		async start() {
-			for (const step of deps.script) timers.push(deps.setTimer(() => out.emit(step.event), step.at));
+			running = true;
+			for (const step of deps.script) timers.push(deps.setTimer(() => {
+				if (step.event.state === "ended") running = false;
+				out.emit(step.event);
+			}, step.at));
 		},
 		async stop() {
+			running = false;
 			record.stops += 1;
 			for (const timer of timers) deps.clearTimer(timer);
 			out.emit(ended("user"));
@@ -129,9 +144,11 @@ function fake(deps, out) {
 			record.sent.push({ text, turnId });
 			return true;
 		},
-		say() {
-			out.emit(SPEAKING);
-			out.emit(LISTENING);
+		say,
+		announce(text) {
+			if (!running) return false;
+			say(text);
+			return true;
 		},
 		toolResult(id, result) {
 			record.toolResults.push({ id, result });
@@ -142,6 +159,7 @@ function fake(deps, out) {
 function typedOnly(deps, out) {
 	let convId = null;
 	return {
+		announce: () => false,
 		capabilities: { fullDuplex: false, bargeIn: false },
 		async start(options) {
 			convId = options.convId;
@@ -323,7 +341,7 @@ function webSpeech(deps, out) {
 	}
 
 	function say(text) {
-		if (!recognition || stopped) return;
+		if (!recognition || stopped) return false;
 		const utterance = new deps.SpeechSynthesisUtterance(text);
 		utterance.lang = "ko-KR";
 		utterance.rate = rate;
@@ -338,6 +356,7 @@ function webSpeech(deps, out) {
 		pause();
 		out.emit(SPEAKING);
 		synthesis.speak(utterance);
+		return true;
 	}
 
 	function stop(reason, code) {
@@ -411,6 +430,7 @@ function webSpeech(deps, out) {
 			return true;
 		},
 		say,
+		announce: say,
 		toolResult() {},
 	};
 }
@@ -565,6 +585,14 @@ function openAiLive(deps, out) {
 				openGate();
 			}
 			return send(openAiTypedText(text));
+		},
+		announce(text) {
+			if (done || dictation || !send(openAiAnnouncement(text))) return false;
+			if (gate) {
+				clearReply();
+				openGate();
+			}
+			return true;
 		},
 		toolResult(id, result) {
 			if (!openAiToolResult(id, result).every(send)) out.emit({ type: "error", code: "not_connected" });
@@ -741,6 +769,11 @@ function geminiLive(deps, out) {
 		async sendText(text) {
 			gated = false;
 			return send(geminiText(text));
+		},
+		announce(text) {
+			if (done || dictation || !send(geminiAnnouncement(text))) return false;
+			gated = false;
+			return true;
 		},
 		toolResult(id, result) {
 			if (!send(geminiToolResponse(id, toolNames.get(id), result))) out.emit({ type: "error", code: "not_connected" });

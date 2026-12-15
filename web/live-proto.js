@@ -3,6 +3,7 @@
  * messages out. Browser ES module with no imports; every function is pure.
  */
 
+export const CHIEF_ANSWER_PREFIX = "[총괄의 답] ";
 const PCM_RATE = 16000;
 const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -54,6 +55,10 @@ export function openAiTypedText(text) {
 	return { type: "session.thinking.append", delegation_id: null, content: text };
 }
 
+export function openAiAnnouncement(text) {
+	return { type: "session.commentary.append", delegation_id: null, content: CHIEF_ANSWER_PREFIX + text };
+}
+
 export function mapGeminiMessage(message) {
 	const events = [];
 	if (!message || typeof message !== "object") return events;
@@ -93,6 +98,11 @@ export function geminiToolResponse(id, name, result) {
 
 export function geminiText(text) {
 	return { realtimeInput: { text } };
+}
+
+export function geminiAnnouncement(text) {
+	const turns = [{ role: "user", parts: [{ text: CHIEF_ANSWER_PREFIX + text }] }];
+	return { clientContent: { turns, turnComplete: true } };
 }
 
 export function geminiInterrupt() {
