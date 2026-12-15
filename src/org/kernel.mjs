@@ -1760,11 +1760,13 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (confirmed.work && ctx.registry.personas.some(({ id, kind }) => kind === "chief" && id === confirmed.work.to.personaId)) {
 				fail(CHIEF_ORDER_CODE, "choose a team or leader before confirming");
 			}
-			if (confirmed.work && ctx.registry.personas.some(({ id, kind }) => kind === "consultant" && id === confirmed.work.to.personaId)) {
+			const sessionPersona = confirmed.message ? personaForSession(confirmed.message.session, ctx.registry) : null;
+			if ((sessionPersona?.kind === "consultant" && sessionPersona.state === "active") ||
+				(confirmed.work && ctx.registry.personas.some(({ id, kind }) => kind === "consultant" && id === confirmed.work.to.personaId))) {
 				fail(CONSULTANT_ORDER_CODE, "choose a team or leader before confirming");
 			}
 			const fired = confirmed.message
-				? personaForSession(confirmed.message.session, ctx.registry)?.state === "retired"
+				? sessionPersona?.state === "retired"
 				: ctx.registry.personas.some(({ id, state }) => state === "retired" && (id === draft.requested || id === draft.to.personaId));
 			if (fired) fail("persona_fired", "choose a new recipient before confirming");
 			ctx.tx.telemetry.push({ event: "intake.confirmed" });

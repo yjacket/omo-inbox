@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { createOrgHttp } from "../src/org-http.mjs";
 import { runOrg } from "../src/org/cli.mjs";
+import { CONSULTANT_ORDER_CODE } from "../src/org/intake.mjs";
 import { createKernel } from "../src/org/kernel.mjs";
 import { memoryIdFor } from "../src/org/paths.mjs";
 import { personaModelOptions } from "../src/org/registry.mjs";
@@ -32,6 +33,28 @@ test("work.confirm refuses even a stored draft to the consultant", async (t) => 
 	assert.equal(result.code, "consultant_cannot_receive_work");
 	assert.deepEqual(w.items(), []);
 });
+
+test("work.confirm refuses the consultant session but messages head and role sessions", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const consultant = await w.ok(OWNER, "consultant.hire", { name: "나래" });
+	for (const { personaId } of [consultant, HEAD, DEV]) {
+		const session = `session-${personaId}`;
+		appendJsonl(path.join(w.home, "sessions.jsonl"), { personaId, sessionId: session });
+		const { draft } = await w.ok(OWNER, "work.draft", { to: { session }, body: "진행 상황 알려 주세요" });
+		const result = await w.exec(OWNER, "work.confirm", { draftId: draft.id, revision: draft.revision, via: "screen", tap: true });
+		if (personaId === consultant.personaId) {
+			assert.equal(result.code, CONSULTANT_ORDER_CODE);
+			assert.equal(result.ok, false);
+			assert.equal(result.result?.message, undefined);
+			assert.equal(JSON.parse(fs.readFileSync(path.join(w.home, "drafts", `${draft.id}.json`), "utf8")).state, "draft");
+		} else {
+			assert.equal(result.ok, true);
+			assert.deepEqual(result.result.message, { session, text: draft.body });
+		}
+	}
+});
+
 const model = personaModelOptions().models[0];
 const modelAndThinking = { model, thinking: "xhigh" };
 const find = (w, id) => w.registry().personas.find((row) => row.id === id);
