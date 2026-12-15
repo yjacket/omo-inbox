@@ -426,6 +426,7 @@ function openAiLive(deps, out) {
 	let gate = null;
 	let anchorMs = null;
 	let replyTimer = null;
+	let replyStartMs = -Infinity;
 
 	function clearReply() {
 		if (replyTimer !== null) deps.clearTimer(replyTimer);
@@ -477,6 +478,11 @@ function openAiLive(deps, out) {
 			if (dictation && event.type !== "user_text" && event.type !== "error") continue;
 			if (event.type === "user_text") {
 				guard?.heard();
+				// Words begun before the latest answer started are the late end of its question: they neither cut it nor move the gate.
+				if (raw.start_ms < replyStartMs) {
+					out.emit({ ...event, late: true });
+					continue;
+				}
 				if (gate) gate.ownerEndMs = raw.end_ms;
 				out.emit(event);
 				out.emit(LISTENING);
@@ -491,6 +497,7 @@ function openAiLive(deps, out) {
 					clearReply();
 					openGate();
 				}
+				if (replyTimer === null) replyStartMs = raw.start_ms;
 				replyContinues(raw);
 				out.emit(SPEAKING);
 				out.emit(event);
@@ -627,6 +634,11 @@ function geminiLive(deps, out) {
 				if (event.type === "user_text") {
 					guard?.heard();
 					gated = false;
+					// The microphone is off while an answer plays, so words transcribed now were said before it.
+					if (playing.length) {
+						out.emit({ ...event, late: true });
+						continue;
+					}
 				}
 				if (gated && (event.type === "audio" || event.type === "assistant_text")) continue;
 				if (event.type === "audio") {

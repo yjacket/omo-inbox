@@ -413,6 +413,24 @@ async function s3(id) {
 	await shots("S3");
 }
 
+// GPT-Live's order: the vendor speaks the answer while the owner's question is still an interim transcript.
+async function s3b(id) {
+	const before = (await fake()).interrupts;
+	const cutBefore = await ev(`document.querySelectorAll("#log .msg.agent.cut").length`);
+	await emit({ type: "user_text", text: "무슨 결정", final: false });
+	await emit({ type: "state", state: "speaking" });
+	await emit({ type: "assistant_text", text: "확인해 볼게요.", final: false });
+	await emit({ type: "assistant_text", text: " 결정이 네 건 있습니다.", final: false });
+	await emit({ type: "assistant_text", text: "", final: true });
+	await emit({ type: "state", state: "listening" });
+	await waitFor(stored("assistant", "결정이 네 건 있습니다."), "answer stored");
+	const turns = (await conversation(id)).turns.slice(-2).map((entry) => [entry.role, entry.text, entry.interrupted]);
+	const after = (await fake()).interrupts;
+	const cutAfter = await ev(`document.querySelectorAll("#log .msg.agent.cut").length`);
+	check("S3b an answer that starts while its question is still being transcribed plays to its end: no stop, no 끊김, the question stored before it", after === before && cutAfter === cutBefore && fmt(turns) === fmt([["owner", "무슨 결정", false], ["assistant", "확인해 볼게요. 결정이 네 건 있습니다.", false]]), fmt({ before, after, cutBefore, cutAfter, turns }));
+	await shots("S3b");
+}
+
 async function s4(id) {
 	const text = "현수막 안내 링크는 https://example.com/hall-guide 로 넣어 줘";
 	const before = (await fake()).interrupts;
@@ -902,6 +920,7 @@ try {
 
 	const talk = await s1(NARROW);
 	await s3(talk);
+	await s3b(talk);
 	await s4(talk);
 	await s2();
 	await s5();

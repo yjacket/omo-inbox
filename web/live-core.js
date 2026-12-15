@@ -196,7 +196,8 @@ function restartVendor(state, effects) {
 }
 
 function appendOwnerTurn(state, effects, options) {
-	bargeIn(state, effects);
+	// An owner already heard talking barged in at the first words; closing that sentence cuts nothing.
+	if (!options.heard) bargeIn(state, effects);
 	const turn = {
 		seq: null,
 		role: "owner",
@@ -234,6 +235,7 @@ function finalizeInterim(state, effects, extraText, extra) {
 		via: "speech",
 		turnId: interim.turnId || turnId,
 		needsSend: interim.needsSend || needsSend,
+		heard: true,
 	});
 }
 
@@ -270,7 +272,8 @@ function handleUserText(state, effects, vendor) {
 		finalizeInterim(state, effects, text, { needsSend: Boolean(vendor.needsSend), turnId: vendor.turnId });
 		return;
 	}
-	bargeIn(state, effects);
+	// Words the vendor heard before the answer began are no barge-in, even when their transcript comes later.
+	if (!vendor.late) bargeIn(state, effects);
 	if (state.interim) {
 		state.interim.text += text;
 		state.interim.sinceMs = state.nowMs;
