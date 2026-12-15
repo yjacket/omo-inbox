@@ -387,7 +387,8 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 		if (grant?.type === "proposal") Object.assign(args, {
 			cardEpoch: grant.cardEpoch, precondition: grant.precondition, tapGrant: true,
 		});
-		const result = await kernel.execute({ commandId: body.commandId, actor, verb, args });
+		// A persona's command names its session: the kernel ties what a docket allows to the session launched for it.
+		const result = await kernel.execute({ commandId: body.commandId, actor, verb, args, ...(actor.personaId ? { sessionId: body.sessionId } : {}) });
 		// A conversation whose open draft was settled here must not take the next words as an answer to it.
 		const settledDraft = result.ok && (verb === "work.confirm" || verb === "work.cancel") && result.result?.draftId;
 		if (settledDraft) await live.draftClosed(settledDraft);

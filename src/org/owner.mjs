@@ -99,12 +99,20 @@ export function isQuiet(routine, atMs) {
 	return routine.quiet[local.getUTCHours()];
 }
 
-export function isDominant(routine, channel, atMs) {
+function leads(routine, channel, hour) {
 	if (!Object.hasOwn(routine.channels, channel)) return false;
-	const hour = new Date(atMs + offsetMs(routine.tz)).getUTCHours();
 	const share = ({ table, total }) => total === 0 ? 0 : hourlyCount(table, hour) / total;
 	const ownShare = share(routine.channels[channel]);
 	return Object.values(routine.channels).every((entry) => ownShare >= share(entry));
+}
+
+export function isDominant(routine, channel, atMs) {
+	return leads(routine, channel, new Date(atMs + offsetMs(routine.tz)).getUTCHours());
+}
+
+/** For each of the 24 clock hours, whether no other channel has a larger share of its own activity then. */
+export function dominantHours(routine, channel) {
+	return Array.from({ length: 24 }, (_, hour) => leads(routine, channel, hour));
 }
 
 function hourRanges(hours) {

@@ -1254,16 +1254,23 @@ try {
 	await part("I10 unplaced: the line names what did not fit", async () => {
 		const bigTitle = "긴 자료 정리";
 		await ok(main, "goal.set", { org: "org-1", goal: { id: "qa-owner-big", period: "week", title: bigTitle, weight: 2, ownerMinutes: 6000 } });
-		await until(async () => (await get("/api/org/state")).owner.week.unplaced.some((entry) => entry.goalId === "qa-owner-big"), "the long goal is unplaced");
+		await ok(main, "goal.set", { org: "org-1", goal: { id: "qa-owner-bigger", period: "week", title: "오래된 기록 분류", weight: 2, ownerMinutes: 7000 } });
+		const unplaced = await until(async () => {
+			const { owner } = await get("/api/org/state");
+			const entries = owner.week.unplaced;
+			return ["qa-owner-big", "qa-owner-bigger"].every((id) => entries.some(({ goalId }) => goalId === id)) && entries;
+		}, "both long goals are unplaced");
+		const expected = unplaced.map(({ title, minutes }) => `${title} ${minutes}분`);
 		const lines = [];
 		for (const next of SIZES) {
 			await open(next);
 			await boardDrawn();
 			const drawnMe = await meDrawn();
-			lines.push({ width: next.width, unplaced: drawnMe.unplaced, overflow: drawnMe.overflow, routine: drawnMe.routine.length });
+			const missing = expected.filter((text) => !drawnMe.unplaced?.includes(text));
+			lines.push({ width: next.width, unplaced: drawnMe.unplaced, missing, overflow: drawnMe.overflow, routine: drawnMe.routine.length });
 			await shot("me", "#me");
 		}
-		check("I10 unplaced: with a 6000-minute week goal, at 390 and 1440 [data-unplaced] names its title", lines.every((entry) => entry.unplaced?.startsWith("못 놓은 내 시간: ") && entry.unplaced.includes(bigTitle)), fmt(lines));
+		check("I10 unplaced: at 390 and 1440 [data-unplaced] names every unplaced goal and its remaining minutes without sideways overflow", lines.every((entry) => entry.unplaced?.startsWith("못 놓은 내 시간: ") && entry.unplaced.includes(bigTitle) && entry.missing.length === 0 && !entry.overflow), fmt(lines));
 		check("I10 width: at 390 the page does not scroll sideways with 나 drawn", lines[0].width === 390 && lines[0].routine > 0 && !lines[0].overflow, fmt(lines[0]));
 	});
 

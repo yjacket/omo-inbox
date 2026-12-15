@@ -3,33 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { buildRoutine, routineTable } from "../src/org/owner.mjs";
-import { runObserve } from "../src/org/observe.mjs";
-import { chiefOnly } from "./helpers/org-world.mjs";
-import { makeTmpHome } from "./helpers/tmp-home.mjs";
-
-const NOW = Date.parse("2026-12-14T12:00:00Z");
-const AT = Date.parse("2026-12-13T18:00:00Z");
-const DAY = 86_400_000;
-const line = (record) => `${JSON.stringify(record)}\n`;
-const msg = (text, { at = AT, role = "user", inputSource = "interactive" } = {}) =>
-	line({ type: "message", timestamp: new Date(at).toISOString(), inputSource, message: { role, content: text } });
-
-function fixture(t) {
-	const { home, cleanup } = makeTmpHome("org-observe-");
-	t.after(cleanup);
-	const agentDir = path.join(home, "agent");
-	const orgHome = path.join(home, "org");
-	const project = (name) => path.join(home, "projects", name);
-	const session = (name, cwd, body) => {
-		const file = path.join(agentDir, "sessions", "folder", `${name}.jsonl`);
-		fs.mkdirSync(path.dirname(file), { recursive: true });
-		fs.writeFileSync(file, line({ type: "session", timestamp: new Date(AT).toISOString(), cwd }) + body);
-		return file;
-	};
-	const stored = (name) => JSON.parse(fs.readFileSync(path.join(orgHome, "office", "owner", `${name}.json`), "utf8"));
-	const scan = (nowMs = NOW, options = {}) => runObserve({ agentDir, home: orgHome, nowMs, ...options });
-	return { orgHome, project, session, stored, scan };
-}
+import { AT, DAY, NOW, fixture, line, msg, surveyFixture } from "./helpers/org-observe.mjs";
 
 test("only interactive and extension user messages count", async (t) => {
 	const { project, session, scan } = fixture(t);
@@ -61,16 +35,7 @@ test("three session files are tallied in two projects", async (t) => {
 });
 
 test("survey docket counts three session files by project and weekday-hour over 30 days", async (t) => {
-	const { project, session, scan } = fixture(t);
-	session("one", project("large"), msg("first") + msg("second", { at: NOW - 30 * DAY }));
-	session("two", project("small"), msg("first") + msg("outside", { at: NOW - 31 * DAY }));
-	session("three", project("large"), msg("first"));
-	const w = await chiefOnly();
-	t.after(w.cleanup);
-	w.clock = NOW;
-	w.writeSummary(await scan());
-	await w.tick();
-	const survey = w.dockets().find(({ kind }) => kind === "survey");
+	const { w, survey } = await surveyFixture(t);
 	const { recent, routine } = (await w.kernel.query.docket(survey.id)).facts;
 	assert.equal(recent.projects.reduce((sum, p) => sum + p.sessions, 0), 3);
 	assert.deepEqual(recent.projects.map((p) => [p.name, p.sessions, p.ownerMessages]), [["large", 2, 3], ["small", 1, 1]]);

@@ -262,3 +262,59 @@ for (const [name, hours, quietHour, code, office] of [
 		assert.deepEqual(checkPlacements({ ...input, placements: [{ org: "studio", goalId: "g", start: local("09:00"), end: local("10:30") }] }).map((error) => error.code), [code]);
 	});
 }
+
+test("planInputs changes when another channel's share makes a booked hour no longer the goal channel's own", () => {
+	// 21h and 22h every day: here 5/5 throughout; the office moves from 4/6 to 6/4. No active or quiet flag changes.
+	const before = routine({ here: channel({ 21: 5, 22: 5 }), office: channel({ 21: 4, 22: 6 }) });
+	const after = routine({ here: channel({ 21: 5, 22: 5 }), office: channel({ 21: 6, 22: 4 }) });
+	const booked = [slot(14, "21:00", "21:30")];
+	assert.deepEqual(checkPlacements(args({ routine: before, placements: booked })), []);
+	assert.deepEqual(checkPlacements(args({ routine: after, placements: booked })).map((error) => error.code), ["not_dominant"]);
+	const inputs = (value) => planInputs({ week, goals: [goal()], busy: [], routine: value, limits });
+	assert.notEqual(inputs(before), inputs(after));
+});
+
+test("over 400 seeded routine pairs: equal planInputs means every placement is judged the same, and counts that change no judgement keep planInputs", () => {
+	let state = 20261215;
+	const upTo = (n) => {
+		state = (state + 0x6d2b79f5) | 0;
+		let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+		mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+		return Math.floor((((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296) * n);
+	};
+	const goals = [goal({ id: "g" }), goal({ id: "o", channel: "office" })];
+	const drawn = () => Object.fromEntries([19, 20, 21, 22].filter(() => upTo(4) > 0).map((hour) => [hour, 1 + upTo(6)]));
+	const made = (here, office, quietHour) => {
+		const quiet = Array(24).fill(false);
+		if (quietHour !== null) quiet[quietHour] = true;
+		return { known: true, tz, channels: { here: channel(here), office: channel(office) }, quiet, to: week.start };
+	};
+	// The verdict of a half-hour placement at every hour of the week's first two days, for a goal of each channel.
+	const verdicts = (value) => goals.flatMap(({ id }) => [14, 15].flatMap((day) => Array.from({ length: 24 }, (_, hour) => {
+		const start = at(day, `${String(hour).padStart(2, "0")}:00`);
+		return checkPlacements({ placements: [{ org: "studio", goalId: id, start, end: start + 30 * 60000 }], kept: [], goals, routine: value, busy: [], week, nowMs: week.start, tz, limits })[0]?.code ?? "ok";
+	})));
+	const inputs = (value) => planInputs({ week, goals, busy: [], routine: value, limits });
+	let changed = 0;
+	let same = 0;
+	for (let run = 0; run < 400; run += 1) {
+		const here = drawn();
+		const office = drawn();
+		const quietHour = upTo(3) === 0 ? 19 + upTo(4) : null;
+		const first = made(here, office, quietHour);
+		// A second routine with some counts moved, sometimes a flag too.
+		const moved = { ...office };
+		for (const hour of Object.keys(moved)) if (upTo(2) === 0) moved[hour] = 1 + upTo(6);
+		if (upTo(5) === 0) delete moved[Object.keys(moved)[0]];
+		const second = made(here, moved, upTo(6) === 0 ? null : quietHour);
+		const differs = JSON.stringify(verdicts(first)) !== JSON.stringify(verdicts(second));
+		if (differs) {
+			assert.notEqual(inputs(first), inputs(second), `run ${run}: a judgement changed and planInputs did not`);
+			changed += 1;
+		} else same += 1;
+		// Every count three times as large changes no flag and no share: nothing is planned again for it.
+		const triple = (counts) => Object.fromEntries(Object.entries(counts).map(([hour, count]) => [hour, count * 3]));
+		assert.equal(inputs(made(triple(here), triple(office), quietHour)), inputs(first), `run ${run}: planInputs follows the size of the counts`);
+	}
+	assert.ok(changed > 40 && same > 40, `${changed} changed, ${same} same`);
+});

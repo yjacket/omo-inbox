@@ -70,6 +70,10 @@ function weekInputs(nowMs = NOW, routine = ROUTINE, calendar = { items: [] }) {
 	return { week, goals, busy: busyOf(calendar, week), kept: keptOf(calendar, week, nowMs), inputs: planInputs({ week, goals, busy: busyOf(calendar, week), routine, limits: DEFAULT_POLICY.owner }) };
 }
 
+/** A weekplan docket of this week, made five minutes ago: the chief still has time to file. */
+const openPlan = (extra = {}) => docket("weekplan", { facts: { week: WEEK_KEY }, createdAt: NOW - 5 * 60000, ...extra });
+const ended = (out) => out.commands.filter(({ verb }) => verb === "docket.fail").map(({ args }) => args.docketId);
+
 const material = (lastAt = NOW - H) => ({ summary: { recent: { lastAt } } });
 const kinds = (out) => out.dockets.map((d) => d.kind);
 
@@ -429,12 +433,39 @@ test("a stale plan, a known routine, budget free: one weekplan docket", () => {
 	assert.equal(lastWeek.dockets[0].facts.reason, "week_start");
 });
 
-test("an open weekplan docket: nothing", () => {
+test("an open weekplan docket of this week younger than 30 minutes: nothing", () => {
 	for (const state of ["queued", "launched"]) {
-		const out = planOwner(input({ goalsByOrg: GOALS, dockets: [docket("weekplan", { state })] }));
-		assert.deepEqual(kinds(out), []);
-		assert.equal(out.file, null);
+		for (const createdAt of [NOW - 5 * 60000, NOW - 30 * 60000 + 1]) {
+			const out = planOwner(input({ goalsByOrg: GOALS, proposals: [proposal()], dockets: [openPlan({ state, createdAt })] }));
+			assert.deepEqual([kinds(out), out.file, out.commands, out.notice], [[], null, [], null]);
+		}
 	}
+});
+
+test("a weekplan docket open for 30 minutes is ended and the system files, whatever its state", () => {
+	for (const state of ["queued", "launched"]) {
+		const old = openPlan({ state, createdAt: NOW - 30 * 60000 });
+		const out = planOwner(input({ goalsByOrg: GOALS, proposals: [proposal()], dockets: [old] }));
+		assert.deepEqual([kinds(out), ended(out), out.notice], [[], [old.id], null]);
+		assert.ok(out.file.placements.length > 0);
+	}
+});
+
+test("a weekplan docket of another week is ended and this week's docket is made", () => {
+	const last = openPlan({ id: "k-261207-lastwk", facts: { week: "2026-12-07" } });
+	const out = planOwner(input({ goalsByOrg: GOALS, dockets: [last] }));
+	assert.deepEqual([kinds(out), ended(out), out.file], [["weekplan"], [last.id], null]);
+});
+
+test("a weekplan docket still open beside a plan that stands is ended, and the briefing waits for the tick after", () => {
+	const { inputs } = weekInputs();
+	const stands = { goalsByOrg: GOALS, proposals: [proposal()], plan: { v: 1, week: WEEK_KEY, inputs, filedAt: NOW - H, by: "system", docketId: null } };
+	const late = openPlan({ state: "launched" });
+	const out = planOwner(input({ ...stands, dockets: [late] }));
+	assert.deepEqual([kinds(out), ended(out), out.file, out.notice], [[], [late.id], null, null]);
+	const next = planOwner(input({ ...stands, dockets: [{ ...late, state: "failed" }], duty: out.duty }));
+	assert.deepEqual([ended(next), next.file], [[], null]);
+	assert.equal(next.notice.key, "owner:briefing");
 });
 
 test("the docket for these inputs ended without a filing: file holds the planner's placements and no docket is made", () => {
@@ -501,9 +532,12 @@ test("the chief at budget stop: no docket of either kind, one budget card comman
 	assert.ok(out.file.placements.length > 0);
 	assert.equal(out.duty?.profile, undefined);
 	assert.equal(out.duty?.weekplan, undefined);
-	const waiting = planOwner(input({ goalsByOrg: GOALS, budget, dockets: [docket("weekplan", { state: "launched" })] }));
+	// The docket the chief can no longer be asked to finish is ended with the system's filing.
+	const open = openPlan({ state: "launched" });
+	const waiting = planOwner(input({ goalsByOrg: GOALS, budget, dockets: [open] }));
 	assert.ok(waiting.file.placements.length > 0);
-	assert.equal(waiting.commands.length, 1);
+	assert.deepEqual(waiting.commands.map(({ verb }) => verb), ["docket.fail", "proposal.open"]);
+	assert.deepEqual(ended(waiting), [open.id]);
 });
 
 test("the budget card of this period already exists: no command", () => {
@@ -582,8 +616,9 @@ test("briefing: the mark was not applied (delivery failed): the notice is offere
 
 test("the briefing names unplaced owner time from the calendar plan", () => {
 	const calendar = { items: [chiefItem("own-a", local(12, 15, 10), local(12, 15, 10, 30))] };
-	const out = planOwner(input({ goalsByOrg: GOALS, calendar, dockets: [docket("weekplan")] }));
-	assert.ok(out.notice.body.includes("Draft the spec 30"));
+	const plan = { v: 1, week: WEEK_KEY, inputs: weekInputs(NOW, ROUTINE, calendar).inputs, filedAt: NOW - H, by: "chief", unplaced: [] };
+	const out = planOwner(input({ goalsByOrg: GOALS, calendar, plan }));
+	assert.ok(out.notice.body.includes("Draft the spec 30분"));
 });
 
 // Identity and purity
@@ -595,6 +630,182 @@ test("an owner day earlier than the marked one repeats no docket and no briefing
 		briefing: { day: later, at: NOW, sent: true } };
 	const out = planOwner(input({ ...material(), goalsByOrg: GOALS, proposals: [proposal()], duty }));
 	assert.deepEqual([kinds(out), out.notice, out.duty], [[], null, duty]);
+});
+
+// The week plan and the briefing in one tick
+
+/** What the kernel holds after it filed `out.file`: the placements in the calendar and the record of these inputs. */
+function afterFiling(out, goalsByOrg) {
+	const week = weekOf(NOW, TZ);
+	const goals = ownerGoals(REGISTRY, goalsByOrg);
+	const title = (goalId) => goals.find((goal) => goal.id === goalId).title;
+	return {
+		calendar: { v: 1, items: out.file.placements.map((p, i) => chiefItem(`c${i}`, p.start, p.end, { org: p.org, goalId: p.goalId, title: title(p.goalId) })) },
+		plan: { v: 1, week: week.key, inputs: out.file.inputs, filedAt: NOW, by: "system", unplaced: [] },
+	};
+}
+
+test("a briefing is not sent in the tick that files the week plan; the next tick's briefing shows the placed time and no unplaced line", () => {
+	// Budget stop, an empty calendar and one 30-minute goal that fits today.
+	const goalsByOrg = { product: [{ ...GOALS.product[0], ownerMinutes: 30 }] };
+	const base = { goalsByOrg, budget: () => REFUSAL, proposals: [proposal()] };
+	const first = planOwner(input(base));
+	assert.equal(first.file.placements.length, 1);
+	assert.deepEqual([first.notice, first.briefingMark, first.duty?.briefing], [null, null, undefined]);
+	const second = planOwner(input({ ...base, ...afterFiling(first, goalsByOrg), duty: first.duty }));
+	assert.equal(second.file, null);
+	assert.equal(second.notice.key, "owner:briefing");
+	assert.doesNotMatch(second.notice.body, /못 놓은 내 시간/u);
+	if (first.file.placements[0].start < local(12, 16, 9)) assert.match(second.notice.body, /^오늘 내 시간: .*Draft the spec/mu);
+});
+
+test("a briefing is not sent while the chief's weekplan docket is being made or is open, and goes once the plan is filed", () => {
+	const base = { goalsByOrg: GOALS, proposals: [proposal()] };
+	const asked = planOwner(input(base));
+	assert.deepEqual(kinds(asked), ["weekplan"]);
+	assert.equal(asked.notice, null);
+	const open = planOwner(input({ ...base, dockets: asked.dockets, duty: asked.duty }));
+	assert.deepEqual([open.dockets.length, open.file, open.notice], [0, null, null]);
+	const { inputs } = weekInputs();
+	const filed = planOwner(input({ ...base, duty: asked.duty, plan: { v: 1, week: WEEK_KEY, inputs, filedAt: NOW, by: "chief", unplaced: [] } }));
+	assert.equal(filed.notice.key, "owner:briefing");
+	assert.match(filed.notice.body, /못 놓은 내 시간: Draft the spec 60분/u);
+});
+
+test("a week plan that could not be filed for these inputs does not hold the briefing", () => {
+	const { inputs } = weekInputs();
+	const out = planOwner(input({ goalsByOrg: GOALS, proposals: [proposal()], duty: { v: 1, weekplan: { day: DAY_KEY, inputs, docketId: "k-x", failed: inputs } } }));
+	assert.equal(out.file, null);
+	assert.equal(out.notice.key, "owner:briefing");
+});
+
+test("over 600 seeded states: a briefing goes only with a week plan that is settled for the inputs, and never in a tick that plans", () => {
+	let state = 7;
+	const upTo = (n) => {
+		state = (state + 0x6d2b79f5) | 0;
+		let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+		mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+		return Math.floor((((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296) * n);
+	};
+	const seen = new Set();
+	for (let run = 0; run < 600; run += 1) {
+		const goalsByOrg = upTo(4) === 0 ? {} : { product: [{ ...GOALS.product[0], ownerMinutes: [30, 60, 6000][upTo(3)] }] };
+		const routine = upTo(5) === 0 ? UNKNOWN : ROUTINE;
+		const week = weekOf(NOW, TZ);
+		const goals = ownerGoals(REGISTRY, goalsByOrg);
+		const calendar = { v: 1, items: upTo(3) === 0 && goals.length ? [chiefItem("c0", local(12, 15, 16), local(12, 15, 16, 30))] : [] };
+		const inputs = planInputs({ week, goals, busy: busyOf(calendar, week), routine, limits: DEFAULT_POLICY.owner });
+		const plan = [null, { v: 1, week: WEEK_KEY, inputs, filedAt: NOW - H, by: "system", unplaced: [] }, { v: 1, week: WEEK_KEY, inputs: "other", filedAt: NOW - H, by: "system", unplaced: [] }][upTo(3)];
+		const weekplanDuty = [undefined, { day: DAY_KEY, inputs, docketId: "k-x", failed: null }, { day: DAY_KEY, inputs, docketId: "k-x", failed: inputs }, { day: "2026-12-14", inputs: "old", docketId: "k-y", failed: "old" }][upTo(4)];
+		const dockets = [[], [], [openPlan({ state: "launched" })], [openPlan({ createdAt: NOW - H })], [openPlan({ facts: { week: "2026-12-07" } })]][upTo(5)];
+		const writer = dockets.length > 0;
+		const out = planOwner(input({
+			goalsByOrg, routine, calendar, plan, dockets, proposals: [proposal()],
+			duty: weekplanDuty ? { v: 1, weekplan: weekplanDuty } : null,
+			budget: () => (upTo(3) === 0 ? REFUSAL : null),
+		}));
+		const need = goals.length > 0 || calendar.items.some((item) => Date.parse(item.start) >= NOW);
+		const settled = !need || plan?.inputs === inputs || weekplanDuty?.failed === inputs;
+		const plans = out.file !== null || kinds(out).includes("weekplan");
+		if (plans) assert.equal(settled, false, `run ${run}: a settled week was planned again`);
+		if (out.notice) {
+			assert.ok(settled, `run ${run}: a briefing went while the week plan was not settled`);
+			assert.equal(writer, false, `run ${run}: a briefing went while a weekplan docket could still replace the plan`);
+			assert.equal(plans, false, `run ${run}`);
+		} else if (routine === ROUTINE) assert.ok(!settled || writer, `run ${run}: a due briefing with a waiting decision was held although the week plan is settled and no docket is open`);
+		// A docket is left open only while the chief may still file: the plan is not settled, the docket is of this week and young.
+		if (writer && ended(out).length === 0) assert.ok(!settled && dockets[0].facts.week === WEEK_KEY && NOW - dockets[0].createdAt < 30 * 60000, `run ${run}: an obsolete docket was left open`);
+		if (out.file !== null) assert.equal(ended(out).length, dockets.length, `run ${run}: the system filed beside an open docket`);
+		seen.add(`${settled && !writer ? "settled" : "open"}:${out.notice ? "sent" : "held"}`);
+	}
+	assert.deepEqual([...seen].filter((kind) => kind !== "settled:held").sort(), ["open:held", "settled:sent"]);
+});
+
+test("over 300 seeded histories: once the inputs hold, the week settles with no docket open within the wait and two ticks, and a briefing never goes beside an open docket", () => {
+	let state = 11;
+	const upTo = (n) => {
+		state = (state + 0x6d2b79f5) | 0;
+		let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+		mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+		return Math.floor((((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296) * n);
+	};
+	const WAIT = 30 * 60000;
+	const STEP = 5 * 60000;
+	const isOpen = (entry) => entry.kind === "weekplan" && ["queued", "launched"].includes(entry.state);
+	let briefed = 0;
+	for (let run = 0; run < 300; run += 1) {
+		const routine = upTo(6) === 0 ? UNKNOWN : ROUTINE;
+		let nowMs = NOW;
+		let dockets = [];
+		let plan = null;
+		let calendar = { v: 1, items: [] };
+		let duty = null;
+		let minutes = [30, 60, 6000][upTo(3)];
+		let refuse = upTo(3) === 0;
+		let made = 0;
+		const world = () => {
+			const goalsByOrg = { product: [{ ...GOALS.product[0], ownerMinutes: minutes }] };
+			const week = weekOf(nowMs, TZ);
+			const goals = ownerGoals(REGISTRY, goalsByOrg);
+			const busy = busyOf(calendar, week);
+			return { goalsByOrg, week, goals, busy, inputs: planInputs({ week, goals, busy, routine, limits: DEFAULT_POLICY.owner }) };
+		};
+		// What the kernel stores for a filing: the begun items stay, the future ones are replaced.
+		const store = (placements, by, inputs) => {
+			calendar = { v: 1, items: [
+				...calendar.items.filter((item) => Date.parse(item.start) < nowMs),
+				...placements.map((p) => chiefItem(`c${made++}`, p.start, p.end, { org: p.org, goalId: p.goalId })),
+			] };
+			plan = { v: 1, week: WEEK_KEY, inputs, filedAt: nowMs, by, docketId: null };
+		};
+		const tick = () => {
+			const { goalsByOrg, inputs } = world();
+			const settled = plan?.inputs === inputs || duty?.weekplan?.failed === inputs;
+			const writers = dockets.filter(isOpen);
+			const out = planOwner(input({ nowMs, goalsByOrg, routine, calendar, plan, dockets, duty, proposals: [proposal()], budget: () => (refuse ? REFUSAL : null) }));
+			if (out.notice) {
+				assert.ok(settled && writers.length === 0 && out.file === null && out.dockets.length === 0, `run ${run}: a briefing went beside an unsettled plan or an open docket`);
+				briefed += 1;
+			}
+			const failed = new Set(ended(out));
+			dockets = [...dockets.map((entry) => (failed.has(entry.id) ? { ...entry, state: "failed" } : entry)), ...out.dockets];
+			duty = out.notice ? { v: 1, ...out.duty, briefing: out.briefingMark } : out.duty;
+			if (out.file) {
+				store(out.file.placements, "system", out.file.inputs);
+				assert.equal(dockets.filter(isOpen).length, 0, `run ${run}: the system filed and a docket stayed open`);
+			}
+			if (settled) assert.equal(dockets.filter(isOpen).length, 0, `run ${run}: a docket stayed open beside a plan that stands`);
+			return { settled: settled && writers.length === 0, out };
+		};
+		// A random history: goals change, the budget stops and frees, dockets launch, the chief files, time passes.
+		for (let step = upTo(9); step > 0; step -= 1) {
+			if (upTo(4) === 0) minutes = [30, 60, 90, 6000][upTo(4)];
+			if (upTo(5) === 0) refuse = !refuse;
+			if (upTo(2) === 0) dockets = dockets.map((entry) => (entry.state === "queued" ? { ...entry, state: "launched", sessionId: `s-${entry.id}` } : entry));
+			const launched = dockets.find((entry) => isOpen(entry) && entry.state === "launched");
+			if (launched && upTo(5) === 0) {
+				const { week, goals, busy, inputs } = world();
+				store(proposeWeek({ goals, kept: keptOf(calendar, week, nowMs), routine, busy, week, nowMs, tz: TZ, limits: DEFAULT_POLICY.owner }).placements, "chief", inputs);
+				dockets = dockets.map((entry) => (entry.id === launched.id ? { ...entry, state: "done" } : entry));
+			}
+			nowMs += STEP * (1 + upTo(3));
+			tick();
+		}
+		// From here nothing changes and no docket ever moves: within the wait and two ticks the week stands with no docket open.
+		const served = duty?.briefing?.day >= DAY_KEY;
+		let ticks = 0;
+		for (;;) {
+			nowMs += STEP;
+			ticks += 1;
+			const { settled, out } = tick();
+			if (settled) {
+				if (!served && routine === ROUTINE) assert.equal(out.notice?.key, "owner:briefing", `run ${run}: the week stands and no briefing went`);
+				break;
+			}
+			assert.ok(ticks < WAIT / STEP + 2, `run ${run}: after ${ticks} ticks the week plan is still open`);
+		}
+	}
+	assert.ok(briefed > 100, String(briefed));
 });
 
 test("the docket id is equal for an equal day, and for an equal week and inputs", () => {
