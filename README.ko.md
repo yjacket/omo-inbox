@@ -405,7 +405,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
   paused                   있으면 tick 없음
   .gitignore
 ```
-git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.md`, `goals.json`, `improve/`)과 조사 보고(`office/survey/`), 주인 프로필(`office/owner/profile.json`)만 추적합니다. `.gitignore`에 기록 경로가 들어 있고, 커밋마다 경로를 명시합니다. 새 홈의 `.gitignore`에는 `office/startup.json`과 추적하지 않는 `office/owner/` 파일도 들어 있습니다. `source: "chief"`인 일정 항목은 주간 계획이 놓은 주인의 시간이고 `goalId`, `week`도 답니다.
+git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.md`, `goals.json`, `improve/`)과 조사 보고(`office/survey/`), 주인 프로필(`office/owner/profile.json`)만 추적합니다. `.gitignore`에 기록 경로가 들어 있고, 커밋마다 경로를 명시합니다. `office/startup.json`과 추적하지 않는 `office/owner/` 파일도 들어 있습니다. 서버는 시작할 때마다 `.gitignore`를 최신으로 맞춥니다. 그래서 옛 버전이 만든 홈에서도 이 파일들이 무시됩니다. `source: "chief"`인 일정 항목은 주간 계획이 놓은 주인의 시간이고 `goalId`, `week`도 답니다.
 
 헌장 층 파일마다 버전 표시가 있습니다. 새 앱의 버전이 더 높으면 파일을 새 글로 다시 쓰고, 옛 글은 git에 남습니다. 버전이 같으면 사실만 합칩니다. 서버는 조직이 시작될 때 한 번 이 점검을 합니다.
 
