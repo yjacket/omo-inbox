@@ -254,12 +254,17 @@ const SURVEY = {
 	findings: [{ claim: "출시 일정이 촉박함", evidence: [{ kind: "project", ref: "app" }] }],
 };
 // The plan makes the ids the rest of the run uses; 제품 gets only a year goal, so its 목표 설정 button still shows.
-const orgPlan = (weekTitle) => ({
-	v: 1, summary: "제품과 사업 두 팀",
+const orgPlan = (weekTitle, withRoles = false) => ({
+	v: 1, summary: "두 팀으로 시작",
 	teams: [
-		{ id: "org-1", name: "제품", budget: 100, finalGoals: ["첫 출시"], head: { id: "head-1", name: "지호" }, goals: [{ id: "y-1", period: "year", title: "정식 출시", weight: 5 }] },
+		{
+			id: "org-1", name: "제품", budget: 100, finalGoals: ["첫 출시"], head: { id: "head-1", name: "지호" },
+			roles: withRoles ? [{ id: "plan-role-1", name: "은서", job: "품질 관리", budget: 25 }] : [],
+			goals: [{ id: "y-1", period: "year", title: "정식 출시", weight: 5 }],
+		},
 		{
 			id: "org-2", name: "사업", budget: 100, finalGoals: ["첫 계약"], head: { id: "head-2", name: "서연" },
+			roles: withRoles ? [{ id: "plan-role-2", name: "태오", job: "제휴 지원", budget: 25 }] : [],
 			goals: [
 				{ id: "q-2", period: "quarter", title: "파트너 계약", weight: 4 },
 				{ id: "m-2", period: "month", title: "제안서 보내기", weight: 3, parent: "q-2" },
@@ -402,8 +407,14 @@ try {
 	for (const next of SIZES) {
 		await open(next);
 		await waitFor("!document.getElementById('startForm').hidden", "the start form");
-		const form = await ev("({ inputs: document.querySelectorAll('#startForm input[type=\"text\"]').length, rows: document.querySelector('#addOrg, #orgRows') !== null })");
-		check(`A02 ${next.width}: the start form has one text input and no team rows`, form.inputs === 1 && !form.rows, fmt(form));
+		const form = await ev(`(() => {
+			const nonText = ["hidden", "button", "submit", "reset", "checkbox", "radio", "range", "color", "file"];
+			const controls = [...document.querySelectorAll("#startForm input, #startForm textarea, #startForm [contenteditable]")];
+			const textEntries = controls.filter((control) => control.matches("input") ? !nonText.includes(control.type)
+				: control.matches("textarea") || control.isContentEditable);
+			return { textEntries: textEntries.length, rows: document.querySelector("#addOrg, #orgRows") !== null };
+		})()`);
+		check(`A02 ${next.width}: the start form has one text-entry control and no team rows`, form.textEntries === 1 && !form.rows, fmt(form));
 		await shot("s1-start");
 	}
 	await open(PHONE);
@@ -507,10 +518,15 @@ try {
 	check("S1: the consultant row stands in the first roster group with the chief, as 컨설턴트, with the fire control", consultantRow?.kind === "컨설턴트" && consultantRow.fire && consultantRow.chief, fmt(consultantRow));
 
 	const consult = await docketSession(consultantId, "consult", "the consultant's consult docket launches");
-	const { proposalId: planId } = await ok(main, "plan.propose", { plan: orgPlan("후보 목록") }, { sessionId: consult.session });
+	const proposedPlan = orgPlan("후보 목록", true);
+	const { proposalId: planId } = await ok(main, "plan.propose", { plan: proposedPlan }, { sessionId: consult.session });
 	await stageAt("plan", "조직안");
 	const planCard = `#decideBody .decision[data-family="orgplan"]`;
-	const planWords = ["제품", "사업", "지호", "서연", "정식 출시", "파트너 계약", "제안서 보내기", "후보 목록"];
+	const planWords = proposedPlan.teams.flatMap((team) => [
+		team.name, team.head.name, ...team.roles.map((role) => role.name),
+		...team.finalGoals, ...team.goals.map((goal) => goal.title),
+	]);
+	const planPeople = proposedPlan.teams.flatMap((team) => [team.head.id, ...team.roles.map((role) => role.id)]);
 	const planDrawn = [];
 	for (const next of SIZES) {
 		await open(next);
@@ -519,7 +535,8 @@ try {
 		planDrawn.push(await ev(`(() => {
 			const card = document.querySelector(${fmt(planCard)});
 			const ids = (attr, key) => [...card.querySelectorAll("[" + attr + "]")].map((node) => node.dataset[key]);
-			return { width: innerWidth, text: card.textContent, teams: ids("data-plan-team", "planTeam"), people: ids("data-plan-person", "planPerson"),
+			return { width: innerWidth, missingWords: ${fmt(planWords)}.filter((word) => !card.textContent.includes(word)),
+				teams: ids("data-plan-team", "planTeam"), people: ids("data-plan-person", "planPerson"),
 				goals: [...card.querySelectorAll("[data-plan-goal]")].map((node) => [node.dataset.planGoal, node.parentElement.closest("[data-plan-goal]")?.dataset.planGoal ?? null]),
 				placeholder: card.querySelector("[data-decision-text]").placeholder, overflow: document.documentElement.scrollWidth > innerWidth };
 		})()`));
@@ -532,7 +549,10 @@ try {
 		await shot("s1-plan");
 	}
 	check("I10 plan minutes: at 390 and 1440 the organization-plan card shows 내 시간 30분 on its week goal only", planDrawn.every((entry) => entry.ownTime.length === 1 && entry.ownTime[0][0] === "w-2" && entry.ownTime[0][1].includes("내 시간 30분")), fmt(planDrawn.map((entry) => entry.ownTime)));
-	check("D03: at 390 and 1440 the plan card lists both teams, both heads and every goal, each goal under its parent", planDrawn.every((entry) => planWords.every((word) => entry.text.includes(word)) && fmt(entry.teams) === fmt(["org-1", "org-2"]) && fmt(entry.people) === fmt(["head-1", "head-2"]) && fmt(entry.goals) === fmt([["y-1", null], ["q-2", null], ["m-2", "q-2"], ["w-2", "m-2"]]) && entry.placeholder === "수정 요청 내용" && !entry.overflow), fmt(planDrawn.map(({ text, ...rest }) => rest)));
+	check("D03: at 390 and 1440 the plan card lists every team, person and final goal, with each structured goal under its parent",
+		fmt(planDrawn.map((entry) => entry.width)) === fmt([390, 1440])
+		&& planDrawn.every((entry) => entry.missingWords.length === 0 && fmt(entry.teams) === fmt(["org-1", "org-2"]) && fmt(entry.people) === fmt(planPeople)
+			&& fmt(entry.goals) === fmt([["y-1", null], ["q-2", null], ["m-2", "q-2"], ["w-2", "m-2"]]) && entry.placeholder === "수정 요청 내용" && !entry.overflow), fmt(planDrawn));
 	const direct = await cmd(main, "proposal.answer", { proposalId: planId, revision: 1, choice: "accept", via: "screen" });
 	check("D04: proposal.answer without a confirm token is needs_tap", direct.body.code === "needs_tap", fmt(direct.body));
 
@@ -550,6 +570,7 @@ try {
 	const revising = (await get("/api/org/proposals")).items.find((entry) => entry.id === planId);
 	check("revise: 수정 요청 with text grants and sends the text, and the plan goes back to the consultant", made.length === 2 && made[0].url === "/api/org/confirm" && made[0].body.choice === "revise" && made[0].body.text === ownerText && made[1].body.confirm === made[0].answer.token && made[1].status === 200 && revising.state === "revising", fmt({ made: made.map((entry) => [entry.url, entry.body.verb, entry.status]), state: revising.state }));
 	const revise = await docketSession(consultantId, "revise", "the consultant's revise docket launches");
+	// Keep the accepted revision head-only for the onboarding and hire scenarios below.
 	await ok(main, "plan.propose", { plan: orgPlan("후보 열 곳 연락") }, { sessionId: revise.session });
 	await stageAt("plan", "조직안");
 

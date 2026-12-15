@@ -1243,10 +1243,12 @@ test("D7 the resume block holds only turns of the last 30 minutes", async (t) =>
 	const ctx = setup();
 	t.after(ctx.cleanup);
 	for (const text of ["옛말1", "옛말2", "옛말3"]) await say(ctx.live, "c1", "owner", text);
-	ctx.clock.ms += 31 * MINUTE;
+	ctx.clock.ms += 2 * MINUTE;
+	await say(ctx.live, "c1", "owner", "29분 전");
+	ctx.clock.ms += 29 * MINUTE;
 	await say(ctx.live, "c1", "owner", "새말");
 	await ctx.live.turn({ convId: "c1", turnId: "r1", text: "지금" });
-	assert.deepEqual(roleLines(resumeOf(ctx.completes[0].prompt)), ["owner: 새말"]);
+	assert.deepEqual(roleLines(resumeOf(ctx.completes[0].prompt)), ["owner: 29분 전", "owner: 새말"]);
 });
 
 test("D8 a paid start answered 402 records the fallback, leaves the vendor out for 10 minutes and never shows the key", async (t) => {

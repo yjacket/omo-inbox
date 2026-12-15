@@ -127,6 +127,14 @@ test("liveFacts renders each of the five paid states", () => {
 	}
 });
 
+test("liveFacts includes voice, brain model and paid state in the same facts text", () => {
+	const runtime = makeRuntime({ paid: [{ kind: "openai-live", state: "in_use", reason: null }] });
+	const lines = liveFacts({ state: makeState(), runtime, nowMs: NOW, tz: TZ }).split("\n");
+	for (const expected of ["음성: 브라우저 음성", "두뇌 모델: m1, 생각 깊이 off", "GPT-Live: 사용 중"]) {
+		assert.ok(lines.includes(expected), `Missing runtime line: ${expected}`);
+	}
+});
+
 test("liveFacts includes the timing line only when timing is present", () => {
 	const withTiming = liveFacts({ state: makeState(), runtime: makeRuntime(), timing: TIMING, nowMs: NOW, tz: TZ });
 	assert.ok(withTiming.includes("직전 답: 대기 1.2초, 모델 3.5초, 호출 2번"));
