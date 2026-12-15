@@ -163,7 +163,7 @@ Overrides for tests and sandboxes: `INBOX_USER_HOME` (user home, default `os.hom
 | `org calendar put --file`, `org calendar rm <id>`, `org calendar sync --org <id>` | `ok` (`sync` pulls that remote organization's export now) | 0; 1; 2 |
 | `org export --org <id>` | the export JSON | 0; 1; 2 |
 | `org metrics [--json]` | one line per metric | 0; 1 |
-| `org improve run`, `org improve show`, `org improve rollback` | `ok <cycle>`, or the last cycle | 0; 1; 2 |
+| `org improve run`, `org improve show`, `org improve rollback` | `ok started`, `ok running` or `ok hold`; last change or `none`; `ok <cycle>` | 0; 1; 2 |
 | `org add-remote --id <id> --name <name> --base <scheme://host:port>` | `ok <id>` | 0; 1; 2 |
 | `org update <personaId> --file <patch.json>` | `ok <personaId> <rev>` | 0; 1; 2 |
 | `org open <workId>` | `ok <via>` (`work.open` reopens that order's session in a terminal tab) | 0; 1; 2 |
@@ -946,6 +946,10 @@ Each organization has final goals and goals in `<org>/goals.json`; work is ranke
 `telemetry/<YYYY-MM>.jsonl` records ids and enums only, never the owner's text: one event per command, plus metric events such as `intake.confirmed`, `proposal.answered` and `budget.level`. `inbox org metrics` and `/api/org/metrics` read it.
 
 ### Improvement loop
+`inbox org improve run` returns immediately: `ok started` starts a cycle, `ok running` means one is already in progress, and `ok hold` means fewer than `improve.minEvents` new telemetry events are available. Commands and ticks continue while the models work. `improve show` and `improve rollback` refer to the last recorded change.
+
+After the models answer, one system command judges the active change (keep or roll back), then checks the proposal against the resulting policy. It changes only a target that still has the value shown to the model. A stale target, an unseen file or an unusable answer yields `no_change`. A pause blocks application. A restart while thinking leaves no pending change; the next due tick can start again.
+
 The loop reads telemetry and changes one definition file per cycle as a commit in the org home, which can be rolled back. It runs daily until 3 cycles in a row pass without rollback, then weekly; every 4th cycle may be exploratory; it needs at least 20 events. A cheap model gathers, a top model decides. Authority gates, privacy, budget ceilings, the model floor and role separation are outside the loop: it may never change `decision`, `export`, `confidential` or `voice.allowed`. Under `nudge.quiet: "auto"` it can't change `nudge.quiet`.
 
 ### Two PCs
