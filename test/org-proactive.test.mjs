@@ -203,6 +203,41 @@ test("briefingOf shortens titles evenly instead of leaving a goal out when the n
 	}
 });
 
+const longToday = () => [16, 17, 18].map((hour, i) => ({ title: `${i}${"가".repeat(80)}`, start: local(12, 15, hour), end: local(12, 15, hour, 30) }));
+const manyUnplaced = (count, title) => Array.from({ length: count }, (_, i) => ({ org: "product", goalId: `w${i}`, title: title(String(i).padStart(2, "0")), minutes: 30, reason: "no_time" }));
+
+test("briefingOf keeps every unplaced goal in full next to today's own time with long titles", () => {
+	const unplaced = manyUnplaced(27, (n) => `w${n}`);
+	const body = briefing({ placements: longToday(), unplaced }).body;
+	assert.ok(body.length <= 500, String(body.length));
+	for (const { title, minutes } of unplaced) assert.ok(body.includes(`${title} ${minutes}분`), title);
+	assert.match(body, /^오늘 내 시간: 16:00-16:30 /mu);
+	assert.doesNotMatch(body, /외 \d+건/);
+});
+
+test("briefingOf shrinks the other lines to their counts before it would leave an unplaced goal out", () => {
+	const unplaced = manyUnplaced(40, (n) => `${n}-goal`);
+	const body = briefing({ placements: longToday(), unplaced, proposals: [proposal({ question: "나".repeat(60) })] }).body;
+	assert.ok(body.length <= 500, String(body.length));
+	for (const { title } of unplaced) assert.ok(body.includes(title.slice(0, 3)), title);
+	assert.equal(body.match(/ 30분/g).length, 40);
+	assert.match(body, /^결정 대기 1건$/mu);
+	assert.match(body, /^오늘 내 시간 3건$/mu);
+	assert.doesNotMatch(body, /외 \d+건/);
+});
+
+test("briefingOf gives the count, the minutes and how many are left when the unplaced goals cannot all be named", () => {
+	const unplaced = manyUnplaced(80, (n) => `${n}-${"가".repeat(20)}`);
+	const body = briefing({ unplaced, proposals: [proposal()] }).body;
+	assert.ok(body.length <= 500, String(body.length));
+	const line = body.split("\n").find((text) => text.startsWith("못 놓은 내 시간"));
+	assert.ok(line.startsWith("못 놓은 내 시간 80건 2400분: 00-"), line.slice(0, 40));
+	const named = line.match(/ 30분/g).length;
+	assert.ok(named > 0 && named < 80, String(named));
+	assert.ok(line.endsWith(` 외 ${80 - named}건`), line.slice(-20));
+	for (let i = 0; i < named; i += 1) assert.ok(line.includes(`${String(i).padStart(2, "0")}-`));
+});
+
 test("briefingOf counts held, overdue and stale items as stalled", () => {
 	const item = (id, state, extra = {}) => ({ id, org: "product", title: id, state, due: null, updatedAt: NOW - H, ...extra });
 	const items = [
@@ -236,12 +271,18 @@ test("briefingOf adds the start-up line only while the flow is not done, and nev
 	for (const stage of ["survey", "consult", "plan", "done"]) assert.equal(briefing({ startup: view(stage) }), null);
 });
 
-test("briefingOf cuts the body to 500 characters", () => {
+test("briefingOf keeps the body within 500 characters without cutting a line short or leaving a goal out", () => {
 	const many = Array.from({ length: 12 }, (_, i) => ({ org: "p", goalId: `g${i}`, title: "x".repeat(40), minutes: 30, reason: "no_time" }));
 	const items = [{ id: "a", title: "y".repeat(80), state: "hold", due: null, updatedAt: NOW }];
 	const placements = [{ title: "w".repeat(200), start: local(12, 15, 16), end: local(12, 15, 17) }];
 	const body = briefing({ unplaced: many, items, placements, proposals: [proposal({ question: "z".repeat(80) })] }).body;
-	assert.equal(body.length, 500);
+	assert.ok(body.length <= 500, String(body.length));
+	const lines = body.split("\n");
+	assert.deepEqual(lines.map((line) => line.split(/[: ]/u)[0]), ["결정", "오늘", "못", "멈춘"]);
+	assert.deepEqual([lines[0], lines[1], lines[3]], [`결정 대기 1건: ${"z".repeat(40)}`, `오늘 내 시간: 16:00-17:00 ${"w".repeat(40)}`, `멈춘 일 1건: ${"y".repeat(40)}`]);
+	assert.equal(lines[2].match(/x+… 30분/gu).length, 12);
+	// With no unplaced goal the three bounded lines are all of the body.
+	assert.equal(briefing({ items, placements, proposals: [proposal({ question: "z".repeat(80) })] }).body, [lines[0], lines[1], lines[3]].join("\n"));
 });
 
 // Profile docket
