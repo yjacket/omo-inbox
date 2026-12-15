@@ -718,6 +718,34 @@ test("improve: after close a thinking cycle applies nothing, and close waits for
 	assert.deepEqual(improvement(w), []);
 });
 
+test("after close a command is refused closed and a tick does nothing", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const docketId = await queueDocket(w, "dev");
+	await w.kernel.close();
+	const lines = w.commandLines().length;
+	assert.equal((await w.exec(OWNER, "work.draft", { to: "개발자", title: "late", body: "b" })).code, "closed");
+	w.clock += 20 * MIN;
+	await w.tick();
+	assert.equal(w.commandLines().length, lines);
+	assert.equal(w.launches.some(({ message }) => message === `org-docket ${docketId}`), false);
+});
+
+test("a policy file that cannot be read does not keep the charters from their refresh", async (t) => {
+	const w = await setup();
+	t.after(w.cleanup);
+	const voice = path.join(w.home, "voice.md");
+	const text = fs.readFileSync(voice, "utf8");
+	// The file as an older version wrote it: the same text under a lower version mark.
+	const older = text.replace(/ v=(\d+) /, (mark, version) => ` v=${Number(version) - 1} `);
+	assert.notEqual(older, text);
+	fs.writeFileSync(voice, older);
+	fs.writeFileSync(path.join(w.home, "policy.json"), "{");
+	await w.kernel.refreshCharters();
+	assert.equal(fs.readFileSync(voice, "utf8"), text);
+	assert.equal(w.logs.filter((line) => line.includes("policy version")).length, 1);
+});
+
 test("improve: unavailable and unusable answers finish no_change and allow the next due tick", async (t) => {
 	const responses = [{ ok: false }, { ok: true, text: "obs" }, { ok: true, text: "not JSON" }];
 	const w = await setup({ model: { complete: async () => responses.shift() } });

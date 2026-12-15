@@ -187,6 +187,17 @@ for (const [name, guardrail, worse] of [
 	});
 }
 
+test("a policy key the stored file lacks is changed from the default the model was shown", async () => {
+	const w = world([answerFor({ target: "policy.nudge.laterMin", change: 200 })]);
+	// The file as an older version stored it; the kernel hands the cycle the policy with the defaults filled in.
+	delete w.files.get("policy.json").nudge.laterMin;
+	const policy = () => loadPolicy(w.read("policy.json"));
+	const plan = prepareCycle({ state: undefined, metrics: METRICS, records: events(20, T0 - 1), model: w.model, policy: policy(), read: w.read, now: T0 });
+	const out = await applyCycle(await plan.think(), { state: undefined, policy: policy(), read: w.read, write: w.write, git: w.git });
+	assert.equal(out.result, "changed");
+	assert.deepEqual([out.cycle.before, out.cycle.after, w.files.get("policy.json").nudge.laterMin], [180, 200, 200]);
+});
+
 test("a rollback makes a proposal about the same target stale", async () => {
 	const w = world([answerFor(), answerFor({ change: 75 })]);
 	const first = await run(w, {});

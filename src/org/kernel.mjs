@@ -2667,6 +2667,17 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 
 	serial(recover).catch((error) => log(`org kernel: recovery failed: ${error.message}`));
 
+	/** After close nothing new is taken: a command is refused, and a tick or a start-up update does nothing. */
+	const refusedClosed = () => Promise.resolve({ ok: false, code: "closed", message: "the organization is closing" });
+	/** A start-up update stands alone: one that fails is logged and the next still runs. */
+	const step = async (name, task) => {
+		try {
+			await task();
+		} catch (error) {
+			log(`org kernel: ${name} failed: ${error?.message ?? error}`);
+		}
+	};
+
 	return {
 		exists,
 		waitForImprovement: () => improvement ?? Promise.resolve(),
@@ -2675,9 +2686,9 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			closed = true;
 			return chain;
 		},
-		init: (args) => serial(() => init(args)),
+		init: (args) => (closed ? refusedClosed() : serial(() => init(args))),
 		execute: (command) =>
-			serial(async () => {
+			closed ? refusedClosed() : serial(async () => {
 				if (command?.verb === "registry.init" && command.actor?.kind === "owner") return init(command.args);
 				if (typeof command?.verb === "string" && !Object.hasOwn(HANDLERS, command.verb)) {
 					return { ok: false, code: "bad_verb", message: `unknown verb ${command.verb}` };
@@ -2689,18 +2700,19 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		/** Brings the charter files of an existing home up to this version's text; a scaffold that changes nothing commits nothing. */
 		// What a newer version changed in a home an older version made: the ignore file, the policy's version and the
 		// fixed text of the charters.
-		refreshCharters: () => serial(async () => {
-			git.ignore();
-			const stored = readJson(P.policy, null);
-			const moved = migratePolicy(stored);
-			if (moved !== stored) {
+		refreshCharters: () => (closed ? Promise.resolve() : serial(async () => {
+			await step("ignore file update", () => git.ignore());
+			await step("policy version update", async () => {
+				const stored = readJson(P.policy, null);
+				const moved = migratePolicy(stored);
+				if (moved === stored) return;
 				writeJsonIfChanged(P.policy, moved);
 				await runEffect({ kind: "definitions", message: `policy version ${moved.v}`, paths: ["policy.json"] });
-			}
+			});
 			return runEffect({ kind: "definitions", message: "charters refreshed", paths: [], scaffold: true });
-		}),
+		})),
 		tick: () =>
-			serial(async () => {
+			closed ? Promise.resolve() : serial(async () => {
 				await recover();
 				return tickOnce();
 			}),

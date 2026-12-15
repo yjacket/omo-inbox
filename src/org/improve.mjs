@@ -207,7 +207,9 @@ export async function applyCycle({ cycleId, metrics, current, answer, now }, { s
 	// Validate after any rollback, before using a model-supplied path. Compare only the proposed leaf.
 	const target = answer && validateChange(answer, currentPolicy).length === 0 ? answer.target : null;
 	const before = target?.startsWith(POLICY_PREFIX) ? getAt(current, target) : current.files[target];
-	if (!target || before == null || before === answer.change || !isDeepStrictEqual(readTarget(target, read), before)) {
+	// A policy key is compared as the model was shown it, with the defaults filled in: a stored file may lack the key.
+	const present = target?.startsWith(POLICY_PREFIX) ? getAt(currentPolicy, target.slice(POLICY_PREFIX.length)) : target && readTarget(target, read);
+	if (!target || before == null || before === answer.change || !isDeepStrictEqual(present, before)) {
 		write(STATE_FILE, next);
 		return { result: "no_change", state: next, cycleId, cycle: null, evaluation };
 	}

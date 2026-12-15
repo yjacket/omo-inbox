@@ -405,7 +405,7 @@ The organization lives in its own home (see Organization, Org home):
   paused                   present = no tick
   .gitignore
 ```
-Git tracks only the definition files (`registry.json`, `policy.json`, `voice.md`, every `AGENTS.md`, `goals.json`, `improve/`) the survey reports (`office/survey/`) and the owner profile (`office/owner/profile.json`); `.gitignore` lists the record paths, and every commit names its paths. It also lists `office/startup.json` and the untracked `office/owner/` files. The server brings `.gitignore` up to date at every start, so a home an older version made ignores them too. A calendar item with `source: "chief"` is the owner's own time from the week plan and also carries `goalId` and `week`.
+Git tracks only the definition files (`registry.json`, `policy.json`, `voice.md`, every `AGENTS.md`, `goals.json`, `improve/`) the survey reports (`office/survey/`) and the owner profile (`office/owner/profile.json`); `.gitignore` lists the record paths, and every commit names its paths. It also lists `office/startup.json` and the untracked `office/owner/` files. The server brings `.gitignore` up to date at every start, so a home an older version made ignores them too. Lines the owner added stay. A calendar item with `source: "chief"` is the owner's own time from the week plan and also carries `goalId` and `week`.
 
 Each charter layer file carries a version marker. When a newer app ships a higher version, the file is rewritten with the new text, and git keeps the old text. With the same version only the facts are merged. The server runs this check once when the organization starts.
 
