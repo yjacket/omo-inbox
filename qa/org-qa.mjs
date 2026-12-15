@@ -518,7 +518,16 @@ try {
 	check("S1: the consultant row stands in the first roster group with the chief, as 컨설턴트, with the fire control", consultantRow?.kind === "컨설턴트" && consultantRow.fire && consultantRow.chief, fmt(consultantRow));
 
 	const consult = await docketSession(consultantId, "consult", "the consultant's consult docket launches");
+	// The owner's own preset stands in the catalog beside the app's.
+	const skillsFile = path.join(orgDir, "skills.json");
+	const ownPreset = { id: "qa-ops", name: "운영 확장", for: "운영 담당", skills: ["service-health-check"] };
+	writeJson(skillsFile, { v: 1, presets: [ownPreset] });
+	const catalog = await get("/api/org/skills");
+	const presetOf = (id) => catalog.presets.find((preset) => preset.id === id);
 	const proposedPlan = orgPlan("후보 목록", true);
+	// One role names an app preset and one head the owner's; the other head and role name none.
+	proposedPlan.teams[0].roles[0].preset = "dev";
+	proposedPlan.teams[1].head.preset = ownPreset.id;
 	const { proposalId: planId } = await ok(main, "plan.propose", { plan: proposedPlan }, { sessionId: consult.session });
 	await stageAt("plan", "조직안");
 	const planCard = `#decideBody .decision[data-family="orgplan"]`;
@@ -527,11 +536,14 @@ try {
 		...team.finalGoals, ...team.goals.map((goal) => goal.title),
 	]);
 	const planPeople = proposedPlan.teams.flatMap((team) => [team.head.id, ...team.roles.map((role) => role.id)]);
+	// The card names a preset by the catalog's name once the page has read the catalog.
+	const presetsNamed = () => waitFor(`document.querySelector(${fmt(`${planCard} [data-plan-preset="dev"]`)})?.textContent.includes(${fmt(presetOf("dev").name)})`, "the preset names on the plan card");
 	const planDrawn = [];
 	for (const next of SIZES) {
 		await open(next);
 		await boardDrawn();
 		await waitFor(`document.querySelector(${fmt(planCard)}) !== null`, "the organization plan card");
+		await presetsNamed();
 		planDrawn.push(await ev(`(() => {
 			const card = document.querySelector(${fmt(planCard)});
 			const ids = (attr, key) => [...card.querySelectorAll("[" + attr + "]")].map((node) => node.dataset[key]);
@@ -546,8 +558,12 @@ try {
 			own.querySelector(".goal-tree")?.remove();
 			return [node.dataset.planGoal, own.textContent];
 		}).filter(([, line]) => line.includes("내 시간"))`);
+		planDrawn.at(-1).presets = await ev(`[...document.querySelectorAll(${fmt(`${planCard} [data-plan-person]`)})].map((node) => [node.dataset.planPerson, node.querySelector("[data-plan-preset]")?.textContent ?? null])`);
 		await shot("s1-plan");
+		await shot("skills-plan", planCard);
 	}
+	check("plan preset: at 390 and 1440 the plan card shows 프리셋 with the name /api/org/skills gives for every person: the plan's preset on the role and the head it gives one, the kind's (리더 head, 담당자 common) on the other two",
+		presetOf("dev").name !== "dev" && planDrawn.every((entry) => fmt(entry.presets) === fmt([["head-1", ` · 프리셋 ${presetOf("head").name}`], ["plan-role-1", ` · 프리셋 ${presetOf("dev").name}`], ["head-2", ` · 프리셋 ${ownPreset.name}`], ["plan-role-2", ` · 프리셋 ${presetOf("common").name}`]])), fmt(planDrawn.map((entry) => entry.presets)));
 	check("I10 plan minutes: at 390 and 1440 the organization-plan card shows 내 시간 30분 on its week goal only", planDrawn.every((entry) => entry.ownTime.length === 1 && entry.ownTime[0][0] === "w-2" && entry.ownTime[0][1].includes("내 시간 30분")), fmt(planDrawn.map((entry) => entry.ownTime)));
 	check("D03: at 390 and 1440 the plan card lists every team, person and final goal, with each structured goal under its parent",
 		fmt(planDrawn.map((entry) => entry.width)) === fmt([390, 1440])
@@ -555,6 +571,19 @@ try {
 			&& fmt(entry.goals) === fmt([["y-1", null], ["q-2", null], ["m-2", "q-2"], ["w-2", "m-2"]]) && entry.placeholder === "수정 요청 내용" && !entry.overflow), fmt(planDrawn));
 	const direct = await cmd(main, "proposal.answer", { proposalId: planId, revision: 1, choice: "accept", via: "screen" });
 	check("D04: proposal.answer without a confirm token is needs_tap", direct.body.code === "needs_tap", fmt(direct.body));
+
+	// The owner's preset leaves the catalog while the card that names it waits.
+	writeJson(skillsFile, { v: 1 });
+	const lostFromCatalog = !(await get("/api/org/skills")).presets.some((preset) => preset.id === ownPreset.id);
+	const lost = [];
+	for (const next of SIZES) {
+		await open(next);
+		await boardDrawn();
+		await presetsNamed();
+		lost.push(await ev(`document.querySelector(${fmt(`${planCard} [data-plan-person="head-2"] [data-plan-preset]`)})?.textContent ?? null`));
+	}
+	check("plan preset: at 390 and 1440 a preset the catalog no longer has shows its id", lostFromCatalog && lost.length === 2 && lost.every((text) => text === ` · 프리셋 ${ownPreset.id}`), fmt({ lostFromCatalog, lost }));
+	writeJson(skillsFile, { v: 1, presets: [ownPreset] });
 
 	await open(PHONE);
 	await boardDrawn();
@@ -671,7 +700,27 @@ try {
 	check("A: the heading says 팀 2개", await ev("document.querySelector('#orgsTitle').textContent === '팀' && document.querySelector('#orgsSum').textContent === '2개'"));
 	check("A: roster uses 총괄 and 리더", await ev("/총괄/.test(document.querySelector('#peopleBody').textContent) && /리더/.test(document.querySelector('#peopleBody').textContent)"));
 	check("D: hire is present; the old structure actions and status badges do not render", await ev("document.querySelector('#hire').textContent === '채용' && !document.querySelector('#changes, [data-retire], [data-links]') && !/퇴임|승계|활동 중|내보냄/.test(document.querySelector('#board').textContent)"));
-	await click("#hire");
+	// The form at both widths; at the phone width it stays open for the hire that follows.
+	const presetField = [];
+	for (const next of [DESK, PHONE]) {
+		await open(next);
+		await boardDrawn();
+		await waitFor("!document.getElementById('hire').disabled", "채용 takes a press");
+		await click("#hire");
+		presetField.push(await ev(`(() => {
+			const select = document.querySelector("dialog[open] select[name=preset]");
+			return { width: innerWidth, labels: [...document.querySelectorAll("dialog[open] .label")].map((node) => node.textContent),
+				options: select ? [...select.options].map((option) => [option.value, option.textContent]) : null,
+				value: select?.value ?? null, chosen: select?.selectedOptions[0]?.textContent ?? null, overflow: document.documentElement.scrollWidth > innerWidth };
+		})()`));
+		// The sheet is fixed: at the top of the page its box is where the picture is cut.
+		await ev("(() => { scrollTo(0, 0); return true; })()");
+		await shot("skills-hire", "dialog[open]");
+		if (next === DESK) await click("dialog[open] button[type=button]");
+	}
+	check("hire preset: at 390 and 1440 the form ends with 프리셋, listing every preset of /api/org/skills by its name with 공통 chosen",
+		presetField.length === 2 && presetField.every((entry) => entry.labels.at(-1) === "프리셋" && fmt(entry.options) === fmt(catalog.presets.map(({ id, name }) => [id, name])) && entry.options.some(([id]) => id === ownPreset.id)
+			&& entry.value === "common" && entry.chosen === "공통" && !entry.overflow), fmt(presetField));
 	check("Hire opens the local team and model form with a $25 weekly default", await ev("document.querySelector('dialog[open] h2').textContent === '채용' && document.querySelector('dialog[open] select[name=org]').options.length === 2 && document.querySelector('dialog[open] select[name=model]').options.length > 1 && document.querySelector('dialog[open] [name=budget]').value === '25'"));
 	await setValue("dialog[open] [name=org]", "org-2");
 	await setValue("dialog[open] [name=name]", "새나");
@@ -681,6 +730,8 @@ try {
 	await waitFor("!document.querySelector('dialog[open]') && document.querySelector('#peopleBody').textContent.includes('새나')", "the hired roster row");
 	const hired = (await get("/api/org/state")).personas.find(({ name }) => name === "새나");
 	check("Hire posts the form, adds one role in the selected team and writes the charter", hired?.org === "org-2" && hired.kind === "role" && hired.thinking === "xhigh" && hired.budget.usd === 25 && fs.readFileSync(path.join(hired.home, "AGENTS.md"), "utf8").includes("문서 확인"));
+	const hirePost = (await posts()).find(({ body }) => body.verb === "persona.hire");
+	check("hire preset: 채용 with 프리셋 untouched sends preset common and the role starts with the skills of 공통", hirePost?.status === 200 && hirePost.body.args.preset === "common" && fmt(hired?.skills) === fmt(presetOf("common").skills), fmt({ args: hirePost?.body.args, skills: hired?.skills }));
 	const fireRow = `#peopleBody [data-id="${hired.id}"]`;
 	await click(`${fireRow} summary`);
 	await click(`${fireRow} [data-fire]`);
@@ -692,6 +743,65 @@ try {
 	await waitFor(`!document.querySelector(${fmt(fireRow)})`, "the fired role leaving the roster");
 	const firePost = (await posts()).find(({ body }) => body.verb === "persona.fire");
 	check("Confirm fires exactly the selected role and leaves its home", firePost?.status === 200 && firePost.body.args.personaId === hired.id && !(await personaById(hired.id)) && fs.existsSync(path.join(hired.home, "AGENTS.md")));
+
+	// A role hired with a chosen preset, and the 스킬 line of every roster row.
+	console.log("\n== skills in the roster");
+	await open(DESK);
+	await boardDrawn();
+	await waitFor("!document.getElementById('hire').disabled", "채용 takes a press");
+	await click("#hire");
+	await setValue("dialog[open] [name=org]", "org-1");
+	await setValue("dialog[open] [name=name]", "다솜");
+	await setValue("dialog[open] [name=job]", "화면 개발");
+	await setValue("dialog[open] [name=preset]", "dev");
+	await click("dialog[open] [type=submit]");
+	await waitFor("!document.querySelector('dialog[open]') && document.querySelector('#peopleBody').textContent.includes('다솜')", "the roster row of the second hire");
+	const devPost = (await posts()).find(({ body }) => body.verb === "persona.hire");
+	const dasom = (await get("/api/org/state")).personas.find(({ name }) => name === "다솜");
+	check("hire preset: choosing 개발 sends preset dev and the role starts with the skills of that preset", devPost?.status === 200 && devPost.body.args.preset === "dev" && dasom?.org === "org-1" && fmt(dasom.skills) === fmt(presetOf("dev").skills), fmt({ args: devPost?.body.args, skills: dasom?.skills }));
+	const skillRow = `#peopleBody [data-id="${dasom.id}"]`;
+	const byId = ([left], [right]) => left.localeCompare(right);
+	const roster = (await get("/api/org/state")).personas.filter((persona) => persona.state === "active");
+	const rosterSkills = roster.map((persona) => [persona.id, "스킬", persona.skills.join(", ")]).sort(byId);
+	const skillLines = [];
+	for (const next of SIZES) {
+		await open(next);
+		await boardDrawn();
+		await click(`${skillRow} summary`);
+		skillLines.push(await ev(`(() => {
+			const shown = document.querySelector(${fmt(`${skillRow}[open] [data-skills] dd`)});
+			// A name drawn on one line is one piece of text.
+			const pieces = (name) => {
+				const range = document.createRange();
+				range.selectNodeContents(name);
+				return range.getClientRects().length;
+			};
+			return {
+				width: innerWidth,
+				rows: [...document.querySelectorAll("#peopleBody .person")].map((row) => [row.dataset.id, row.querySelector(".detail [data-skills] dt")?.textContent ?? null, row.querySelector(".detail [data-skills] dd")?.textContent ?? null]),
+				shown: shown ? shown.getBoundingClientRect().height > 0 : false,
+				pieces: shown ? [...shown.querySelectorAll(".skills > span")].map(pieces) : [],
+				overflow: document.documentElement.scrollWidth > innerWidth,
+			};
+		})()`));
+		await shot("skills-row", skillRow);
+	}
+	check("skills row: at 390 and 1440 every 담당자 row (총괄, 리더, a role) has a 스킬 line listing the persona's skills of the state, comma separated; the expanded row shows it with every name whole on one line, and nothing overflows sideways",
+		["chief", "head", "role"].every((kind) => roster.some((persona) => persona.kind === kind)) && rosterSkills.every(([, , text]) => text !== "")
+			&& skillLines.length === 2 && skillLines.every((entry) => fmt(entry.rows.sort(byId)) === fmt(rosterSkills) && entry.shown
+				&& entry.pieces.length === dasom.skills.length && entry.pieces.every((count) => count === 1) && !entry.overflow), fmt({ rosterSkills, skillLines }));
+	// The same role with every skill taken away; the last page is the phone's, as the steps below expect.
+	await ok(main, "persona.skills", { personaId: dasom.id, preset: ownPreset.id });
+	await ok(main, "persona.skills", { personaId: dasom.id, remove: ownPreset.skills[0] });
+	const emptied = [];
+	for (const next of [DESK, PHONE]) {
+		await open(next);
+		await boardDrawn();
+		emptied.push(await ev(`document.querySelector(${fmt(`${skillRow} [data-skills] dd`)})?.textContent ?? null`));
+	}
+	check("skills row: at 390 and 1440 a persona left without a skill shows 없음", (await personaById(dasom.id)).skills.length === 0 && emptied.length === 2 && emptied.every((text) => text === "없음"), fmt(emptied));
+	await ok(main, "persona.fire", { personaId: dasom.id });
+
 	await click('[data-goal-setup="org-1"]');
 	check("B: setup opens the selected team's form", await ev("document.querySelector('dialog[open] h2').textContent === '제품 목표 설정'"));
 	await setValue('dialog[open] [name=title]', '분기 출시');

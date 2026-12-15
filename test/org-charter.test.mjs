@@ -22,7 +22,7 @@ function firstLine(text) {
 }
 
 test("each render starts with its layer marker and id", () => {
-	assert.equal(firstLine(renderGlobal({ cli })), "<!-- omo-org layer=global v=1 id=global -->");
+	assert.equal(firstLine(renderGlobal({ cli })), "<!-- omo-org layer=global v=2 id=global -->");
 	assert.equal(firstLine(renderOrg(org, { cli })), "<!-- omo-org layer=org v=2 id=dev -->");
 	assert.equal(firstLine(renderPersona(persona, org, { cli })), "<!-- omo-org layer=persona v=1 id=writer -->");
 	assert.equal(firstLine(renderVoice()), "<!-- omo-org layer=voice v=3 id=voice -->");
@@ -40,7 +40,7 @@ test("the consultant charter renders the plan command and the consultant marker"
 	const text = renderPersona(consultant, null, { cli });
 	assert.ok(text.includes(`${cli} org plan propose --file <file>`));
 	assert.ok(text.includes("ownerText"));
-	assert.equal(firstLine(text), "<!-- omo-org layer=persona v=1 id=advisor -->");
+	assert.equal(firstLine(text), "<!-- omo-org layer=persona v=2 id=advisor -->");
 	assert.equal(firstLine(text), charter.marker("persona", consultant.id, consultant.kind));
 });
 
@@ -100,7 +100,7 @@ test("scaffold creates the consultant charter under office and skips a retired c
 	scaffold({ home, registry: { orgs: [], personas: [chief, active, retired] }, cli, ...io });
 	const file = path.join(active.home, "AGENTS.md");
 	assert.equal(io.read(file), renderPersona({ ...active, predecessorMemory: [] }, null, { cli }));
-	assert.equal(firstLine(io.read(file)), "<!-- omo-org layer=persona v=1 id=advisor -->");
+	assert.equal(firstLine(io.read(file)), "<!-- omo-org layer=persona v=2 id=advisor -->");
 	assert.equal(io.exists(path.join(retired.home, "AGENTS.md")), false);
 });
 

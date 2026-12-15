@@ -14,7 +14,7 @@ function fixture() {
 	const userHome = path.join(tmp.home, "user");
 	const agent = path.join(tmp.home, "agent");
 	const repo = path.join(tmp.home, "repo");
-	for (const dir of ["bin", "src", "web", "extension", "skill", "rules"]) fs.mkdirSync(path.join(repo, dir), { recursive: true });
+	for (const dir of ["bin", "src", "web", "extension", "skill", "rules", "org-skills"]) fs.mkdirSync(path.join(repo, dir), { recursive: true });
 	fs.writeFileSync(path.join(repo, "bin", "inbox.mjs"), "");
 	fs.writeFileSync(path.join(repo, "src", "server.mjs"), "");
 	fs.writeFileSync(path.join(repo, "extension", "omo-inbox.ts"), "package extension\n");

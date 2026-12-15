@@ -16,6 +16,7 @@ const always = () => true;
 const ownOrg = (context) => context.isHead === true;
 const assignee = (context) => context.isAssignee === true;
 const docketPersona = (context) => context.isDocketPersona === true;
+const self = (context) => context.isSelf === true;
 const autoClass = (context) => context.proposalClass === "auto";
 const askFamily = (context) => context.family === "ask";
 
@@ -35,6 +36,7 @@ export const VERBS_BY_ACTOR = {
 	"registry.update": OWNER,
 	"persona.hire": OWNER,
 	"persona.fire": OWNER,
+	"persona.skills": { owner: always, chief: self, head: self, role: self, consultant: self },
 	"survey.report": { chief: always },
 	"consultant.hire": { owner: always, chief: always },
 	"plan.propose": { consultant: always },
@@ -174,7 +176,7 @@ const profileTexts = (owner) => ({
 });
 const routineFacts = (owner) => ({ known: owner?.routine?.known === true, lines: owner?.routine?.lines ?? [] });
 
-function consultFacts({ survey, registry, policy, modelOptions, limits, previous, owner }) {
+function consultFacts({ survey, registry, policy, modelOptions, limits, previous, owner, presets }) {
 	return {
 		survey: survey ?? null,
 		registry: {
@@ -188,6 +190,7 @@ function consultFacts({ survey, registry, policy, modelOptions, limits, previous
 		seeds: policy.budget.seeds,
 		models: modelOptions,
 		limits,
+		presets: presets ?? [],
 		previous: previous ?? null,
 		owner: {
 			routine: owner?.routine?.lines ?? [],

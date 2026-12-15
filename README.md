@@ -69,7 +69,7 @@ Steps, in order, each reporting `written | unchanged | skipped | failed:<reason>
 | # | Step | What happens |
 | --- | --- | --- |
 | 0 | `stop` | If `/api/health` answers, POST `/api/shutdown` and wait until health fails (up to 5 s). |
-| 1 | `app` | Delete `<home>/app`, copy `bin src web extension skill rules package.json` into it. |
+| 1 | `app` | Delete `<home>/app`, copy `bin src web extension skill rules org-skills package.json` into it. |
 | 2 | `launcher` | Write `<home>/launch-hidden.vbs`, which runs node with `--max-semi-space-size=1 --max-old-space-size=128` on `<home>\app\src\server.mjs`, hidden. |
 | 3 | `autostart` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `omo-inbox` = `wscript.exe "<home>\launch-hidden.vbs"`. |
 | 4 | `extension` | Copy to `<agentDir>/extensions/omo-inbox.ts`. A package setup instead removes that old copy (`legacy removed\|absent`). |
@@ -142,14 +142,14 @@ Overrides for tests and sandboxes: `INBOX_USER_HOME` (user home, default `os.hom
 | `org week place --file <plan.json>` | `ok <week> <placements> placements <minutes> minutes`; a refusal prints `<code> <index>` | 0; 1; 2 |
 | `org survey report --file <report.json>` | `ok <surveyId>` | 0; 1; 2 |
 | `org consultant hire --name <name> [--mission <text>]` | `ok <personaId>` | 0; 1; 2 |
-| `org plan propose --file <plan.json>` | `ok <proposalId> <revision>` | 0; 1; 2 |
+| `org plan propose --file <plan.json>` | `ok <proposalId> <revision>`; a refusal prints `<code> <path>`, the place in the plan that broke the rule (`teams[0].roles[1]`) | 0; 1; 2 |
 | `org team add --name <name> --head <name> [--id <id>] [--budget <usd>]` | `ok <orgId> <headId>` | 0; 1; 2 |
 | `org team rename <orgId> <name>` | `ok <orgId>` | 0; 1; 2 |
 | `org team remove <orgId>` | `ok <orgId>`; `busy` prints work, persona, proposal and session IDs, as `org fire` does | 0; 1; 2 |
 | `org startup resume` | `ok <epoch>` | 0; 1; 2 |
 | `org status [--json]` | while a start-up runs, a first line `startup\t<stage>\t<held or ->\tround <n>`; then one line per organization and persona: id, state, open work, and budget as used/cap in USD with the level (`ok`, `warn`, `stop`) | 0; 1; 2 |
 | `org rename <id> <name>` | `ok <id>` | 0; 1; 2 |
-| `org hire --org <orgId> --name <name> --job <one line> [--model <id>] [--thinking <level>] [--budget <USD/week>]` | `ok <personaId>` | 0; 1; 2 |
+| `org hire --org <orgId> --name <name> --job <one line> [--model <id>] [--thinking <level>] [--budget <USD/week>] [--preset <id>]` | `ok <personaId>` | 0; 1; 2 |
 | `org fire <personaId>` | `ok <personaId>` (a role or the consultant); `busy` includes work and session IDs | 0; 1; 2 |
 | `org order show <workId>`, `org order ack <workId>` | the order as JSON (also without `--json`), or `ok` | 0; 1; 2 |
 | `org order progress <workId> --text <text> [--next-check <ISO time>]`, `org order coord <workId> --need --reason`, `org order report <workId> --file <report.json>` | `ok <workId> <state>` | 0; 1; 2 |
@@ -166,10 +166,13 @@ Overrides for tests and sandboxes: `INBOX_USER_HOME` (user home, default `os.hom
 | `org improve run`, `org improve show`, `org improve rollback` | `ok started`, `ok running` or `ok hold`; last change or `none`; `ok <cycle>` | 0; 1; 2 |
 | `org add-remote --id <id> --name <name> --base <scheme://host:port>` | `ok <id>` | 0; 1; 2 |
 | `org update <personaId> --file <patch.json>` | `ok <personaId> <rev>` | 0; 1; 2 |
+| `org skill list [--persona <id>] [--json]` | one line per catalog skill: `*` when the persona carries it (else `-`), name, source (`app`, `home`, `path`), the presets that hold it, description; a persona's session marks its own; `--json` the catalog | 0; 1; 2 |
+| `org skill presets [--json]` | one line per preset: id, name, source, its skills | 0; 1; 2 |
+| `org skill add <name>`, `org skill remove <name>`, `org skill preset <id>` (`--persona <id>` for the owner) | `ok <personaId> <count>` or `ok <personaId> unchanged` | 0; 1; 2 |
 | `org open <workId>` | `ok <via>` (`work.open` reopens that order's session in a terminal tab) | 0; 1; 2 |
 | `org signal <proposalId> <kind>` | `ok` | 0; 1; 2 |
 | `org pause`, `org resume` | `ok paused` or `ok running` | 0; 1 |
-| `org doctor` | `ok` or `fail` lines: registry validates, every persona home has AGENTS.md starting with the marker, the org home is a git repository, policy validates, each persona's durable memory exists (`first run pending` when not) | 0; 1 any failed |
+| `org doctor` | `ok` or `fail` lines: registry validates, every persona home has AGENTS.md starting with the marker, the org home is a git repository, policy validates, each persona's durable memory exists (`first run pending` when not), the skill catalog has no problem, every active persona's skills are in the catalog | 0; 1 any failed |
 
 `inbox org` sends one command to `POST /api/org/cmd` or reads a GET route, and exits 3 when the server can't be reached. The CLI sends its session id (the `sessionOf` rule above) and the server maps it through the work item or docket to the acting persona. `--owner` marks an owner command; a session id that maps to nobody without `--owner` is refused with code `unknown_actor`; a call with no session id at all is the owner.
 
@@ -298,7 +301,7 @@ One page for talking with the voice assistant. Tap the big button once to start.
 
 ### Organization (`/org`)
 
-The organization board starts with a form that asks only the chief's name, plus a confidentiality switch. While the organization starts itself, a stage line above the columns shows `조사`, `컨설팅`, `조직안` or `끝`, with a `대기` chip and a `다시 진행` button when the flow is held. The organization-plan card lists every team with its head, weekly budget and final goals, every person with one line of work, and every goal under its parent. Each local team block has `이름 바꾸기` and `없애기` (with an inline confirm; a `busy` answer shows its IDs in the block). After setup it shows each head, budget and quarterly, monthly and weekly goals as a tree. When no such goals exist for an organization, use `설정` to add them. The persona list shows budgets and lets the owner change the model and thinking level. The board also shows open decisions (first on phones), open work, the calendar with conflicts, voice settings, and pause/resume.
+The organization board starts with a form that asks only the chief's name, plus a confidentiality switch. While the organization starts itself, a stage line above the columns shows `조사`, `컨설팅`, `조직안` or `끝`, with a `대기` chip and a `다시 진행` button when the flow is held. The organization-plan card lists every team with its head, weekly budget and final goals, every person with one line of work, and every goal under its parent. Each local team block has `이름 바꾸기` and `없애기` (with an inline confirm; a `busy` answer shows its IDs in the block). After setup it shows each head, budget and quarterly, monthly and weekly goals as a tree. When no such goals exist for an organization, use `설정` to add them. The persona list shows budgets and skills, and lets the owner change the model and thinking level. The organization-plan card shows the preset each person starts with: the plan's, or the kind's (`head` for a head, `common` for a role) when the plan gives none. The hire form has `프리셋` (default `공통`). The board also shows open decisions (first on phones), open work, the calendar with conflicts, voice settings, and pause/resume.
 
 The `나` section shows the owner's routine lines (`아직 모름` while the routine is unknown), what the chief learned (each preference and correction with `삭제`), each source with its state and reason, and a line for own time that couldn't be placed. In `일정` the week plan's items carry the chip `내 시간` with the goal's title and the team's name. The goal form has `내 시간(분)` for a week goal.
 
@@ -395,6 +398,7 @@ The organization lives in its own home (see Organization, Org home):
   office/owner/routine.json  office/owner/duty.json  office/owner/weekplan.json   routine, duty marks, week plan record (not tracked)
   <org>/AGENTS.md  <org>/goals.json                        layer 2 and the goals
   <org>/<personaId>/AGENTS.md                              layer 3: the persona home and session cwd
+  skills/<name>/SKILL.md  skills.json                      the owner's skills, skill paths and presets (never written by the server)
   calendar.json
   ledger/work/<id>.json  ledger/events-<YYYY-MM>.jsonl  ledger/commands-<YYYY-MM>.jsonl
   drafts/<id>.json  dockets/<id>.json  proposals/<id>.json
@@ -474,6 +478,7 @@ Server on `127.0.0.1:4387`. All POSTs need `content-type: application/json` and 
 | GET | `/api/items/<itemId>` | read | the item with its status and delivered deliveryIds |
 | GET | `/live`, `/org` | read | live page, organization page |
 | GET | `/api/org/state` | read | `{exists, paused, policy, orgs, personas, personaSessions, counts, openProposals, oldestWaitMs, waiting, startup, owner, modelOptions, inputVendors, liveModels}`: `startup` is `null` or `{stage, held, epoch, since, round, consultantId, proposalId, surveyId, observedAt}`; each organization with `goals`, `usedUsd` and `budgetLevel`, each persona with `usedUsd`, `budgetLevel`, `running` and `memoryReady`; `owner` is `{routine: {known, at, lines, quiet, channels}, now, day, sources, profile, week}`: `now` is `active`, `quiet`, `other` or `unknown`, `sources` holds `{id, kind, state, reason}`, and `week` holds this week's placements and what couldn't be placed; `modelOptions` is `{models, thinkingLevels}`, the choices for a persona and for the browser voice model; `inputVendors` lists the vendors a card's voice input can use now; `liveModels` holds the paid vendors' models, `{"openai-live": {model, backend}, "gemini-live": {model}}`. It holds no table of counts |
+| GET | `/api/org/skills` | read | `{defaults, skills: [{name, description, source, presets}], presets: [{id, name, for, source, skills}], problems: [{code, path}], mine}`: `defaults` is the preset each kind gets without one; `mine` is the skills of the persona of `?session=<sid>` or `?persona=<id>`, else `null` |
 | GET | `/api/org/work` | read | `{items}` in the server's rank order; `?state=`, `?org=`, `?assignee=` filter |
 | GET | `/api/org/work/<id>` | read | one work item; with `?session=<sid>` only for that record's session, else 403 |
 | GET | `/api/org/dockets/<id>` | read | the docket; `?session=<sid>` as above |
@@ -485,7 +490,7 @@ Server on `127.0.0.1:4387`. All POSTs need `content-type: application/json` and 
 | GET | `/api/org/metrics` | read | metrics; `?from=`, `?to=` in epoch ms |
 | GET | `/api/org/cycles` | read | `{items}`, the improvement cycles |
 | GET | `/api/live/conversation/<id>` | feedback | the conversation's events, for resume |
-| POST | `/api/org/cmd` | feedback | `{commandId, sessionId?, owner?, verb, args, confirm?}` -> `{ok: true, result}` or `{ok: false, code, message}`. A confirmed message to a session is sent by the server, once, and its result carries `delivered`. Start-up verbs: `survey.report {report}` -> `{surveyId}`, `consultant.hire {name, mission?}` -> `{personaId}`, `plan.propose {plan}` -> `{proposalId, revision}`, `team.add {name, head: {name, id?, mission?, model?, thinking?, budget?}, id?, finalGoals?, budget?}` -> `{orgId, headId}`, `team.rename {org, name}` -> `{orgId}`, `team.remove {org}` -> `{orgId, headId}`, `startup.resume {}` -> `{epoch}`. An orgplan `proposal.answer` needs a confirm grant for the displayed `cardEpoch` Owner verbs: `owner.learn {preferences?, corrections?}` (the chief) -> `{changed, added, skipped}`, `owner.forget {list, text}` (the owner) -> `{removed}`, `week.place {week, placements: [{org, goalId, start, end}]}` (the chief with its launched weekplan docket, or the system) -> `{week, placements, minutes, unplaced}`; a refused `week.place` carries `index`. `goal.set` takes `ownerMinutes` and `channel` on a week goal; `policy.set` takes `nudge.quiet`, `owner.minutesPerDay` and `owner.slotMinutes` |
+| POST | `/api/org/cmd` | feedback | `{commandId, sessionId?, owner?, verb, args, confirm?}` -> `{ok: true, result}` or `{ok: false, code, message}`, plus `index` for a refused week place and `path` for a refused plan. A confirmed message to a session is sent by the server, once, and its result carries `delivered`. Start-up verbs: `survey.report {report}` -> `{surveyId}`, `consultant.hire {name, mission?}` -> `{personaId}`, `plan.propose {plan}` -> `{proposalId, revision}`, `team.add {name, head: {name, id?, mission?, model?, thinking?, budget?}, id?, finalGoals?, budget?}` -> `{orgId, headId}`, `team.rename {org, name}` -> `{orgId}`, `team.remove {org}` -> `{orgId, headId}`, `startup.resume {}` -> `{epoch}`. An orgplan `proposal.answer` needs a confirm grant for the displayed `cardEpoch` Owner verbs: `owner.learn {preferences?, corrections?}` (the chief) -> `{changed, added, skipped}`, `owner.forget {list, text}` (the owner) -> `{removed}`, `week.place {week, placements: [{org, goalId, start, end}]}` (the chief with its launched weekplan docket, or the system) -> `{week, placements, minutes, unplaced}`; a refused `week.place` carries `index`. `goal.set` takes `ownerMinutes` and `channel` on a week goal; `policy.set` takes `nudge.quiet`, `owner.minutesPerDay` and `owner.slotMinutes` |
 | POST | `/api/org/confirm` | feedback | `{subject: {type, id}, revision, choice}` -> `{token, expiresAt}`; refused with a session id |
 | POST | `/api/live/vendor` | feedback | `{convId}` -> `{vendor, limits, fallback}` (the choice only; no vendor is contacted; `fallback` is `{from, reason}` or `null`) |
 | POST | `/api/live/session` | feedback | `{convId, vendor, sdp?}`: openai-live gets the answer SDP, gemini-live gets `token`, `wsUrl` and `setup`; a vendor that isn't the current choice is refused with `vendor_changed`, and a paid vendor is refused with `no_watch` unless `/api/live/watch` was called for the conversation within the last 90 s |
@@ -793,7 +798,7 @@ When a paid vendor (openai-live, gemini-live) fails to start, the page shows one
 An organization of agent personas that takes the owner's instructions and does the work. Everything stays inert until `<org home>/registry.json` exists: `/org` shows a start panel and `/live` still works over the inbox data (brief, sessions). A new organization holds only the chief. With no local team, the organization starts itself (see Start-up).
 
 ### Org home
-`OMO_ORG_HOME`; else `~/.omo-org` when the inbox home is its default (`~/.omo-inbox`); else `<inbox home>/org`, so a server on a temp inbox home never touches the real org home. It's a private local git repository (see Data layout). `inbox org init` creates it. Ids: organization and persona `^[a-z][a-z0-9-]{1,30}$`; an organization can't take a name the org home keeps at its top level (`office`, `ledger`, `drafts`, `dockets`, `proposals`, `reminders`, `topics`, `telemetry`, `improve`, `imports`, `paused`); survey `s-YYMMDD-xxxxxx`; work `w-YYMMDD-xxxxxx`; topic `t-`, proposal `p-`, draft `d-`, docket `k-`. A `paused` file stops the tick: no launch, no sweep, no notice; the owner's commands still work and a persona's are refused with `paused`.
+`OMO_ORG_HOME`; else `~/.omo-org` when the inbox home is its default (`~/.omo-inbox`); else `<inbox home>/org`, so a server on a temp inbox home never touches the real org home. It's a private local git repository (see Data layout). `inbox org init` creates it. Ids: organization and persona `^[a-z][a-z0-9-]{1,30}$`; an organization can't take a name the org home keeps at its top level (`office`, `ledger`, `drafts`, `dockets`, `proposals`, `reminders`, `topics`, `telemetry`, `improve`, `imports`, `paused`), and a new one can't take `skills`, the owner's skill folder; survey `s-YYMMDD-xxxxxx`; work `w-YYMMDD-xxxxxx`; topic `t-`, proposal `p-`, draft `d-`, docket `k-`. A `paused` file stops the tick: no launch, no sweep, no notice; the owner's commands still work and a persona's are refused with `paused`.
 
 `policy.json` defaults (`DEFAULT_POLICY`; a missing key takes its default):
 
@@ -876,15 +881,61 @@ Profile. `office/owner/profile.json` holds preferences and corrections, one line
 The chief gets at most one `profile` docket an owner day, and only when there's new material: the owner wrote after the newest message the last profile docket saw. None opens while a `profile` or `survey` docket is queued or running. Its facts hold the recent summary, the routine, the sources with their state, the application counts and the current profile.
 
 ### Personas
-A persona has a stable `id` (its directory) and an editable `name`, a kind (`chief`, `head`, `role` or `consultant`), a role, a mission, what it owns and doesn't own, a model, a thinking level (`high`, `xhigh` or `max`; anything lower is refused), a runtime (`tab` or `headless`, default headless), a weekly budget. Its home `<org home>/<org>/<id>` is the session cwd, and its memory id is `<dirname>-<first 8 hex of sha256 of the absolute home>`, so a rename never loses memory. Three AGENTS.md layers apply: every persona, its organization, itself. Names on the banned list are refused. The owner can change the model and thinking level in `/org`. Changes apply to the next launch and do not affect running sessions. Model and thinking choices not in the list are refused.
+A persona has a stable `id` (its directory) and an editable `name`, a kind (`chief`, `head`, `role` or `consultant`), a role, a mission, what it owns and doesn't own, a model, a thinking level (`high`, `xhigh` or `max`; anything lower is refused), a runtime (`tab` or `headless`, default headless), a weekly budget and its skills (see Skills). Its home `<org home>/<org>/<id>` is the session cwd, and its memory id is `<dirname>-<first 8 hex of sha256 of the absolute home>`, so a rename never loses memory. Three AGENTS.md layers apply: every persona, its organization, itself. Names on the banned list are refused. The owner can change the model and thinking level in `/org`. Changes apply to the next launch and do not affect running sessions. Model and thinking choices not in the list are refused.
 
-Only the owner can hire or fire roles, by direct command. The chief may hire a consultant and nothing else; heads and roles hire nobody. In `/org`, `채용` under `담당자` opens a form with a local team, name, one line of work, model, thinking level and weekly budget (default $25). The same command is `persona.hire` at `POST /api/org/cmd`, with `{org, name, job, model?, thinking?, budget?}`. Hiring adds one active persona the team leader can assign work to. The registry entry with a new memory ID and the home with its generated `AGENTS.md` are published together by the kernel journal. An unknown or remote team, banned or already active name, unavailable model or thinking level, or an existing home path is refused without changing the roster or home.
+Only the owner can hire or fire roles, by direct command. The chief may hire a consultant and nothing else; heads and roles hire nobody. In `/org`, `채용` under `담당자` opens a form with a local team, name, one line of work, model, thinking level, weekly budget (default $25) and preset (default `common`). The same command is `persona.hire` at `POST /api/org/cmd`, with `{org, name, job, model?, thinking?, budget?, preset?}`. Hiring adds one active persona the team leader can assign work to. The registry entry with a new memory ID and the home with its generated `AGENTS.md` are published together by the kernel journal. An unknown or remote team, banned or already active name, unavailable model or thinking level, or an existing home path is refused without changing the roster or home.
 
 In an expanded `담당자` row, tap `해고`, then confirm with `해고` or back out with `취소`. The HTTP command is `persona.fire` with `{personaId}`. The chief and team leaders are refused with `not_fireable`. Unfinished assigned work or any session still running or lacking proof of exit yields `busy` with `workIds` and `sessionIds` in the response, CLI text and `--json`, and the row. Firing never stops, launches or reassigns anything. The persona leaves the roster, routing, briefings, `/org` and `/live`; the home and memory are untouched and memory is managed separately. A failed audit commit is a warning, not a failed fire.
 
 Past work and threads stay readable. Opening a fired persona's past work or reopening its session is refused with `persona_fired`. A draft still addressed to a fired persona cannot be confirmed until its recipient is changed. When `/live` refreshes the roster, it clears a selected persona who was fired, so the next draft has no explicit recipient override.
 
 A consultant is an advisory persona in `office`, with its home at `office/<id>`. It gets the first `improve.models.decide` model and thinking `xhigh`. Only one is active at a time (`consultant_exists`). The owner can hire one with `consultant.hire`, and the chief can during its survey after filing a report. It takes no work order (`consultant_cannot_receive_work`), belongs to no team and can only file a plan and finish its own docket. `work.confirm` also refuses a draft addressed to the active consultant's session with the same code, leaving it a draft and returning no message. Accepting a plan retires it, and the owner can fire it. Its home and memory stay. Like any persona, its first launch is an onboarding tab.
+
+### Skills
+A persona carries a list of skills, and each of its sessions starts with exactly those, passed as `--skill <folder>` on top of the engine's own skills. A skill is a folder holding a `SKILL.md` whose front matter has `name`, equal to the folder name (`^[a-z0-9][a-z0-9-]{1,63}$`), and `description` (one line, 1 to 1024 characters).
+
+Catalog. Skills are gathered in this order, and the first skill of a name wins:
+1. `app`: `<app>/org-skills/`, shipped with the app.
+2. `home`: `<org home>/skills/`, the owner's own.
+3. `path`: each entry of `paths` in `<org home>/skills.json`. A folder that holds a `SKILL.md` is one skill; another folder adds each child folder that holds one.
+
+A later skill of a name already taken is skipped as `duplicate_skill`. A folder whose `SKILL.md` is unreadable or malformed, or whose path has one of `< > ( ) & | ^ % ! "`, is skipped as `bad_skill`. A missing path, or one that can't be read, is `missing_path`; a relative entry of `paths` is read from the org home. A problem's `path` names its place in the catalog, never a folder on disk: `app/<name>`, `skills/<name>`, `skills.json paths[i]` (with `/<name>` for a skill inside it), `skills.json`, `presets.json`, `presets.json presets[i]` or `skills.json presets[i]: <name>`. When a local team an older version made has the id `skills`, that folder is the team's and the catalog doesn't read it; the owner's own skills then come in through `paths`. At most 300 skills are read; the rest are `catalog_full`. The catalog is read again for every launch and every skill command, so a change needs no restart.
+
+Presets. A preset is a named set of 1 to 14 skills, `{id, name, for, skills}`: `id` matches the persona id pattern, `name` and `for` are one line each. They come from `<app>/org-skills/presets.json` and from `presets` in `skills.json`. A preset with an id already used is skipped as `duplicate_preset`, a malformed one as `bad_preset`, and a skill a preset names that the catalog lacks is left out of it as `missing_skill`. Every app preset holds every skill of `common`. The app ships these presets:
+
+| Preset | For |
+| --- | --- |
+| `common` | every persona: reports, asking the owner, evidence, secrets, cost |
+| `chief` | the chief secretary |
+| `consultant` | the consultant |
+| `head` | a team head |
+| `dev` | development in worktrees |
+| `omo-maint` | omo extension upkeep |
+| `service-ops` | running a live service |
+| `backlog` | waiting threads and stalled projects |
+| `infra` | servers and cloud |
+| `accounting` | accounting and tax |
+| `bizplan` | business planning |
+| `marketing` | marketing and ads |
+| `docs` | meetings and documents |
+
+`skills.json` is optional:
+```json
+{ "v": 1,
+  "paths": ["C:/Users/<user>/.omo/memory/agents/<agent>/repo/skills/<skill>"],
+  "presets": [{ "id": "my-ops", "name": "운영 확장", "for": "운영 담당", "skills": ["service-health-check", "<skill>"] }] }
+```
+A file that isn't `{v: 1}` with an optional list of path strings in `paths` and an optional list in `presets` is ignored whole as `bad_skills_config`. The server never writes `skills/` or `skills.json`.
+
+A persona's skills. `skills` in the registry lists up to 20 names. A persona without the field (one an older version made) carries its kind's preset: chief `chief`, consultant `consultant`, head `head`, role `common`. Every new persona stores the skills of a preset: `persona.hire` and each `head` and `roles` entry of a plan take an optional `preset`, and without one, and for a team head, a consultant or the chief of `org init`, it's the kind's preset. An unknown preset is refused with `bad_preset`. The consult and revise dockets' facts carry `presets`, each `{id, name, for, skills}`.
+
+`persona.skills` changes them: `{personaId?, add | remove | preset}` with exactly one of `add` (a name), `remove` (a name) or `preset` (an id, replacing the list). Without `personaId` it's the acting persona. Only the owner and the persona itself, from its own session, may run it (`forbidden`). Adding a name the catalog lacks is `bad_skill` (a name the catalog lost can still be removed), an unknown preset `bad_preset`, a list over 20 `too_many_skills`, a missing or ambiguous change `bad_args`, and a fired persona `unknown_persona`. A change writes the registry and the persona's charter facts in one commit, `skills <personaId>`; one that changes nothing writes nothing and answers `unchanged: true`. It applies from the next launch: a running session keeps its skills.
+
+Launch. Every launch of a persona session (headless, tab and reopen) passes `--skill <folder>` for each of its skills found in the catalog, in list order. A skill no longer in the catalog is left out, with one line in the server log (`org skill <personaId> <name> missing`).
+
+Charter. The persona charter's facts hold `- 스킬: <names>` (`없음` when empty). The shared charter tells every persona how to look up and change its skills, and an onboard docket asks it to choose skills for its work first. The consultant's charter explains `preset`.
+
+`GET /api/org/skills` and `inbox org skill list|presets` show the catalog. `/api/org/state` gives each persona its `skills`. `org doctor` reports catalog problems and each active persona's skills that the catalog lacks.
 
 ### Teams
 The owner manages teams with `inbox org team add`, `team rename` and `team remove`. Adding creates the team folder, its charter, the head and the head's charter in one step and one commit. Renaming changes the registry and the team charter's facts. Removing is `busy` while the team has open work, an active role, an unanswered proposal or a head session without proof of exit; the answer lists those IDs. A removal retires the head, fails the team's queued dockets and keeps every folder. Removing the last local team starts the survey again, as a new epoch with its own notice and round count.
@@ -985,7 +1036,7 @@ Every push in tests and QA goes to an `INBOX_PUSH_SINK` file, and every reopen t
 
 Browser QA for the Inbox pages: `bun qa/inbox-qa.mjs` (port 4394), the same way.
 
-Browser QA for live voice and the organization: `bun qa/live-qa.mjs` (port 4406), `bun qa/org-qa.mjs` (ports 4407 and 4409) and `bun qa/org-engine-qa.mjs` (port 4408 plus a fake provider on an ephemeral port). They use the `fake` voice vendor, temp inbox and org homes, and never call a paid API. `org-engine-qa` builds its organization through the start-up flow: survey docket, survey report, consultant hire, plan, a revise round, a `stale_revision` check and accept. `org-qa` covers the chief-only start form, the stage line, the plan card and the team block buttons at phone and desktop widths. `org-engine-qa` also runs a fake Screenpipe on an ephemeral port and a fake remote exec script. It checks the profile and week plan flow, and that no window title, URL, screen text, key or machine name leaks.
+Browser QA for live voice and the organization: `bun qa/live-qa.mjs` (port 4406), `bun qa/org-qa.mjs` (ports 4407 and 4409) and `bun qa/org-engine-qa.mjs` (port 4408 plus a fake provider on an ephemeral port). They use the `fake` voice vendor, temp inbox and org homes, and never call a paid API. `org-engine-qa` builds its organization through the start-up flow: survey docket, survey report, consultant hire, plan, a revise round, a `stale_revision` check and accept. It checks the launch arguments and the engine's system prompt to verify that a persona's skills reach the engine. `org-qa` covers the chief-only start form, the stage line, the plan card with each person's preset, the team block buttons, the persona row's skills and the hire form's preset at phone and desktop widths. `org-engine-qa` also runs a fake Screenpipe on an ephemeral port and a fake remote exec script. It checks the profile and week plan flow, and that no window title, URL, screen text, key or machine name leaks.
 
 ## Development
 - Work in a git worktree on a branch and open a PR against `main`. Direct pushes, force pushes and branch deletion on `main` are blocked; a PR merges only when its `test` check passes (`.github/workflows/test.yml`, windows-latest, `npm test`).
@@ -1025,4 +1076,5 @@ Browser QA for live voice and the organization: `bun qa/live-qa.mjs` (port 4406)
 - Model calls of the intake brain and the improvement loop are limited by `model.maxCallsPerHour` (120) and aren't counted in the budgets.
 - The daily nudge cap is counted per PC.
 - A persona's boundary is kept by its charter, not by a sandbox.
+- A skill is guidance the engine shows the persona; it grants no tool or permission.
 - `/live` can't be opened while the server is unreachable; what was typed before is kept in the browser and sent when the page is opened again.
