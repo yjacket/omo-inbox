@@ -264,7 +264,9 @@ export function world({ fetchImpl, model, notify, notifyBriefing } = {}) {
 			const [proposal] = w.kernel.query.proposals({ id: args.proposalId });
 			args = { ...args, tap: true, revision: proposal?.revisions.at(-1)?.n };
 		}
-		return w.kernel.execute({ commandId, actor, verb, args });
+		// An actor with `sessionId` stands for a command sent from that session, as the HTTP facade passes it on.
+		const { sessionId, ...who } = actor;
+		return w.kernel.execute({ commandId, actor: who, verb, args, ...(sessionId === undefined ? {} : { sessionId }) });
 	};
 	w.ok = async (actor, verb, args, commandId) => {
 		const result = await w.exec(actor, verb, args, commandId);

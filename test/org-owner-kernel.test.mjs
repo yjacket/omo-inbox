@@ -19,7 +19,9 @@ const facts = async (w, kind) => (await w.kernel.query.docket(byKind(w, kind)[0]
 const goal = (w, patch) => w.ok(OWNER, "goal.set", { org: "vlay", goal: { ...GOAL, ownerMinutes: 60, ...patch } });
 const waiting = (w) => w.ok(HEAD, "goal.set", { org: "vlay", goal: GOAL });
 const slot = (from = 0, to = from + 30) => ({ org: "vlay", goalId: GOAL.id, start: START + from * MIN, end: START + to * MIN });
-const place = (w, placements, actor = CHIEF) => w.ok(actor, "week.place", { week: WEEK.key, placements });
+/** The chief as the session its launched weekplan docket runs in. */
+const planner = (w) => ({ ...CHIEF, sessionId: byKind(w, "weekplan").find((d) => d.state === "launched")?.sessionId });
+const place = (w, placements, actor = CHIEF) => w.ok(actor === CHIEF ? planner(w) : actor, "week.place", { week: WEEK.key, placements });
 const busy = { id: "meeting", org: "vlay", title: "회의", start: START + 60 * MIN, end: START + 90 * MIN };
 const briefings = (w) => w.noticesFor("owner:briefing");
 const threeTicks = async (w) => {
@@ -393,7 +395,7 @@ for (const [code, placement, patch] of [
 		const bytes = () => fs.readFileSync(path.join(w.home, "calendar.json"));
 		const before = bytes();
 		const dockets = w.dockets();
-		const answer = await w.exec(CHIEF, "week.place", { week: WEEK.key, placements: [placement] });
+		const answer = await w.exec(planner(w), "week.place", { week: WEEK.key, placements: [placement] });
 		assert.deepEqual([answer.ok, answer.code, answer.index], [false, code, 0]);
 		assert.deepEqual(bytes(), before);
 		assert.deepEqual(w.dockets(), dockets);
@@ -404,10 +406,10 @@ for (const [code, placement, patch] of [
 test("week.place refuses the whole batch at the first broken index and replays that refusal", async (t) => {
 	const w = await planning(t);
 	const args = { week: WEEK.key, placements: [slot(), slot(), null] };
-	const answer = await w.exec(CHIEF, "week.place", args, "invalid");
+	const answer = await w.exec(planner(w), "week.place", args, "invalid");
 	assert.deepEqual([answer.code, answer.index], ["overlap", 1]);
 	w.restart();
-	assert.deepEqual(await w.exec(CHIEF, "week.place", args, "invalid"), answer);
+	assert.deepEqual(await w.exec(planner(w), "week.place", args, "invalid"), answer);
 	assert.equal(fs.existsSync(path.join(w.home, "calendar.json")), false);
 	assert.equal(w.plan(), null);
 });
@@ -571,6 +573,55 @@ test("the tick that files the system's week plan sends no briefing; the next one
 	assert.doesNotMatch(briefings(w)[0].body, /못 놓은 내 시간/u);
 	assert.deepEqual((await w.kernel.query.state()).owner.week.unplaced, []);
 	assert.equal(w.duty().briefing.sent, true);
+});
+
+test("a weekplan docket whose session never files is ended after 30 minutes: the system files, and the next tick sends the briefing", async (t) => {
+	const w = await start(t);
+	w.writeRoutine(ROUTINE);
+	await goal(w);
+	await waiting(w);
+	await w.tick();
+	const [d] = byKind(w, "weekplan");
+	assert.equal(d.state, "launched");
+	w.clock += 29 * MIN;
+	await threeTicks(w);
+	assert.deepEqual([byKind(w, "weekplan")[0].state, w.plan(), briefings(w).length], ["launched", null, 0]);
+	w.clock += MIN;
+	await w.tick();
+	assert.deepEqual([byKind(w, "weekplan")[0].state, w.plan().by, briefings(w).length], ["failed", "system", 0]);
+	assert.ok(w.calendar().items.length > 0);
+	await w.tick();
+	assert.equal(briefings(w).length, 1);
+	assert.doesNotMatch(briefings(w)[0].body, /못 놓은 내 시간/u);
+});
+
+test("at the chief's budget stop its open weekplan docket is ended with the system's filing, and that session can no longer file, also not through a later docket", async (t) => {
+	const w = await planning(t);
+	const [first] = byKind(w, "weekplan");
+	const old = { ...CHIEF, sessionId: first.sessionId };
+	const { proposal } = await facts(w, "weekplan");
+	await w.ok(OWNER, "budget.set", { id: "chief", usd: 0 });
+	await w.tick();
+	assert.deepEqual([byKind(w, "weekplan")[0].state, w.plan().by], ["failed", "system"]);
+	const stored = JSON.stringify(w.calendar());
+	const late = await w.exec(old, "week.place", { week: WEEK.key, placements: proposal.placements });
+	assert.deepEqual([late.ok, late.code], [false, "bad_state"]);
+	assert.equal(JSON.stringify(w.calendar()), stored);
+	// The next owner day a changed goal gets a new docket in a new session: the old session cannot file through it.
+	await w.ok(OWNER, "budget.set", { id: "chief", usd: 30 });
+	w.clock += DAY;
+	await goal(w, { ownerMinutes: 90 });
+	await threeTicks(w);
+	const next = byKind(w, "weekplan").find((entry) => entry.id !== first.id);
+	assert.equal(next.state, "launched");
+	assert.notEqual(next.sessionId, first.sessionId);
+	const fresh = (await w.kernel.query.docket(next.id)).facts.proposal.placements;
+	const through = await w.exec(old, "week.place", { week: WEEK.key, placements: fresh });
+	assert.deepEqual([through.ok, through.code], [false, "bad_state"]);
+	const unnamed = await w.exec(CHIEF, "week.place", { week: WEEK.key, placements: fresh });
+	assert.deepEqual([unnamed.ok, unnamed.code], [false, "bad_state"]);
+	await place(w, fresh);
+	assert.deepEqual([w.plan().by, w.plan().docketId], ["chief", next.id]);
 });
 
 function privateFieldsAbsent(value) {

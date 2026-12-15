@@ -1098,7 +1098,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		const registry = tx.read(P.registry, null);
 		if (!registry) fail("no_registry", "registry.json does not exist");
 		if (PERSONA_KINDS.has(actor.kind) && paused()) fail("paused", "the organization is paused");
-		const ctx = { tx, actor, args, at: tx.at, policy: policyNow(), registry };
+		const ctx = { tx, actor, args, at: tx.at, policy: policyNow(), registry, sessionId: typeof tx.command.sessionId === "string" ? tx.command.sessionId : null };
 		admit(ctx, verb);
 		return handler(ctx);
 	}
@@ -2056,7 +2056,10 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			const { args, at, policy, registry, tx } = ctx;
 			const week = weekOf(at, policy.tz);
 			if (args.week !== week.key) fail("bad_week");
-			const docket = ctx.actor.kind === "chief" ? launched(ctx, "weekplan") : null;
+			// The chief files a week only through its launched weekplan docket, from the session launched for it: a session
+			// whose docket was ended cannot file, also not through a docket launched later.
+			const docket = ctx.actor.kind === "chief" ? allDockets().find((d) => d.personaId === ctx.actor.personaId && d.state === "launched"
+				&& d.kind === "weekplan" && d.sessionId === ctx.sessionId) ?? fail("bad_state") : null;
 			const calendar = tx.read(P.calendar, { v: 1, items: [] });
 			const goals = ownerGoals(registry, goalsByOrg(registry), policy.tz);
 			const routine = routineNow();

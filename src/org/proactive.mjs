@@ -21,6 +21,8 @@ const ENDED_WORK = new Set(["done", "cancelled"]);
 const BUSY_WORK = new Set(["assigned", "active"]);
 const STARTUP_LABELS = { survey: "조사", consult: "컨설팅", plan: "조직안" };
 const BODY_MAX = 500;
+/** How long the chief has to file the week from the moment its weekplan docket is made. */
+const WEEKPLAN_WAIT_MS = 30 * MINUTE_MS;
 
 const TITLE_MIN = 6;
 
@@ -222,16 +224,27 @@ export function planOwner({ nowMs, policy, registry, items, events, proposals, d
 	const need = goals.length > 0 || current.some((item) => atMs(item.start) >= nowMs);
 	// Settled: the week plan was filed, or could not be filed, for the inputs as they are now.
 	const settled = !need || record?.inputs === inputs || duty?.weekplan?.failed === inputs;
-	if (!settled) {
+	// An open weekplan docket is the chief's leave to replace the plan. It is waited for only while it is of this week
+	// and younger than the wait, whatever its state; every other open one is ended, so the wait has an end and nothing
+	// can replace a plan that stands.
+	const writers = chief === null ? [] : dockets.filter((docket) => docket.kind === "weekplan" && docket.personaId === chief.id && OPEN_DOCKET.has(docket.state));
+	const end = (list) => {
+		for (const docket of list) out.commands.push({ verb: "docket.fail", args: { docketId: docket.id } });
+	};
+	if (settled) end(writers);
+	else {
 		const id = makeId("k", week.start, () => sha256(["weekplan", week.key, inputs]));
-		const waiting = open("weekplan");
-		const want = chief !== null && routine?.known === true && !served(duty?.weekplan) && !dockets.some((docket) => docket.id === id);
+		const mine = writers.filter((docket) => docket.facts?.week === week.key);
+		const waiting = mine.length > 0 && mine.every((docket) => nowMs - docket.createdAt < WEEKPLAN_WAIT_MS);
+		const want = mine.length === 0 && chief !== null && routine?.known === true && !served(duty?.weekplan) && !dockets.some((docket) => docket.id === id);
 		if ((waiting || want) && blocked() === null) {
-			if (!waiting) {
+			end(writers.filter((docket) => !mine.includes(docket)));
+			if (want) {
 				out.dockets.push(newDocket("weekplan", id, { week: week.key, inputs, reason: record ? "changed" : "week_start" }));
 				mark("weekplan", { day: day.key, inputs, docketId: id, failed: null });
 			}
 		} else {
+			end(writers);
 			const { placements } = proposeWeek({ goals, kept, routine, busy, week, nowMs, tz, limits });
 			out.file = { week: week.key, inputs, placements };
 		}
@@ -243,9 +256,9 @@ export function planOwner({ nowMs, policy, registry, items, events, proposals, d
 		if (!budgetAsked(proposals, refusal.scope, period)) out.commands.push({ verb: "proposal.open", args: budgetCard(refusal, period) });
 	}
 
-	// Briefing: once an owner day, when a non-urgent notice may go. It waits for a settled week plan, so own time is
-	// never reported unplaced from a calendar that a plan of this tick, or the chief's open docket, is about to change.
-	if (settled && !served(duty?.briefing) && nowMs >= day.due
+	// Briefing: once an owner day, when a non-urgent notice may go. It waits for a settled week plan with no weekplan
+	// docket open, so own time is never reported from a calendar that a plan of this tick or the chief can still change.
+	if (settled && writers.length === 0 && !served(duty?.briefing) && nowMs >= day.due
 		&& nextNudgeAt({ nowMs, quiet, tzOffsetMin, routine, urgency: "soon" }) <= nowMs) {
 		const placements = (cal.items ?? []).filter((item) => item.source === "chief");
 		const unplaced = remainderOf({ placements: current.map(asPlacement), goals, routine, limits });
