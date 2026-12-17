@@ -500,7 +500,7 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 | POST | `/api/org/confirm` | feedback | `{subject: {type, id}, revision, choice}` -> `{token, expiresAt}`; 세션 id가 있으면 거부 |
 | POST | `/api/live/vendor` | feedback | `{convId}` -> `{vendor, limits, fallback}` (선택만 알려 주며 업체에 연결하지 않음; `fallback`은 `{from, reason}` 또는 `null`) |
 | POST | `/api/live/session` | feedback | `{convId, vendor, sdp?}`: openai-live는 answer SDP, gemini-live는 `token`, `wsUrl`, `setup`을 받습니다; 현재 선택이 아닌 업체는 `vendor_changed`로 거부하고, 유료 업체는 그 대화에 대해 최근 90초 안에 `/api/live/watch`가 호출되지 않았으면 `no_watch`로 거부합니다 |
-| POST | `/api/live/inquiries` | feedback | `{convId}` -> `{items}`: 이 대화에서 아직 듣지 않은 총괄의 답. 각각 `{id, state: "answered"\|"unanswered", intent, say, card, turnId: "chief-<id>"}`. 없으면 25초까지 잡아 두었다가 `{items: []}`로 답하고, 답이나 점검이 오면 일찍 답합니다. 페이지는 열릴 때부터 하나를 열어 두고, 받은 항목은 `/api/org/cmd`의 `inquiry.heard`로 확인합니다 |
+| POST | `/api/live/inquiries` | feedback | `{convId, known?}` -> `{items}`: 이 대화에서 아직 듣지 않았고 `known`(페이지가 이미 가진 항목의 `<id>:<state>` 문자열)에 없는 총괄의 답. 각각 `{id, state: "answered"\|"unanswered", intent, say, card, turnId: "chief-<id>-<state>"}`. 없으면 25초까지 잡아 두었다가 `{items: []}`로 답하고, 답이나 점검이 오면 일찍 답합니다. 페이지는 열릴 때부터 하나를 열어 두고, 받은 항목은 `/api/org/cmd`의 `inquiry.heard`로 확인합니다 |
 | POST | `/api/live/tool` | feedback | `{convId, id, name, args}` -> 도구 결과 |
 | POST | `/api/live/turns` | feedback | `{convId, turnId, role, via, text, final}` -> `{seq, vendorAllowed}` |
 | POST | `/api/live/turn` | feedback | `{convId, turnId, text}` -> 답; 같은 `turnId`는 저장된 답을 받고 아무것도 두 번 실행하지 않음 |
@@ -781,7 +781,7 @@ pi.events.on("inbox:action", (event) => {
 - 활성 총괄이 있으면 사실에 `[총괄]` 블록도 들어갑니다: 총괄 세션의 모델과 생각 깊이, 총괄이 지금 하는 일이나 기다리는 일과 그 분 수(없으면 `하는 일: 없음`), 지난 30분 안에 끝난 요청과 답했는지 여부입니다. 유료 대화는 시작할 때 한 번만 사실을 받으므로 `chief_status` 도구가 같은 줄을 줍니다.
 - 넘기기: 목소리는 사실이나 도구 결과에 있는 것은 바로 답합니다. 판단, 계획, 조사, 의견은 `ask_chief {intent}` 도구로 총괄에게 넘기고(주인의 의도 한 문장과 최근 대화), `총괄에게 넘겼습니다: <intent>`라고 말합니다. 탭은 필요 없습니다. 도구는 바로 돌아오고 대화는 이어지며, 목소리는 총괄의 답을 지어내지 않습니다. 팀이나 리더에게 가는 작업 지시는 여전히 카드로 초안을 만들고, 총괄에게 보낸 지시는 여전히 거부합니다.
 - 총괄은 자기 세션에서 답합니다(Chief secretary 참고). 페이지는 `POST /api/live/inquiries`를 열어 두고, 답이 오면 전문이 담긴 `총괄의 답` 카드를 보이고 `총괄의 답: <요약>` 답 줄을 더합니다. 요약은 서버 두뇌 모델이 한 번 만들며(결론 먼저, 한두 문장), 그 호출이 실패하면 평소의 말하기 다듬기를 씁니다. 진행 중인 대화의 다음 쉼에서 소리 내어 전합니다: 브라우저 음성은 그대로 말하고, GPT-Live에는 `session.commentary.append`로, Gemini에는 `clientContent` 사용자 턴으로 보내며, 둘 다 앞에 `[총괄의 답]`을 붙입니다. 진행 중인 대화가 없으면 아무것도 말하지 않고 카드만 기다리며, 새로고침 뒤에는 말없이 다시 보입니다.
-- 만든 지 10분이 지나도 열려 있는 요청은 답 없음으로 끝나고, 주인은 `총괄이 아직 답하지 못했습니다: <intent>`를 `총괄의 답 없음` 카드와 함께 한 번 듣습니다. 같은 세션에서 늦게 온 답도 받아서 답으로 전합니다.
+- 만든 지 10분이 지나도 열려 있는 요청은 답 없음으로 끝나고, 주인은 `총괄이 아직 답하지 못했습니다: <intent>`를 `총괄의 답 없음` 카드와 함께 한 번 듣습니다. 같은 세션에서 늦게 온 답도 받아서, 카드와 줄을 따로 더해 답으로 전합니다.
 - 넘기기를 거부할 때는 각각 한 줄로 말합니다: 조직 없음(평소 문장), `총괄이 없습니다.`, `팀이 멈춰 있어 총괄에게 넘길 수 없습니다.`, `총괄의 예산이 다 차서 넘길 수 없습니다.`(예산 카드가 예산 기간마다 한 번 열림), 열린 요청이 셋이면 `총괄이 처리 중인 요청이 세 건이라 더 넘길 수 없습니다.`. 같은 대화에서 같은 의도의 요청이 열려 있으면 새로 만들지 않고 `이미 총괄에게 넘긴 요청입니다: <intent>`라고 말합니다.
 - `org_overview` 도구는 명단이 담긴 `팀` 카드를 화면에 띄웁니다.
 - 대화가 시작되면 총괄이 먼저 인사합니다: 이름과 함께, 조직이 멈췄거나 결정이 기다리면 그것을 말합니다. 최근 10분 안에 턴이 있던 대화에는 인사하지 않습니다.
@@ -944,7 +944,11 @@ pi.events.on("inbox:action", (event) => {
 
 `persona.skills`가 스킬을 바꿉니다: `{personaId?, add | remove | preset}`에서 `add`(이름), `remove`(이름), `preset`(id, 목록을 통째로 바꿈) 중 정확히 하나를 줍니다. `personaId`가 없으면 명령을 낸 페르소나입니다. 주인과 그 페르소나 자신(자기 세션에서)만 쓸 수 있습니다(`forbidden`). 카탈로그에 없는 이름을 더하면 `bad_skill`(카탈로그에서 사라진 이름도 뺄 수는 있음), 모르는 프리셋은 `bad_preset`, 20개를 넘으면 `too_many_skills`, 바꿀 것이 없거나 둘 이상이면 `bad_args`, 해고된 페르소나는 `unknown_persona`입니다. 바뀌면 등록부와 그 페르소나 헌장의 사실을 커밋 하나(`skills <personaId>`)로 씁니다. 바뀌는 것이 없으면 아무것도 쓰지 않고 `unchanged: true`로 답합니다. 다음 실행부터 적용되고, 이미 실행 중인 세션은 그대로입니다.
 
-실행. 페르소나 세션을 띄울 때마다(headless, 탭, 다시 열기) 카탈로그에 있는 스킬마다 목록 순서대로 `--skill <폴더>`를 넘깁니다. 카탈로그에서 사라진 스킬은 빼고 서버 로그에 한 줄(`org skill <personaId> <name> missing`)을 남깁니다.
+실행. Orca에서 지시와 안건(총괄의 조사 포함)을 보려면 인박스 `config.json`에 `"orgLaunch": { "mode": "orca", "worktree": "path:<absolutePath>" }`를 넣고 서버를 다시 시작합니다. `orca worktree list --json`에서 로컬 작업트리를 고릅니다(`id:<repoId>::<worktreePath>`도 가능). PC나 폰에서 해당 작업 공간을 열고 페르소나와 일 이름이 붙은 탭을 찾으세요. `headless` 런타임의 기본 실행 방식은 `orca`입니다. 같은 `omo -p`가 페르소나 홈에서 한 턴을 마치고 종료합니다. Orca를 거치지 않으려면 `mode`를 `headless`로 설정합니다. `tab`과 온보딩은 계속 Windows Terminal을 씁니다.
+
+선택자가 없거나 작업트리를 찾지 못할 때, Orca가 없거나 꺼져 있을 때, 생성 명령이 실패하거나 쓸 수 없는 JSON을 반환하거나 시간 안에 응답하지 않을 때는 서버 로그에 사유를 한 번 남기고 대신 백그라운드에서 실행합니다. 실행 결과와 `sessions.jsonl`, `GET /api/org/sessions`의 `via`에는 실제 실행 방식(`orca` 또는 `headless`)이 남습니다.
+
+페르소나 세션을 띄울 때마다(headless, 탭, 다시 열기) 카탈로그에 있는 스킬마다 목록 순서대로 `--skill <폴더>`를 넘깁니다. 카탈로그에서 사라진 스킬은 빼고 서버 로그에 한 줄(`org skill <personaId> <name> missing`)을 남깁니다.
 
 헌장. 페르소나 헌장의 사실에 `- 스킬: <이름들>`(없으면 `없음`)이 있습니다. 공통 헌장은 스킬을 찾고 바꾸는 법을 모든 페르소나에게 알려 주고, onboard 도켓은 먼저 자기 일에 맞는 스킬을 고르게 합니다. 컨설턴트 헌장은 `preset`을 설명합니다.
 
@@ -969,7 +973,7 @@ pi.events.on("inbox:action", (event) => {
 
 총괄은 작업 지시를 받지 않습니다. 총괄에게 보낸 지시는 `chief_cannot_receive_work`로 거부하고, 되읽기 카드에서 팀이나 리더를 고르라고 안내합니다. 이미 받은 지시를 맡길 팀이나 활동 중인 리더가 없다면 점검을 실패시키지 않고 주인에게 묻습니다.
 
-총괄은 `/live`에서 온 주인의 요청에도 요청마다 자기 세션에서 답합니다. `ask_chief`는 `inquiry` 종류의 도켓을 만들고(평소 도켓 필드에 `answeredAt`, `endedAt`, `toldAt`, `noticedAt`이 더해짐), 그 사실에는 요청, 그 둘레의 대화, 물은 시각, 주인의 생활 리듬과 선호와 교정이 들어갑니다. 커널은 다른 도켓처럼 띄웁니다. 총괄은 `inbox org docket show <id>`로 읽고 자기 도구로 조사한 뒤 답을 파일에 써서 `inbox org inquiry answer <id> --file <answer.txt>`로 올리며, `inquiry.answer`가 도켓을 닫습니다. 그 도켓을 위해 띄운 세션만 답할 수 있습니다. 답에서 총괄은 작업 지시를 내리거나 조직을 바꾸지 않고, 누구에게 무엇을 지시하면 좋을지 말합니다.
+총괄은 `/live`에서 온 주인의 요청에도 요청마다 자기 세션에서 답합니다. `ask_chief`는 `inquiry` 종류의 도켓을 만들고(평소 도켓 필드에 `answeredAt`, `endedAt`, `failedAt`, `toldAt`, `noticedAt`이 더해짐), 그 사실에는 요청, 그 둘레의 대화, 물은 시각, 주인의 생활 리듬과 선호와 교정이 들어갑니다. 커널은 다른 도켓처럼 띄웁니다. 총괄은 `inbox org docket show <id>`로 읽고 자기 도구로 조사한 뒤 답을 파일에 써서 `inbox org inquiry answer <id> --file <answer.txt>`로 올리며, `inquiry.answer`가 도켓을 닫습니다. 그 도켓을 위해 띄운 세션만 답할 수 있습니다. 답에서 총괄은 작업 지시를 내리거나 조직을 바꾸지 않고, 누구에게 무엇을 지시하면 좋을지 말합니다.
 
 주인은 `/live`에서 총괄비서의 목소리와 이야기하고, 그 목소리는 생각이 필요한 것을 총괄 자신의 세션에 넘깁니다. 총괄의 알림, 전달하는 요구, 사후 보고는 그곳과 알림으로 주인에게 닿습니다. 총괄는 결정이 auto 등급일 때만 주인 대신 답합니다: 되돌릴 수 있고, 활성 목표 안이고, 예산 안일 때입니다. 그 뒤 알림 하나로 주인에게 알립니다. 예산을 넘는 지출, 되돌릴 수 없거나 파괴적인 효과, 공개나 외부 전송, 목표나 예산 변경은 주인 몫입니다(`policy.decision.owner`). 지출, 되돌릴 수 없는 효과, 공개 효과는 모든 경로에서 화면 탭도 필요합니다(`policy.decision.tap`). 탭이 없으면 명령은 `needs_tap`을 돌려주고 아무것도 바꾸지 않습니다.
 
