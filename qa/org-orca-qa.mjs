@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -10,7 +10,6 @@ import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import { readConfig } from "../src/paths.mjs";
 
 const model = "fake/fake-1";
-const worktree = process.argv[2] ?? process.env.ORCA_WORKTREE;
 const json = (file, value) => fs.writeFileSync(file, JSON.stringify(value));
 
 // The terminal belongs to the desktop, not the test. Never inherit the desktop's
@@ -25,8 +24,8 @@ function engine() {
 	process.exitCode = child.status ?? 1;
 }
 
-function terminal(action, ...args) {
-	const output = execFileSync("orca.exe", ["terminal", action, ...args, "--json"], {
+function orca(...args) {
+	const output = execFileSync("orca.exe", [...args, "--environment", "local", "--json"], {
 		encoding: "utf8", timeout: 15000, maxBuffer: 16000000, stdio: ["ignore", "pipe", "pipe"],
 	});
 	const response = JSON.parse(output);
@@ -34,7 +33,8 @@ function terminal(action, ...args) {
 	return response.result;
 }
 
-const list = () => terminal("list", "--worktree", worktree, "--include-visual-layouts");
+const setups = () => orca("project", "setups", "--host", "local").setups;
+const list = (dir) => orca("terminal", "list", "--worktree", `path:${dir}`, "--include-visual-layouts");
 
 function findTab(result, title) {
 	const tab = (node) => {
@@ -70,7 +70,6 @@ function sandbox(root, origin) {
 		compat: { supportsDeveloperRole: false, supportsReasoningEffort: false },
 		models: [{ id: "fake-1", contextWindow: 200000, maxTokens: 4096 }],
 	} } });
-	json(path.join(env.OMO_INBOX_HOME, "config.json"), { orgLaunch: { mode: "orca", worktree } });
 	const home = path.join(env.OMO_ORG_HOME, "chief");
 	fs.mkdirSync(home);
 	const exe = Bun.which("omo.exe");
@@ -95,16 +94,18 @@ function dispatch(home) {
 }
 
 async function check() {
-	if (!worktree || !Bun.which("orca.exe")) return console.log("SKIP Orca unavailable or ORCA_WORKTREE not specified");
+	if (!Bun.which("orca.exe")) return console.log("SKIP Orca unavailable");
 	let before;
 	try {
-		before = new Set(list().terminals.map((row) => row.handle));
+		before = setups();
 	} catch (error) {
 		if (!(error instanceof Error)) throw error;
-		if (error.stdout && String(error.stdout).includes("selector_")) throw error;
-		return console.log("SKIP Orca terminal list unavailable (is Orca running?)");
+		return console.log("SKIP Orca setup list unavailable (is Orca running?)");
 	}
 	const root = fs.mkdtempSync("C:/Windows/Temp/org-orca-");
+	const dir = path.join(root, "org");
+	const owned = () => setups().find((row) => row.kind === "folder" && path.relative(row.path, dir) === "" &&
+		!before.some((old) => old.id === row.id || path.relative(old.path, dir) === ""));
 	const requests = [];
 	const provider = Bun.serve({
 		hostname: "127.0.0.1", port: 0,
@@ -124,15 +125,31 @@ async function check() {
 	let spec;
 	try {
 		const { home, env } = sandbox(root, provider.url.origin);
+		assert.ok(!before.some((row) => path.relative(row.path, dir) === ""));
 		spec = dispatch(home);
-		const launcher = createOrgLauncher({ env, home: env.OMO_INBOX_HOME, orgHome: env.OMO_ORG_HOME,
-			orgLaunch: readConfig(env).orgLaunch, log: console.log });
+		let registration = "";
+		const launcher = createOrgLauncher({
+			env, home: env.OMO_INBOX_HOME, orgHome: env.OMO_ORG_HOME, ...readConfig(env), log: console.log,
+			spawnImpl(cmd, args, options) {
+				const child = spawn(cmd, args, options);
+				if (args[0] === "repo" && args[1] === "add") child.stdout.on("data", (chunk) => { registration += chunk; });
+				return child;
+			},
+		});
 		const result = await launcher.launch(spec);
 		handle = result.handle;
+		const setup = owned();
+		assert.ok(setup);
+		const added = JSON.parse(registration);
+		assert.equal(added.ok, true);
+		console.log(`PASS repo add result keys: ${Object.keys(added.result).join(", ")}`);
+		console.log(`PASS registered setup ${setup.id} repo ${setup.repoId} at ${dir}`);
 		assert.equal(result.via, "orca");
-		assert.ok(handle && !before.has(handle));
+		assert.ok(handle);
 		console.log(`PASS created ${handle} for ${spec.sessionId}`);
-		assert.equal(findTab(list(), spec.name), handle);
+		const listed = list(dir);
+		assert.equal(findTab(listed, spec.name), handle);
+		console.log(`PASS workspace ${listed.terminals.find((row) => row.handle === handle).worktreeId}`);
 		console.log(`PASS listed ${spec.name} ${handle}`);
 		const evidence = () => launcher.sessionEvidence(spec.sessionId);
 		await new Promise((resolve, reject) => {
@@ -151,18 +168,33 @@ async function check() {
 		console.log("PASS fake provider received the order and the session exited");
 	} finally {
 		provider.stop(true);
-		if (!handle && spec) handle = findTab(list(), spec.name);
-		if (handle && !before.has(handle)) {
-			terminal("close", "--terminal", handle);
-			assert.ok(!list().terminals.some((row) => row.handle === handle));
-			console.log(`PASS closed ${handle}`);
+		try {
+			const setup = owned();
+			if (setup) {
+				try {
+					const rows = list(dir);
+					handle ??= spec && findTab(rows, spec.name);
+					if (handle && rows.terminals.some((row) => row.handle === handle)) {
+						orca("terminal", "close", "--terminal", handle);
+						assert.ok(!list(dir).terminals.some((row) => row.handle === handle));
+						console.log(`PASS closed ${handle}`);
+					}
+				} finally {
+					// Folder roots cannot be removed by worktree rm. Discard only this run's saved setup.
+					orca("project", "setup-delete", "--setup", setup.id, "--host", "local", "--force");
+					assert.ok(!setups().some((row) => row.id === setup.id));
+					assert.ok(!orca("repo", "list").repos.some((row) => row.id === setup.repoId));
+					console.log(`PASS removed setup ${setup.id} repo ${setup.repoId}`);
+				}
+			}
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
 		}
-		fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
 	}
 }
 
 try {
-	if (worktree === "--engine") engine();
+	if (process.argv[2] === "--engine") engine();
 	else await check();
 } catch (error) {
 	console.error(`FAIL ${error.message}`);

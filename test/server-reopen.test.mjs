@@ -19,7 +19,7 @@ async function withServer(t, options = {}) {
 		home: tmp.home,
 		webDir: path.join(tmp.home, "web"),
 		port: 0,
-		config: { v: 1, port: 0, publicBase: null, pcTailnetIps: ["100.64.0.9"] },
+		config: { v: 1, port: 0, publicBase: null, pcTailnetIps: ["100.64.0.9"], orgLaunch: { mode: "headless" } },
 		now: () => new Date(START),
 		reopener: options.reopener,
 		env: options.orgHome ? { ...process.env, OMO_ORG_HOME: options.orgHome, INBOX_ORG_MEMORY_ROOT: path.join(tmp.home, "memory") } : process.env,

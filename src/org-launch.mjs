@@ -227,12 +227,55 @@ export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch,
 	const terminal = ({ start, exit }) => Boolean(start && exit && start.pid === exit.pid &&
 		(start.pid === null ? typeof exit.error === "string" : Number.isInteger(exit.code) || typeof exit.signal === "string"));
 
+	async function orca(cmd, args) {
+		const flags = worktree ? ["--json"] : ["--environment", "local", "--json"];
+		const result = await runAttempts([{ via: "orca", cmd, args: [...args, ...flags] }], { spawnImpl, setTimer, clearTimer });
+		if (!result.ok) {
+			const [failure] = result.tried;
+			return { reason: failure.error ?? `exit_${failure.code}` };
+		}
+		const reply = JSON.parse(result.output);
+		if (reply.ok !== true || typeof reply.result !== "object" || Array.isArray(reply.result)) return { reason: "invalid_output" };
+		return { value: reply.result };
+	}
+
+	async function resolveFolder(cmd) {
+		const dir = path.resolve(orgHome);
+		const matches = (row) => typeof row?.path === "string" && path.isAbsolute(row.path) && path.relative(dir, row.path) === "";
+		const listed = await orca(cmd, ["repo", "list"]);
+		if (listed.reason) return listed;
+		const { repos } = listed.value;
+		if (!Array.isArray(repos) || repos.some((row) => typeof row?.path !== "string" || !row.path)) return { reason: "invalid_output" };
+		if (!repos.some(matches)) {
+			const added = await orca(cmd, ["repo", "add", "--path", dir, "--kind", "folder"]);
+			if (added.reason) return added;
+			const { repo } = added.value;
+			if (!repo || typeof repo !== "object" || Array.isArray(repo) || !Object.keys(repo).length) return { reason: "invalid_output" };
+		}
+		// A folder project root has a full worktree ID, not a native folder: selector.
+		const roots = await orca(cmd, ["worktree", "list", "--repo", `path:${dir}`]);
+		if (roots.reason) return roots;
+		const { worktrees } = roots.value;
+		if (!Array.isArray(worktrees)) return { reason: "invalid_output" };
+		const rows = worktrees.filter((row) => matches(row) && row.hostId === "local" && row.isMainWorktree);
+		const id = rows.length === 1 && rows[0].id;
+		if (typeof id !== "string" || !/^.+::.+$/.test(id)) return { reason: "missing_selector" };
+		return { selector: `id:${id}` };
+	}
+
+	// One launcher per organization. Share discovery even across simultaneous first launches.
+	let folder;
 	async function startOrca(plan, sessionId, title) {
-		if (!worktree) return { reason: "missing_selector" };
 		const cmd = orcaPathFor(env, exists);
 		if (!cmd) return { reason: "missing_binary" };
 		const script = safePath(SUPERVISOR);
 		if (!script || script.includes("!")) return { reason: "unsafe_supervisor_path" };
+		const pending = worktree ? null : (folder ??= resolveFolder(cmd));
+		const target = pending ? await pending : { selector: worktree };
+		if (target.reason) {
+			if (folder === pending) folder = null;
+			return target;
+		}
 		const attempt = randomUUID();
 		const prefix = prefixOf(sessionId, attempt);
 		fs.mkdirSync(root, { recursive: true });
@@ -242,15 +285,14 @@ export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch,
 			"INBOX_AGENT_DIR", "INBOX_USER_HOME", "INBOX_ORG_MEMORY_ROOT"].filter((key) => env[key]).map((key) => [key, env[key]]));
 		const payload = Buffer.from(JSON.stringify({ prefix, plan, paths })).toString("base64url");
 		const command = `node "${script}" --org-orca-supervisor ${payload}`;
-		const args = ["terminal", "create", "--worktree", worktree, "--title", title, "--command", command, "--json"];
-		const result = await runAttempts([{ via: "orca", cmd, args }], { spawnImpl, setTimer, clearTimer });
-		if (!result.ok) {
-			const [failure] = result.tried;
-			return { reason: failure.error ?? `exit_${failure.code}` };
+		const result = await orca(cmd, ["terminal", "create", "--worktree", target.selector, "--title", title, "--command", command]);
+		if (result.reason) {
+			if (folder === pending) folder = null;
+			return result;
 		}
-		const { ok, result: created } = JSON.parse(result.output);
+		const created = result.value;
 		const handle = created.terminal?.handle ?? created.handle ?? created.terminalHandle;
-		if (ok === false || typeof handle !== "string" || !/^term_[\w-]+$/.test(handle)) return { reason: "invalid_output" };
+		if (typeof handle !== "string" || !/^term_[\w-]+$/.test(handle)) return { reason: "invalid_output" };
 		newAttempt(sessionId, "orca", attempt);
 		const ticket = `${prefix}.go`;
 		writeJsonIfChanged(ticket, { handle });
