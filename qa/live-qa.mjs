@@ -4,8 +4,8 @@ import { seedPersona } from "../test/helpers/org-persona.mjs";
  * Usage: bun qa/live-qa.mjs [screens dir]
  * Starts <app>/src/server.mjs (the checkout this file sits in) on port 4406 with temp inbox, org, agent and memory
  * homes, the fake voice vendor and the launch, tab, model and push sinks; every OMO_, SENPI_, PI_ and HERDR_
- * variable and both voice keys are removed from the child's environment first. One Bun.WebView at 390x844 and
- * 1440x900. The fake vendor's events are fired one at a time by the script: every fake step after the first waits
+ * variable and both voice keys are removed from the child's environment first. Bun.WebView at 390x844 and
+ * 1440x900, with a second view for competing claims. Every fake step after the first waits
  * in a timer slot the page hook holds, and the script releases the next slot with the event it wants.
  * With a screens dir, one picture per scenario and width goes there as 34-<scenario>-<width>.png.
  * Exit 0 only when every check passes; the server, the browser and the temp folder are gone at the end.
@@ -126,8 +126,9 @@ function until(test, what, ms = 15000) {
 }
 
 // Waits for a page state: checked at once, then on every animation frame, with a bound.
-const waitFor = (cond, what, ms = 10000) =>
-	ev(`new Promise((resolve, reject) => { const t0 = performance.now(); const tick = () => { let ok = false; try { ok = Boolean(${cond}); } catch {} if (ok) resolve(true); else if (performance.now() - t0 > ${ms}) reject(new Error(${fmt(`timeout: ${what}`)})); else requestAnimationFrame(tick); }; tick(); })`);
+const waitScript = (cond, what, ms = 10000) =>
+	`new Promise((resolve, reject) => { const t0 = performance.now(); const tick = () => { let ok = false; try { ok = Boolean(${cond}); } catch {} if (ok) resolve(true); else if (performance.now() - t0 > ${ms}) reject(new Error(${fmt(`timeout: ${what}`)})); else requestAnimationFrame(tick); }; tick(); })`;
+const waitFor = (cond, what, ms) => ev(waitScript(cond, what, ms));
 const frames = () => ev(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`);
 
 // What every page logged, by the width it was logged at; an injected fault names the lines it may cause.
@@ -223,6 +224,7 @@ const HOOKS = `(() => {
 		try { body = init && init.body ? JSON.parse(init.body) : null; } catch {}
 		const entry = { url: String(url), body, status: null, reply: null, open: true };
 		window.__sent.push(entry);
+		if (body?.verb === "inquiry.heard" && window.__claimGate) await window.__claimGate.promise;
 		if (sessionStorage.getItem("qa.hold") === entry.url) {
 			entry.held = true;
 			real(url, init).then((res) => { entry.status = res.status; entry.serverDone = true; }, () => { entry.serverDone = true; });
@@ -913,6 +915,12 @@ async function handOver(intent) {
 
 const answerLines = ["금요일 오후를 권합니다.", `참석자 확인 번호: ${"A72B9C".repeat(16)}`, "목요일까지 참석 여부를 확인하세요."];
 const holds = `window.__sent.filter((e) => e.url === "/api/live/inquiries")`;
+const receipts = `window.__sent.filter((e) => e.body?.verb === "inquiry.heard")`;
+const receiptLog = `${receipts}.map((e) => ({ args: e.body.args, ok: e.reply?.ok, speak: e.reply?.result?.speak }))`;
+function receiptFor(entry, docket, claim = false) {
+	return entry.ok && entry.args.docketId === docket.id && entry.args.state === "answered" &&
+		(claim ? entry.args.speak === true : !Object.hasOwn(entry.args, "speak") && entry.speak === false);
+}
 const spoken = () => ev(`window.__liveFake.spoken ?? []`);
 const transcript = () => ev(`({
 	cards: document.querySelectorAll("#log [data-card]").length,
@@ -962,13 +970,48 @@ async function hiddenChief(size) {
 		return { renewals: all.length - delivered - 1, open: all.filter((e) => e.open).length };
 	})()`);
 	const hidden = await answerLog(docket);
-	const early = await cmds("inquiry.heard");
+	const early = await ev(receiptLog);
 	await visibility("visible");
 	await waitCmd("inquiry.heard");
-	const visible = await cmds("inquiry.heard");
+	const visible = await ev(receiptLog);
 	check(`S-d ${width} hidden answer keeps one hold and acknowledges only when visible`,
 		hidden.complete && requests.renewals === 1 && requests.open === 1 && early.length === 0 &&
-		visible.length === 1 && visible[0].ok && visible[0].args.docketId === docket.id, fmt({ hidden, requests, early, visible }));
+		visible.length === 1 && receiptFor(visible[0], docket), fmt({ hidden, requests, early, visible }));
+}
+
+async function competingTalks() {
+	await fresh();
+	await startTalk();
+	const docket = await handOver("두 화면에서 같은 답을 기다립니다");
+	const id = await convId();
+	const other = new Bun.WebView({ width: NARROW.width, height: NARROW.height });
+	try {
+		await other.navigate("about:blank");
+		await other.cdp("Page.addScriptToEvaluateOnNewDocument", { source: HOOKS });
+		await other.navigate(`${base}/api/health`);
+		await other.evaluate(`sessionStorage.setItem("inbox.live.on", ${fmt(`${id} voice`)})`);
+		await other.navigate(`${base}/live?c=${id}`);
+		await other.evaluate(waitScript(`document.getElementById("phaseText").textContent === "듣는 중" &&
+			window.__sent.some((e) => e.url === "/api/live/greet" && !e.open)`, "second talk"));
+		const pages = [view, other];
+		// Neither page may reach the kernel until both have the card and want to speak.
+		for (const page of pages) await page.evaluate("(window.__claimGate = Promise.withResolvers(), true)");
+		await chiefAnswers(docket);
+		for (const page of pages) await page.evaluate(waitScript(`${receipts}.length && document.querySelector("#log [data-card]")`, "claim requested"));
+		const speech = `window.__liveFake.spoken?.filter((line) => line.startsWith("총괄의 답: ")) ?? []`;
+		const early = await Promise.all(pages.map((page) => page.evaluate(speech)));
+		await Promise.all(pages.map((page) => page.evaluate("(window.__claimGate.resolve(), true)")));
+		const results = await Promise.all(pages.map(async (page) => {
+			await page.evaluate(waitScript(`${receipts}.every((e) => e.reply)`, "claim decided"));
+			return page.evaluate(`({ heard: ${receiptLog}, said: ${speech}, errors: [...window.__errs, ...window.__rejections] })`);
+		}));
+		check("S-g two listening pages show both cards and only the grant holder speaks",
+			!early.flat().length && results.every(({ heard, said, errors }) => !errors.length && heard.length === 1 &&
+				receiptFor(heard[0], docket, true) && said.length === Number(heard[0].speak)) &&
+			fmt(results.flatMap(({ said }) => said)) === fmt([`총괄의 답: ${answerLines[0]}`]), fmt({ early, results }));
+	} finally {
+		await other.close();
+	}
 }
 
 async function chiefRelay(size) {
@@ -990,14 +1033,14 @@ async function chiefRelay(size) {
 	const after = await transcript();
 	const answer = await answerLog(docket);
 	const announced = (await spoken()).slice(said.length);
-	const heard = await cmds("inquiry.heard");
+	const heard = await ev(receiptLog);
 	const next = await ev(`(() => {
 		const requests = ${holds};
 		return requests[requests.findIndex((e) => e.reply?.items.some((item) => item.id === ${fmt(docket.id)})) + 1].body;
 	})()`);
 	check(`S-b ${width} one full card and spoken line without another owner turn, heard once and held by key`,
 		answer.complete && after.cards === before.cards + 1 && after.agent === before.agent + 1 && after.owner === before.owner &&
-		fmt(announced) === fmt([answer.text]) && heard.length === 1 && heard[0].ok && heard[0].args.docketId === docket.id &&
+		fmt(announced) === fmt([answer.text]) && heard.length === 1 && receiptFor(heard[0], docket, true) && heard[0].speak === true &&
 		next.convId === id && next.known?.includes(`${docket.id}:answered`) && answer.scroll === width && answer.width > 0 &&
 		answer.left >= 0 && answer.right <= width, fmt({ before, after, answer, announced, heard, next }));
 	await shot("S-b-chief");
@@ -1007,7 +1050,7 @@ async function chiefRelay(size) {
 	await frames();
 	const restored = await answerLog(docket);
 	const replay = (await spoken()).filter((text) => text.startsWith("총괄의 답: "));
-	const repeated = await cmds("inquiry.heard");
+	const repeated = await ev(receiptLog);
 	check(`S-c ${width} reload restores the answer without another announcement or receipt`,
 		restored.complete && restored.text === answer.text && !replay.length && !repeated.length, fmt({ restored, replay, repeated }));
 	await hiddenChief(size);
@@ -1025,9 +1068,13 @@ async function chiefRelay(size) {
 	const queued = await answerLog(pending);
 	await emit({ type: "state", state: "listening" });
 	await waitChip("듣는 중");
+	await waitCmd("inquiry.heard", 2);
+	const receiptsAfter = await ev(receiptLog);
 	const resumed = await spoken();
 	check(`S-e ${width} chief speech waits until listening resumes`, queued.complete && phase === "말하는 중" &&
-		fmt(during) === fmt(initial) && fmt(resumed) === fmt([...initial, queued.text]), fmt({ initial, phase, during, resumed }));
+		receiptsAfter.length === 2 && receiptFor(receiptsAfter[0], pending) && receiptFor(receiptsAfter[1], pending, true) &&
+		receiptsAfter[1].speak === true && fmt(during) === fmt(initial) && fmt(resumed) === fmt([...initial, queued.text]),
+		fmt({ initial, phase, during, resumed, receiptsAfter }));
 
 	const stopped = await stoppedTalk(size);
 	const prior = await spoken();
@@ -1035,8 +1082,10 @@ async function chiefRelay(size) {
 	await waitCmd("inquiry.heard");
 	const silent = await answerLog(stopped);
 	const final = await spoken();
+	const silentReceipts = await ev(receiptLog);
 	check(`S-f ${width} stopped talk shows the card and line silently`,
-		silent.complete && await chip() === "끝남" && fmt(final) === fmt(prior), fmt({ silent, prior, final }));
+		silent.complete && await chip() === "끝남" && fmt(final) === fmt(prior) &&
+		silentReceipts.length === 1 && receiptFor(silentReceipts[0], stopped), fmt({ silent, prior, final, silentReceipts }));
 }
 
 async function sStale() {
@@ -1092,6 +1141,7 @@ try {
 	const prior = JSON.parse(fs.readFileSync(answers, "utf8"));
 	fs.writeFileSync(answers, fmt(Array(prior.length + 8).fill(answerLines[0])));
 	for (const size of [NARROW, WIDE]) await chiefRelay(size);
+	await competingTalks();
 	await harvest();
 } catch (error) {
 	check("run completed", false, error && error.stack ? error.stack : String(error));

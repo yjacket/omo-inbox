@@ -81,6 +81,8 @@ export function initialState(convId, options = {}) {
 		cards: [],
 		known: [],
 		announcements: [],
+		claiming: null,
+		echoOf: null,
 		topic: null,
 		wake: false,
 		outbox: outbox.map((entry) => ({ turn: byId.get(entry.turn.turnId), stored: entry.stored, handled: entry.handled })),
@@ -269,6 +271,7 @@ function handleVendorState(state, effects, vendor) {
 }
 
 function handleUserText(state, effects, vendor) {
+	state.echoOf = null;
 	const text = textOf(vendor.text);
 	if (vendor.final) {
 		finalizeInterim(state, effects, text, { needsSend: Boolean(vendor.needsSend), turnId: vendor.turnId });
@@ -299,13 +302,16 @@ function handleAssistantText(state, effects, vendor) {
 		turn = {
 			seq: null,
 			role: "assistant",
-			via: "vendor",
+			// The page shows chief turns but never posts them back to the server.
+			via: state.echoOf ? "chief" : "vendor",
+			...(state.echoOf ? { echoOf: state.echoOf } : {}),
 			text: "",
 			final: false,
 			interrupted: false,
 			turnId: nextTurnId(state),
 		};
 		state.turns.push(turn);
+		state.echoOf = null;
 	}
 	if (turn) turn.text += text;
 	if (state.speech) state.speech.spoken += charCount(text);
@@ -437,15 +443,22 @@ function chiefItem(state, effects, { item, restore }) {
 	if (!state.turns.some((turn) => turn.turnId === turnId)) {
 		state.turns.push({ seq: null, role: "assistant", via: "chief", text: say, final: true, interrupted: false, turnId });
 	}
-	if (restore) return;
-	state.announcements = [...state.announcements, { key, text: say }];
-	offerAnnouncement(state, effects);
+	if (!restore || item.told === false) effects.push({ type: "receipt", key, docketId: item.id, state: item.state });
+	if (restore) return false;
+	state.announcements = [...state.announcements, { key, text: say, turnId }];
+	return true;
 }
 
 function offerAnnouncement(state, effects) {
-	if (!state.vendorRunning || state.phase !== "listening" || state.interim || state.pendingTools.length) return;
+	if (state.claiming || !state.vendorRunning || state.phase !== "listening" || state.interim || state.pendingTools.length) return;
 	const first = state.announcements[0];
-	if (first) effects.push({ type: "announce", key: first.key, text: first.text });
+	if (!first) return;
+	if (first.granted) {
+		effects.push({ type: "announce", key: first.key, text: first.text });
+		return;
+	}
+	state.claiming = first.key;
+	effects.push({ type: "claim", key: first.key });
 }
 
 function applyToolResult(state, effects, event) {
@@ -478,9 +491,10 @@ function applyToolResult(state, effects, event) {
 	}
 }
 
-export function reduce(state, event) {
+export function reduce(state, event, canAnnounce = true) {
 	const next = cloneState(state);
 	const effects = [];
+	let offer = false;
 	const type = event && event.type;
 	// Any event may carry the page's clock; the reducer reads no clock of its own.
 	if (event && Number.isFinite(event.nowMs)) next.nowMs = event.nowMs;
@@ -496,9 +510,10 @@ export function reduce(state, event) {
 		case "vendor":
 			handleVendor(next, effects, event.event);
 			// Barge-in also sets listening, but the owner's own turn is not a pause.
-			if (event.event?.type !== "user_text" && (event.event?.type === "state" || state.phase !== next.phase)) offerAnnouncement(next, effects);
+			offer = !event.event?.pendingSpeech && event.event?.type !== "user_text" && (event.event?.type === "state" || state.phase !== next.phase);
 			break;
 		case "typed":
+			next.echoOf = null;
 			appendOwnerTurn(next, effects, {
 				text: textOf(event.text),
 				via: "keyboard",
@@ -529,13 +544,30 @@ export function reduce(state, event) {
 			handleGreeting(next, event);
 			break;
 		case "chief_item":
-			chiefItem(next, effects, event);
+			offer = chiefItem(next, effects, event);
+			break;
+		case "inquiry_retry":
+			offer = true;
+			break;
+		case "claim_result":
+			if (next.claiming !== event.key) break;
+			next.claiming = null;
+			if (event.failed) break;
+			if (event.stale || event.speak !== true) next.announcements = next.announcements.filter((entry) => entry.key !== event.key);
+			else next.announcements = next.announcements.map((entry) => entry.key === event.key ? { ...entry, granted: true, heard: true } : entry);
+			offer = true;
 			break;
 		case "announce_result":
-			if (event.taken) next.announcements = next.announcements.slice(1);
+			if (event.taken) {
+				next.echoOf = event.echoes ? next.announcements[0].turnId : null;
+				next.announcements = next.announcements.slice(1);
+			}
 			break;
 		case "chief_heard":
-			next.announcements = next.announcements.map((entry) => entry.key === event.key ? { ...entry, heard: true } : entry);
+			if (event.stale) {
+				next.announcements = next.announcements.filter((entry) => entry.key !== event.key);
+				offer = true;
+			} else next.announcements = next.announcements.map((entry) => entry.key === event.key ? { ...entry, heard: true } : entry);
 			break;
 		case "stop":
 			next.stopped = true;
@@ -549,6 +581,10 @@ export function reduce(state, event) {
 			break;
 		default:
 	}
-	if (!next.vendorRunning && next.announcements.length) next.announcements = next.announcements.filter((entry) => !entry.heard);
+	if (!next.vendorRunning) {
+		next.echoOf = null;
+		if (next.announcements.length) next.announcements = next.announcements.filter((entry) => !entry.heard);
+	}
+	if (offer && canAnnounce) offerAnnouncement(next, effects);
 	return { state: next, effects };
 }

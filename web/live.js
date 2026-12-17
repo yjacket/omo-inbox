@@ -4,7 +4,7 @@
  * HTML. A button locks before its first await, so a double tap acts once. The conversation outlives the
  * page: its id and its outbox are kept in the browser, its turns on the server.
  */
-import { initialState, inquiryKey, reduce } from "./live-core.js";
+import { initialState, reduce } from "./live-core.js";
 import { cardDictation, cardVendorInput, createVendor, stopCardDictation } from "./live-vendors.js";
 
 const POST_HEADERS = { "content-type": "application/json", "x-inbox": "1" };
@@ -223,7 +223,8 @@ function dispatch(event) {
 		while (queue.length > 0) {
 			// After an idle or time-limit end, what comes next resumes the talk, the owner's turn that wakes it included.
 			if (state.restartVendor) resumedUtterances ??= 0;
-			const out = reduce(state, queue.shift());
+			const canAnnounce = vendor !== null && vendorKind !== "text" && !vendor.playing?.() && (vendor.canAnnounce?.() ?? true);
+			const out = reduce(state, queue.shift(), canAnnounce);
 			state = out.state;
 			noteTurns();
 			for (const effect of out.effects) runEffect(effect);
@@ -287,11 +288,16 @@ function runEffect(effect) {
 		case "close_decision":
 			removeCard((entry) => entry.card?.decision?.id === effect.id);
 			return;
+		case "receipt":
+			deliveries.set(effect.key, { args: { docketId: effect.docketId, state: effect.state } });
+			return;
+		case "claim":
+			void recordInquiry(effect.key, true);
+			return;
 		case "announce": {
 			const taken = vendor && !vendor.playing?.() && vendor.announce(effect.text);
 			// A synchronous vendor may already have queued its next listening event.
-			queue.unshift({ type: "announce_result", taken });
-			if (taken) acknowledgeInquiries(effect.key);
+			queue.unshift({ type: "announce_result", taken, echoes: vendor?.echoesAnnouncements });
 			return;
 		}
 		case "wake_acquire":
@@ -646,25 +652,39 @@ function stopWatch() {
 	watching = null;
 }
 
-// Only held responses need a receipt, even if history already showed the card.
-function receiveInquiry(item) {
-	const key = inquiryKey(item);
-	if (deliveries.has(key)) return;
-	deliveries.set(key, { docketId: item.id, heard: false, claimed: false });
-	dispatch({ type: "chief_item", item });
-	acknowledgeInquiries();
+async function recordInquiry(key, speak) {
+	const delivery = deliveries.get(key);
+	// Reuse a claim id after a lost response: a fresh command would lose an already granted voice.
+	const command = speak
+		? (delivery.claim ??= orgCommand("inquiry.heard", { ...delivery.args, speak: true }))
+		: orgCommand("inquiry.heard", delivery.args);
+	if (speak) delivery.claiming = true;
+	else delivery.sending = true;
+	let result;
+	try {
+		const res = await fetch("/api/org/cmd", {
+			method: "POST", headers: POST_HEADERS, body: JSON.stringify(command), keepalive: true, signal: AbortSignal.timeout(POST_TIMEOUT_MS),
+		});
+		const body = await res.json();
+		if (!res.ok || !body.ok) throw new Error(body.code || `HTTP ${res.status}`);
+		result = body.result;
+		delivery.done = true;
+	} catch (error) {
+		console.error("live: inquiry.heard not recorded", error);
+	} finally {
+		if (speak) delivery.claiming = false;
+		else delivery.sending = false;
+	}
+	if (speak) dispatch({ type: "claim_result", key, speak: result?.speak, stale: result?.stale, failed: !result });
+	else if (result) dispatch({ type: "chief_heard", key, stale: result.stale });
 }
 
-function acknowledgeInquiries(spokenKey) {
+function acknowledgeInquiries() {
+	if (state.announcements.length) dispatch({ type: "inquiry_retry" });
 	for (const [key, delivery] of deliveries) {
-		if (delivery.claimed) continue;
-		if (key === spokenKey || document.visibilityState === "visible") delivery.heard = true;
-		if (!delivery.heard) continue;
-		delivery.claimed = true;
-		void leave("/api/org/cmd", orgCommand("inquiry.heard", { docketId: delivery.docketId })).then((ok) => {
-			if (!ok) delivery.claimed = false;
-			else dispatch({ type: "chief_heard", key });
-		});
+		if (delivery.done) continue;
+		if (document.visibilityState === "visible") delivery.visible = true;
+		if (delivery.visible && !delivery.sending && !delivery.claiming) void recordInquiry(key, false);
 	}
 }
 
@@ -682,7 +702,8 @@ async function watchInquiries(resume) {
 			continue;
 		}
 		await resume;
-		for (const item of items) receiveInquiry(item);
+		for (const item of items) dispatch({ type: "chief_item", item });
+		acknowledgeInquiries();
 	}
 }
 
@@ -916,6 +937,7 @@ async function restore() {
 	if (saved.turns.length > 0) resumedUtterances = 0;
 	els.send.disabled = els.text.value.trim() === "";
 	render();
+	acknowledgeInquiries();
 	els.room.scrollTop = els.room.scrollHeight;
 	const was = sessionStorage.getItem(ON_KEY);
 	if (was === onMark(false)) startConversation();

@@ -595,6 +595,9 @@ const chief = {
 };
 const arrival = { type: "chief_item", item: chief };
 const pause = { type: "vendor", event: { type: "state", state: "listening" } };
+const grant = { type: "claim_result", key: "k1:answered", speak: true };
+const echo = { type: "announce_result", taken: true, echoes: true };
+const second = { type: "chief_item", item: { ...chief, id: "k2", turnId: "chief-k2-answered", say: "두 번째" } };
 
 test("a chief item shows one card and one server-stored assistant turn even on redelivery", () => {
 	const { state, effects } = reduce(listening(), arrival);
@@ -637,27 +640,93 @@ test("chief speech waits for a clear listening pause and retries only until take
 		reduce(listening(), { type: "vendor", event: { type: "tool_call", id: "open" } }).state,
 	];
 	const offer = [{ type: "announce", key: "k1:answered", text: chief.say }];
-	assert.deepEqual(only(reduce(listening(), arrival).effects, "announce"), offer);
+	const request = reduce(listening(), arrival);
+	assert.deepEqual(only(request.effects, "claim"), [{ type: "claim", key: grant.key }]);
+	assert.deepEqual(only(request.effects, "announce"), []);
+	assert.deepEqual(reduce(request.state, pause).effects, []);
 	for (const state of blocked) {
 		const queued = reduce(state, arrival);
 		assert.deepEqual(only(queued.effects, "announce"), []);
+		assert.deepEqual(only(queued.effects, "claim"), []);
 		assert.deepEqual(queued.state.announcements.map(({ text }) => text), [chief.say]);
 	}
-	const declined = reduce(reduce(listening(), arrival).state, { type: "announce_result", taken: false });
+	const granted = reduce(request.state, grant);
+	assert.deepEqual(granted.effects, offer);
+	const declined = reduce(granted.state, { type: "announce_result", taken: false });
 	assert.deepEqual(declined.effects, []);
 	const retry = reduce(reduce(declined.state, thinking).state, pause);
-	assert.deepEqual(only(retry.effects, "announce"), offer);
+	assert.deepEqual(retry.effects, offer);
 	const taken = reduce(retry.state, { type: "announce_result", taken: true });
 	assert.deepEqual(only(reduce(taken.state, pause).effects, "announce"), []);
 });
 
+for (const result of [{ speak: false }, { stale: true, speak: false }]) {
+	test(`a ${result.stale ? "stale" : "denied"} claim skips only its speech and releases the next item`, () => {
+		const first = reduce(listening(), arrival);
+		const queued = reduce(first.state, second);
+		assert.deepEqual(types(queued.effects), ["show_card", "receipt"]);
+		const next = reduce(queued.state, { ...grant, ...result });
+		assert.deepEqual(next.effects, [{ type: "claim", key: "k2:answered" }]);
+		assert.equal(next.state.cards.length, 2);
+		assert.deepEqual(next.state.turns.map((turn) => turn.text), [chief.say, second.item.say]);
+	});
+}
+
+test("a failed claim retries on renewal and a grant waits through the browser reply", () => {
+	const failed = reduce(reduce(listening(), arrival).state, { type: "claim_result", key: grant.key, failed: true });
+	assert.deepEqual(failed.effects, []);
+	const retry = reduce(failed.state, { type: "inquiry_retry" });
+	assert.deepEqual(retry.effects, [{ type: "claim", key: grant.key }]);
+	const thinking = reduce(retry.state, { type: "vendor", event: { type: "state", state: "thinking" } });
+	const granted = reduce(thinking.state, grant);
+	assert.deepEqual(granted.effects, []);
+	const reply = reduce(granted.state, { type: "vendor", event: { type: "assistant_text", final: true, text: "답", pendingSpeech: true } });
+	assert.deepEqual(reply.effects, []);
+	assert.deepEqual(reduce(reply.state, pause).effects, [{ type: "announce", key: grant.key, text: chief.say }]);
+});
+
+function announced() {
+	return reduce(reduce(reduce(listening(), arrival).state, grant).state, echo).state;
+}
+
+test("only the next paid transcript is shown as an echo of the stored chief turn", () => {
+	const partial = speakPartial(announced(), "총괄");
+	const done = reduce(partial, { type: "vendor", event: { type: "assistant_text", final: true, text: "의 답" } });
+	const turn = done.state.turns.at(-1);
+	assert.deepEqual([turn.text, turn.via, turn.echoOf], ["총괄의 답", "chief", chief.turnId]);
+	assert.equal(speakPartial(done.state, "다음").turns.at(-1).via, "vendor");
+});
+
+for (const [name, event] of [
+	["owner words", { type: "vendor", event: { type: "user_text", text: "네", final: false } }],
+	["typed text", { type: "typed", text: "네" }],
+	["stop", { type: "stop" }],
+	["vendor end", { type: "vendor", event: { type: "state", state: "ended", reason: "idle" } }],
+]) {
+	test(`${name} ends the paid echo expectation`, () => {
+		const expecting = announced();
+		assert.equal(speakPartial(expecting, "답").turns.at(-1).via, "chief");
+		const after = reduce(expecting, event);
+		const reply = speakPartial(reduce(after.state, pause).state, "일반 답");
+		assert.equal(reply.turns.at(-1).via, "vendor");
+	});
+}
+
+test("a second announcement replaces the expected echo rather than stacking it", () => {
+	const queued = reduce(announced(), second);
+	const granted = reduce(queued.state, { ...grant, key: "k2:answered" });
+	const taken = reduce(granted.state, echo);
+	assert.equal(speakPartial(taken.state, "둘째").turns.at(-1).echoOf, second.item.turnId);
+});
+
 test("restored chief items show cards and lines without replaying speech or duplicating saved turns", () => {
-	const inquiries = [chief, { ...chief, id: "k2", turnId: "chief-k2-answered", say: "다음 답", card: { title: "둘째" } }];
+	const inquiries = [{ ...chief, told: false }, { ...chief, id: "k2", told: true, turnId: "chief-k2-answered", say: "다음 답", card: { title: "둘째" } }];
 	let state = initialState("resume");
 	state.turns.push({ role: "assistant", via: "chief", turnId: chief.turnId, text: chief.say, final: true });
 	const cards = [];
 	for (const item of inquiries) {
 		const restored = reduce(state, { type: "chief_item", item, restore: true });
+		assert.deepEqual(only(restored.effects, "receipt"), item.told ? [] : [{ type: "receipt", key: grant.key, docketId: "k1", state: "answered" }]);
 		cards.push(...only(restored.effects, "show_card").map(({ card }) => card));
 		state = restored.state;
 	}

@@ -862,6 +862,46 @@ test("webspeech say uses reply playback without posting a turn", async () => {
 	assert.deepEqual(net.calls, []);
 });
 
+for (const stage of ["interim", "buffered final", "browser turn"]) {
+	test(`webspeech defers an announcement during ${stage} until the whole reply ends`, async () => {
+		const { vendor, recognition, synthesis, clock, events } = await startWebSpeech();
+		let reply;
+		const offers = [];
+		vendor.on((event) => {
+			if (event.type === "user_text") reply = vendor.sendText(event.text, "owner");
+			if (event.type === "assistant_text" || event.state === "listening") offers.push(vendor.announce("총괄"));
+		});
+		recognition.onresult({ resultIndex: 0, results: [[{ transcript: "질" }]] });
+		if (stage === "interim") assert.equal(vendor.announce("총괄"), false);
+		recognition.onresult(speechResult("질문"));
+		if (stage === "buffered final") assert.equal(vendor.announce("총괄"), false);
+		clock.advance(1500);
+		if (stage === "browser turn") assert.equal(vendor.announce("총괄"), false);
+		assert.equal(await reply, true);
+		assert.equal(vendor.announce("총괄"), false);
+		assert.deepEqual(events.filter((event) => event.needsSend).map((event) => event.text), ["질문"]);
+		assert.deepEqual(synthesis.spoken.map((line) => line.text), ["네"]);
+		synthesis.spoken[0].onend();
+		assert.deepEqual(offers, [false, true]);
+		assert.deepEqual(synthesis.spoken.map((line) => line.text), ["네", "총괄"]);
+		assert.equal(synthesis.cancels, 0);
+	});
+}
+
+test("webspeech offers a fresh pause when an interim ends without an owner turn", async () => {
+	const { vendor, recognition, events } = await startWebSpeech();
+	recognition.onresult({ resultIndex: 0, results: [[{ transcript: "어" }]] });
+	recognition.onend();
+	assert.deepEqual(events.map((event) => event.state), ["listening", "listening"]);
+	assert.equal(vendor.announce("총괄"), true);
+});
+
+test("only paid voice adapters expect an announcement transcript", () => {
+	for (const kind of ["openai-live", "gemini-live", "webspeech", "fake", "text"]) {
+		assert.equal(createVendor(kind, deps()).echoesAnnouncements, kind === "openai-live" || kind === "gemini-live", kind);
+	}
+});
+
 test("webspeech announces verbatim with recognition paused until playback ends", async () => {
 	const { vendor, recognition, synthesis, events, net } = await startWebSpeech();
 	assert.equal(vendor.announce("답입니다."), true);
