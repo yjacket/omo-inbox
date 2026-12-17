@@ -49,6 +49,8 @@ const LIFECYCLE = new Map([
 	["team.add", ["owner"]], ["team.remove", ["owner"]],
 ]);
 const CLOSED_WORK = new Set(["done", "cancelled"]);
+const CLOSED_DOCKETS = new Set(["done", "failed"]);
+const WAITING_WORK = new Set(["hold", "check", "coord", "decide"]);
 const DEPENDENT_FAMILIES = new Set(["ask", "goal", "budget", "rework", "stuck", "conflict", "orgplan"]);
 const CARD_VIEW_LIMIT = 4096;
 const OWNER = { kind: "owner", personaId: null };
@@ -57,6 +59,16 @@ const SYSTEM = { kind: "system", personaId: null };
 const DAMAGE = new Set(["bad_json", "bad_jsonl", "no_registry"]);
 // Every argument that names a persona; a head's or a role's command may name only its own organization's.
 const PERSONA_ARGS = ["personaId", "assignee", "to", "id"];
+
+/** What /ops calls a session: its process first, then the record it was launched for; null when that record is gone. */
+function sessionStatus(entry, { running, item, docket, at }) {
+	if (running) return "running";
+	if (entry.docketId) return docket ? (CLOSED_DOCKETS.has(docket.state) ? "done" : "stopped") : null;
+	if (!item) return null;
+	if (CLOSED_WORK.has(item.state) || item.assignee !== entry.personaId || (item.sessionId && item.sessionId !== entry.sessionId)) return "done";
+	if (WAITING_WORK.has(item.state) || (item.nextCheck ?? 0) > at) return "waiting";
+	return "stopped";
+}
 
 function digest(value) {
 	return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 32);
@@ -2598,6 +2610,36 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				policy,
 				personaSessions: [...new Set(sessionList().map((session) => session.sessionId))],
 			};
+		},
+		/** The sessions of /ops: each session's newest launch, within `sinceMs` or still running, newest first. */
+		async sessions({ sinceMs }) {
+			const registry = registryData();
+			const at = now();
+			const latest = new Map();
+			for (const entry of sessionList()) latest.set(entry.sessionId, entry);
+			const rows = [];
+			for (const entry of [...latest.values()].sort((a, b) => b.at - a.at)) {
+				const running = await (isRunning ?? launcher.isRunning)(entry.sessionId);
+				if (!running && entry.at < at - sinceMs) continue;
+				const persona = registry?.personas.find(({ id }) => id === entry.personaId);
+				const docket = entry.docketId ? docketOf(entry.docketId) : null;
+				const workId = entry.workId ?? docket?.workId;
+				const item = workId ? itemOf(workId) : null;
+				rows.push({
+					sessionId: entry.sessionId,
+					personaId: entry.personaId,
+					personaName: persona?.name ?? null,
+					org: persona?.org ?? null,
+					orgName: registry?.orgs.find(({ id }) => id === persona?.org)?.name ?? null,
+					launchedAt: entry.at,
+					workId: entry.workId ?? null,
+					docketId: entry.docketId ?? null,
+					docketKind: docket?.kind ?? null,
+					title: item?.title ?? null,
+					status: sessionStatus(entry, { running, item, docket, at }),
+				});
+			}
+			return rows;
 		},
 		/** In the order of the digest: rank() by goals and due time. */
 		work(filter = {}) {

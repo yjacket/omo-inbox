@@ -18,6 +18,7 @@ import { ORG_PRODUCER } from "./policy.mjs";
 import { loadPolicy } from "./org/policy.mjs";
 import { decisionEffectLine, displayOptions } from "./org/proposals.mjs";
 import { personaModelOptions } from "./org/registry.mjs";
+import { runCommand } from "./org/sources.mjs";
 import { OrgError, readJson, readJsonl, writeJsonIfChanged } from "./org/store.mjs";
 
 /**
@@ -40,7 +41,9 @@ const LIVE_POSTS = new Set(["vendor", "session", "tool", "turns", "turn", "greet
 const STATUS = { forbidden: 403, unknown_actor: 403, not_found: 404, no_org: 404, vendor_unreachable: 502, vendor_refused: 502 };
 
 const liveCsp = (csp) => `${csp.replace("connect-src 'self'", `connect-src 'self' ${GEMINI_ORIGIN}`)}; media-src 'self' blob:`;
-const PAGES = { live: { file: "live.html", csp: liveCsp }, org: { file: "org.html", csp: liveCsp } };
+const PAGES = { live: { file: "live.html", csp: liveCsp }, org: { file: "org.html", csp: liveCsp }, ops: { file: "ops.html" } };
+// /ops lists the sessions launched this long ago or still running.
+const OPS_WINDOW_MS = 7 * 86_400_000;
 // A screen confirms a draft or a proposal at the revision its card showed; a policy change has no revision.
 const REVISED = new Set(["draft", "proposal"]);
 const CONFIRMABLE = new Set([...REVISED, "policy"]);
@@ -216,6 +219,163 @@ export function createUsageReader(agentDir) {
 	};
 }
 
+// --- sessions of /ops: what transcripts, task stores and git show about each session -------------------------
+
+const TASK_STATUS = { running: "running", queued: "waiting", pending: "waiting", completed: "done", cancelled: "stopped", error: "stopped", failed: "stopped", lost: "stopped" };
+const WRITE_TOOLS = new Set(["edit", "write"]);
+const GITHUB_REMOTE = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/;
+const GIT_TIMEOUT_MS = 10000;
+
+function isInside(dir, file) {
+	const rel = path.relative(dir, file);
+	return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function parseJson(text) {
+	try {
+		return JSON.parse(text);
+	} catch {
+		return null;
+	}
+}
+
+/** The worktrees `git worktree list --porcelain` prints, the main one first. */
+function parseWorktrees(text) {
+	return text.split(/\r?\n\r?\n/).map((block) => {
+		const lines = block.split(/\r?\n/);
+		const field = (key) => lines.find((line) => line.startsWith(`${key} `))?.slice(key.length + 1) ?? null;
+		const ref = field("branch");
+		return { path: field("worktree"), branch: ref?.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref, bare: lines.includes("bare") };
+	}).filter((entry) => entry.path && !entry.bare);
+}
+
+/**
+ * What /ops shows beside the ledger: each session's thread name, folder, task tree and the worktrees tied to them.
+ * A transcript is parsed again only when its size or time changed.
+ */
+export function createSessionFacts({ agentDir, orgDir, runGit = (args) => runCommand("git", args, { timeoutMs: GIT_TIMEOUT_MS }) }) {
+	const transcripts = new Map();
+
+	function transcript(file) {
+		let stat;
+		try {
+			stat = fs.statSync(file);
+		} catch {
+			return null;
+		}
+		const hit = transcripts.get(file);
+		if (hit?.size === stat.size && hit.mtimeMs === stat.mtimeMs) return hit.facts;
+		const facts = { name: null, cwd: null, wrote: [] };
+		for (const entry of readEntries(file)) {
+			if (entry.type === "session" && typeof entry.cwd === "string") facts.cwd = entry.cwd;
+			if (entry.type === "session_info" && typeof entry.name === "string") facts.name = entry.name;
+			if (entry.type !== "message" || !Array.isArray(entry.message?.content)) continue;
+			for (const part of entry.message.content) {
+				const target = part?.type === "toolCall" && WRITE_TOOLS.has(part.name) ? part.arguments?.path ?? part.arguments?.file_path : null;
+				if (typeof target !== "string") continue;
+				if (path.isAbsolute(target)) facts.wrote.push(target);
+				else if (facts.cwd) facts.wrote.push(path.resolve(facts.cwd, target));
+			}
+		}
+		transcripts.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, facts });
+		return facts;
+	}
+
+	/** The task tree below a session, or null when its task store can't be read. */
+	function taskTree(sessionId, cwd) {
+		const store = taskStore(cwd, agentDir);
+		let names;
+		try {
+			names = fs.readdirSync(path.join(store, "tasks"));
+		} catch (error) {
+			return error.code === "ENOENT" ? [] : null;
+		}
+		const tasks = names.filter((name) => name.endsWith(".json")).map((name) => readTask(path.join(store, "tasks", name))).filter(Boolean);
+		const seen = new Set();
+		const below = (parentId) => tasks
+			.filter((task) => task.parent_session_id === parentId && !seen.has(task.task_id))
+			.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))
+			.map((task) => {
+				seen.add(task.task_id);
+				const spec = typeof task.spawn_spec === "string" ? parseJson(task.spawn_spec) : task.spawn_spec;
+				const file = childFile(store, task.task_id, task.child_session_id);
+				const facts = file ? transcript(file) : null;
+				return {
+					taskId: task.task_id,
+					sessionId: task.child_session_id ?? null,
+					title: task.task_summary ?? task.name ?? task.description ?? null,
+					status: TASK_STATUS[task.status] ?? null,
+					cwd: (typeof spec?.cwd === "string" ? spec.cwd : facts?.cwd) ?? null,
+					wrote: facts?.wrote ?? [],
+					children: task.child_session_id ? below(task.child_session_id) : [],
+				};
+			});
+		return below(sessionId);
+	}
+
+	/** The cached checkouts and the repositories of these folders outside the org home, with all their worktrees. */
+	async function worktreeIndex(folders) {
+		const cache = path.join(agentDir, "git");
+		const roots = new Set();
+		for (const host of listDir(cache)) {
+			for (const owner of listDir(path.join(cache, host))) {
+				for (const repo of listDir(path.join(cache, host, owner))) roots.add(path.join(cache, host, owner, repo));
+			}
+		}
+		for (const folder of folders) if (!isInside(orgDir, folder)) roots.add(folder);
+		const listed = await Promise.all([...roots].map(async (root) => {
+			const list = await runGit(["-C", root, "worktree", "list", "--porcelain"]);
+			if (list.code !== 0) return [];
+			const remote = await runGit(["-C", root, "remote", "get-url", "origin"]);
+			const slug = remote.code === 0 ? GITHUB_REMOTE.exec(remote.stdout.trim())?.[1] ?? null : null;
+			const trees = parseWorktrees(list.stdout);
+			return trees.map((tree, index) => ({
+				path: path.resolve(tree.path),
+				repo: slug ?? path.basename(path.resolve(trees[0].path)),
+				branch: tree.branch,
+				main: index === 0,
+				url: slug && tree.branch ? `https://github.com/${slug}/tree/${tree.branch.split("/").map(encodeURIComponent).join("/")}` : slug ? `https://github.com/${slug}` : null,
+				sessions: [],
+			}));
+		}));
+		const byPath = new Map();
+		for (const tree of listed.flat()) if (![...byPath.keys()].some((known) => path.relative(known, tree.path) === "")) byPath.set(tree.path, tree);
+		return [...byPath.values()].sort((a, b) => a.repo.localeCompare(b.repo) || Number(b.main) - Number(a.main) || String(a.branch).localeCompare(String(b.branch)));
+	}
+
+	return async function sessionFacts(rows) {
+		const sessions = rows.map((row) => {
+			const file = sessionFile(agentDir, row.sessionId);
+			const facts = file ? transcript(file) : null;
+			const cwd = facts?.cwd ?? null;
+			return { ...row, name: facts?.name ?? null, cwd, wrote: facts?.wrote ?? [], children: cwd ? taskTree(row.sessionId, cwd) : null };
+		});
+		const folders = new Set();
+		const collect = (node) => {
+			if (node.cwd) folders.add(node.cwd);
+			for (const child of node.children ?? []) collect(child);
+		};
+		sessions.forEach(collect);
+		const worktrees = await worktreeIndex(folders);
+		const holder = (file) => worktrees.filter((tree) => isInside(tree.path, file)).sort((a, b) => b.path.length - a.path.length)[0] ?? null;
+		// A worktree is tied only by a folder that runs inside it or a file written there; it lists the root session.
+		const tie = (node, rootId) => {
+			const links = new Map();
+			const add = (file, via) => {
+				const tree = file ? holder(file) : null;
+				if (!tree) return;
+				if (!links.has(tree.path)) links.set(tree.path, via);
+				if (!tree.sessions.includes(rootId)) tree.sessions.push(rootId);
+			};
+			add(node.cwd, "cwd");
+			for (const file of node.wrote) add(file, "edit");
+			const { wrote, ...rest } = node;
+			return { ...rest, children: node.children && node.children.map((child) => tie(child, rootId)), worktrees: [...links].map(([where, via]) => ({ path: where, via })) };
+		};
+		return { sessions: sessions.map((session) => tie(session, session.sessionId)), worktrees };
+	};
+}
+
 // --- memory reflection usage: the engine's own runs for a persona, outside its sessions --------------------------
 
 // Only real folders and files are walked, so a link never leads out of the runs folder.
@@ -250,7 +410,7 @@ export function createMemoryUsageReader(memoryRoot) {
 
 // --- routes -----------------------------------------------------------------------------------------------
 
-export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBody, allow, home, now }) {
+export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBody, allow, home, now, sessionFacts }) {
 	const P = orgPaths(home);
 	const tokens = new Map();
 
@@ -320,6 +480,8 @@ export function createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBo
 			}
 			case "cycles":
 				return { body: { items: kernel.query.cycles() } };
+			case "sessions":
+				return { body: { at: now(), ...(await sessionFacts(await kernel.query.sessions({ sinceMs: OPS_WINDOW_MS }))) } };
 			case "skills":
 				return { body: kernel.query.skills({ session: q("session"), persona: q("persona") }) };
 			default:
@@ -762,6 +924,7 @@ export function createOrgRuntime({
 		return inFlight;
 	}
 
-	const http = createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBody, allow, home: orgDir, now });
+	const sessionFacts = createSessionFacts({ agentDir: agentDirOf(env, homedir), orgDir });
+	const http = createOrgHttp({ kernel, live, webDir, sendJson, sendPage, readBody, allow, home: orgDir, now, sessionFacts });
 	return { http, personaSession, firedSession: core.query.firedSession, closeSession, close, home: orgDir };
 }

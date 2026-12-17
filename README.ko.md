@@ -305,6 +305,10 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
 
 `나` 구역에는 주인의 일과 줄(일과를 모르면 `아직 모름`), 총괄이 배운 것(선호와 정정마다 `삭제`), 출처마다 상태와 이유, 못 놓은 내 시간 줄이 나옵니다. `일정`에서 주간 계획 항목은 `내 시간` 칩과 목표 제목, 팀 이름을 답니다. 목표 양식에는 주간 목표용 `내 시간(분)`이 있습니다.
 
+### Operations (`/ops`)
+
+조직이 돌리는 세션을 한 화면에 보여 주는 전체 화면입니다. `/org` 머리의 `운영 현황`에서 엽니다. 최근 7일 안에 띄운 페르소나 세션과 아직 도는 세션을 최신순으로 보여 주고, 위에 네 가지 수를 둡니다. `진행 중`(프로세스가 돈다), `대기`(일이 보류이거나 검토·조율·결정을 기다리거나 다음 확인 시각이 남았다), `멈춤`(일은 열려 있는데 프로세스가 없다), `끝남`(일이나 안건이 끝났거나 일이 다른 세션으로 옮겨 갔다)입니다. 수나 팀을 누르면 목록이 걸러집니다. 세션마다 일 제목, 팀, 페르소나, 스레드 이름, 띄운 시각, 하위 작업 트리, 연결된 작업트리를 보여 줍니다. 옆 열은 알려진 작업트리마다 저장소, 브랜치, GitHub 링크, 연결된 세션을 보여 줍니다. 세션이나 하위 작업이 작업트리 안에서 돌거나 `edit`/`write`로 그 안의 파일을 썼을 때만 연결합니다. 셸 명령으로만 쓴 작업트리에는 세션이 나오지 않습니다. 추측해 채우지 않습니다. 서버가 읽지 못한 값은 `확인 안 됨`으로 표시합니다.
+
 ## 브리핑
 브리핑은 세 가지를 짧은 몇 줄로 답합니다. 폰에서 읽거나 듣기 좋게 씁니다: 세션마다 어디까지 왔는지, 내 결정을 기다리는 것, 미뤄 둔 일. `inbox brief`, `GET /api/brief`, `/` 의 카드가 같은 문장을 보입니다.
 
@@ -479,6 +483,7 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 | GET | `/live`, `/org` | read | 라이브 페이지, 팀 페이지 |
 | GET | `/api/org/state` | read | `{exists, paused, policy, orgs, personas, personaSessions, counts, openProposals, oldestWaitMs, waiting, startup, owner, modelOptions, inputVendors, liveModels}`: `startup`은 `null` 또는 `{stage, held, epoch, since, round, consultantId, proposalId, surveyId, observedAt}`; 팀마다 `goals`, `usedUsd`, `budgetLevel`, 페르소나마다 `usedUsd`, `budgetLevel`, `running`, `memoryReady`; `owner`는 `{routine: {known, at, lines, quiet, channels}, now, day, sources, profile, week}`: `now`는 `active`, `quiet`, `other`, `unknown`, `sources`는 `{id, kind, state, reason}`, `week`는 이번 주 배치와 못 놓은 것; `modelOptions`는 `{models, thinkingLevels}`로 페르소나와 브라우저 음성 모델의 선택지; `inputVendors`는 지금 카드 음성 입력에 쓸 수 있는 업체; `liveModels`는 유료 업체의 모델 `{"openai-live": {model, backend}, "gemini-live": {model}}`. 개수 표는 들어 있지 않음 |
 | GET | `/api/org/skills` | read | `{defaults, skills: [{name, description, source, presets}], presets: [{id, name, for, source, skills}], problems: [{code, path}], mine}`: `defaults`는 프리셋이 없을 때 종류마다 받는 프리셋, `mine`은 `?session=<sid>` 또는 `?persona=<id>`의 페르소나가 가진 스킬, 없으면 `null` |
+| GET | `/api/org/sessions` | read | `{at, sessions, worktrees}`: `/ops`의 세션을 최신순으로, 각각 `{sessionId, name, personaId, personaName, org, orgName, launchedAt, workId, docketId, docketKind, title, status, cwd, children, worktrees}`; `status`는 `running`, `waiting`, `stopped`, `done`이고 일이나 안건 기록이 없으면 `null`; `children`은 작업 트리 `[{taskId, sessionId, title, status, cwd, children, worktrees}]`(`status`는 작업 기록에서 같은 값으로)이고, 작업 저장소를 읽지 못하면 `null`; 세션과 하위 작업의 `worktrees`는 `[{path, via}]`이고 `via`는 `cwd` 또는 `edit`; 기록을 읽지 못하면 `name`과 `cwd`는 `null`. 작업트리는 `{path, repo, branch, main, url, sessions}`이고 `<agentDir>/git/<host>/<owner>/<repo>` 아래 checkout, 조직 홈 밖에서 세션이나 하위 작업의 폴더를 담은 저장소, 그들에 대해 `git worktree list`가 알려 주는 모든 작업트리입니다. `url`은 브랜치의 GitHub 페이지이고, GitHub `origin`이 없으면 `null` |
 | GET | `/api/org/work` | read | 서버 순위 순서의 `{items}`; `?state=`, `?org=`, `?assignee=`로 거름 |
 | GET | `/api/org/work/<id>` | read | 작업 항목 하나; `?session=<sid>`이면 그 기록의 세션에만 답하고 아니면 403 |
 | GET | `/api/org/dockets/<id>` | read | 도켓; `?session=<sid>`는 위와 같음 |
