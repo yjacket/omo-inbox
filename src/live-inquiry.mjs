@@ -13,18 +13,21 @@ const REFUSALS = {
 	inquiry_limit: "총괄이 처리 중인 요청이 세 건이라 더 넘길 수 없습니다.",
 };
 
-const item = (id, stored) => ({ id, turnId: `chief-${id}`, ...stored });
+const chiefTurnId = (id, state) => `chief-${id}-${state}`;
+const item = (id, stored) => ({ id, turnId: chiefTurnId(id, stored.state), ...stored });
 
 export function storedInquiries(state) {
 	return Object.entries(state.inquiries ?? {}).map(([id, stored]) => item(id, stored));
 }
 
-// A late answer keeps the original turn id. The log is append-only; use the latest saved speech for that turn.
+// Only legacy turns lacked a state suffix. Never replace a timeout's speech with its late answer.
 export function inquiryTurns(turns, state) {
 	if (!state.inquiries) return turns;
 	return turns.map((turn) => {
-		const stored = turn.via === "chief" && state.inquiries[turn.turnId.slice("chief-".length)];
-		return stored ? { ...turn, text: stored.say } : turn;
+		if (turn.via !== "chief") return turn;
+		const id = turn.turnId.slice("chief-".length);
+		const stored = state.inquiries[id];
+		return stored && stored.say === turn.text ? { ...turn, turnId: chiefTurnId(id, stored.state) } : turn;
 	});
 }
 
@@ -33,6 +36,7 @@ export function createLiveInquiry({
 	serial, loadState, saveState, readTurns, record,
 }) {
 	const held = new Set();
+	const inFlight = new Map();
 
 	async function ask(convId, id, intent) {
 		const from = now() - resumeMs;
@@ -72,31 +76,50 @@ export function createLiveInquiry({
 		return { state, intent, say, card: { title, lines, href: null } };
 	}
 
-	async function deliver(convId) {
+	function prepare(convId, row) {
+		const { id } = row;
+		const key = `${id}:${row.state}`;
+		if (inFlight.has(key)) return inFlight.get(key);
+		const saved = loadState(convId).inquiries?.[id];
+		if (saved?.state === row.state) return item(id, saved);
+		if (saved?.state === "answered") return null;
+
+		// Share the work through persistence. Only the write joins the owner's turn queue.
+		const work = make(row).then((stored) => serial(convId, () => {
+			const state = loadState(convId);
+			state.inquiries ??= {};
+			// A newer query may have finished while this timeout waited for the queue.
+			if (state.inquiries[id]?.state === "answered") return null;
+			const result = item(id, stored);
+			record(convId, { turnId: result.turnId, role: "assistant", via: "chief", text: stored.say, final: true });
+			state.inquiries[id] = stored;
+			saveState(convId, state);
+			return result;
+		})).finally(() => inFlight.delete(key));
+		inFlight.set(key, work);
+		return work;
+	}
+
+	async function deliver(convId, known) {
 		if (!org.exists()) return [];
 		const rows = await org.query.inquiries({ convId });
-		const closed = rows.filter(({ state, toldAt }) => toldAt === null && (state === "answered" || state === "unanswered"));
-		if (!closed.length) return [];
-		const state = loadState(convId);
-		state.inquiries ??= {};
+		const closed = rows.filter(({ id, state, toldAt }) => toldAt === null
+			&& (state === "answered" || state === "unanswered") && !known.has(`${id}:${state}`));
 		const items = [];
 		for (const row of closed.reverse()) {
-			const { id } = row;
-			if (state.inquiries[id]?.state !== row.state) {
-				const stored = await make(row);
-				record(convId, { turnId: `chief-${id}`, role: "assistant", via: "chief", text: stored.say, final: true });
-				state.inquiries[id] = stored;
-				saveState(convId, state);
-			}
-			items.push(item(id, state.inquiries[id]));
+			const result = await prepare(convId, row);
+			if (result) items.push(result);
 		}
 		return items;
 	}
 
 	// Register before querying so a concurrent answer cannot fall between the read and the wait.
-	// Only the check runs in the conversation queue: an idle page must never block an owner turn.
-	function inquiries({ convId }) {
+	function inquiries({ convId, known }) {
+		const keys = new Set(Array.isArray(known) && known.every((key) =>
+			typeof key === "string" && /^[A-Za-z0-9_-]+:(answered|unanswered)$/.test(key)) ? known : []);
 		return new Promise((resolve, reject) => {
+			// loadState goes through live's convDir validator before any hold is registered.
+			loadState(convId);
 			const entry = {
 				settle(items, error) {
 					if (!held.delete(entry)) return;
@@ -106,7 +129,7 @@ export function createLiveInquiry({
 				},
 				async check() {
 					try {
-						const items = await serial(convId, () => held.has(entry) ? deliver(convId) : []);
+						const items = await deliver(convId, keys);
 						if (items.length) entry.settle(items);
 					} catch (error) {
 						entry.settle([], error);

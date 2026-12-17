@@ -4,7 +4,7 @@
  * HTML. A button locks before its first await, so a double tap acts once. The conversation outlives the
  * page: its id and its outbox are kept in the browser, its turns on the server.
  */
-import { initialState, reduce } from "./live-core.js";
+import { initialState, inquiryKey, reduce } from "./live-core.js";
 import { cardDictation, cardVendorInput, createVendor, stopCardDictation } from "./live-vendors.js";
 
 const POST_HEADERS = { "content-type": "application/json", "x-inbox": "1" };
@@ -282,8 +282,7 @@ function runEffect(effect) {
 			return;
 		case "show_card":
 			if (effect.card.decision) removeCard((entry) => entry.card?.decision?.id === effect.card.decision.id);
-			if (effect.inquiryId) removeCard((entry) => entry.inquiryId === effect.inquiryId);
-			log.push({ kind: "card", card: effect.card, inquiryId: effect.inquiryId });
+			log.push({ kind: "card", card: effect.card });
 			return;
 		case "close_decision":
 			removeCard((entry) => entry.card?.decision?.id === effect.id);
@@ -292,7 +291,7 @@ function runEffect(effect) {
 			const taken = vendor && !vendor.playing?.() && vendor.announce(effect.text);
 			// A synchronous vendor may already have queued its next listening event.
 			queue.unshift({ type: "announce_result", taken });
-			if (taken) acknowledgeInquiries(effect.id);
+			if (taken) acknowledgeInquiries(effect.key);
 			return;
 		}
 		case "wake_acquire":
@@ -649,23 +648,22 @@ function stopWatch() {
 
 // Only held responses need a receipt, even if history already showed the card.
 function receiveInquiry(item) {
-	const prior = deliveries.get(item.id);
-	if (prior && (prior.state === item.state || prior.state === "answered")) return;
-	deliveries.set(item.id, { state: item.state, heard: false, claimed: false });
+	const key = inquiryKey(item);
+	if (deliveries.has(key)) return;
+	deliveries.set(key, { docketId: item.id, heard: false, claimed: false });
 	dispatch({ type: "chief_item", item });
 	acknowledgeInquiries();
 }
 
-function acknowledgeInquiries(spokenId) {
-	for (const [id, delivery] of deliveries) {
+function acknowledgeInquiries(spokenKey) {
+	for (const [key, delivery] of deliveries) {
 		if (delivery.claimed) continue;
-		if (id === spokenId || document.visibilityState === "visible") delivery.heard = true;
+		if (key === spokenKey || document.visibilityState === "visible") delivery.heard = true;
 		if (!delivery.heard) continue;
 		delivery.claimed = true;
-		void leave("/api/org/cmd", orgCommand("inquiry.heard", { docketId: id })).then((ok) => {
-			if (deliveries.get(id) !== delivery) return;
+		void leave("/api/org/cmd", orgCommand("inquiry.heard", { docketId: delivery.docketId })).then((ok) => {
 			if (!ok) delivery.claimed = false;
-			else dispatch({ type: "chief_heard", id });
+			else dispatch({ type: "chief_heard", key });
 		});
 	}
 }
@@ -675,7 +673,7 @@ async function watchInquiries(resume) {
 	for (;;) {
 		let items;
 		try {
-			const res = await postJson("/api/live/inquiries", { convId }, AbortSignal.timeout(REQUEST_TIMEOUT_MS));
+			const res = await postJson("/api/live/inquiries", { convId, known: state.known }, AbortSignal.timeout(REQUEST_TIMEOUT_MS));
 			if (!res.ok) throw new Error(`HTTP ${res.status}`);
 			items = (await res.json()).items;
 		} catch (error) {

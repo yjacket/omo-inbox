@@ -590,7 +590,7 @@ test("a greeting adds one final assistant turn under the given id and is not in 
 });
 
 const chief = {
-	id: "k1", state: "answered", turnId: "chief-k1", intent: "일정", say: "총괄의 답: 내일입니다.",
+	id: "k1", state: "answered", turnId: "chief-k1-answered", intent: "일정", say: "총괄의 답: 내일입니다.",
 	card: { title: "총괄의 답", lines: ["일정", "내일입니다.", "오전입니다."], href: null },
 };
 const arrival = { type: "chief_item", item: chief };
@@ -603,7 +603,30 @@ test("a chief item shows one card and one server-stored assistant turn even on r
 		[["assistant", "chief", chief.say, true, chief.turnId]]);
 	assert.deepEqual(only(effects, "post_turn"), []);
 	assert.deepEqual(state.outbox, []);
+	assert.deepEqual(state.known, ["k1:answered"]);
 	assert.deepEqual(reduce(state, arrival), { state, effects: [] });
+});
+
+test("a late chief answer adds a card, final line and speech independent of the timeout receipt", () => {
+	const timeout = {
+		...chief, state: "unanswered", turnId: "chief-k1-unanswered", say: "아직 답하지 못했습니다.",
+		card: { title: "총괄의 답 없음", lines: ["일정"], href: null },
+	};
+	const event = { type: "chief_item", item: timeout };
+	const first = reduce(initialState("idle"), event).state;
+	const { state, effects } = reduce(first, arrival);
+	assert.deepEqual(state.cards.map(({ title }) => title), [timeout.card.title, chief.card.title]);
+	assert.deepEqual(only(effects, "show_card").map(({ card }) => card), [chief.card]);
+	assert.deepEqual(state.turns.map(({ role, final, turnId, text }) => [role, final, turnId, text]), [
+		["assistant", true, timeout.turnId, timeout.say], ["assistant", true, chief.turnId, chief.say],
+	]);
+	assert.deepEqual(first.known, ["k1:unanswered"]);
+	assert.deepEqual(reduce(first, event), { state: first, effects: [] });
+	assert.deepEqual(state.known, ["k1:unanswered", "k1:answered"]);
+	assert.deepEqual(reduce(state, arrival), { state, effects: [] });
+	assert.deepEqual(state.announcements.map(({ text }) => text), [timeout.say, chief.say]);
+	const heard = reduce(state, { type: "chief_heard", key: "k1:unanswered" }).state;
+	assert.deepEqual(heard.announcements.map(({ text }) => text), [chief.say]);
 });
 
 test("chief speech waits for a clear listening pause and retries only until taken", () => {
@@ -613,7 +636,7 @@ test("chief speech waits for a clear listening pause and retries only until take
 		reduce(listening(), { type: "vendor", event: { type: "user_text", text: "wait", final: false } }).state,
 		reduce(listening(), { type: "vendor", event: { type: "tool_call", id: "open" } }).state,
 	];
-	const offer = [{ type: "announce", id: chief.id, text: chief.say }];
+	const offer = [{ type: "announce", key: "k1:answered", text: chief.say }];
 	assert.deepEqual(only(reduce(listening(), arrival).effects, "announce"), offer);
 	for (const state of blocked) {
 		const queued = reduce(state, arrival);
@@ -629,7 +652,7 @@ test("chief speech waits for a clear listening pause and retries only until take
 });
 
 test("restored chief items show cards and lines without replaying speech or duplicating saved turns", () => {
-	const inquiries = [chief, { ...chief, id: "k2", turnId: "chief-k2", say: "다음 답", card: { title: "둘째" } }];
+	const inquiries = [chief, { ...chief, id: "k2", turnId: "chief-k2-answered", say: "다음 답", card: { title: "둘째" } }];
 	let state = initialState("resume");
 	state.turns.push({ role: "assistant", via: "chief", turnId: chief.turnId, text: chief.say, final: true });
 	const cards = [];
@@ -640,6 +663,8 @@ test("restored chief items show cards and lines without replaying speech or dupl
 	}
 	assert.deepEqual(cards, inquiries.map(({ card }) => card));
 	assert.deepEqual(state.turns.map(({ text }) => text), inquiries.map(({ say }) => say));
+	assert.deepEqual(state.known, ["k1:answered", "k2:answered"]);
+	assert.deepEqual(state.announcements, []);
 	assert.deepEqual(only(reduce(state, pause).effects, "announce"), []);
 });
 

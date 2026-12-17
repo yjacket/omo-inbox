@@ -79,6 +79,7 @@ export function initialState(convId, options = {}) {
 		draft: null,
 		interim: null,
 		cards: [],
+		known: [],
 		announcements: [],
 		topic: null,
 		wake: false,
@@ -422,29 +423,29 @@ function handleGreeting(state, event) {
 	state.turns.push({ seq: null, role: "assistant", via: "greet", text, final: true, interrupted: false, turnId: nextTurnId(state, event.turnId) });
 }
 
+export function inquiryKey({ id, state }) {
+	return `${id}:${state}`;
+}
+
 function chiefItem(state, effects, { item, restore }) {
-	const { id, turnId, say, card } = item;
-	const prior = state.cards.find((entry) => entry.inquiryId === id);
-	if (prior) {
-		// A late answer supersedes the timeout under the same docket and turn id.
-		if (prior.inquiryState !== "unanswered" || item.state !== "answered") return;
-		state.cards = state.cards.filter((entry) => entry !== prior);
-		state.announcements = state.announcements.filter((entry) => entry.id !== id);
+	const key = inquiryKey(item);
+	if (state.known.includes(key)) return;
+	state.known = [...state.known, key];
+	const { turnId, say, card } = item;
+	state.cards.push(card);
+	effects.push({ type: "show_card", card });
+	if (!state.turns.some((turn) => turn.turnId === turnId)) {
+		state.turns.push({ seq: null, role: "assistant", via: "chief", text: say, final: true, interrupted: false, turnId });
 	}
-	state.cards.push({ ...card, inquiryId: id, inquiryState: item.state });
-	effects.push({ type: "show_card", card, inquiryId: id });
-	const saved = state.turns.find((turn) => turn.turnId === turnId);
-	if (saved) saved.text = say;
-	else state.turns.push({ seq: null, role: "assistant", via: "chief", text: say, final: true, interrupted: false, turnId });
 	if (restore) return;
-	state.announcements = [...state.announcements, { id, text: say }];
+	state.announcements = [...state.announcements, { key, text: say }];
 	offerAnnouncement(state, effects);
 }
 
 function offerAnnouncement(state, effects) {
 	if (!state.vendorRunning || state.phase !== "listening" || state.interim || state.pendingTools.length) return;
 	const first = state.announcements[0];
-	if (first) effects.push({ type: "announce", id: first.id, text: first.text });
+	if (first) effects.push({ type: "announce", key: first.key, text: first.text });
 }
 
 function applyToolResult(state, effects, event) {
@@ -534,7 +535,7 @@ export function reduce(state, event) {
 			if (event.taken) next.announcements = next.announcements.slice(1);
 			break;
 		case "chief_heard":
-			next.announcements = next.announcements.map((entry) => entry.id === event.id ? { ...entry, heard: true } : entry);
+			next.announcements = next.announcements.map((entry) => entry.key === event.key ? { ...entry, heard: true } : entry);
 			break;
 		case "stop":
 			next.stopped = true;

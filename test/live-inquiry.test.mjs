@@ -104,6 +104,13 @@ test("chief_status speaks current work and refuses without an organization", asy
 	assert.deepEqual(await ctx.live.tool({ ...status, id: "off" }), { ok: false, code: "org_off", speech: "팀이 아직 없습니다." });
 });
 
+test("a bad conversation id rejects before registering a hold or timer", async (t) => {
+	const ctx = setup(t);
+	await assert.rejects(ctx.live.inquiries({ convId: "../bad" }), { code: "bad_conv" });
+	assert.deepEqual(await ctx.live.inquiriesChanged(), []);
+	assert.deepEqual(ctx.timers, []);
+});
+
 test("open and heard inquiries stay pending until the watch timeout", async (t) => {
 	const ctx = setup(t);
 	ctx.rows.push({ ...answered, toldAt: ctx.ms }, { ...unanswered, state: "launched" });
@@ -114,6 +121,24 @@ test("open and heard inquiries stay pending until the watch timeout", async (t) 
 	assert.equal(ctx.timers[0].ms, 25000);
 	ctx.timers[0].fn();
 	assert.deepEqual(await pending, { items: [] });
+});
+
+test("a known untold answer waits through notifications until timeout without shortening or recording again", async (t) => {
+	const ctx = setup(t);
+	ctx.rows.push({ ...answered, text: "금요일" });
+	const key = `${id}:answered`;
+	const first = await ctx.live.inquiries({ convId });
+	assert.equal(first.items[0].id, id);
+	const pending = ctx.live.inquiries({ convId, known: [key] });
+	await ctx.live.inquiriesChanged();
+	assert.equal(await Promise.race([pending, "pending"]), "pending");
+	ctx.timers.at(-1).fn();
+	assert.deepEqual(await pending, { items: [] });
+	for (const known of [[], key, [key, null], [key, "invalid"]]) {
+		assert.deepEqual(await ctx.live.inquiries({ convId, known }), first);
+	}
+	assert.equal(ctx.calls.length, 1);
+	assert.equal((await ctx.live.conversation(convId)).turns.length, 1);
 });
 
 test("an answer wakes the page and is shortened and recorded once across retries and restart", async (t) => {
@@ -127,7 +152,7 @@ test("an answer wakes the page and is shortened and recorded once across retries
 	const response = await pending;
 	const say = speakable(`총괄의 답: 금요일입니다. ${"나".repeat(400)}`, DEFAULT_POLICY.voice.maxChars);
 	const card = { title: "총괄의 답", lines: [intent, answered.text], href: null };
-	assert.deepEqual(response.items, [{ id, intent, state: "answered", turnId: `chief-${id}`, say, card }]);
+	assert.deepEqual(response.items, [{ id, intent, state: "answered", turnId: `chief-${id}-answered`, say, card }]);
 	assert.deepEqual(await second, response);
 	ctx.live.close();
 	const restarted = ctx.start();
@@ -136,7 +161,30 @@ test("an answer wakes the page and is shortened and recorded once across retries
 	assert.ok(ctx.calls[0].prompt.includes(answered.text));
 	const view = await restarted.conversation(convId);
 	assert.deepEqual(view.inquiries, response.items);
-	assert.deepEqual(view.turns.map(({ turnId, role, via, text, final }) => [turnId, role, via, text, final]), [[`chief-${id}`, "assistant", "chief", say, true]]);
+	assert.deepEqual(view.turns.map(({ turnId, role, via, text, final }) => [turnId, role, via, text, final]), [[`chief-${id}-answered`, "assistant", "chief", say, true]]);
+});
+
+test("racing deliveries share one shortening without blocking an owner turn", async (t) => {
+	const ctx = setup(t);
+	const started = Promise.withResolvers();
+	const reply = Promise.withResolvers();
+	ctx.complete = () => {
+		started.resolve();
+		return reply.promise;
+	};
+	ctx.rows.push(answered);
+	const first = ctx.live.inquiries({ convId });
+	await started.promise;
+	const second = ctx.live.inquiries({ convId });
+	const changed = ctx.live.inquiriesChanged();
+	const owner = ctx.live.appendTurn({ convId, turnId: "next", role: "owner", text: "계속", final: true });
+	const beforeReply = await Promise.race([owner, new Promise((resolve) => setImmediate(resolve, "blocked"))]);
+	reply.resolve({ ok: true, text: "금요일입니다." });
+	await changed;
+	assert.equal(beforeReply.seq, 1);
+	assert.equal(ctx.calls.length, 1);
+	assert.deepEqual(await first, await second);
+	assert.deepEqual((await ctx.live.conversation(convId)).turns.map(({ role }) => role), ["owner", "assistant"]);
 });
 
 test("throwing or empty shortening falls back to shaped speech and keeps full cards oldest first", async (t) => {
@@ -162,21 +210,31 @@ test("the answer label survives the voice question limit", async (t) => {
 	assert.equal(items[0].say, "총괄의 답: 금요일인가요?");
 });
 
-test("a late answer replaces the unanswered card and assistant line", async (t) => {
+test("a late answer wakes a page holding the timeout and records both assistant turns but only the latest item", async (t) => {
 	const ctx = setup(t);
 	ctx.rows.push(unanswered);
 	const first = await ctx.live.inquiries({ convId });
 	assert.deepEqual(first.items, [{
-		id, intent, state: "unanswered", turnId: `chief-${id}`, say: `총괄이 아직 답하지 못했습니다: ${intent}`,
+		id, intent, state: "unanswered", turnId: `chief-${id}-unanswered`, say: `총괄이 아직 답하지 못했습니다: ${intent}`,
 		card: { title: "총괄의 답 없음", lines: [intent], href: null },
 	}]);
 	assert.equal(ctx.calls.length, 0);
+	const pending = ctx.live.inquiries({ convId, known: [`${id}:unanswered`] });
+	await ctx.live.inquiriesChanged();
+	assert.equal(await Promise.race([pending, "pending"]), "pending");
 	ctx.rows[0] = answered;
-	const late = await ctx.live.inquiries({ convId });
+	await ctx.live.inquiriesChanged();
+	const late = await pending;
+	assert.equal(late.items[0].state, "answered");
+	assert.equal(late.items[0].turnId, `chief-${id}-answered`);
 	assert.equal(late.items[0].say, "총괄의 답: 금요일 출시입니다.");
+	assert.equal(ctx.calls.length, 1);
 	const view = await ctx.live.conversation(convId);
 	assert.deepEqual(view.inquiries, late.items);
-	assert.deepEqual(view.turns.map((turn) => turn.text), [late.items[0].say]);
+	assert.deepEqual(view.turns.map(({ turnId, role, text, final }) => [turnId, role, text, final]), [
+		[`chief-${id}-unanswered`, "assistant", first.items[0].say, true],
+		[`chief-${id}-answered`, "assistant", late.items[0].say, true],
+	]);
 });
 
 test("close releases a held inquiry request and clears its timer", async (t) => {
