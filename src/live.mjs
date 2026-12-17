@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { greetingText, liveFacts, overviewCard, overviewSpeech } from "./live-facts.mjs";
-import { createLiveInquiry, INQUIRY_TOOLS, inquiryTurns, storedInquiries } from "./live-inquiry.mjs";
+import { FACT_LABELS, greetingText, liveFacts, overviewCard, overviewSpeech } from "./live-facts.mjs";
+import { createLiveInquiry, INQUIRY_TOOLS } from "./live-inquiry.mjs";
 import { redact } from "./redact.mjs";
 import { shapeSpeech } from "./org/digest.mjs";
 import { dueText, readback } from "./org/intake.mjs";
@@ -192,7 +192,23 @@ function looseSay(text) {
 }
 
 /** An answer never starts with the label of a fact block such as `[총괄]`: that is a heading of the facts, not speech. */
-const unlabeled = (say) => (typeof say === "string" ? say.replace(/^\s*\[[^\]\n]{1,8}\]\s*/u, "") : say);
+function unlabeled(say) {
+	if (typeof say !== "string") return say;
+	const text = say.trimStart();
+	const label = Object.values(FACT_LABELS).find((value) => text.startsWith(value));
+	return label ? text.slice(label.length).trimStart() : say;
+}
+
+export function claimsWithoutTool(say) {
+	// Keep question marks on their sentences so even "전달했어요?" is not a receipt.
+	for (const part of say.split(/[.!。！:\n]|(?<=[?？])/u)) {
+		const sentence = part.trimEnd();
+		if (/총괄(?:에게|께|한테)/u.test(sentence) &&
+			/(?<!\s안 |\s못 )(?:(?:넘겼|넘기겠|(?:부탁|전달|요청)했|맡겼)(?:습니다|어요)|넘길게요)$/u.test(sentence)) return "handover";
+		if (sentence.includes("초안") && /(?<!\s안 |\s못 )(?:만들었|작성했|준비했)(?:습니다|어요)$/u.test(sentence)) return "draft";
+	}
+	return null;
+}
 
 const numberPattern = /[+−-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)/g;
 const numberWords = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
@@ -222,7 +238,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	}
 	const turnsFile = (convId) => path.join(convDir(convId), "events.jsonl");
 	const stateFile = (convId) => path.join(convDir(convId), "state.json");
-	const readTurns = (convId, state = loadState(convId)) => inquiryTurns(readJsonl(turnsFile(convId)).records, state);
+	const readTurns = (convId) => readJsonl(turnsFile(convId)).records;
 
 	function loadState(convId) {
 		const state = { vendor: null, draft: null, tools: {}, turns: {}, ...readJson(stateFile(convId), {}) };
@@ -438,7 +454,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	// Only the last RESUME_MS of talk is carried; `skip` leaves out turns the owner line already holds.
 	async function resumeBlock(convId, state, skip = new Set()) {
 		const from = now() - RESUME_MS;
-		const turns = readTurns(convId, state).filter((turn) => turn.final && turn.at >= from && !skip.has(turn.turnId)).slice(-RESUME_TURNS);
+		const turns = readTurns(convId).filter((turn) => turn.final && turn.at >= from && !skip.has(turn.turnId)).slice(-RESUME_TURNS);
 		if (!turns.length && !state.draft) return "";
 		const lines = ["[이어지는 대화]", ...turns.map((turn) => `${turn.role}: ${turn.text}`)];
 		if (state.draft) {
@@ -666,13 +682,15 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		let prompt = [...context, `owner: ${text}`].filter(Boolean).join("\n\n");
 		const cards = [];
 		let last = null;
+		let corrected = false;
 		let closedDecision;
 		const result = (say) => ({ say, cards, ...(closedDecision ? { closedDecision } : {}) });
-		for (let hop = 0; ; hop += 1) {
+		for (let hop = 0; ; ) {
 			const reply = await model.complete({ purpose: "intake", ...request, prompt: `${prompt}\n${REPLY_FORMAT}`, warm: true });
 			timing.calls += 1;
 			timing.modelMs += reply.ms ?? 0;
 			if (!reply.ok) {
+				if (corrected) return result(speak(SPEECH.failed));
 				if (hop === 0) last = await fallback(convId, state, turnId, text);
 				if (last?.card) cards.push(last.card);
 				closedDecision = last?.closedDecision ?? closedDecision;
@@ -684,11 +702,20 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			const say = unlabeled(parsed ? parsed.say : looseSay(written));
 			const wanted = isPlain(parsed?.tool) && typeof parsed.tool.name === "string" ? parsed.tool : null;
 			if (!wanted || hop === MAX_HOPS) {
-				if (typeof say === "string" && say) return result(speak(say));
+				if (typeof say === "string" && say) {
+					const claim = claimsWithoutTool(say);
+					const missing = claim === "handover" ? !(await relay.hasOpen(convId)) : claim === "draft" && !state.draft;
+					if (!missing) return result(speak(say));
+					if (corrected) return result(speak(SPEECH.failed));
+					corrected = true;
+					prompt += `\n${claim === "handover" ? "ask_chief" : "draft_instruction"} 도구를 호출하지 않았습니다. 지금 호출하거나 하지 않았다고 분명히 말하세요.`;
+					continue;
+				}
 				// Nothing to say: the tool's own words. A reply that was no JSON object and held no words is a failure, not silence.
 				return result(last?.speech ?? (parsed ? "" : speak(SPEECH.failed)));
 			}
 			last = await runTool(convId, state, { id: `${turnId}-${hop}`, name: wanted.name, args: wanted.args });
+			hop += 1;
 			if (last.card) cards.push(last.card);
 			closedDecision = last.closedDecision ?? closedDecision;
 			if (wanted.name === "ask_chief" || last.draft || last.code === "needs_tap" || last.closedDecision) return result(last.speech);
@@ -920,7 +947,8 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		const shown = new Set(Object.values(state.tools).map(({ card }) => card?.decision?.id).filter(Boolean));
 		for (const id of Object.keys(state.decisions)) shown.add(id);
 		const decisions = (await Promise.all([...shown].map((id) => decisionCard(id)))).filter(Boolean);
-		return { turns: readTurns(convId, state), inquiries: storedInquiries(state), draft: state.draft, topic: await topicOf(), decisions, decision: decisions.at(-1) ?? null };
+		const inquiries = await relay.history(convId, state);
+		return { turns: readTurns(convId), inquiries, draft: state.draft, topic: await topicOf(), decisions, decision: decisions.at(-1) ?? null };
 	}
 
 	const { inquiries, inquiriesChanged } = relay;

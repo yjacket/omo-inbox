@@ -11,6 +11,9 @@ const WEEKDAY = ["일", "월", "화", "수", "목", "금", "토"];
 const STARTUP_STAGE = { survey: "조사", consult: "컨설팅", plan: "조직안", done: "끝" };
 const OWNER_NOW = { active: "활동 시간대", quiet: "조용한 시간대", other: "그 밖" };
 const DAY_MS = 24 * 60 * 60 * 1000;
+export const FACT_LABELS = {
+	self: "[나]", organization: "[조직]", chief: "[총괄]", owner: "[소유자]", runtime: "[실행]", time: "[시각]",
+};
 
 const chiefOf = (state) => state.personas.find((persona) => persona.kind === "chief");
 const CHIEF_KIND_LABEL = {
@@ -82,7 +85,7 @@ function ownerLines({ routine, now, day, profile, week }, nowMs, tz) {
 }
 
 export function liveFacts({ state, runtime, timing, nowMs, tz }) {
-	const lines = ["[나]"];
+	const lines = [FACT_LABELS.self];
 	if (state) {
 		const chief = chiefOf(state);
 		lines.push(`이름: ${chief.name}`, "역할: 소유자의 총괄비서");
@@ -90,11 +93,11 @@ export function liveFacts({ state, runtime, timing, nowMs, tz }) {
 	} else {
 		lines.push("역할: 소유자의 음성비서");
 	}
-	lines.push("[조직]", ...organizationLines(state));
-	if (state?.chief != null) lines.push("[총괄]", ...chiefLines(state, nowMs));
+	lines.push(FACT_LABELS.organization, ...organizationLines(state));
+	if (state?.chief != null) lines.push(FACT_LABELS.chief, ...chiefLines(state, nowMs));
 	// The owner's name is not stored anywhere: saying so keeps the brain from lending him its own.
-	if (state?.owner) lines.push("[소유자]", "이름: 모름", ...ownerLines(state.owner, nowMs, tz));
-	lines.push("[실행]", `음성: ${VENDOR_LABEL[runtime.vendor]}`);
+	if (state?.owner) lines.push(FACT_LABELS.owner, "이름: 모름", ...ownerLines(state.owner, nowMs, tz));
+	lines.push(FACT_LABELS.runtime, `음성: ${VENDOR_LABEL[runtime.vendor]}`);
 	if (runtime.liveModel) {
 		const { model, backend } = runtime.liveModel;
 		const provider = runtime.vendor === "openai-live" ? "OpenAI" : "Google";
@@ -109,7 +112,7 @@ export function liveFacts({ state, runtime, timing, nowMs, tz }) {
 		const seconds = (ms) => (ms / 1000).toFixed(1);
 		lines.push(`직전 답: 대기 ${seconds(timing.waitMs)}초, 모델 ${seconds(timing.modelMs)}초, 호출 ${timing.calls}번`);
 	}
-	lines.push("[시각]", dateLine(nowMs, tz));
+	lines.push(FACT_LABELS.time, dateLine(nowMs, tz));
 	return lines.join("\n");
 }
 

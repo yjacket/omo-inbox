@@ -289,8 +289,11 @@ test("inquiry.answer wakes the held request with the full card before timeout", 
 		id, state: "answered", intent, turnId: `chief-${id}-answered`,
 		card: { title: "총괄의 답", lines: [intent, "금요일 출시를 권합니다.", "목요일에 검증하세요."], href: null },
 	});
-	const history = await (await fetch(`${ctx.base}/api/live/conversation/live-card`)).json();
-	assert.deepEqual(history.inquiries, items);
+	const history = async () => (await (await fetch(`${ctx.base}/api/live/conversation/live-card`)).json()).inquiries;
+	assert.deepEqual(await history(), [{ ...items[0], told: false }]);
+	const ack = await postJson(ctx, "/api/org/cmd", { commandId: "heard", verb: "inquiry.heard", args: { docketId: id, state: item.state } });
+	assert.equal(ack.body.ok, true);
+	assert.deepEqual(await history(), [{ ...items[0], told: true }]);
 });
 
 test("a known untold inquiry waits until the hold timer", async (t) => {
@@ -309,7 +312,7 @@ for (const heard of [true, false]) {
 		ctx.pusher.subscribe({ endpoint: "https://example.invalid/phone", keys: { p256dh: "test", auth: "test" } });
 		assert.equal((await answerInquiry(launch)).status, 200);
 		if (heard) {
-			const ack = await postJson(ctx, "/api/org/cmd", { commandId: "heard", verb: "inquiry.heard", args: { docketId: id } });
+			const ack = await postJson(ctx, "/api/org/cmd", { commandId: "heard", verb: "inquiry.heard", args: { docketId: id, state: "answered" } });
 			assert.equal(ack.status, 200);
 			const { pending } = await heldInquiries(ctx);
 			releaseWatches(ctx);

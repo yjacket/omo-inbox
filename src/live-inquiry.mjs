@@ -16,27 +16,27 @@ const REFUSALS = {
 const chiefTurnId = (id, state) => `chief-${id}-${state}`;
 const item = (id, stored) => ({ id, turnId: chiefTurnId(id, stored.state), ...stored });
 
-export function storedInquiries(state) {
-	return Object.entries(state.inquiries ?? {}).map(([id, stored]) => item(id, stored));
-}
-
-// Only legacy turns lacked a state suffix. Never replace a timeout's speech with its late answer.
-export function inquiryTurns(turns, state) {
-	if (!state.inquiries) return turns;
-	return turns.map((turn) => {
-		if (turn.via !== "chief") return turn;
-		const id = turn.turnId.slice("chief-".length);
-		const stored = state.inquiries[id];
-		return stored && stored.say === turn.text ? { ...turn, turnId: chiefTurnId(id, stored.state) } : turn;
-	});
-}
-
 export function createLiveInquiry({
 	org, command, now, resumeMs, watchMs, setTimer, clearTimer, model, policy, speak, refused, replyText,
 	serial, loadState, saveState, readTurns, record,
 }) {
 	const held = new Set();
 	const inFlight = new Map();
+	const rowsFor = (convId) => org.exists() ? org.query.inquiries({ convId }) : [];
+
+	async function hasOpen(convId) {
+		return (await rowsFor(convId)).some(({ state }) => state === "queued" || state === "launched");
+	}
+
+	async function history(convId, state) {
+		if (!state.inquiries) return [];
+		const rows = new Map((await rowsFor(convId)).map((row) => [row.id, row]));
+		return Object.entries(state.inquiries).map(([id, stored]) => {
+			const row = rows.get(id);
+			const told = !row || (row.state === stored.state && row.toldAt != null);
+			return { ...item(id, stored), told };
+		});
+	}
 
 	async function ask(convId, id, intent) {
 		const from = now() - resumeMs;
@@ -49,7 +49,8 @@ export function createLiveInquiry({
 	}
 
 	async function status() {
-		return { ok: true, speech: speak(chiefLines(await org.query.state(), now()).join("\n")) };
+		const lines = chiefLines(await org.query.state(), now());
+		return { ok: true, speech: speak(lines.join("\n")), lines };
 	}
 
 	async function shorten(text) {
@@ -68,9 +69,9 @@ export function createLiveInquiry({
 		return (typeof short === "string" && speak(short)) || speak(text);
 	}
 
-	async function make({ state, intent, text }) {
+	async function make({ state, intent, text }, recorded) {
 		const answered = state === "answered";
-		const say = speak(answered ? `총괄의 답: ${await shorten(text)}` : `총괄이 아직 답하지 못했습니다: ${intent}`);
+		const say = recorded?.text ?? speak(answered ? `총괄의 답: ${await shorten(text)}` : `총괄이 아직 답하지 못했습니다: ${intent}`);
 		const title = answered ? "총괄의 답" : "총괄의 답 없음";
 		const lines = answered ? [intent, ...text.split(/\r?\n/).filter((line) => line.trim())] : [intent];
 		return { state, intent, say, card: { title, lines, href: null } };
@@ -84,25 +85,26 @@ export function createLiveInquiry({
 		if (saved?.state === row.state) return item(id, saved);
 		if (saved?.state === "answered") return null;
 
+		// A crash after the append but before saveState leaves the canonical speech in the log.
+		const turnId = chiefTurnId(id, row.state);
+		const recorded = readTurns(convId).find((turn) => turn.turnId === turnId);
 		// Share the work through persistence. Only the write joins the owner's turn queue.
-		const work = make(row).then((stored) => serial(convId, () => {
+		const work = make(row, recorded).then((stored) => serial(convId, () => {
 			const state = loadState(convId);
 			state.inquiries ??= {};
 			// A newer query may have finished while this timeout waited for the queue.
 			if (state.inquiries[id]?.state === "answered") return null;
-			const result = item(id, stored);
-			record(convId, { turnId: result.turnId, role: "assistant", via: "chief", text: stored.say, final: true });
+			if (!recorded) record(convId, { turnId, role: "assistant", via: "chief", text: stored.say, final: true });
 			state.inquiries[id] = stored;
 			saveState(convId, state);
-			return result;
+			return item(id, stored);
 		})).finally(() => inFlight.delete(key));
 		inFlight.set(key, work);
 		return work;
 	}
 
 	async function deliver(convId, known) {
-		if (!org.exists()) return [];
-		const rows = await org.query.inquiries({ convId });
+		const rows = await rowsFor(convId);
 		const closed = rows.filter(({ id, state, toldAt }) => toldAt === null
 			&& (state === "answered" || state === "unanswered") && !known.has(`${id}:${state}`));
 		const items = [];
@@ -150,5 +152,5 @@ export function createLiveInquiry({
 		for (const entry of held) entry.settle([]);
 	}
 
-	return { ask, status, inquiries, inquiriesChanged, close };
+	return { ask, status, hasOpen, history, inquiries, inquiriesChanged, close };
 }

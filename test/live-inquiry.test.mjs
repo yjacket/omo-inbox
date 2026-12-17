@@ -18,6 +18,7 @@ function setup(t) {
 	const queried = Promise.withResolvers();
 	const ctx = {
 		ms: Date.UTC(2026, 11, 8), timers: [], commands: [], calls: [], rows: [], queried: queried.promise,
+		chief: { open: [], recent: [] },
 		open: { ok: true, result: { docketId: id, existing: false, state: "queued" } },
 		complete: () => ({ ok: true, text: "금요일 출시입니다." }),
 	};
@@ -31,7 +32,7 @@ function setup(t) {
 			},
 			query: {
 				whereAreWe: () => null,
-				state: async () => ({ personas: [], chief: { open: [{ state: "queued", kind: "inquiry", intent, createdAt: ctx.ms - 120000 }], recent: [] } }),
+				state: async () => ({ personas: [{ kind: "chief", model: "model" }], chief: ctx.chief }),
 				inquiries: async (args) => {
 					queried.resolve(args);
 					return ctx.rows.slice();
@@ -96,10 +97,24 @@ test("ask_chief speaks the reason for each refusal", async (t) => {
 	}
 });
 
-test("chief_status speaks current work and refuses without an organization", async (t) => {
+test("chief_status keeps all requests beyond the speech limit and refuses without an organization", async (t) => {
 	const ctx = setup(t);
+	const first = "가".repeat(200);
+	const second = "나".repeat(200);
+	ctx.chief.open.push(
+		{ state: "queued", kind: "inquiry", intent: first, createdAt: ctx.ms - 120000 },
+		{ state: "launched", kind: "inquiry", intent: second, launchedAt: ctx.ms - 60000 },
+	);
+	ctx.chief.recent.push({ state: "answered", intent, at: ctx.ms }, { state: "unanswered", intent: "예산", at: ctx.ms - 60000 });
 	const status = { convId, name: "chief_status", id: "on" };
-	assert.deepEqual(await ctx.live.tool(status), { ok: true, speech: `기다리는 일: 요청 "${intent}" (2분째)` });
+	const { ok, lines, speech } = await ctx.live.tool(status);
+	assert.equal(ok, true);
+	assert.deepEqual(lines, [
+		"본 세션 모델: model", `기다리는 일: 요청 "${first}" (2분째)`, `하는 일: 요청 "${second}" (1분째)`,
+		`끝난 요청: "${intent}" 답함 (0분 전)`, "끝난 요청: \"예산\" 답하지 못함 (1분 전)",
+	]);
+	assert.ok(speech.includes(`기다리는 일: 요청 "${first}" (2분째)`));
+	assert.ok(speech.length <= DEFAULT_POLICY.voice.maxChars);
 	ctx.open = null;
 	assert.deepEqual(await ctx.live.tool({ ...status, id: "off" }), { ok: false, code: "org_off", speech: "팀이 아직 없습니다." });
 });
@@ -160,8 +175,24 @@ test("an answer wakes the page and is shortened and recorded once across retries
 	assert.equal(ctx.calls.length, 1);
 	assert.ok(ctx.calls[0].prompt.includes(answered.text));
 	const view = await restarted.conversation(convId);
-	assert.deepEqual(view.inquiries, response.items);
+	assert.deepEqual(view.inquiries, [{ ...response.items[0], told: false }]);
 	assert.deepEqual(view.turns.map(({ turnId, role, via, text, final }) => [turnId, role, via, text, final]), [[`chief-${id}-answered`, "assistant", "chief", say, true]]);
+});
+
+test("a recorded chief turn repairs a missing card without shortening again", async (t) => {
+	const ctx = setup(t);
+	const say = "총괄의 답: 목요일입니다.";
+	const turnId = `chief-${id}-answered`;
+	await ctx.live.appendTurn({ convId, turnId, role: "assistant", via: "chief", text: say, final: true });
+	ctx.live.close();
+	ctx.rows.push(answered);
+	const restarted = ctx.start();
+	const { items } = await restarted.inquiries({ convId });
+	assert.equal(items[0].say, say);
+	assert.equal(ctx.calls.length, 0);
+	const view = await restarted.conversation(convId);
+	assert.deepEqual(view.inquiries.map((item) => [item.turnId, item.say, item.card.lines]), [[turnId, say, [intent, answered.text]]]);
+	assert.deepEqual(view.turns.map((turn) => turn.text), [say]);
 });
 
 test("racing deliveries share one shortening without blocking an owner turn", async (t) => {
@@ -210,6 +241,20 @@ test("the answer label survives the voice question limit", async (t) => {
 	assert.equal(items[0].say, "총괄의 답: 금요일인가요?");
 });
 
+test("a restored timeout does not inherit the late answer's receipt, and missing rows need no receipt", async (t) => {
+	const ctx = setup(t);
+	ctx.rows.push(unanswered);
+	await ctx.live.inquiries({ convId });
+	const told = async () => (await ctx.live.conversation(convId)).inquiries[0].told;
+	ctx.rows[0] = { ...answered, toldAt: ctx.ms };
+	assert.equal(await told(), false);
+	ctx.rows.pop();
+	assert.equal(await told(), true);
+	ctx.open = null;
+	ctx.rows.push(unanswered);
+	assert.equal(await told(), true);
+});
+
 test("a late answer wakes a page holding the timeout and records both assistant turns but only the latest item", async (t) => {
 	const ctx = setup(t);
 	ctx.rows.push(unanswered);
@@ -230,7 +275,7 @@ test("a late answer wakes a page holding the timeout and records both assistant 
 	assert.equal(late.items[0].say, "총괄의 답: 금요일 출시입니다.");
 	assert.equal(ctx.calls.length, 1);
 	const view = await ctx.live.conversation(convId);
-	assert.deepEqual(view.inquiries, late.items);
+	assert.deepEqual(view.inquiries, [{ ...late.items[0], told: false }]);
 	assert.deepEqual(view.turns.map(({ turnId, role, text, final }) => [turnId, role, text, final]), [
 		[`chief-${id}-unanswered`, "assistant", first.items[0].say, true],
 		[`chief-${id}-answered`, "assistant", late.items[0].say, true],
