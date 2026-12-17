@@ -1095,6 +1095,25 @@ test("a repeated hand-over statement stands only when a request of this talk end
 	}
 });
 
+test("a fact label used as a word keeps the word, and an answer that shapes to no speech is asked again", async (t) => {
+	for (const [replies, expected, calls] of [
+		[[JSON.stringify({ say: "[총괄]에는 현재 하는 일이 없습니다.", tool: null })], "총괄에는 현재 하는 일이 없습니다.", 1],
+		[[JSON.stringify({ say: "[총괄]: 검토 중입니다.", tool: null })], "검토 중입니다.", 1],
+		[[JSON.stringify({ say: " \n ", tool: null }), JSON.stringify({ say: "팀은 두 개입니다.", tool: null })], "팀은 두 개입니다.", 2],
+		[[JSON.stringify({ say: "[총괄]", tool: null }), JSON.stringify({ say: " ", tool: null })], "처리하지 못했습니다.", 2],
+	]) {
+		const requests = [];
+		const ctx = setup({ model: { complete: async (request) => {
+			requests.push(request);
+			return { ok: true, text: replies.shift(), ms: 1 };
+		} } });
+		t.after(ctx.cleanup);
+		const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "총괄은 뭐 해?" });
+		assert.equal(answer.say, expected);
+		assert.equal(requests.length, calls);
+	}
+});
+
 test("an empty answer with no tool is asked again once and is never silence", async (t) => {
 	for (const [second, expected] of [[JSON.stringify({ say: "", tool: null }), "처리하지 못했습니다."], [JSON.stringify({ say: "팀은 두 개입니다.", tool: null }), "팀은 두 개입니다."]]) {
 		const replies = [JSON.stringify({ say: "", tool: null }), second];

@@ -196,7 +196,10 @@ function unlabeled(say) {
 	if (typeof say !== "string") return say;
 	const text = say.trimStart();
 	const label = Object.values(FACT_LABELS).find((value) => text.startsWith(value));
-	return label ? text.slice(label.length).trimStart() : say;
+	if (!label) return say;
+	const rest = text.slice(label.length);
+	// A heading ("[총괄] …") goes; a label used as a word ("[총괄]에는 …") keeps the word without its brackets.
+	return /^(?:[\s:：]|$)/u.test(rest) ? rest.replace(/^[\s:：]+/u, "") : label.slice(1, -1) + rest;
 }
 
 function otherSubject(prefix) {
@@ -726,14 +729,16 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			const say = unlabeled(parsed ? parsed.say : looseSay(written));
 			const wanted = isPlain(parsed?.tool) && typeof parsed.tool.name === "string" ? parsed.tool : null;
 			if (!wanted || hop === MAX_HOPS) {
-				if (typeof say === "string" && say) {
+				// What will be heard decides: an answer that shapes to no speech is as empty as no answer.
+				const spoken = typeof say === "string" ? speak(say).trim() : "";
+				if (spoken) {
 					const claims = claimsWithoutTool(say);
 					// A hand-over statement is true with an open request of this talk, may mean one that just ended, and is false with none.
 					const backing = claims.has("handover") ? await relay.backing(convId) : "open";
 					const noDraft = claims.has("draft") && !state.draft;
 					const missing = [...(backing === "open" ? [] : ["ask_chief"]), ...(noDraft ? ["draft_instruction"] : [])];
-					if (!missing.length) return result(speak(say));
-					if (corrected) return result(speak(!noDraft && backing === "recent" ? say : SPEECH.failed));
+					if (!missing.length) return result(spoken);
+					if (corrected) return result(!noDraft && backing === "recent" ? spoken : speak(SPEECH.failed));
 					corrected = true;
 					prompt += `\n${missing.join(", ")} 도구를 호출하지 않았습니다. 지금 호출하거나 하지 않았다고 분명히 말하세요. 이미 끝난 요청을 말한 것이면 그렇게 말하세요.`;
 					continue;
