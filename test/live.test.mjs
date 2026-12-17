@@ -1000,6 +1000,14 @@ test("ask_chief ends a typed turn with the handoff line and no second model call
 	assert.equal(requests.length, 1);
 });
 
+test("an answer that starts with a fact block's label is said without the label", async (t) => {
+	const text = JSON.stringify({ say: "[총괄] 계획을 검토하고 있어요.", tool: null });
+	const ctx = setup({ model: answering([], { text }) });
+	t.after(ctx.cleanup);
+	const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "총괄은 뭐 해?" });
+	assert.equal(answer.say, "계획을 검토하고 있어요.");
+});
+
 test("turn runs at most two tool hops", async (t) => {
 	const requests = [];
 	const reply = JSON.stringify({ say: "", tool: { name: "next_item", args: {} } });

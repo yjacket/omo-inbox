@@ -172,7 +172,7 @@ function objectAt(text, start) {
 }
 
 /** The reply object of a model answer: the first JSON object that holds `say` or `tool`. Text around it is left out. */
-function parseReply(text) {
+export function parseReply(text) {
 	for (let start = text.indexOf("{"); start >= 0; start = text.indexOf("{", start + 1)) {
 		const value = objectAt(text, start);
 		if (value && (Object.hasOwn(value, "say") || Object.hasOwn(value, "tool"))) return value;
@@ -190,6 +190,9 @@ function looseSay(text) {
 		return "";
 	}
 }
+
+/** An answer never starts with the label of a fact block such as `[총괄]`: that is a heading of the facts, not speech. */
+const unlabeled = (say) => (typeof say === "string" ? say.replace(/^\s*\[[^\]\n]{1,8}\]\s*/u, "") : say);
 
 const numberPattern = /[+−-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)/g;
 const numberWords = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
@@ -678,7 +681,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			// The model may repeat the reminder it was given; from its first token to the end of that line is never part of its answer.
 			const written = reply.text.split("\n").map((line) => line.split(REPLY_MARK)[0]).join("\n");
 			const parsed = parseReply(written);
-			const say = parsed ? parsed.say : looseSay(written);
+			const say = unlabeled(parsed ? parsed.say : looseSay(written));
 			const wanted = isPlain(parsed?.tool) && typeof parsed.tool.name === "string" ? parsed.tool : null;
 			if (!wanted || hop === MAX_HOPS) {
 				if (typeof say === "string" && say) return result(speak(say));
