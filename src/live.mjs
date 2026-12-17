@@ -202,16 +202,32 @@ function unlabeled(say) {
 	return /^(?:[\s:：]|$)/u.test(rest) ? rest.replace(/^[\s:：]+/u, "") : label.slice(1, -1) + rest;
 }
 
-function otherSubject(prefix) {
-	const word = /(?:^|\s)([\p{L}\d]+)\s+(?:(?:직접|이미|대신|먼저)\s+)?$/u.exec(prefix)?.[1];
-	if (!word || /^(?:제가|저는|내가|나는|저희가|저희는|우리가|우리는)$/u.test(word)) return false;
-	// Time and task topics, and adverbs ending in 이, do not name an actor.
-	if (/^(?:오늘은|어제는|이번에는|지금은|새로이|같이|많이)$/u.test(word)) return false;
-	if (/(?:요청|질문|검토|작업|계획|일정|초안|내용|건|안건)[은는]$/u.test(word)) return false;
-	return /.(?:이|가|은|는|께서)$/u.test(word);
+const FIRST_PERSON = /(?:^|\s)(?:제가|저는|내가|나는|저희가|저희는|우리가|우리는)(?=\s|$)/u;
+const ROLE_END = /(?:팀장|리더|담당자|팀원|직원|컨설턴트|님|씨)$/u;
+// Abstract subjects and adverbs in 이 that name nobody who acted.
+const NO_ACTOR = /^(?:이것|그것|저것|무엇|뭐|상황|문제|계획|일정|요청|질문|내용|안건|건|부분|답|결과|시간|초안|검토|작업|같|많|깊|굳|새로|일일)$/u;
+const CONNECTIVE = /(?:서|고|니|니까|면|지만|는데|며|도록|해)$/u;
+
+/**
+ * Who the words before a statement's object name as its actor: the speaker, someone else, or nobody.
+ * A heuristic over particles, not a parser: a name of the organization counts with any particle, another word only
+ * with a subject particle, and a subject followed by a connective belongs to a clause of its own ("상황이 급해서 …").
+ */
+function actorIn(prefix, actors) {
+	if (FIRST_PERSON.test(prefix)) return "self";
+	const words = prefix.trim().split(/\s+/u).filter(Boolean);
+	for (const [index, word] of words.entries()) {
+		const [, stem, particle] = /^(.+?)(께서|이|가|은|는)$/u.exec(word) ?? [];
+		if (!stem) continue;
+		const known = actors.includes(stem) || ROLE_END.test(stem);
+		if (!known && (particle === "은" || particle === "는" || NO_ACTOR.test(stem))) continue;
+		if (words.slice(index + 1).some((later) => CONNECTIVE.test(later))) continue;
+		return "other";
+	}
+	return null;
 }
 
-export function claimsWithoutTool(say) {
+export function claimsWithoutTool(say, actors = []) {
 	const claims = new Set();
 	// Quoted titles can contain sentence punctuation or even a whole claim.
 	const text = say.replace(/“[^”\r\n]*”|‘[^’\r\n]*’|"[^"\r\n]*"|'[^'\r\n]*'|「[^」\r\n]*」|『[^』\r\n]*』/gu, "…");
@@ -223,14 +239,11 @@ export function claimsWithoutTool(say) {
 			const before = sentence.slice(0, verb.index);
 			if (/\s(?:안|못)\s*$/u.test(before)) continue;
 			if (verb.groups.draft) {
-				// The actor may precede the object ("민지가 초안을") or follow it ("초안은 민지가").
-				const object = before.lastIndexOf("초안");
-				if (object < 0 || otherSubject(before.slice(0, object))) continue;
-				if (!otherSubject(before.slice(object + 2))) claims.add("draft");
+				if (before.includes("초안") && actorIn(before, actors) !== "other") claims.add("draft");
 			} else {
-				// A subject in the request itself is not the actor handing it over.
+				// A subject inside the request itself ("총괄에게 계획이 맞는지 …") is not the one handing it over.
 				const chief = before.search(/총괄(?:에게|께|한테)/u);
-				if (chief >= 0 && !otherSubject(before.slice(0, chief))) claims.add("handover");
+				if (chief >= 0 && actorIn(before.slice(0, chief), actors) !== "other") claims.add("handover");
 			}
 		}
 	}
@@ -704,6 +717,13 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	}
 
 	/** Answers one owner text; `timing` gathers the brain's calls and their milliseconds. */
+	/** The names a report can be about: the organization's personas and teams. */
+	async function actorNames() {
+		if (!org.exists()) return [];
+		const { personas = [], orgs = [] } = await org.query.state();
+		return [...personas, ...orgs].map(({ name }) => name).filter((name) => typeof name === "string" && name);
+	}
+
 	async function brain(convId, state, turnId, text, context, timing) {
 		const request = brainRequest();
 		let prompt = [...context, `owner: ${text}`].filter(Boolean).join("\n\n");
@@ -721,7 +741,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 				if (hop === 0) last = await fallback(convId, state, turnId, text);
 				if (last?.card) cards.push(last.card);
 				closedDecision = last?.closedDecision ?? closedDecision;
-				return result(last?.speech ?? "");
+				return result(last?.speech || speak(last?.ok ? SPEECH.done : SPEECH.failed));
 			}
 			// The model may repeat the reminder it was given; from its first token to the end of that line is never part of its answer.
 			const written = reply.text.split("\n").map((line) => line.split(REPLY_MARK)[0]).join("\n");
@@ -732,7 +752,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 				// What will be heard decides: an answer that shapes to no speech is as empty as no answer.
 				const spoken = typeof say === "string" ? speak(say).trim() : "";
 				if (spoken) {
-					const claims = claimsWithoutTool(say);
+					const claims = claimsWithoutTool(say, /총괄(?:에게|께|한테)|초안/u.test(say) ? await actorNames() : []);
 					// A hand-over statement is true with an open request of this talk, may mean one that just ended, and is false with none.
 					const backing = claims.has("handover") ? await relay.backing(convId) : "open";
 					const noDraft = claims.has("draft") && !state.draft;
@@ -745,7 +765,8 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 				}
 				// Nothing to say: the tool's own words. Without any, silence is never an answer: an empty reply object is asked
 				// again once, and a reply that was no JSON object and held no words is a failure at once.
-				if (last?.speech != null) return result(last.speech);
+				// After a tool the model is not asked again (the tool must not run twice): its words, or that it was done.
+				if (last) return result(last.speech || speak(last.ok ? SPEECH.done : SPEECH.failed));
 				if (!parsed || corrected) return result(speak(SPEECH.failed));
 				corrected = true;
 				prompt += "\n답이 비어 있습니다. 도구를 호출하거나 한 문장으로 답하세요.";

@@ -29,7 +29,7 @@ export function createLiveInquiry({
 		const rows = await rowsFor(convId);
 		if (rows.some(({ state }) => state === "queued" || state === "launched")) return "open";
 		const from = now() - resumeMs;
-		return rows.some(({ answeredAt, endedAt, createdAt }) => (answeredAt ?? endedAt ?? createdAt) >= from) ? "recent" : "none";
+		return rows.some(({ closedAt, createdAt }) => (closedAt ?? createdAt) >= from) ? "recent" : "none";
 	}
 
 	async function history(convId, state) {

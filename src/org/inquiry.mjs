@@ -113,7 +113,7 @@ export function conversationInquiries({ convId, nowMs, dockets }) {
 		.sort((a, b) => b.createdAt - a.createdAt)
 		.map((d) => ({
 			id: d.id, intent: d.facts.intent, state: publicState(d), createdAt: d.createdAt, launchedAt: d.launchedAt,
-			answeredAt: d.answeredAt, endedAt: d.endedAt, toldAt: d.toldAt, text: d.result,
+			answeredAt: d.answeredAt, endedAt: d.endedAt, closedAt: isOpen(d) ? null : closedAt(d), toldAt: d.toldAt, text: d.result,
 		}));
 }
 

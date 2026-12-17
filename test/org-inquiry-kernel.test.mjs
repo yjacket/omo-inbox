@@ -59,7 +59,7 @@ test("one fresh headless chief session can answer after restart and expose the f
 	w.restart();
 	w.clock += MIN;
 	assert.deepEqual(await w.ok(actor, "inquiry.answer", { docketId: id, text }), { docketId: id, state: "done" });
-	assert.deepEqual(items(w), [{ id, intent, text, state: "answered", createdAt: START, launchedAt: START, answeredAt: w.clock, endedAt: null, toldAt: null }]);
+	assert.deepEqual(items(w), [{ id, intent, text, state: "answered", createdAt: START, launchedAt: START, answeredAt: w.clock, endedAt: null, closedAt: w.clock, toldAt: null }]);
 	assert.deepEqual((await w.kernel.query.state()).chief, { open: [], recent: [{ id, intent, state: "answered", at: w.clock }] });
 	assert.equal((await w.exec(actor, "inquiry.answer", { docketId: id, text: "replace" })).code, "bad_state");
 });
@@ -248,6 +248,7 @@ test("a stopped session is not completion and a dispatch failure is not a timeou
 	// The failure has its own time: the chief's ended requests show it, and the page gets its 60 seconds before the phone notice.
 	const failedAt = w.clock;
 	assert.deepEqual((await w.kernel.query.state()).chief.recent.map(({ id, state, at }) => [id, state, at]), [[docketId, "unanswered", failedAt]]);
+	assert.equal(items(w)[0].closedAt, failedAt);
 	const key = `inquiry:${docketId}:unanswered`;
 	w.clock += MIN - 1;
 	await w.tick();
