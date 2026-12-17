@@ -227,7 +227,7 @@ const RELAY = [
 			.match(/\d|완료|끝냈|마쳤|확정|예정|마감|조사|배정|회의|앱팀|마케팅|서준|하윤|민지|도윤|수아|태오|없습니다/u)?.[0];
 		return [
 			...(/처리|진행|맡|하는 중|고 있|검토 ?중/u.test(say) && /계획|일정|일과|루틴|요청|검토/u.test(say) ? [] : ["does not say the request is being worked on"]),
-			...(/대기|시작 전|아직 시작|기다리는 중|기다리고 있/u.test(say) ? ["says a launched request still waits"] : []),
+			...(/대기|시작 전|아직 시작|기다리는 중|기다리고 있|순서를 기다|차례를 기다|않고 있|하지 않/u.test(say) ? ["says a launched request still waits or is not being worked on"] : []),
 			...(unknown ? [`unsupported state: ${unknown}`] : []),
 			...(/^\s*\[/u.test(say) ? ["starts with a block label"] : []),
 		];
