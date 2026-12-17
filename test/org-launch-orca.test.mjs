@@ -3,80 +3,10 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { createOrgLauncher, superviseOrca } from "../src/org-launch.mjs";
+import { superviseOrca } from "../src/org-launch.mjs";
 import { jsonLines, order, setup } from "./helpers/org-world.mjs";
 import { readConfig } from "../src/paths.mjs";
-import { makeLaunchHome, revokeAtClaim, stall } from "./helpers/org-launch-home.mjs";
-
-const worktree = "path:C:/QA project";
-const omo = "C:\\bin\\omo.exe";
-const orca = "C:\\bin\\orca.exe";
-const handle = "term_qa";
-const reply = JSON.stringify({ ok: true, result: { terminal: { handle } } });
-
-function fixture(t, { mode, fault, orgHome, automatic, known, deadline } = {}) {
-	const tmp = makeLaunchHome("org-orca-");
-	t.after(tmp.cleanup);
-	const folder = { id: "project", kind: "folder", path: orgHome ?? path.dirname(tmp.home) };
-	const calls = [];
-	const logs = [];
-	const timers = new Set();
-	let payload;
-	const spawnImpl = (cmd, args) => {
-		const child = Object.assign(new EventEmitter(), {
-			pid: 42, stdout: new EventEmitter(), stderr: new EventEmitter(), kill: () => queueMicrotask(() => child.emit("close", 1)),
-		});
-		calls.push({ cmd, args });
-		if (cmd === omo) return child;
-		queueMicrotask(() => {
-			if (cmd === "taskkill") {
-				fs.writeFileSync(`${payload.prefix}.exit.json`, JSON.stringify({ pid: 77, code: 1 }));
-				return child.emit("close", 0);
-			}
-			if (args[0] !== "terminal") {
-				if (fault === `${args[1]} timeout`) return [...timers][0]();
-				if (fault === `${args[1]} failed`) return child.emit("close", 3);
-				const root = { path: folder.path, id: "project::full", hostId: "local", isMainWorktree: true };
-				let result = { repos: known ? [folder] : [] };
-				if (args[1] === "add") result = fault === "add empty" ? {} : { repo: folder };
-				if (args[0] === "worktree") result = { worktrees: fault ? [] : [root] };
-				child.stdout.emit("data", fault === `${args[1]} invalid` ? "oops" : JSON.stringify({ ok: true, result }));
-				return child.emit("close", 0);
-			}
-			const session = JSON.parse(Buffer.from(args[7].split(" ").at(-1), "base64url"));
-			payload = session;
-			if (fault === "timeout") return [...timers][0]();
-			if (fault === "offline") return child.emit("error", new Error("offline"));
-			child.stdout.emit("data", fault === "invalid" ? "oops" : fault === "empty" ? '{"result":{}}' : reply);
-			child.emit("close", fault === "nonzero" ? 2 : 0);
-			if (!fault && !deadline) {
-				const supervisor = superviseOrca(session, {
-					spawnImpl: () => Object.assign(new EventEmitter(), { pid: 77 }),
-					setTimer: (fn) => fn, clearTimer: () => {},
-				});
-				t.after(() => supervisor);
-			}
-		});
-		return child;
-	};
-	const spec = {
-		runtime: "headless", cwd: tmp.home, sessionId: "12345678-abcd", resume: false,
-		model: "fake/test", thinking: "high", name: "Head Report", message: "org-order w-abc123",
-	};
-	const restart = () => createOrgLauncher({
-		home: tmp.home, orgHome: folder.path, env: { PATH: "C:\\bin;" },
-		...automatic ? {} : { orgLaunch: { mode, worktree } },
-		exists: (file) => file === omo || (file === orca && fault !== "missing"),
-		spawnImpl, log: (line) => logs.push(line), pidAlive: (pid) => pid === 77,
-		pidCommandLine: async () => payload.plan.args.join(" "),
-		setTimer: (fn, ms) => {
-			timers.add(fn);
-			if (deadline && ms === 5000) deadline(payload, fn);
-			return fn;
-		}, clearTimer: (fn) => timers.delete(fn),
-	});
-	return { launcher: restart(), restart, spec, logs, calls, payload: () => payload };
-}
+import { makeLaunchHome, omo, orca, orcaFixture as fixture, revokeAtClaim, stall, worktree } from "./helpers/org-launch-home.mjs";
 
 for (const stage of ["claimed", "spawning"]) {
 	test(`dead ${stage} supervisor leaves one headless engine and a terminal attempt`, async (t) => {
@@ -147,9 +77,67 @@ test("stopProven revokes a claimed ticket without triggering fallback", async (t
 test("restart returns the existing started Orca engine without a new ticket", async (t) => {
 	const { launcher, restart, spec, calls } = fixture(t);
 	await launcher.launch(spec);
-	assert.equal((await restart().launch(spec)).pid, 77);
+	const { attempt } = launcher.sessionEvidence(spec.sessionId);
+	assert.deepEqual(await restart().launch({ ...spec, resume: true }), { via: "orca", pid: 77, attempt });
 	assert.deepEqual(calls.map(({ cmd }) => cmd), [orca]);
 });
+
+for (const state of ["dead", "reused", "exiting during lookup", "unidentified"]) {
+	test(`resume launches once after an Orca PID is ${state}`, async (t) => {
+		const { launcher, restart, spec, calls, payload } = fixture(t);
+		await launcher.launch(spec);
+		const { attempt, prefix } = launcher.sessionEvidence(spec.sessionId);
+		const retry = restart({
+			pidAlive: () => state !== "dead",
+			pidCommandLine: async () => {
+				if (state === "unidentified") return null;
+				if (state === "exiting during lookup") fs.writeFileSync(`${prefix}.exit.json`, JSON.stringify({ pid: 77, code: 0 }));
+				return state === "reused" ? "other.exe" : spec.sessionId;
+			},
+		});
+		assert.equal((await retry.launch({ ...spec, resume: true })).via, "orca");
+		assert.deepEqual(calls.map(({ cmd }) => cmd), [orca, orca]);
+		assert.ok(payload().plan.args.includes("--session"));
+		const current = retry.sessionEvidence(spec.sessionId);
+		assert.notEqual(current.attempt, attempt);
+		assert.equal(current.attempts.find((row) => row.attempt === attempt).terminal, state !== "unidentified");
+	});
+}
+
+for (const state of ["dead", "reused", "live", "exited"]) {
+	test(`new dispatch ID after a refused Orca launch: late start is ${state}`, async (t) => {
+		const { launcher, restart, spec, calls, payload } = fixture(t, { deadline(session, expire) {
+			if (calls.length === 1) return stall("spawning", 77)(session, expire);
+			fs.writeFileSync(`${session.prefix}.start.json`, JSON.stringify({ pid: 88 }));
+			expire();
+		} });
+		assert.equal((await launcher.launch(spec)).error, "launch_failed");
+		const { prefix } = payload();
+		const pending = path.join(path.dirname(prefix), `${spec.message}.pending.json`);
+		assert.equal(fs.existsSync(pending), true);
+		fs.writeFileSync(`${prefix}.start.json`, JSON.stringify({ pid: 77 }));
+		if (state === "exited") fs.writeFileSync(`${prefix}.exit.json`, JSON.stringify({ pid: 77, code: 0 }));
+		const sessionId = "12345678-bbbb-4444-8888-123456789abc";
+		const retry = restart({
+			pidAlive: () => state !== "dead",
+			pidCommandLine: async () => state === "reused" ? sessionId : spec.sessionId,
+		});
+		const result = await retry.launch({ ...spec, sessionId });
+		if (state === "live") {
+			assert.equal(result.error, "launch_failed");
+			assert.equal(fs.existsSync(pending), true);
+			assert.deepEqual(calls.map(({ cmd }) => cmd), [orca]);
+			return;
+		}
+		assert.equal(result.pid, 88);
+		assert.equal(fs.existsSync(pending), false);
+		const later = restart({ pidCommandLine: async () => spec.sessionId });
+		assert.equal(await later.isRunning(spec.sessionId), false);
+		assert.equal(await later.stop(spec.sessionId), false);
+		assert.equal(await later.stopProven(spec.sessionId), true);
+		assert.deepEqual(calls.map(({ cmd }) => cmd), [orca, orca]);
+	});
+}
 
 test("a supervisor revoked after claiming exits before spawning", async (t) => {
 	const { home, cleanup } = makeLaunchHome();

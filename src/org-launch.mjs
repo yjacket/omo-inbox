@@ -237,8 +237,19 @@ export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch,
 		return [...ids].map((id) => id === latest.attempt ? latest : readAttemptAt(sessionId, id));
 	}
 
-	const terminal = ({ start, exit }) => Boolean(start && exit && start.pid === exit.pid &&
-		(start.pid === null ? typeof exit.error === "string" : Number.isInteger(exit.code) || typeof exit.signal === "string"));
+	function terminal({ start, exit, endedPid }) {
+		if (!start) return false;
+		if (Number.isInteger(endedPid) && endedPid === start.pid) return true;
+		if (!exit || start.pid !== exit.pid) return false;
+		return start.pid === null ? typeof exit.error === "string" : Number.isInteger(exit.code) || typeof exit.signal === "string";
+	}
+
+	async function identify(sessionId, pid) {
+		if (!Number.isInteger(pid) || pid <= 0 || !pidAlive(pid)) return null;
+		const line = await commandLineOf(pid);
+		if (line === null) return { pid, verified: false };
+		return line.includes(sessionId) ? { pid, verified: true } : null;
+	}
 
 	function reconcileOrca(prefix) {
 		let start = receiptOf(prefix, "start");
@@ -251,6 +262,7 @@ export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch,
 			start = receiptOf(prefix, "start");
 			if (!start) {
 				if (uncertain) return { error: "launch_failed", reason: "supervisor_spawning" };
+				// A supervisor dying between OS spawn and the start receipt is indistinguishable from one that never spawned.
 				const reason = spawning ? "supervisor_died" : "supervisor_timeout";
 				writeJsonIfChanged(`${prefix}.start.json`, { pid: null });
 				writeJsonIfChanged(`${prefix}.exit.json`, { pid: null, error: reason });
@@ -282,19 +294,25 @@ export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch,
 			if (terminal(attempt)) continue;
 			const { prefix, runtime, start } = attempt;
 			if (runtime === "orca") {
+				const id = attempt === other ? pending.sessionId : sessionId;
 				const outcome = reconcileOrca(prefix);
-				if (outcome.error || (outcome.via && attempt === other)) {
-					const id = attempt === other ? pending.sessionId : sessionId;
-					existing = refuseOrca({ sessionId: id, message }, attempt.attempt, outcome.reason ?? "prior_session");
-				} else if (outcome.via) {
-					existing ??= { ...outcome, attempt: attempt.attempt };
+				if (outcome.error) {
+					existing = refuseOrca({ sessionId: id, message }, attempt.attempt, outcome.reason);
+					continue;
 				}
+				if (!outcome.via) continue;
+				const run = await identify(id, outcome.pid);
+				if (terminal(readAttemptAt(id, attempt.attempt))) continue;
+				if (!run) {
+					// Remember the ended identity without inventing a supervisor exit code.
+					writeJsonIfChanged(`${prefix}.attempt.json`, { attempt: attempt.attempt, runtime, endedPid: outcome.pid });
+					continue;
+				}
+				if (!run.verified) continue;
+				if (attempt === other) existing = refuseOrca({ sessionId: id, message }, attempt.attempt, "prior_session");
+				else existing ??= { ...outcome, attempt: attempt.attempt };
 			} else if (Number.isInteger(start?.pid) && start.pid > 0) {
-				if (!attemptHandles.has(prefix)) {
-					if (!pidAlive(start.pid)) continue;
-					const line = await commandLineOf(start.pid);
-					if (line !== null && !line.includes(sessionId)) continue;
-				}
+				if (!attemptHandles.has(prefix) && !await identify(sessionId, start.pid)) continue;
 				existing ??= { via: runtime === "tab" ? "wt" : runtime, pid: start.pid, attempt: attempt.attempt };
 			}
 		}
@@ -433,22 +451,19 @@ export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch,
 		if (held) return { pid: held.pid, verified: true };
 		const attempt = readAttempt(sessionId);
 		if (attempt?.runtime === "tab" || attempt?.runtime === "orca") {
-			const pid = attempt.start?.pid;
-			if (terminal(attempt) || !Number.isInteger(pid) || pid <= 0 || !pidAlive(pid)) return null;
-			const line = await commandLineOf(pid);
-			if (readAttempt(sessionId)?.attempt !== attempt.attempt) return null;
-			return line === null || line.includes(sessionId) ? { pid, verified: line !== null } : null;
+			if (terminal(attempt)) return null;
+			const run = await identify(sessionId, attempt.start?.pid);
+			if (!run || (attempt.runtime === "orca" && !run.verified)) return null;
+			const current = readAttempt(sessionId);
+			return current?.attempt === attempt.attempt && !terminal(current) ? run : null;
 		}
 		const run = readJson(runFile(sessionId), null);
 		if (run === null) return null;
-		if (Number.isInteger(run.pid) && run.pid > 0 && pidAlive(run.pid)) {
-			const commandLine = await commandLineOf(run.pid);
-			// A launch during the wait replaced the run file that was read above.
-			const started = handles.get(sessionId);
-			if (started) return { pid: started.pid, verified: true };
-			if (commandLine === null) return { pid: run.pid, verified: false };
-			if (commandLine.includes(sessionId)) return { pid: run.pid, verified: true };
-		}
+		const identified = await identify(sessionId, run.pid);
+		// A launch during the wait replaced the run file that was read above.
+		const started = handles.get(sessionId);
+		if (started) return { pid: started.pid, verified: true };
+		if (identified) return identified;
 		// The process is gone or its pid now belongs to another program.
 		forget(sessionId);
 		return null;
@@ -511,11 +526,12 @@ export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch,
 				}
 				const pid = attempt.runtime === "orca" && !attempt.start
 					? reconcileOrca(attempt.prefix).pid : attempt.start?.pid;
-				if (!Number.isInteger(pid) || pid <= 0 || !pidAlive(pid)) continue;
 				const held = attemptHandles.get(attempt.prefix);
-				if (held?.pid !== pid) {
+				if (held && held.pid === pid) {
+					if (!pidAlive(pid)) continue;
+				} else {
 					// A restarted headless launcher cannot create the missing exit receipt.
-					if (!["tab", "orca"].includes(attempt.runtime) || !(await commandLineOf(pid))?.includes(sessionId)) continue;
+					if (!["tab", "orca"].includes(attempt.runtime) || !(await identify(sessionId, pid))?.verified) continue;
 				}
 				if (terminal(readAttemptAt(sessionId, attempt.attempt))) continue;
 				const stopped = await runAttempts([{ via: "taskkill", cmd: "taskkill", args: ["/pid", String(pid), "/t", "/f"] }], { spawnImpl, setTimer, clearTimer });
