@@ -1095,6 +1095,21 @@ test("a repeated hand-over statement stands only when a request of this talk end
 	}
 });
 
+test("an empty answer with no tool is asked again once and is never silence", async (t) => {
+	for (const [second, expected] of [[JSON.stringify({ say: "", tool: null }), "처리하지 못했습니다."], [JSON.stringify({ say: "팀은 두 개입니다.", tool: null }), "팀은 두 개입니다."]]) {
+		const replies = [JSON.stringify({ say: "", tool: null }), second];
+		const requests = [];
+		const ctx = setup({ model: { complete: async (request) => {
+			requests.push(request);
+			return { ok: true, text: replies.shift(), ms: 1 };
+		} } });
+		t.after(ctx.cleanup);
+		const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "팀이 몇 개야?" });
+		assert.equal(answer.say, expected);
+		assert.equal(requests.length, 2);
+	}
+});
+
 test("a report of another person's draft is spoken without correction", async (t) => {
 	const say = "그 초안은 민지가 작성했습니다.";
 	const requests = [];

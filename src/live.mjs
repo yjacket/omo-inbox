@@ -738,8 +738,13 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 					prompt += `\n${missing.join(", ")} 도구를 호출하지 않았습니다. 지금 호출하거나 하지 않았다고 분명히 말하세요. 이미 끝난 요청을 말한 것이면 그렇게 말하세요.`;
 					continue;
 				}
-				// Nothing to say: the tool's own words. A reply that was no JSON object and held no words is a failure, not silence.
-				return result(last?.speech ?? (parsed ? "" : speak(SPEECH.failed)));
+				// Nothing to say: the tool's own words. Without any, silence is never an answer: an empty reply object is asked
+				// again once, and a reply that was no JSON object and held no words is a failure at once.
+				if (last?.speech != null) return result(last.speech);
+				if (!parsed || corrected) return result(speak(SPEECH.failed));
+				corrected = true;
+				prompt += "\n답이 비어 있습니다. 도구를 호출하거나 한 문장으로 답하세요.";
+				continue;
 			}
 			last = await runTool(convId, state, { id: `${turnId}-${hop}`, name: wanted.name, args: wanted.args });
 			hop += 1;
