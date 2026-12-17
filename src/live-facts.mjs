@@ -117,7 +117,10 @@ export function chiefLines(state, nowMs) {
 	if (state?.chief == null) return [];
 	const lines = [];
 	const chief = chiefOf(state);
-	if (typeof chief?.model === "string") lines.push(`본 세션 모델: ${modelDisplayName(chief.model)}, 생각 깊이 ${chief.thinking}`);
+	if (typeof chief?.model === "string") {
+		const depth = typeof chief.thinking === "string" ? `, 생각 깊이 ${chief.thinking}` : "";
+		lines.push(`본 세션 모델: ${modelDisplayName(chief.model)}${depth}`);
+	}
 	const labelOf = (kind, intent) => (kind === "inquiry" ? `요청 "${intent}"` : (CHIEF_KIND_LABEL[kind] ?? kind));
 	const minutesSince = (time) => Math.max(0, Math.floor((nowMs - time) / 60000));
 	if (state.chief.open.length === 0) lines.push("하는 일: 없음");

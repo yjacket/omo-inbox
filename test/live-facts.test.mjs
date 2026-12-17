@@ -378,4 +378,7 @@ test("chiefLines is exported and gives the same lines without the header", () =>
 	const noModel = makeChiefState();
 	noModel.personas[0] = { ...noModel.personas[0], model: null };
 	assert.deepEqual(chiefLines(noModel, NOW), CHIEF_LINES.slice(1));
+	const noDepth = makeChiefState();
+	noDepth.personas[0] = { ...noDepth.personas[0], thinking: undefined };
+	assert.equal(chiefLines(noDepth, NOW)[0], CHIEF_LINES[0].replace(/, 생각 깊이 .*$/u, ""));
 });

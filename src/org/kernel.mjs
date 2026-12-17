@@ -955,15 +955,12 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (error.code === "busy") {
 				for (const key of ["workIds", "sessionIds", "personaIds", "proposalIds"]) if (error[key]) result[key] = error[key];
 			}
-			// A rejected answer must not write even a receipt or telemetry.
-			if (DAMAGE.has(error.code) || command.verb === "inquiry.answer") return result;
+			if (DAMAGE.has(error.code)) return result;
 			receipt(command, at, result);
 			recordTelemetry(command, at, tx.meta, result, []);
 			return result;
 		}
 		const result = { ok: true, result: outcome };
-		// Matching an already open intent is a lookup, not another command on the docket.
-		if (command.verb === "inquiry.open" && outcome.existing) return result;
 		if (LIFECYCLE.has(command.verb)) return publishStructure(tx, result);
 		if (command.verb === "proposal.answer") {
 			const stoppedSessionIds = [];
@@ -2275,6 +2272,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			});
 			if ("card" in decision) {
 				const card = decision.card;
+				// The refusal writes nothing, so the budget card is a command of its own: the owner sees why the hand-over failed.
 				if (card) await runLogged({ commandId: `owner-${digest(["proposal.open", card])}`, actor: SYSTEM, verb: "proposal.open", args: card });
 				fail("chief_budget");
 			}
@@ -2305,9 +2303,11 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (ctx.args.launch !== undefined) launchIn(ctx, ctx.args.launch, docket.personaId, { docketId: docket.id });
 			return { docketId: docket.id, state: next.state };
 		},
-		"docket.fail": docketVerb((docket) => {
-			if (docket.kind === "inquiry" && docket.state !== "launched") fail("bad_state");
-			return { state: "failed" };
+		"docket.fail": docketVerb((docket, ctx) => {
+			if (docket.kind !== "inquiry") return { state: "failed" };
+			if (docket.state !== "launched") fail("bad_state");
+			// Not endedAt: only the bound's expiry lets the session file a late answer.
+			return { state: "failed", failedAt: ctx.at };
 		}),
 		"docket.done": docketVerb((docket, ctx) => {
 			if (docket.kind === "inquiry") fail("bad_state");
@@ -2672,7 +2672,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			};
 		},
 		/** The sessions of /ops: each session's newest launch, within `sinceMs` or still running, newest first. */
-		async sessions({ sinceMs }) {
+		async sessions({ sinceMs, includeVia = false }) {
 			const registry = registryData();
 			const at = now();
 			const latest = new Map();

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { routineSummary } from "../src/org/owner.mjs";
-import { CHIEF, MIN, OWNER, ROUTINE, START, SUMMARY, SYSTEM, mtimes, setup, world } from "./helpers/org-world.mjs";
+import { CHIEF, MIN, OWNER, ROUTINE, START, SUMMARY, SYSTEM, setup, world } from "./helpers/org-world.mjs";
 
 const convId = "talk-1";
 const intent = "plan it";
@@ -11,6 +11,8 @@ const text = "answer\n";
 const inquiries = (w) => w.dockets().filter((d) => d.kind === "inquiry");
 const items = (w) => w.kernel.query.inquiries({ convId });
 const open = (w, patch, id) => w.ok(OWNER, "inquiry.open", { ...request, ...patch }, id);
+/** Every docket record as stored: a refusal or a lookup leaves these unchanged (the command ledger keeps its receipt). */
+const stored = (w) => JSON.stringify(w.dockets());
 
 async function start(t, options) {
 	const w = await setup(options);
@@ -38,7 +40,7 @@ test("handover queues owner facts, never a chief work order", async (t) => {
 	assert.deepEqual(inquiries(w), [{
 		id: d.id, kind: "inquiry", org: "office", personaId: "chief", subject: { type: "owner", id: "inquiry" },
 		workId: null, proposalId: null, facts: request, attempt: 0, launchedAt: null, state: "queued", sessionId: null,
-		createdAt: START, result: null, answeredAt: null, endedAt: null, toldAt: null, noticedAt: null,
+		createdAt: START, result: null, answeredAt: null, endedAt: null, failedAt: null, toldAt: null, noticedAt: null,
 	}]);
 	assert.deepEqual((await w.kernel.query.docket(d.id)).facts, {
 		intent, talk, askedAt: START, routine: { known: true, lines: routineSummary(ROUTINE) },
@@ -70,14 +72,14 @@ test("only the launched session with valid text can close an inquiry", async (t)
 	assert.notEqual(actor.sessionId, profile.sessionId);
 	assert.equal((await w.exec(actor, "docket.done", { docketId, note: text })).code, "bad_state");
 	assert.equal((await w.exec(OWNER, "inquiry.heard", { docketId })).code, "bad_state");
-	const before = mtimes(w.home);
+	const before = stored(w);
 	for (const [who, id, answer, code] of [
 		[CHIEF, docketId, text, "bad_state"], [{ ...CHIEF, sessionId: profile.sessionId }, docketId, text, "bad_state"],
 		[{ ...CHIEF, sessionId: profile.sessionId }, profile.id, text, "not_found"], [actor, "missing", text, "not_found"],
 		[actor, docketId, "  ", "bad_answer"], [actor, docketId, "x".repeat(8001), "bad_answer"],
 	]) {
 		assert.equal((await w.exec(who, "inquiry.answer", { docketId: id, text: answer })).code, code);
-		assert.deepEqual(mtimes(w.home), before);
+		assert.equal(stored(w), before);
 	}
 	await w.ok(actor, "inquiry.answer", { docketId, text: "x".repeat(8000) });
 });
@@ -88,9 +90,9 @@ test("replay and normalized duplicates reuse the docket, the fourth distinct req
 	w.dropReceipt("first");
 	w.restart();
 	assert.deepEqual(await open(w, {}, "first"), first);
-	const before = mtimes(w.home);
+	const before = stored(w);
 	assert.deepEqual(await open(w, { intent: " plan\tit " }), { ...first, existing: true });
-	assert.deepEqual(mtimes(w.home), before);
+	assert.equal(stored(w), before);
 	assert.equal(inquiries(w).length, 1);
 	await open(w, { convId: "elsewhere" });
 	w.clock++;
@@ -172,4 +174,14 @@ test("a stopped session is not completion and a dispatch failure is not a timeou
 	await w.ok(SYSTEM, "docket.fail", { docketId });
 	assert.equal((await w.exec(actor, "inquiry.answer", { docketId, text })).code, "bad_state");
 	assert.equal(items(w)[0].state, "unanswered");
+	// The failure has its own time: the chief's ended requests show it, and the page gets its 60 seconds before the phone notice.
+	const failedAt = w.clock;
+	assert.deepEqual((await w.kernel.query.state()).chief.recent.map(({ id, state, at }) => [id, state, at]), [[docketId, "unanswered", failedAt]]);
+	const key = `inquiry:${docketId}:unanswered`;
+	w.clock += MIN - 1;
+	await w.tick();
+	assert.deepEqual(w.noticesFor(key), []);
+	w.clock += 1;
+	await w.tick();
+	assert.equal(w.noticesFor(key).length, 1);
 });

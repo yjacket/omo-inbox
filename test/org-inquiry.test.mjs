@@ -34,6 +34,8 @@ test("each unseen result has one linked notice at sixty seconds, timed from the 
 	const failed = { ...queued, state: "failed", endedAt: nowMs - 60000 };
 	for (const [docket, state, title] of [
 		[failed, "unanswered", "총괄이 답하지 못했습니다"],
+		// Ended by dispatch (its session died): timed from the failure, not from the epoch.
+		[{ ...queued, state: "failed", failedAt: nowMs - 60000 }, "unanswered", "총괄이 답하지 못했습니다"],
 		[{ ...done, endedAt: nowMs - 120000 }, "answered", "총괄의 답"],
 	]) {
 		const dockets = [docket, { ...docket, id: "t", toldAt: nowMs }, { ...docket, id: "n", noticedAt: nowMs }];
@@ -84,13 +86,17 @@ test("chief view orders open work and shows only the five newest results within 
 	const view = (dockets) => chiefView({ nowMs, chief: { id: "chief" }, dockets });
 	const survey = { ...queued, id: "s", kind: "survey", state: "launched", createdAt: 1, launchedAt: 2 };
 	const failed = { ...queued, state: "failed", endedAt: nowMs - 1800000 };
-	assert.deepEqual(view([queued, survey, { ...queued, personaId: "head" }, failed,
+	const died = { ...queued, id: "f", state: "failed", failedAt: nowMs - 5 };
+	assert.deepEqual(view([queued, survey, { ...queued, personaId: "head" }, failed, died,
 		{ ...failed, id: "old", endedAt: failed.endedAt - 1 }, { ...done, kind: "survey" }]), {
 		open: [
 			{ id: "s", kind: "survey", state: "launched", createdAt: 1, launchedAt: 2, intent: null },
 			{ id: "q", kind: "inquiry", state: "queued", createdAt: queued.createdAt, launchedAt: null, intent: facts.intent },
 		],
-		recent: [{ id: "q", state: "unanswered", intent: facts.intent, at: failed.endedAt }],
+		recent: [
+			{ id: "f", state: "unanswered", intent: facts.intent, at: died.failedAt },
+			{ id: "q", state: "unanswered", intent: facts.intent, at: failed.endedAt },
+		],
 	});
 	const recent = view(Array.from({ length: 8 }, (_, i) => ({ ...done, id: String(i), answeredAt: done.answeredAt + i }))).recent;
 	assert.deepEqual(recent.map(({ id }) => id), ["7", "6", "5", "4", "3"]);

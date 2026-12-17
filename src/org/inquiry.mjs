@@ -10,7 +10,7 @@ export const TALK_TEXT_MAX = 300;
 export const ANSWER_MAX = 8000;
 
 const isOpen = (d) => d.state === "queued" || d.state === "launched";
-const closedAt = (d) => d.answeredAt ?? d.endedAt ?? 0;
+const closedAt = (d) => d.answeredAt ?? d.endedAt ?? d.failedAt ?? 0;
 const publicState = (d) => isOpen(d) ? d.state : d.state === "done" ? "answered" : "unanswered";
 const fits = (text, max) => typeof text === "string" && [...text].length <= max;
 
@@ -38,7 +38,7 @@ export function openInquiry(args, { id, at, chief, paused, dockets, refusal, pro
 	const docket = {
 		id, kind: "inquiry", org: "office", personaId: chief.id, subject: { type: "owner", id: "inquiry" },
 		workId: null, proposalId: null, facts, attempt: 0, launchedAt: null, state: "queued", sessionId: null,
-		createdAt: at, result: null, answeredAt: null, endedAt: null, toldAt: null, noticedAt: null,
+		createdAt: at, result: null, answeredAt: null, endedAt: null, failedAt: null, toldAt: null, noticedAt: null,
 	};
 	return { existing: false, docket };
 }
