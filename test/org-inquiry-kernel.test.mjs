@@ -40,7 +40,7 @@ test("handover queues owner facts, never a chief work order", async (t) => {
 	assert.deepEqual(inquiries(w), [{
 		id: d.id, kind: "inquiry", org: "office", personaId: "chief", subject: { type: "owner", id: "inquiry" },
 		workId: null, proposalId: null, facts: request, attempt: 0, launchedAt: null, state: "queued", sessionId: null,
-		createdAt: START, result: null, answeredAt: null, endedAt: null, failedAt: null, toldAt: null, noticedAt: null,
+		createdAt: START, result: null, answeredAt: null, endedAt: null, failedAt: null, toldAt: null, noticedAt: null, spokenAt: null,
 	}]);
 	assert.deepEqual((await w.kernel.query.docket(d.id)).facts, {
 		intent, talk, askedAt: START, routine: { known: true, lines: routineSummary(ROUTINE) },
@@ -71,7 +71,7 @@ test("only the launched session with valid text can close an inquiry", async (t)
 	const profile = w.dockets().find((d) => d.kind === "profile");
 	assert.notEqual(actor.sessionId, profile.sessionId);
 	assert.equal((await w.exec(actor, "docket.done", { docketId, note: text })).code, "bad_state");
-	assert.equal((await w.exec(OWNER, "inquiry.heard", { docketId })).code, "bad_state");
+	assert.equal((await w.exec(OWNER, "inquiry.heard", { docketId, state: "answered" })).code, "bad_state");
 	const before = stored(w);
 	for (const [who, id, answer, code] of [
 		[CHIEF, docketId, text, "bad_state"], [{ ...CHIEF, sessionId: profile.sessionId }, docketId, text, "bad_state"],
@@ -143,7 +143,7 @@ test("timeout notifies once and a late answer resets both delivery markers for a
 	await w.tick();
 	assert.equal(w.noticesFor(key).length, 1);
 	assert.equal(inquiries(w)[0].noticedAt, w.clock);
-	await w.ok(OWNER, "inquiry.heard", { docketId });
+	await w.ok(OWNER, "inquiry.heard", { docketId, state: "unanswered" });
 	assert.equal((await w.exec({ ...CHIEF, sessionId: "other" }, "inquiry.answer", { docketId, text })).code, "bad_state");
 	await w.ok(actor, "inquiry.answer", { docketId, text });
 	assert.deepEqual(inquiries(w), [{ ...d, state: "done", result: text, answeredAt: w.clock, noticedAt: null, toldAt: null }]);
@@ -153,15 +153,65 @@ test("timeout notifies once and a late answer resets both delivery markers for a
 	assert.equal(w.noticesFor(`inquiry:${docketId}:answered`).length, 1);
 });
 
-test("hearing a result once suppresses the phone notice across retries", async (t) => {
+test("a delayed timeout receipt leaves the late answer untold and eligible for its phone notice", async (t) => {
+	const w = await start(t);
+	const { docketId, actor } = await launch(w);
+	w.clock += 10 * MIN;
+	await w.tick();
+	assert.equal(items(w)[0].state, "unanswered");
+	w.clock++;
+	await w.ok(actor, "inquiry.answer", { docketId, text });
+	const before = stored(w);
+	const receipt = await w.ok(OWNER, "inquiry.heard", { docketId, state: "unanswered", speak: true });
+	assert.deepEqual(receipt, { docketId, toldAt: null, speak: false, stale: true });
+	assert.equal(stored(w), before);
+	assert.deepEqual(items(w).map(({ state, toldAt }) => [state, toldAt]), [["answered", null]]);
+	w.clock += MIN;
+	await w.tick();
+	assert.equal(w.noticesFor(`inquiry:${docketId}:answered`).length, 1);
+});
+
+test("only the first speaker for each of the timeout and late answer gets the claim", async (t) => {
+	const w = await start(t);
+	const { docketId, actor } = await launch(w);
+	w.clock += 10 * MIN;
+	await w.tick();
+	for (const state of ["unanswered", "answered"]) {
+		if (state === "answered") await w.ok(actor, "inquiry.answer", { docketId, text });
+		const claim = () => w.ok(OWNER, "inquiry.heard", { docketId, state, speak: true });
+		const toldAt = w.clock;
+		assert.deepEqual(await claim(), { docketId, toldAt, speak: true });
+		w.clock++;
+		w.restart();
+		assert.deepEqual(await claim(), { docketId, toldAt, speak: false });
+		assert.equal(inquiries(w)[0].spokenAt, toldAt);
+		assert.equal(items(w)[0].toldAt, toldAt);
+	}
+});
+
+test("missing or invalid result state cannot acknowledge an answer", async (t) => {
 	const w = await start(t);
 	const { docketId, actor } = await launch(w);
 	await w.ok(actor, "inquiry.answer", { docketId, text });
-	await w.ok(OWNER, "inquiry.heard", { docketId });
+	for (const args of [{ docketId }, { docketId, state: "done" }]) {
+		assert.equal((await w.exec(OWNER, "inquiry.heard", args)).code, "bad_inquiry");
+	}
+	assert.equal(items(w)[0].toldAt, null);
+});
+
+test("hearing a result once suppresses the phone notice across retries without claiming speech", async (t) => {
+	const w = await start(t);
+	const { docketId, actor } = await launch(w);
+	await w.ok(actor, "inquiry.answer", { docketId, text });
+	const args = { docketId, state: "answered" };
+	await w.ok(OWNER, "inquiry.heard", args);
 	w.clock += MIN;
-	assert.deepEqual(await w.ok(OWNER, "inquiry.heard", { docketId }), { docketId, toldAt: START });
+	assert.deepEqual(await w.ok(OWNER, "inquiry.heard", args), { docketId, toldAt: START, speak: false });
+	assert.equal(inquiries(w)[0].spokenAt, null);
 	await w.tick();
 	assert.deepEqual(w.noticesFor(`inquiry:${docketId}:answered`), []);
+	assert.deepEqual(await w.ok(OWNER, "inquiry.heard", { ...args, speak: true }), { docketId, toldAt: START, speak: true });
+	assert.equal(inquiries(w)[0].spokenAt, w.clock);
 });
 
 test("a stopped session is not completion and a dispatch failure is not a timeout", async (t) => {

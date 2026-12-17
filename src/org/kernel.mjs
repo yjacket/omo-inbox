@@ -1642,12 +1642,9 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 
 	function inquiryVerb(ctx) {
 		const { verb } = ctx.tx.command;
-		const next = changeInquiry(verb, ctx.docket, ctx);
-		const docketId = next.id;
-		if (next !== ctx.docket) ctx.tx.put(P.docketFile(docketId), next);
-		if (verb === "inquiry.heard") return { docketId, toldAt: next.toldAt };
-		if (verb === "inquiry.noticed") return { docketId };
-		return { docketId, state: next.state };
+		const { next, result } = changeInquiry(verb, ctx.docket, ctx);
+		if (next !== ctx.docket) ctx.tx.put(P.docketFile(next.id), next);
+		return result;
 	}
 
 	const HANDLERS = {

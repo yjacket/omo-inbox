@@ -1,3 +1,4 @@
+import { MAX_BODY } from "../notices.mjs";
 import { budgetAsked, budgetCard } from "./dispatch.mjs";
 import { OrgError } from "./store.mjs";
 
@@ -38,7 +39,7 @@ export function openInquiry(args, { id, at, chief, paused, dockets, refusal, pro
 	const docket = {
 		id, kind: "inquiry", org: "office", personaId: chief.id, subject: { type: "owner", id: "inquiry" },
 		workId: null, proposalId: null, facts, attempt: 0, launchedAt: null, state: "queued", sessionId: null,
-		createdAt: at, result: null, answeredAt: null, endedAt: null, failedAt: null, toldAt: null, noticedAt: null,
+		createdAt: at, result: null, answeredAt: null, endedAt: null, failedAt: null, toldAt: null, noticedAt: null, spokenAt: null,
 	};
 	return { existing: false, docket };
 }
@@ -46,22 +47,36 @@ export function openInquiry(args, { id, at, chief, paused, dockets, refusal, pro
 /** Only expiry sets endedAt. Dispatch failure does not grant permission to file late. */
 export function changeInquiry(verb, docket, { at, sessionId, actor, args }) {
 	if (docket?.kind !== "inquiry") throw new OrgError(verb === "inquiry.expire" ? "bad_state" : "not_found");
+	const docketId = docket.id;
 	switch (verb) {
 		case "inquiry.answer": {
 			const late = docket.state === "failed" && docket.endedAt != null && docket.answeredAt === null;
 			if (!sessionId || docket.sessionId !== sessionId || actor.personaId !== docket.personaId ||
 				(docket.state !== "launched" && !late)) throw new OrgError("bad_state");
 			if (!fits(args.text, ANSWER_MAX) || !args.text.trim()) throw new OrgError("bad_answer");
-			return { ...docket, state: "done", result: args.text, answeredAt: at, toldAt: null, noticedAt: null };
+			const next = { ...docket, state: "done", result: args.text, answeredAt: at, toldAt: null, noticedAt: null, spokenAt: null };
+			return { next, result: { docketId, state: next.state } };
 		}
-		case "inquiry.expire":
+		case "inquiry.expire": {
 			if (!isOpen(docket)) throw new OrgError("bad_state");
-			return { ...docket, state: "failed", endedAt: at };
-		case "inquiry.heard":
+			const next = { ...docket, state: "failed", endedAt: at };
+			return { next, result: { docketId, state: next.state } };
+		}
+		case "inquiry.heard": {
+			if (!["answered", "unanswered"].includes(args.state)) throw new OrgError("bad_inquiry");
 			if (isOpen(docket)) throw new OrgError("bad_state");
-			return docket.toldAt === null ? { ...docket, toldAt: at } : docket;
+			if (args.state !== publicState(docket)) {
+				return { next: docket, result: { docketId, toldAt: null, speak: false, stale: true } };
+			}
+			const toldAt = docket.toldAt ?? at;
+			const speak = args.speak === true && docket.spokenAt == null;
+			const next = speak || docket.toldAt === null
+				? { ...docket, toldAt, spokenAt: speak ? at : docket.spokenAt }
+				: docket;
+			return { next, result: { docketId, toldAt, speak } };
+		}
 		case "inquiry.noticed":
-			return { ...docket, noticedAt: at };
+			return { next: { ...docket, noticedAt: at }, result: { docketId } };
 		default:
 			throw new OrgError("bad_verb");
 	}
@@ -79,10 +94,13 @@ export function planInquiries({ nowMs, dockets }) {
 		if (d.toldAt !== null || d.noticedAt !== null || nowMs - closedAt(d) < INQUIRY_NOTICE_MS) continue;
 		const { intent, convId } = d.facts;
 		const answered = d.state === "done";
+		// Reserve the answer preview first. Notices count UTF-16 units, not code points.
+		const preview = answered ? `\n${[...d.result].slice(0, 120).join("")}` : "";
+		const request = intent.slice(0, MAX_BODY - preview.length).replace(/[\uD800-\uDBFF]$/, "");
 		const notice = {
 			key: `inquiry:${d.id}:${publicState(d)}`, urgency: "now",
 			title: answered ? "총괄의 답" : "총괄이 답하지 못했습니다",
-			body: answered ? `${intent}\n${[...d.result].slice(0, 120).join("")}` : intent,
+			body: request + preview,
 			href: `/live?c=${convId}`,
 		};
 		notices.push({ docketId: d.id, notice });

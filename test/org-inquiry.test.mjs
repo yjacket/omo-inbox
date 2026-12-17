@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { validateNotice } from "../src/notices.mjs";
+import { ORG_PRODUCER } from "../src/policy.mjs";
 import { chiefView, inquiryFacts, planInquiries } from "../src/org/inquiry.mjs";
 
 const nowMs = 86400000;
@@ -50,35 +52,47 @@ test("each unseen result has one linked notice at sixty seconds, timed from the 
 	}
 });
 
-test("500 seeded docket sets expire and notify all and only eligible inquiries once", () => {
-	let seed = 913;
-	const pick = (n) => {
-		seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
-		return Math.floor(seed / 4294967296 * n);
+test("maximum astral requests keep a whole answer preview in a valid phone notice", () => {
+	const intent = "💡".repeat(200);
+	for (const letter of ["가", "🌎"]) {
+		const docket = { ...done, facts: { ...facts, intent }, result: letter.repeat(8000) };
+		const [{ notice }] = planInquiries({ nowMs, dockets: [docket] }).notices;
+		const { key, href, ...fields } = notice;
+		const checked = validateNotice({ v: 1, producer: ORG_PRODUCER, dedupeKey: key, url: href, ...fields });
+		assert.equal(checked.ok, true, checked.errors?.join("; "));
+		const [request, preview] = notice.body.split("\n");
+		assert.ok(request && intent.startsWith(request));
+		assert.ok(notice.body.isWellFormed());
+		assert.equal(preview, letter.repeat(120));
+	}
+});
+
+test("mixed docket order and unrelated kinds do not change which inquiries expire or notify", () => {
+	const cases = {
+		young: { ...queued, createdAt: nowMs - 599999 },
+		bound: queued,
+		overdue: { ...queued, state: "launched", createdAt: 1, launchedAt: 2 },
+		early: { ...done, answeredAt: nowMs - 59999 },
+		due: done,
+		timeout: { ...queued, state: "failed", endedAt: nowMs - 61000 },
+		dispatch: { ...queued, state: "failed", failedAt: nowMs - 60000 },
+		told: { ...done, toldAt: nowMs },
+		noticed: { ...done, noticedAt: nowMs },
+		survey: { ...queued, kind: "survey" },
+		profile: { ...done, kind: "profile" },
 	};
+	const dockets = Object.entries(cases).map(([id, docket]) => ({ ...docket, id }));
+	let seed = 913;
 	for (let run = 0; run < 500; run++) {
-		const expire = [];
-		const notify = [];
-		const dockets = Array.from({ length: pick(32) }, (_, i) => {
-			const id = String(i);
-			const kind = pick(3) ? "inquiry" : "survey";
-			const state = ["queued", "launched", "failed", "done"][pick(4)];
-			const age = pick(1200000);
-			const delay = pick(120000);
-			const toldAt = pick(3) ? null : nowMs;
-			const noticedAt = pick(3) ? null : nowMs;
-			const closed = ["failed", "done"].includes(state);
-			if (kind === "inquiry" && !closed && age >= 600000) expire.push(id);
-			if (kind === "inquiry" && closed && !toldAt && !noticedAt && delay >= 60000) notify.push(id);
-			return {
-				...queued, id, kind, state, toldAt, noticedAt, createdAt: nowMs - age,
-				answeredAt: state === "done" ? nowMs - delay : null, result: state === "done" ? "ok" : null,
-				endedAt: state === "failed" ? nowMs - delay : null,
-			};
-		});
+		for (let i = dockets.length - 1; i > 0; i--) {
+			seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+			const j = Math.floor(seed / 4294967296 * (i + 1));
+			[dockets[i], dockets[j]] = [dockets[j], dockets[i]];
+		}
 		const { commands, notices } = planInquiries({ nowMs, dockets });
-		assert.deepEqual(commands, expire.map((docketId) => ({ verb: "inquiry.expire", args: { docketId } })));
-		assert.deepEqual(notices.map(({ docketId }) => docketId), notify);
+		assert.deepEqual(commands.map(({ verb, args }) => `${verb}:${args.docketId}`).sort(),
+			["inquiry.expire:bound", "inquiry.expire:overdue"]);
+		assert.deepEqual(notices.map(({ docketId }) => docketId).sort(), ["dispatch", "due", "timeout"]);
 	}
 });
 
