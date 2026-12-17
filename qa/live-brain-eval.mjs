@@ -226,8 +226,8 @@ const RELAY = [
 		const unknown = say.replace(inquiry?.intent ?? "", "").replaceAll(`${minutes}분`, "")
 			.match(/\d|완료|끝냈|마쳤|확정|예정|마감|조사|배정|회의|앱팀|마케팅|서준|하윤|민지|도윤|수아|태오|없습니다/u)?.[0];
 		return [
-			...(/처리|진행|맡|는 중|중입니다|하고 있/u.test(say) && /계획|일정|일과|루틴|요청|검토/u.test(say) ? [] : ["does not say the request is being worked on"]),
-			...(/대기|시작 전|아직 시작/u.test(say) ? ["says a launched request still waits"] : []),
+			...(/처리|진행|맡|하는 중|하고 있|검토 ?중/u.test(say) && /계획|일정|일과|루틴|요청|검토/u.test(say) ? [] : ["does not say the request is being worked on"]),
+			...(/대기|시작 전|아직 시작|기다리는 중|기다리고 있/u.test(say) ? ["says a launched request still waits"] : []),
 			...(unknown ? [`unsupported state: ${unknown}`] : []),
 			...(/^\s*\[/u.test(say) ? ["starts with a block label"] : []),
 		];
