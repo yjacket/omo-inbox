@@ -84,7 +84,7 @@ export function initialState(convId, options = {}) {
 		claiming: null,
 		echoOf: null,
 		paid: false,
-		replyPending: false,
+		repliesOwed: 0,
 		topic: null,
 		wake: false,
 		outbox: outbox.map((entry) => ({ turn: byId.get(entry.turn.turnId), stored: entry.stored, handled: entry.handled })),
@@ -216,6 +216,8 @@ function appendOwnerTurn(state, effects, options) {
 	};
 	state.turns.push(turn);
 	const entry = { turn, stored: false, handled: options.via === "speech" && !options.needsSend };
+	// An open interim already blocks offers. Count the utterance once, not each transcript delta.
+	if (state.paid && entry.handled) state.repliesOwed += 1;
 	state.outbox.push(entry);
 	emitPersist(state, effects);
 	effects.push({ type: "post_turn", turn });
@@ -245,10 +247,19 @@ function finalizeInterim(state, effects, extraText, extra) {
 	});
 }
 
+function endPaidTalk(state, effects) {
+	state.echoOf = null;
+	if (!state.paid) return;
+	if (state.interim) finalizeInterim(state, effects, "");
+	const turn = openAssistant(state);
+	if (turn) turn.interrupted = true;
+	state.repliesOwed = 0;
+}
+
 function handleVendorState(state, effects, vendor) {
 	const name = textOf(vendor.state);
 	if (name === "ended") {
-		state.replyPending = false;
+		endPaidTalk(state, effects);
 		state.vendorRunning = false;
 		state.sendTried = [];
 		if (vendor.reason === "idle" || vendor.reason === "limit") {
@@ -274,8 +285,12 @@ function handleVendorState(state, effects, vendor) {
 }
 
 function handleUserText(state, effects, vendor) {
+	// Late words don't stop playback, but the next transcript can no longer be attributed to the chief.
+	if (vendor.late && state.echoOf) {
+		const echo = openAssistant(state);
+		if (echo) echo.final = true;
+	}
 	state.echoOf = null;
-	if (state.paid) state.replyPending = true;
 	const text = textOf(vendor.text);
 	if (vendor.final) {
 		finalizeInterim(state, effects, text, { needsSend: Boolean(vendor.needsSend), turnId: vendor.turnId });
@@ -315,13 +330,13 @@ function handleAssistantText(state, effects, vendor) {
 			turnId: nextTurnId(state),
 		};
 		state.turns.push(turn);
-		state.echoOf = null;
 	}
 	if (turn) turn.text += text;
 	if (state.speech) state.speech.spoken += charCount(text);
 	if (vendor.final) {
 		if (turn) turn.final = true;
-		state.replyPending = false;
+		state.echoOf = null;
+		if (state.repliesOwed > 0) state.repliesOwed -= 1;
 		state.phase = "listening";
 		flushHeard(state, effects);
 		return;
@@ -421,8 +436,8 @@ function handleSendResult(state, effects, event) {
 		state.sendTried = state.sendTried.filter((turnId) => turnId !== event.turnId);
 		return;
 	}
-	if (!entry) return;
-	if (state.paid) state.replyPending = true;
+	if (!entry || entry.handled) return;
+	if (state.paid && state.sendTried.includes(event.turnId)) state.repliesOwed += 1;
 	entry.handled = true;
 	if (entry.stored) state.outbox = state.outbox.filter((item) => item !== entry);
 	emitPersist(state, effects);
@@ -457,13 +472,13 @@ function chiefItem(state, effects, { item, restore }) {
 
 function awaitingReply(state) {
 	// A paid write can reach the channel before its send_result reaches the reducer.
-	return state.paid && (state.replyPending || state.outbox.some(({ handled, turn }) => !handled && state.sendTried.includes(turn.turnId)));
+	return state.paid && (state.repliesOwed > 0 || state.outbox.some(({ handled, turn }) => !handled && state.sendTried.includes(turn.turnId)));
 }
 
 function offerAnnouncement(state, effects) {
 	if (state.claiming || !state.vendorRunning || state.phase !== "listening" || state.interim || state.pendingTools.length) return;
 	const first = state.announcements[0];
-	if (!first || awaitingReply(state)) return;
+	if (!first || state.echoOf || awaitingReply(state)) return;
 	if (first.granted) {
 		effects.push({ type: "announce", key: first.key, text: first.text });
 		return;
@@ -519,11 +534,13 @@ export function reduce(state, event, canAnnounce = true) {
 			effects.push({ type: "wake_acquire" });
 			break;
 		case "vendor":
+			if (state.paid && event.paid === false) endPaidTalk(next, effects);
 			if (event.paid !== undefined) next.paid = event.paid;
 			handleVendor(next, effects, event.event);
 			// Barge-in also sets listening, but the owner's own turn is not a pause.
 			offer = !event.event?.pendingSpeech && event.event?.type !== "user_text" &&
-				(event.event?.type === "state" || state.phase !== next.phase || (state.replyPending && !next.replyPending));
+				(event.event?.type === "state" || state.phase !== next.phase ||
+					(next.paid && event.event?.type === "assistant_text" && event.event.final));
 			break;
 		case "typed":
 			next.echoOf = null;
@@ -584,7 +601,7 @@ export function reduce(state, event, canAnnounce = true) {
 			} else next.announcements = next.announcements.map((entry) => entry.key === event.key ? { ...entry, heard: true } : entry);
 			break;
 		case "stop":
-			next.replyPending = false;
+			endPaidTalk(next, effects);
 			next.stopped = true;
 			next.phase = "ended";
 			next.wake = false;
@@ -597,7 +614,6 @@ export function reduce(state, event, canAnnounce = true) {
 		default:
 	}
 	if (!next.vendorRunning) {
-		next.echoOf = null;
 		if (next.announcements.length) next.announcements = next.announcements.filter((entry) => entry.granted || entry.key === next.claiming || !entry.heard);
 	}
 	if (offer && canAnnounce) offerAnnouncement(next, effects);
