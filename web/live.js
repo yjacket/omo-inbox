@@ -294,6 +294,9 @@ function runEffect(effect) {
 		case "claim":
 			void recordInquiry(effect.key, true);
 			return;
+		case "accepted":
+			acknowledgeInquiry(effect.key, true);
+			return;
 		case "announce": {
 			const taken = vendor && !vendor.playing?.() && vendor.announce(effect.text);
 			// A synchronous vendor may already have queued its next listening event.
@@ -668,24 +671,29 @@ async function recordInquiry(key, speak) {
 		const body = await res.json();
 		if (!res.ok || !body.ok) throw new Error(body.code || `HTTP ${res.status}`);
 		result = body.result;
-		delivery.done = true;
+		if (!speak || result.stale) delivery.done = true;
 	} catch (error) {
 		console.error("live: inquiry.heard not recorded", error);
 	} finally {
 		if (speak) delivery.claiming = false;
 		else delivery.sending = false;
 	}
-	if (speak) dispatch({ type: "claim_result", key, speak: result?.speak, stale: result?.stale, failed: !result });
-	else if (result) dispatch({ type: "chief_heard", key, stale: result.stale });
+	if (speak) {
+		dispatch({ type: "claim_result", key, speak: result?.speak, stale: result?.stale, failed: !result });
+		acknowledgeInquiry(key);
+	} else if (result) dispatch({ type: "chief_heard", key, stale: result.stale });
+}
+
+function acknowledgeInquiry(key, accepted = false) {
+	const delivery = deliveries.get(key);
+	if (delivery.done) return;
+	if (accepted || document.visibilityState === "visible") delivery.perceived = true;
+	if (delivery.perceived && !delivery.sending && !delivery.claiming) void recordInquiry(key, false);
 }
 
 function acknowledgeInquiries() {
 	if (state.announcements.length) dispatch({ type: "inquiry_retry" });
-	for (const [key, delivery] of deliveries) {
-		if (delivery.done) continue;
-		if (document.visibilityState === "visible") delivery.visible = true;
-		if (delivery.visible && !delivery.sending && !delivery.claiming) void recordInquiry(key, false);
-	}
+	for (const key of deliveries.keys()) acknowledgeInquiry(key);
 }
 
 // Independent of the microphone. Start the first hold alongside resume, but apply history first.
@@ -851,7 +859,7 @@ function onVendorEvent(event) {
 		if (event.state === "ended") releaseVendor();
 	}
 	dispatch({ type: "tick", nowMs: Date.now() });
-	dispatch({ type: "vendor", event });
+	dispatch({ type: "vendor", event, paid: PAID.has(vendorKind) });
 	if (state.interim && ticker === null) ticker = setInterval(tick, TICK_MS);
 	if (greetPending && event.type === "state" && event.state === "listening") {
 		greetPending = false;

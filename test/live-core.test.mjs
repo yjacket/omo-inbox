@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { mapGeminiMessage } from "../web/live-proto.js";
 import { initialState, reduce } from "../web/live-core.js";
 
 function types(effects) {
@@ -683,6 +685,91 @@ test("a failed claim retries on renewal and a grant waits through the browser re
 	const reply = reduce(granted.state, { type: "vendor", event: { type: "assistant_text", final: true, text: "답", pendingSpeech: true } });
 	assert.deepEqual(reply.effects, []);
 	assert.deepEqual(reduce(reply.state, pause).effects, [{ type: "announce", key: grant.key, text: chief.say }]);
+});
+
+for (const [name, events] of [
+	["disconnect", [{ type: "network", state: "lost" }, { type: "network", state: "back" }]],
+	["stop after visible receipt", [{ type: "chief_heard", key: grant.key }, { type: "stop" }, { type: "start" }]],
+]) {
+	test(`a hidden grant survives ${name} and acknowledges only acceptance`, () => {
+		const hidden = reduce(listening(), { type: "visibility", state: "hidden" });
+		const request = reduce(hidden.state, arrival);
+		assert.deepEqual(types(request.effects), ["show_card", "receipt", "claim"]);
+		const busy = reduce(request.state, grant, false);
+		assert.deepEqual(busy.effects, []);
+		let state = busy.state;
+		for (const event of events) {
+			const next = reduce(state, event);
+			assert.deepEqual(only(next.effects, "accepted"), []);
+			state = next.state;
+		}
+		const resumed = reduce(state, pause);
+		assert.deepEqual(resumed.effects, [{ type: "announce", key: grant.key, text: chief.say }]);
+		assert.deepEqual(reduce(resumed.state, { type: "announce_result", taken: false }).effects, []);
+		assert.deepEqual(reduce(resumed.state, echo).effects, [{ type: "accepted", key: grant.key }]);
+	});
+}
+
+function paidListening() {
+	return reduce(started(), { ...pause, paid: true }).state;
+}
+
+test("a paid typed reply is posted before the chief echo is shown without reposting", () => {
+	const page = readFileSync(new URL("../web/live.js", import.meta.url), "utf8");
+	const noteTurns = new Function("state", "posted", "postTurn", `
+		const seen = new Set(), log = [], resumedUtterances = null;
+		${page.slice(page.indexOf("function noteTurns()"), page.indexOf("function runEffect("))}
+		noteTurns();
+	`);
+	const posted = new Set();
+	const posts = [];
+	let state = paidListening();
+	function step(event) {
+		const out = reduce(state, event);
+		state = out.state;
+		noteTurns(state, posted, (turn) => posts.push(turn.text));
+		return out.effects;
+	}
+	function reply(text) {
+		return mapGeminiMessage({ serverContent: { outputTranscription: { text }, turnComplete: true } })
+			.flatMap((event) => step({ type: "vendor", event }));
+	}
+	const [send] = only(step({ type: "typed", text: "팀이 몇 개야?" }), "send_text");
+	step({ type: "send_result", turnId: send.turnId, ok: true });
+	const item = { ...chief, say: "금요일" };
+	assert.deepEqual(types(step({ type: "chief_item", item })), ["show_card", "receipt"]);
+	assert.deepEqual(reply("두 개예요."), [{ type: "claim", key: grant.key }]);
+	assert.deepEqual(posts, ["두 개예요."]);
+	assert.deepEqual(step(grant), [{ type: "announce", key: grant.key, text: item.say }]);
+	step(echo);
+	reply(item.say);
+	assert.equal(state.turns.at(-1).echoOf, chief.turnId);
+	assert.equal(state.turns.at(-1).text, item.say);
+	assert.deepEqual(posts, ["두 개예요."]);
+});
+
+test("unanswered paid speech holds an in-flight grant through a pause until the next talk", () => {
+	const request = reduce(paidListening(), arrival);
+	const [event] = mapGeminiMessage({ serverContent: { inputTranscription: { text: "질문" } } });
+	const owner = reduce(request.state, { type: "vendor", event, nowMs: 1 });
+	const final = reduce(owner.state, { type: "tick", nowMs: 1600 });
+	const reserved = reduce(final.state, grant);
+	assert.deepEqual(reserved.effects, []);
+	assert.deepEqual(reduce(reserved.state, pause).effects, []);
+	assert.deepEqual(reserved.state.cards, [chief.card]);
+	const stopped = reduce(reserved.state, { type: "stop" });
+	const restarted = reduce(stopped.state, { type: "start" });
+	assert.deepEqual(reduce(restarted.state, { ...pause, paid: true }).effects, [{ type: "announce", key: grant.key, text: chief.say }]);
+});
+
+test("a paid send blocks a grant immediately but a failed send owes no reply", () => {
+	const request = reduce(paidListening(), arrival);
+	const typed = reduce(request.state, { type: "typed", text: "질문" });
+	const [send] = only(typed.effects, "send_text");
+	const reserved = reduce(typed.state, grant);
+	assert.deepEqual(reserved.effects, []);
+	const failed = reduce(reserved.state, { type: "send_result", turnId: send.turnId, ok: false });
+	assert.deepEqual(reduce(failed.state, pause).effects, [{ type: "announce", key: grant.key, text: chief.say }]);
 });
 
 function announced() {

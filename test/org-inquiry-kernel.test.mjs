@@ -179,15 +179,36 @@ test("only the first speaker for each of the timeout and late answer gets the cl
 	for (const state of ["unanswered", "answered"]) {
 		if (state === "answered") await w.ok(actor, "inquiry.answer", { docketId, text });
 		const claim = () => w.ok(OWNER, "inquiry.heard", { docketId, state, speak: true });
-		const toldAt = w.clock;
-		assert.deepEqual(await claim(), { docketId, toldAt, speak: true });
+		const spokenAt = w.clock;
+		assert.deepEqual(await claim(), { docketId, toldAt: null, speak: true });
 		w.clock++;
 		w.restart();
-		assert.deepEqual(await claim(), { docketId, toldAt, speak: false });
-		assert.equal(inquiries(w)[0].spokenAt, toldAt);
-		assert.equal(items(w)[0].toldAt, toldAt);
+		assert.deepEqual(await claim(), { docketId, toldAt: null, speak: false });
+		assert.equal(inquiries(w)[0].spokenAt, spokenAt);
+		assert.equal(items(w)[0].toldAt, null);
 	}
 });
+
+for (const accepted of [false, true]) {
+	test(`a reserved answer ${accepted ? "accepted by the vendor suppresses" : "lost with the page gets"} the 60-second notice`, async (t) => {
+		const w = await start(t);
+		const { docketId, actor } = await launch(w);
+		await w.ok(actor, "inquiry.answer", { docketId, text });
+		const args = { docketId, state: "answered" };
+		const key = `inquiry:${docketId}:answered`;
+		w.clock++;
+		const grant = await w.ok(OWNER, "inquiry.heard", { ...args, speak: true });
+		w.clock++;
+		if (accepted) assert.equal((await w.ok(OWNER, "inquiry.heard", args)).toldAt, w.clock);
+		w.clock = START + MIN - 1;
+		await w.tick();
+		assert.deepEqual(w.noticesFor(key), []);
+		w.clock++;
+		await w.tick();
+		assert.equal(w.noticesFor(key).length, accepted ? 0 : 1);
+		assert.deepEqual(grant, { docketId, toldAt: null, speak: true });
+	});
+}
 
 test("missing or invalid result state cannot acknowledge an answer", async (t) => {
 	const w = await start(t);

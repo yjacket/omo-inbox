@@ -68,9 +68,9 @@ export function changeInquiry(verb, docket, { at, sessionId, actor, args }) {
 			if (args.state !== publicState(docket)) {
 				return { next: docket, result: { docketId, toldAt: null, speak: false, stale: true } };
 			}
-			const toldAt = docket.toldAt ?? at;
+			const toldAt = args.speak === true ? docket.toldAt : docket.toldAt ?? at;
 			const speak = args.speak === true && docket.spokenAt == null;
-			const next = speak || docket.toldAt === null
+			const next = speak || toldAt !== docket.toldAt
 				? { ...docket, toldAt, spokenAt: speak ? at : docket.spokenAt }
 				: docket;
 			return { next, result: { docketId, toldAt, speak } };

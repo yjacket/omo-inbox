@@ -83,6 +83,8 @@ export function initialState(convId, options = {}) {
 		announcements: [],
 		claiming: null,
 		echoOf: null,
+		paid: false,
+		replyPending: false,
 		topic: null,
 		wake: false,
 		outbox: outbox.map((entry) => ({ turn: byId.get(entry.turn.turnId), stored: entry.stored, handled: entry.handled })),
@@ -246,6 +248,7 @@ function finalizeInterim(state, effects, extraText, extra) {
 function handleVendorState(state, effects, vendor) {
 	const name = textOf(vendor.state);
 	if (name === "ended") {
+		state.replyPending = false;
 		state.vendorRunning = false;
 		state.sendTried = [];
 		if (vendor.reason === "idle" || vendor.reason === "limit") {
@@ -272,6 +275,7 @@ function handleVendorState(state, effects, vendor) {
 
 function handleUserText(state, effects, vendor) {
 	state.echoOf = null;
+	if (state.paid) state.replyPending = true;
 	const text = textOf(vendor.text);
 	if (vendor.final) {
 		finalizeInterim(state, effects, text, { needsSend: Boolean(vendor.needsSend), turnId: vendor.turnId });
@@ -317,6 +321,7 @@ function handleAssistantText(state, effects, vendor) {
 	if (state.speech) state.speech.spoken += charCount(text);
 	if (vendor.final) {
 		if (turn) turn.final = true;
+		state.replyPending = false;
 		state.phase = "listening";
 		flushHeard(state, effects);
 		return;
@@ -417,6 +422,7 @@ function handleSendResult(state, effects, event) {
 		return;
 	}
 	if (!entry) return;
+	if (state.paid) state.replyPending = true;
 	entry.handled = true;
 	if (entry.stored) state.outbox = state.outbox.filter((item) => item !== entry);
 	emitPersist(state, effects);
@@ -449,10 +455,15 @@ function chiefItem(state, effects, { item, restore }) {
 	return true;
 }
 
+function awaitingReply(state) {
+	// A paid write can reach the channel before its send_result reaches the reducer.
+	return state.paid && (state.replyPending || state.outbox.some(({ handled, turn }) => !handled && state.sendTried.includes(turn.turnId)));
+}
+
 function offerAnnouncement(state, effects) {
 	if (state.claiming || !state.vendorRunning || state.phase !== "listening" || state.interim || state.pendingTools.length) return;
 	const first = state.announcements[0];
-	if (!first) return;
+	if (!first || awaitingReply(state)) return;
 	if (first.granted) {
 		effects.push({ type: "announce", key: first.key, text: first.text });
 		return;
@@ -508,9 +519,11 @@ export function reduce(state, event, canAnnounce = true) {
 			effects.push({ type: "wake_acquire" });
 			break;
 		case "vendor":
+			if (event.paid !== undefined) next.paid = event.paid;
 			handleVendor(next, effects, event.event);
 			// Barge-in also sets listening, but the owner's own turn is not a pause.
-			offer = !event.event?.pendingSpeech && event.event?.type !== "user_text" && (event.event?.type === "state" || state.phase !== next.phase);
+			offer = !event.event?.pendingSpeech && event.event?.type !== "user_text" &&
+				(event.event?.type === "state" || state.phase !== next.phase || (state.replyPending && !next.replyPending));
 			break;
 		case "typed":
 			next.echoOf = null;
@@ -554,12 +567,13 @@ export function reduce(state, event, canAnnounce = true) {
 			next.claiming = null;
 			if (event.failed) break;
 			if (event.stale || event.speak !== true) next.announcements = next.announcements.filter((entry) => entry.key !== event.key);
-			else next.announcements = next.announcements.map((entry) => entry.key === event.key ? { ...entry, granted: true, heard: true } : entry);
+			else next.announcements = next.announcements.map((entry) => entry.key === event.key ? { ...entry, granted: true } : entry);
 			offer = true;
 			break;
 		case "announce_result":
 			if (event.taken) {
-				next.echoOf = event.echoes ? next.announcements[0].turnId : null;
+				effects.push({ type: "accepted", key: next.announcements[0].key });
+				next.echoOf = event.echoes && !awaitingReply(next) ? next.announcements[0].turnId : null;
 				next.announcements = next.announcements.slice(1);
 			}
 			break;
@@ -570,6 +584,7 @@ export function reduce(state, event, canAnnounce = true) {
 			} else next.announcements = next.announcements.map((entry) => entry.key === event.key ? { ...entry, heard: true } : entry);
 			break;
 		case "stop":
+			next.replyPending = false;
 			next.stopped = true;
 			next.phase = "ended";
 			next.wake = false;
@@ -583,7 +598,7 @@ export function reduce(state, event, canAnnounce = true) {
 	}
 	if (!next.vendorRunning) {
 		next.echoOf = null;
-		if (next.announcements.length) next.announcements = next.announcements.filter((entry) => !entry.heard);
+		if (next.announcements.length) next.announcements = next.announcements.filter((entry) => entry.granted || entry.key === next.claiming || !entry.heard);
 	}
 	if (offer && canAnnounce) offerAnnouncement(next, effects);
 	return { state: next, effects };
