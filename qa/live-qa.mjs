@@ -4,8 +4,8 @@ import { seedPersona } from "../test/helpers/org-persona.mjs";
  * Usage: bun qa/live-qa.mjs [screens dir]
  * Starts <app>/src/server.mjs (the checkout this file sits in) on port 4406 with temp inbox, org, agent and memory
  * homes, the fake voice vendor and the launch, tab, model and push sinks; every OMO_, SENPI_, PI_ and HERDR_
- * variable and both voice keys are removed from the child's environment first. One Bun.WebView at 390x844 and
- * 1440x900. The fake vendor's events are fired one at a time by the script: every fake step after the first waits
+ * variable and both voice keys are removed from the child's environment first. Bun.WebView at 390x844 and
+ * 1440x900, with a second view for competing claims. Every fake step after the first waits
  * in a timer slot the page hook holds, and the script releases the next slot with the event it wants.
  * With a screens dir, one picture per scenario and width goes there as 34-<scenario>-<width>.png.
  * Exit 0 only when every check passes; the server, the browser and the temp folder are gone at the end.
@@ -56,9 +56,10 @@ const orgHome = path.join(tmp, "org-home");
 const memoryRoot = path.join(tmp, "memory");
 const modelSink = path.join(tmp, "model-sink");
 const launchSink = path.join(tmp, "launch.jsonl");
+console.log("QA homes:", fmt({ home, orgHome, memoryRoot, agent: path.join(tmp, "agent") }));
 for (const dir of [home, path.join(tmp, "agent"), memoryRoot, modelSink]) fs.mkdirSync(dir, { recursive: true });
 if (OUT) fs.mkdirSync(OUT, { recursive: true });
-fs.writeFileSync(path.join(home, "config.json"), fmt({ v: 1, port: PORT, publicBase: null, pcTailnetIps: [], owner: null }));
+fs.writeFileSync(path.join(home, "config.json"), fmt({ v: 1, port: PORT, orgLaunch: { mode: "headless" }, publicBase: null, pcTailnetIps: [], owner: null }));
 // What every child gets: the caller's environment without its omo, session, inbox and voice-key variables.
 const clean = {};
 for (const [key, value] of Object.entries(process.env)) {
@@ -125,8 +126,9 @@ function until(test, what, ms = 15000) {
 }
 
 // Waits for a page state: checked at once, then on every animation frame, with a bound.
-const waitFor = (cond, what, ms = 10000) =>
-	ev(`new Promise((resolve, reject) => { const t0 = performance.now(); const tick = () => { let ok = false; try { ok = Boolean(${cond}); } catch {} if (ok) resolve(true); else if (performance.now() - t0 > ${ms}) reject(new Error(${fmt(`timeout: ${what}`)})); else requestAnimationFrame(tick); }; tick(); })`);
+const waitScript = (cond, what, ms = 10000) =>
+	`new Promise((resolve, reject) => { const t0 = performance.now(); const tick = () => { let ok = false; try { ok = Boolean(${cond}); } catch {} if (ok) resolve(true); else if (performance.now() - t0 > ${ms}) reject(new Error(${fmt(`timeout: ${what}`)})); else requestAnimationFrame(tick); }; tick(); })`;
+const waitFor = (cond, what, ms) => ev(waitScript(cond, what, ms));
 const frames = () => ev(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`);
 
 // What every page logged, by the width it was logged at; an injected fault names the lines it may cause.
@@ -159,14 +161,18 @@ async function resize(size) {
 	await frames();
 }
 
+async function shot(name) {
+	if (!OUT) return;
+	await ev(`Promise.all(document.getAnimations().map((animation) => animation.finished)).then(() => true)`);
+	const res = await cdp("Page.captureScreenshot", { format: "png" });
+	fs.writeFileSync(path.join(OUT, `34-${name}-${width}.png`), Buffer.from(res.data, "base64"));
+}
+
 /** One picture per width of the state the scenario ends in; the talk goes on at the phone width. */
 async function shots(name) {
 	for (const size of [NARROW, WIDE]) {
 		await resize(size);
-		if (!OUT) continue;
-		await ev(`Promise.all(document.getAnimations().map((animation) => animation.finished)).then(() => true)`);
-		const res = await cdp("Page.captureScreenshot", { format: "png" });
-		fs.writeFileSync(path.join(OUT, `34-${name}-${size.width}.png`), Buffer.from(res.data, "base64"));
+		await shot(name);
 	}
 	await resize(NARROW);
 }
@@ -210,20 +216,26 @@ const HOOKS = `(() => {
 	};
 
 	const real = window.fetch.bind(window);
+	// Retire the old document's long polls before the next scenario needs the same origin's sockets.
+	const leaving = new AbortController();
+	addEventListener("pagehide", () => leaving.abort(), { once: true });
 	window.fetch = async (url, init) => {
 		let body = null;
 		try { body = init && init.body ? JSON.parse(init.body) : null; } catch {}
 		const entry = { url: String(url), body, status: null, reply: null, open: true };
+		if (body?.verb === "inquiry.heard") entry.spoken = window.__liveFake?.spoken?.at(-1);
 		window.__sent.push(entry);
+		if (body?.verb === "inquiry.heard" && window.__claimGate) await window.__claimGate.promise;
 		if (sessionStorage.getItem("qa.hold") === entry.url) {
 			entry.held = true;
 			real(url, init).then((res) => { entry.status = res.status; entry.serverDone = true; }, () => { entry.serverDone = true; });
 			return new Promise(() => {});
 		}
 		try {
-			const res = await real(url, init);
+			const watch = entry.url === "/api/live/inquiries" || entry.url === "/api/live/watch";
+			const res = await real(url, watch ? { ...init, signal: AbortSignal.any([init.signal, leaving.signal]) } : init);
 			entry.status = res.status;
-			if (entry.url === "/api/org/cmd" || entry.url === "/api/live/turn" || entry.url === "/api/live/vendor" || entry.url === "/api/live/greet") entry.reply = await res.clone().json();
+			if (entry.url === "/api/org/cmd" || entry.url === "/api/live/turn" || entry.url === "/api/live/vendor" || entry.url === "/api/live/greet" || entry.url === "/api/live/inquiries") entry.reply = await res.clone().json();
 			return res;
 		} finally { entry.open = false; }
 	};
@@ -765,12 +777,13 @@ async function s14(id) {
 	await setPolicy("voice.allowed", VOICES);
 }
 
+const visibility = (state) => ev(`(Object.defineProperty(document, "visibilityState", { configurable: true, get: () => ${fmt(state)} }), document.dispatchEvent(new Event("visibilitychange")), true)`);
+
 async function s8Talk() {
 	await fresh("?hold=400");
 	await startTalk();
 	const wake = () => ev(`({ requests: window.__wake.requests, releases: window.__wake.releases, type: window.__wake.sentinels.at(-1)?.type })`);
 	const first = await wake();
-	const visibility = (state) => ev(`(Object.defineProperty(document, "visibilityState", { configurable: true, get: () => ${fmt(state)} }), document.dispatchEvent(new Event("visibilitychange")), true)`);
 	await visibility("hidden");
 	await visibility("visible");
 	await waitFor(`window.__wake.requests === 2`, "second wake request");
@@ -891,6 +904,223 @@ async function sFallback() {
 	fs.rmSync(keys);
 }
 
+async function handOver(intent) {
+	await say(intent);
+	const result = await callTool("ask_chief", { intent });
+	if (!result.ok) throw new Error(`ask_chief refused: ${fmt(result)}`);
+	// The fake doesn't improvise transcripts: return the actual tool speech as its final reply.
+	await reply(result.speech);
+	return until(() => docketFiles().find((d) => d.id === result.inquiry.id && d.state === "launched" &&
+		d.sessionId && sinkLines().some((line) => line.sessionId === d.sessionId)), "chief inquiry launched");
+}
+
+const answerLines = ["금요일 오후를 권합니다.", `참석자 확인 번호: ${"A72B9C".repeat(16)}`, "목요일까지 참석 여부를 확인하세요."];
+const holds = `window.__sent.filter((e) => e.url === "/api/live/inquiries")`;
+const receipts = `window.__sent.filter((e) => e.body?.verb === "inquiry.heard")`;
+const receiptLog = `${receipts}.map((e) => ({ args: e.body.args, ok: e.reply?.ok, spoken: e.spoken, ...e.reply?.result }))`;
+function receiptFor(entry, docket, claim = false) {
+	return entry.ok && entry.args.docketId === docket.id && entry.args.state === "answered" &&
+		(claim ? entry.args.speak === true : !Object.hasOwn(entry.args, "speak") && entry.speak === false && Number.isFinite(entry.toldAt));
+}
+
+function voiced(receipts, docket, text) {
+	return receipts.length === 2 && receiptFor(receipts[0], docket, true) && receipts[0].speak === true &&
+		receipts[0].toldAt === null && receipts[0].spoken !== text && receiptFor(receipts[1], docket) && receipts[1].spoken === text;
+}
+const spoken = () => ev(`window.__liveFake.spoken ?? []`);
+const transcript = () => ev(`({
+	cards: document.querySelectorAll("#log [data-card]").length,
+	agent: document.querySelectorAll("#log .agent[data-turn]").length,
+	owner: document.querySelectorAll("#log .user[data-turn]").length
+})`);
+
+async function chiefAnswers(docket) {
+	// The sink shares its cursor across conversations. Supply one summary per answer, replacing any unused replies.
+	const answers = path.join(modelSink, "answers.json");
+	const prior = JSON.parse(fs.readFileSync(answers, "utf8"));
+	fs.writeFileSync(answers, fmt(Array(prior.length + 1).fill(answerLines[0])));
+	const result = await asSession(docket.sessionId, "inquiry.answer", { docketId: docket.id, text: answerLines.join("\n") });
+	if (!result.body.ok) throw new Error(`inquiry.answer ${result.status}: ${fmt(result.body)}`);
+	await waitFor(`${holds}.some((e, i, all) => e.reply?.items.some((item) => item.id === ${fmt(docket.id)}) && all[i + 1])`, "answer delivered and hold renewed");
+}
+
+async function answerLog(docket) {
+	const seen = await ev(`(() => {
+		const cards = [...document.querySelectorAll("#log [data-card]")].filter((n) => n.querySelector(".card-title").textContent === "총괄의 답");
+		const turns = [...document.querySelectorAll('#log .agent[data-turn="chief-${docket.id}-answered"] .bubble')];
+		const box = cards[0]?.getBoundingClientRect();
+		return {
+			count: cards.length, lines: [...(cards[0]?.querySelectorAll(".card-lines li") ?? [])].map((n) => n.textContent),
+			text: turns.length === 1 ? turns[0].textContent : "",
+			scroll: document.documentElement.scrollWidth, left: box?.left, right: box?.right, width: box?.width
+		};
+	})()`);
+	const complete = seen.count === 1 && fmt(seen.lines) === fmt([docket.facts.intent, ...answerLines]) && seen.text === `총괄의 답: ${answerLines[0]}`;
+	return { ...seen, complete };
+}
+
+async function stoppedTalk(size) {
+	await fresh("", size);
+	await startTalk();
+	const docket = await handOver("행사 날짜를 골라 줘");
+	await tap("#talk");
+	await waitChip("끝남");
+	return docket;
+}
+
+async function hiddenChief(size) {
+	const docket = await stoppedTalk(size);
+	await visibility("hidden");
+	await chiefAnswers(docket);
+	// Eight animation frames give an immediate renewal loop a chance to produce extra requests.
+	for (let i = 0; i < 4; i++) await frames();
+	const requests = await ev(`(() => {
+		const all = ${holds};
+		const delivered = all.findIndex((e) => e.reply?.items.some((item) => item.id === ${fmt(docket.id)}));
+		return { renewals: all.length - delivered - 1, open: all.filter((e) => e.open).length };
+	})()`);
+	const hidden = await answerLog(docket);
+	const early = await ev(receiptLog);
+	await visibility("visible");
+	await waitCmd("inquiry.heard");
+	const visible = await ev(receiptLog);
+	check(`S-d ${width} hidden answer keeps one hold and acknowledges only when visible`,
+		hidden.complete && requests.renewals === 1 && requests.open === 1 && early.length === 0 &&
+		visible.length === 1 && receiptFor(visible[0], docket), fmt({ hidden, requests, early, visible }));
+}
+
+async function hiddenRunningChief(size) {
+	await fresh("", size);
+	await startTalk();
+	const docket = await handOver("숨은 화면에서 답을 기다립니다");
+	await visibility("hidden");
+	await ev("(window.__claimGate = Promise.withResolvers(), true)");
+	await chiefAnswers(docket);
+	await waitFor(`${receipts}.length === 1`, "hidden reservation");
+	await emit({ type: "state", state: "speaking" });
+	await ev("(window.__claimGate.resolve(), true)");
+	await waitCmd("inquiry.heard");
+	const busy = await ev(receiptLog);
+	const answer = await answerLog(docket);
+	await emit({ type: "state", state: "listening" });
+	await waitCmd("inquiry.heard", 2);
+	const delivered = await ev(receiptLog);
+	check(`S-d-live ${width} hidden running talk acknowledges only after accepting speech`,
+		answer.complete && busy.length === 1 && voiced(delivered, docket, answer.text) &&
+		await ev(`document.visibilityState === "hidden"`) && (await spoken()).filter((line) => line === answer.text).length === 1,
+		fmt({ busy, delivered }));
+}
+
+async function competingTalks() {
+	await fresh();
+	await startTalk();
+	const docket = await handOver("두 화면에서 같은 답을 기다립니다");
+	const id = await convId();
+	const other = new Bun.WebView({ width: NARROW.width, height: NARROW.height });
+	try {
+		await other.navigate("about:blank");
+		await other.cdp("Page.addScriptToEvaluateOnNewDocument", { source: HOOKS });
+		await other.navigate(`${base}/api/health`);
+		await other.evaluate(`sessionStorage.setItem("inbox.live.on", ${fmt(`${id} voice`)})`);
+		await other.navigate(`${base}/live?c=${id}`);
+		await other.evaluate(waitScript(`document.getElementById("phaseText").textContent === "듣는 중" &&
+			window.__sent.some((e) => e.url === "/api/live/greet" && !e.open)`, "second talk"));
+		const pages = [view, other];
+		// Neither page may reach the kernel until both have the card and want to speak.
+		for (const page of pages) await page.evaluate("(window.__claimGate = Promise.withResolvers(), true)");
+		await chiefAnswers(docket);
+		for (const page of pages) await page.evaluate(waitScript(`${receipts}.length && document.querySelector("#log [data-card]")`, "claim requested"));
+		const speech = `window.__liveFake.spoken?.filter((line) => line.startsWith("총괄의 답: ")) ?? []`;
+		const early = await Promise.all(pages.map((page) => page.evaluate(speech)));
+		await Promise.all(pages.map((page) => page.evaluate("(window.__claimGate.resolve(), true)")));
+		const results = await Promise.all(pages.map(async (page) => {
+			await page.evaluate(waitScript(`${receipts}.length >= 2 && ${receipts}.every((e) => e.reply)`, "claim and visible receipt"));
+			return page.evaluate(`({ heard: ${receiptLog}, said: ${speech}, errors: [...window.__errs, ...window.__rejections] })`);
+		}));
+		check("S-g two listening pages show both cards and only the grant holder speaks",
+			!early.flat().length && results.every(({ heard, said, errors }) => !errors.length && heard.length === 2 &&
+				receiptFor(heard[0], docket, true) && receiptFor(heard[1], docket) && said.length === Number(heard[0].speak)) &&
+			fmt(results.flatMap(({ said }) => said)) === fmt([`총괄의 답: ${answerLines[0]}`]), fmt({ early, results }));
+	} finally {
+		await other.close();
+	}
+}
+
+async function chiefRelay(size) {
+	await fresh("", size);
+	await startTalk();
+	const id = await convId();
+	const intent = "행사 일정을 검토해 줘";
+	const docket = await handOver(intent);
+	const inquiries = docketFiles().filter((d) => d.kind === "inquiry" && d.facts.convId === id);
+	const shown = await ev(`[...document.querySelectorAll("#log .agent[data-turn] .bubble")].at(-1).textContent`);
+	check(`S-a ${width} ask_chief shows the handover and opens one chief inquiry`, shown === `총괄에게 넘겼습니다: ${intent}` &&
+		inquiries.length === 1 && inquiries[0].id === docket.id && docket.personaId === personas.chief.id && docket.facts.intent === intent, fmt({ shown, count: inquiries.length }));
+
+	const before = await transcript();
+	const said = await spoken();
+	await chiefAnswers(docket);
+	await waitCmd("inquiry.heard", 2);
+	await frames();
+	const after = await transcript();
+	const answer = await answerLog(docket);
+	const announced = (await spoken()).slice(said.length);
+	const heard = await ev(receiptLog);
+	const next = await ev(`(() => {
+		const requests = ${holds};
+		return requests[requests.findIndex((e) => e.reply?.items.some((item) => item.id === ${fmt(docket.id)})) + 1].body;
+	})()`);
+	check(`S-b ${width} one full card and spoken line without another owner turn, heard once and held by key`,
+		answer.complete && after.cards === before.cards + 1 && after.agent === before.agent + 1 && after.owner === before.owner &&
+		fmt(announced) === fmt([answer.text]) && voiced(heard, docket, answer.text) &&
+		next.convId === id && next.known?.includes(`${docket.id}:answered`) && answer.scroll === width && answer.width > 0 &&
+		answer.left >= 0 && answer.right <= width, fmt({ before, after, answer, announced, heard, next }));
+	await shot("S-b-chief");
+
+	await visit(`?c=${id}`);
+	await waitChip("듣는 중");
+	await frames();
+	const restored = await answerLog(docket);
+	const replay = (await spoken()).filter((text) => text.startsWith("총괄의 답: "));
+	const repeated = await ev(receiptLog);
+	check(`S-c ${width} reload restores the answer without another announcement or receipt`,
+		restored.complete && restored.text === answer.text && !replay.length && !repeated.length, fmt({ restored, replay, repeated }));
+	await hiddenChief(size);
+	await hiddenRunningChief(size);
+
+	await fresh("", size);
+	await startTalk();
+	const pending = await handOver(intent);
+	await emit({ type: "state", state: "speaking" });
+	await waitChip("말하는 중");
+	const initial = await spoken();
+	await chiefAnswers(pending);
+	await waitCmd("inquiry.heard");
+	const during = await spoken();
+	const phase = await chip();
+	const queued = await answerLog(pending);
+	await emit({ type: "state", state: "listening" });
+	await waitChip("듣는 중");
+	await waitCmd("inquiry.heard", 2);
+	const receiptsAfter = await ev(receiptLog);
+	const resumed = await spoken();
+	check(`S-e ${width} chief speech waits until listening resumes`, queued.complete && phase === "말하는 중" &&
+		receiptsAfter.length === 2 && receiptFor(receiptsAfter[0], pending) && receiptFor(receiptsAfter[1], pending, true) &&
+		receiptsAfter[1].speak === true && fmt(during) === fmt(initial) && fmt(resumed) === fmt([...initial, queued.text]),
+		fmt({ initial, phase, during, resumed, receiptsAfter }));
+
+	const stopped = await stoppedTalk(size);
+	const prior = await spoken();
+	await chiefAnswers(stopped);
+	await waitCmd("inquiry.heard");
+	const silent = await answerLog(stopped);
+	const final = await spoken();
+	const silentReceipts = await ev(receiptLog);
+	check(`S-f ${width} stopped talk shows the card and line silently`,
+		silent.complete && await chip() === "끝남" && fmt(final) === fmt(prior) &&
+		silentReceipts.length === 1 && receiptFor(silentReceipts[0], stopped), fmt({ silent, prior, final, silentReceipts }));
+}
+
 async function sStale() {
 	await fresh();
 	const id = await convId();
@@ -939,6 +1169,8 @@ try {
 	await sFallback();
 	await sStale();
 	await s1(WIDE);
+	for (const size of [NARROW, WIDE]) await chiefRelay(size);
+	await competingTalks();
 	await harvest();
 } catch (error) {
 	check("run completed", false, error && error.stack ? error.stack : String(error));

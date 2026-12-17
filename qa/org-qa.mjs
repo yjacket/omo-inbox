@@ -92,7 +92,7 @@ function startServer(name, port) {
 	dirs.launchSink = path.join(root, "launch.jsonl");
 	dirs.tabSink = path.join(root, "tab.jsonl");
 	dirs.pushSink = path.join(root, "push.jsonl");
-	fs.writeFileSync(path.join(dirs.home, "config.json"), JSON.stringify({ v: 1, port, publicBase: null, pcTailnetIps: [], owner: null }));
+	fs.writeFileSync(path.join(dirs.home, "config.json"), JSON.stringify({ v: 1, port, orgLaunch: { mode: "headless" }, publicBase: null, pcTailnetIps: [], owner: null }));
 	const env = Object.assign(filteredEnv(), {
 		OMO_INBOX_HOME: dirs.home,
 		OMO_ORG_HOME: dirs.org,

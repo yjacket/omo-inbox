@@ -19,6 +19,7 @@ export const ORG_USAGE = [
 	"org owner observe",
 	"org owner learn --file items.json | forget --list <preferences|corrections> --text <text>",
 	"org week place --file plan.json",
+	"org inquiry answer <docketId> --file answer.txt",
 	"org survey report --file report.json",
 	"org consultant hire --name <name> [--mission <text>]",
 	"org plan propose --file plan.json",
@@ -232,6 +233,11 @@ export const VERBS = {
 			const { week, placements } = await c.file();
 			return c.command("week.place", { week, placements }, (result) => `ok ${result.week} ${result.placements} placements ${result.minutes} minutes`);
 		},
+	},
+	"inquiry answer": {
+		pos: 1,
+		need: ["file"],
+		run: async (c) => c.command("inquiry.answer", { docketId: c.pos[0], text: await c.text() }, (result) => `ok ${result.docketId}`),
 	},
 	"survey report": {
 		need: ["file"],
@@ -510,6 +516,13 @@ export async function runOrg(argv, { call, out, err, env, cwd, readFile, uuid, s
 			async file() {
 				try {
 					return JSON.parse(await readFile(path.resolve(cwd, opts.file)));
+				} catch (error) {
+					throw new Usage(`--file ${opts.file}: ${error.message}`);
+				}
+			},
+			async text() {
+				try {
+					return await readFile(path.resolve(cwd, opts.file), "utf8");
 				} catch (error) {
 					throw new Usage(`--file ${opts.file}: ${error.message}`);
 				}

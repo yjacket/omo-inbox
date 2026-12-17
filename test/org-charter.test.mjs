@@ -22,10 +22,10 @@ function firstLine(text) {
 }
 
 test("each render starts with its layer marker and id", () => {
-	assert.equal(firstLine(renderGlobal({ cli })), "<!-- omo-org layer=global v=2 id=global -->");
+	assert.equal(firstLine(renderGlobal({ cli })), "<!-- omo-org layer=global v=3 id=global -->");
 	assert.equal(firstLine(renderOrg(org, { cli })), "<!-- omo-org layer=org v=2 id=dev -->");
 	assert.equal(firstLine(renderPersona(persona, org, { cli })), "<!-- omo-org layer=persona v=1 id=writer -->");
-	assert.equal(firstLine(renderVoice()), "<!-- omo-org layer=voice v=3 id=voice -->");
+	assert.equal(firstLine(renderVoice()), "<!-- omo-org layer=voice v=4 id=voice -->");
 });
 
 test("the chief charter renders the survey and consultant hire commands from cli", () => {
@@ -33,7 +33,7 @@ test("the chief charter renders the survey and consultant hire commands from cli
 	for (const command of ["docket show <id>", "owner observe", "survey report --file <file>", "consultant hire --name <name>", "docket done <id>"]) {
 		assert.ok(text.includes(`${cli} org ${command}`), command);
 	}
-	assert.equal(firstLine(text), "<!-- omo-org layer=persona v=3 id=chief -->");
+	assert.equal(firstLine(text), "<!-- omo-org layer=persona v=4 id=chief -->");
 });
 
 test("the consultant charter renders the plan command and the consultant marker", () => {

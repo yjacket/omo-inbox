@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { RUNTIMES, THINKING_LEVELS } from "./org/registry.mjs";
 import { readJson, writeJsonIfChanged } from "./org/store.mjs";
-import { SID_RE, omoPathFor, pathExists, runAttempts, safePath, safeTitle, wtPathFor } from "./reopen.mjs";
+import { SID_RE, omoPathFor, orcaPathFor, pathExists, runAttempts, safePath, safeTitle, wtPathFor } from "./reopen.mjs";
 
 const MESSAGE_RE = /^org-(order|docket) [a-z0-9-]{3,40}$/;
 const MODEL_RE = /^[A-Za-z0-9._\/:-]{1,80}$/;
@@ -15,7 +15,7 @@ const COMMAND_LINE_TIMEOUT_MS = 5000;
 const EXIT_RECEIPT_TIMEOUT_MS = 5000;
 const SUPERVISOR = fileURLToPath(import.meta.url);
 
-function superviseTab(prefix, verbatim, cmd, args) {
+function supervise(prefix, { cmd, args, cwd, verbatim }, { env, spawnImpl = spawn } = {}) {
 	let child;
 	const start = (pid) => writeJsonIfChanged(`${prefix}.start.json`, { pid });
 	const end = (pid, code, signal, error) => {
@@ -26,7 +26,7 @@ function superviseTab(prefix, verbatim, cmd, args) {
 		}
 	};
 	try {
-		child = spawn(cmd, args, { stdio: "inherit", windowsVerbatimArguments: verbatim === "1" });
+		child = spawnImpl(cmd, args, { cwd, env, stdio: "inherit", windowsVerbatimArguments: verbatim === true });
 	} catch (error) {
 		start(null);
 		end(null, null, null, error.code ?? "spawn_failed");
@@ -42,9 +42,55 @@ function superviseTab(prefix, verbatim, cmd, args) {
 	});
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url && process.argv[2] === "--org-tab-supervisor") {
-	const [prefix, verbatim, cmd, ...args] = process.argv.slice(3);
-	superviseTab(prefix, verbatim, cmd, args);
+function waitForFile(dir, ready, { setTimer = setTimeout, clearTimer = clearTimeout, timeout = EXIT_RECEIPT_TIMEOUT_MS } = {}) {
+	return new Promise((resolve) => {
+		let timer;
+		const done = (value) => {
+			watch.close();
+			clearTimer(timer);
+			resolve(value);
+		};
+		const check = () => {
+			if (ready()) done(true);
+		};
+		const watch = fs.watch(dir, check);
+		watch.once("error", () => done(false));
+		timer = setTimer(() => done(false), timeout);
+		check();
+	});
+}
+
+function moveTicket(prefix, from, to) {
+	try {
+		fs.renameSync(`${prefix}.${from}`, `${prefix}.${to}`);
+		return true;
+	} catch (error) {
+		if (error.code === "ENOENT") return false;
+		throw error;
+	}
+}
+
+// Only a successful CLI reply releases a ticket. Revocation competes with
+// each rename; once spawning, the launcher must check the supervisor.
+export async function superviseOrca({ prefix, plan, paths }, { spawnImpl, setTimer, clearTimer } = {}) {
+	const ready = () => fs.existsSync(`${prefix}.go`) || fs.existsSync(`${prefix}.cancelled`);
+	if (!await waitForFile(path.dirname(prefix), ready, { timeout: 20000, setTimer, clearTimer })) return;
+	if (!fs.existsSync(`${prefix}.go`)) return;
+	try {
+		fs.writeFileSync(`${prefix}.supervisor.json`, JSON.stringify({ pid: process.pid }), { flag: "wx" });
+	} catch (error) {
+		if (error.code === "EEXIST") return;
+		throw error;
+	}
+	if (!moveTicket(prefix, "go", "claimed")) return;
+	if (!moveTicket(prefix, "claimed", "spawning")) return;
+	supervise(prefix, plan, { env: { ...process.env, ...paths }, spawnImpl });
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+	const [mode, prefix, verbatim, cmd, ...args] = process.argv.slice(2);
+	if (mode === "--org-tab-supervisor") supervise(prefix, { cmd, args, verbatim: verbatim === "1" });
+	if (mode === "--org-orca-supervisor") await superviseOrca(JSON.parse(Buffer.from(prefix, "base64url")));
 }
 
 function isDirectory(p) {
@@ -145,7 +191,8 @@ export function planOrgLaunch(spec, { env, exists, isDir }) {
 	return { runtime, cwd, cmd: env.ComSpec ?? "cmd.exe", args: ["/d", "/s", "/c", `"${line}"`], verbatim: true };
 }
 
-export function createOrgLauncher({ env = process.env, home, orgHome, exists = pathExists, isDir = isDirectory, spawnImpl = spawn, appendFile = appendLine, kill = process.kill, pidAlive = (pid) => processAlive(pid, kill), pidCommandLine, setTimer = setTimeout, clearTimer = clearTimeout, log = () => {}, now = Date.now }) {
+export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch, exists = pathExists, isDir = isDirectory, spawnImpl = spawn, appendFile = appendLine, kill = process.kill, pidAlive = (pid) => processAlive(pid, kill), pidCommandLine, setTimer = setTimeout, clearTimer = clearTimeout, log = () => {}, now = Date.now }) {
+	const worktree = typeof orgLaunch?.worktree === "string" ? orgLaunch.worktree.trim() : "";
 	const commandLineOf = pidCommandLine ?? ((pid) => readCommandLine(pid, { spawnImpl, setTimer, clearTimer, log }));
 	const handles = new Map();
 	const attemptHandles = new Map();
@@ -157,8 +204,7 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 	const prefixOf = (id, attempt) => path.join(root, `${id}.${attempt}`);
 	const receiptOf = (prefix, kind) => readJson(`${prefix}.${kind}.json`, null);
 
-	function newAttempt(sessionId, runtime) {
-		const attempt = randomUUID();
+	function newAttempt(sessionId, runtime, attempt = randomUUID()) {
 		const prefix = prefixOf(sessionId, attempt);
 		writeJsonIfChanged(`${prefix}.attempt.json`, { attempt, runtime });
 		writeJsonIfChanged(latestFile(sessionId), { attempt, runtime });
@@ -191,28 +237,161 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 		return [...ids].map((id) => id === latest.attempt ? latest : readAttemptAt(sessionId, id));
 	}
 
-	const terminal = ({ start, exit }) => Boolean(start && exit && start.pid === exit.pid &&
-		(start.pid === null ? typeof exit.error === "string" : Number.isInteger(exit.code) || typeof exit.signal === "string"));
+	function terminal({ start, exit, endedPid }) {
+		if (!start) return false;
+		if (Number.isInteger(endedPid) && endedPid === start.pid) return true;
+		if (!exit || start.pid !== exit.pid) return false;
+		return start.pid === null ? typeof exit.error === "string" : Number.isInteger(exit.code) || typeof exit.signal === "string";
+	}
 
-	function waitForExit(sessionId, attempt) {
-		return new Promise((resolve) => {
-			let settled = false;
-			let timer;
-			const done = (value) => {
-				if (settled) return;
-				settled = true;
-				watch.close();
-				clearTimer(timer);
-				resolve(value);
-			};
-			const check = () => {
-				if (terminal(readAttemptAt(sessionId, attempt))) done(true);
-			};
-			const watch = fs.watch(root, check);
-			watch.once("error", () => done(false));
-			timer = setTimer(() => done(false), EXIT_RECEIPT_TIMEOUT_MS);
-			check();
-		});
+	async function identify(sessionId, pid) {
+		if (!Number.isInteger(pid) || pid <= 0 || !pidAlive(pid)) return null;
+		const line = await commandLineOf(pid);
+		if (line === null) return { pid, verified: false };
+		return line.includes(sessionId) ? { pid, verified: true } : null;
+	}
+
+	function reconcileOrca(prefix) {
+		let start = receiptOf(prefix, "start");
+		if (!start) {
+			const revoked = moveTicket(prefix, "go", "cancelled") || moveTicket(prefix, "claimed", "cancelled");
+			const spawning = !revoked && fs.existsSync(`${prefix}.spawning`);
+			const pid = spawning && receiptOf(prefix, "supervisor")?.pid;
+			const uncertain = spawning && (!Number.isInteger(pid) || pid <= 0 || pidAlive(pid));
+			// A supervisor that exited may have published a receipt before dying.
+			start = receiptOf(prefix, "start");
+			if (!start) {
+				if (uncertain) return { error: "launch_failed", reason: "supervisor_spawning" };
+				// A supervisor dying between OS spawn and the start receipt is indistinguishable from one that never spawned.
+				const reason = spawning ? "supervisor_died" : "supervisor_timeout";
+				writeJsonIfChanged(`${prefix}.start.json`, { pid: null });
+				writeJsonIfChanged(`${prefix}.exit.json`, { pid: null, error: reason });
+				return { reason };
+			}
+		}
+		if (start.pid === null) return { reason: "supervisor_spawn" };
+		if (!Number.isInteger(start.pid) || start.pid <= 0) return { error: "launch_failed", reason: "invalid_start" };
+		return { via: "orca", pid: start.pid };
+	}
+
+	// A refused first dispatch stays queued. Its next tick can pick a new
+	// session ID, so remember an unresolved spawn by the validated order too.
+	const pendingFile = (message) => path.join(root, `${message}.pending.json`);
+
+	function refuseOrca(spec, attempt, reason) {
+		if (reason !== "revoked") writeJsonIfChanged(pendingFile(spec.message), { sessionId: spec.sessionId, attempt });
+		log(`org launch ${spec.sessionId} orca failed: ${reason} ${attempt}`);
+		return { error: "launch_failed", attempt };
+	}
+
+	async function priorLaunch({ sessionId, message }) {
+		const pending = readJson(pendingFile(message), null);
+		const attempts = allAttempts(sessionId);
+		const other = pending && pending.sessionId !== sessionId ? readAttemptAt(pending.sessionId, pending.attempt) : null;
+		if (other) attempts.push(other);
+		let existing;
+		for (const attempt of attempts) {
+			if (terminal(attempt)) continue;
+			const { prefix, runtime, start } = attempt;
+			if (runtime === "orca") {
+				const id = attempt === other ? pending.sessionId : sessionId;
+				const outcome = reconcileOrca(prefix);
+				if (outcome.error) {
+					existing = refuseOrca({ sessionId: id, message }, attempt.attempt, outcome.reason);
+					continue;
+				}
+				if (!outcome.via) continue;
+				const run = await identify(id, outcome.pid);
+				if (terminal(readAttemptAt(id, attempt.attempt))) continue;
+				if (!run) {
+					// Remember the ended identity without inventing a supervisor exit code.
+					writeJsonIfChanged(`${prefix}.attempt.json`, { attempt: attempt.attempt, runtime, endedPid: outcome.pid });
+					continue;
+				}
+				if (!run.verified) continue;
+				if (attempt === other) existing = refuseOrca({ sessionId: id, message }, attempt.attempt, "prior_session");
+				else existing ??= { ...outcome, attempt: attempt.attempt };
+			} else if (Number.isInteger(start?.pid) && start.pid > 0) {
+				if (!attemptHandles.has(prefix) && !await identify(sessionId, start.pid)) continue;
+				existing ??= { via: runtime === "tab" ? "wt" : runtime, pid: start.pid, attempt: attempt.attempt };
+			}
+		}
+		if (pending && !existing) fs.rmSync(pendingFile(message), { force: true });
+		return existing;
+	}
+
+	async function orca(cmd, args) {
+		const flags = worktree ? ["--json"] : ["--environment", "local", "--json"];
+		const result = await runAttempts([{ via: "orca", cmd, args: [...args, ...flags] }], { spawnImpl, setTimer, clearTimer });
+		if (!result.ok) {
+			const [failure] = result.tried;
+			return { reason: failure.error ?? `exit_${failure.code}` };
+		}
+		const reply = JSON.parse(result.output);
+		if (reply.ok !== true || typeof reply.result !== "object" || Array.isArray(reply.result)) return { reason: "invalid_output" };
+		return { value: reply.result };
+	}
+
+	async function resolveFolder(cmd) {
+		const dir = path.resolve(orgHome);
+		const matches = (row) => typeof row?.path === "string" && path.isAbsolute(row.path) && path.relative(dir, row.path) === "";
+		const listed = await orca(cmd, ["repo", "list"]);
+		if (listed.reason) return listed;
+		const { repos } = listed.value;
+		if (!Array.isArray(repos) || repos.some((row) => typeof row?.path !== "string" || !row.path)) return { reason: "invalid_output" };
+		if (!repos.some(matches)) {
+			const added = await orca(cmd, ["repo", "add", "--path", dir, "--kind", "folder"]);
+			if (added.reason) return added;
+			const { repo } = added.value;
+			if (!repo || typeof repo !== "object" || Array.isArray(repo) || !Object.keys(repo).length) return { reason: "invalid_output" };
+		}
+		// A folder project root has a full worktree ID, not a native folder: selector.
+		const roots = await orca(cmd, ["worktree", "list", "--repo", `path:${dir}`]);
+		if (roots.reason) return roots;
+		const { worktrees } = roots.value;
+		if (!Array.isArray(worktrees)) return { reason: "invalid_output" };
+		const rows = worktrees.filter((row) => matches(row) && row.hostId === "local" && row.isMainWorktree);
+		const id = rows.length === 1 && rows[0].id;
+		if (typeof id !== "string" || !/^.+::.+$/.test(id)) return { reason: "missing_selector" };
+		return { selector: `id:${id}` };
+	}
+
+	// One launcher per organization. Share discovery even across simultaneous first launches.
+	let folder;
+	async function startOrca(plan, sessionId, title) {
+		const cmd = orcaPathFor(env, exists);
+		if (!cmd) return { reason: "missing_binary" };
+		const script = safePath(SUPERVISOR);
+		if (!script || script.includes("!")) return { reason: "unsafe_supervisor_path" };
+		const pending = worktree ? null : (folder ??= resolveFolder(cmd));
+		const target = pending ? await pending : { selector: worktree };
+		if (target.reason) {
+			if (folder === pending) folder = null;
+			return target;
+		}
+		const attempt = randomUUID();
+		const prefix = prefixOf(sessionId, attempt);
+		fs.mkdirSync(root, { recursive: true });
+		// Orca starts its own shell. Carry only home overrides, never credentials or shell arguments.
+		const paths = Object.fromEntries(["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR",
+			"OMO_INBOX_HOME", "OMO_ORG_HOME", "OMO_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR", "SENPI_CODING_AGENT_DIR",
+			"INBOX_AGENT_DIR", "INBOX_USER_HOME", "INBOX_ORG_MEMORY_ROOT"].filter((key) => env[key]).map((key) => [key, env[key]]));
+		const payload = Buffer.from(JSON.stringify({ prefix, plan, paths })).toString("base64url");
+		const command = `node "${script}" --org-orca-supervisor ${payload}`;
+		const result = await orca(cmd, ["terminal", "create", "--worktree", target.selector, "--title", title, "--command", command]);
+		if (result.reason) {
+			if (folder === pending) folder = null;
+			return result;
+		}
+		const created = result.value;
+		const handle = created.terminal?.handle ?? created.handle ?? created.terminalHandle;
+		if (typeof handle !== "string" || !/^term_[\w-]+$/.test(handle)) return { reason: "invalid_output" };
+		newAttempt(sessionId, "orca", attempt);
+		writeJsonIfChanged(`${prefix}.go`, { handle });
+		await waitForFile(root, () => fs.existsSync(`${prefix}.start.json`), { setTimer, clearTimer });
+		if (fs.existsSync(`${prefix}.cancelled`)) return { error: "launch_failed", reason: "revoked", attempt };
+		const outcome = reconcileOrca(prefix);
+		return outcome.via ? { ...outcome, handle } : { ...outcome, attempt };
 	}
 
 	function startHeadless(plan, sessionId) {
@@ -271,23 +450,20 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 		const held = handles.get(sessionId);
 		if (held) return { pid: held.pid, verified: true };
 		const attempt = readAttempt(sessionId);
-		if (attempt?.runtime === "tab") {
-			const pid = attempt.start?.pid;
-			if (terminal(attempt) || !Number.isInteger(pid) || pid <= 0 || !pidAlive(pid)) return null;
-			const line = await commandLineOf(pid);
-			if (readAttempt(sessionId)?.attempt !== attempt.attempt) return null;
-			return line === null || line.includes(sessionId) ? { pid, verified: line !== null } : null;
+		if (attempt?.runtime === "tab" || attempt?.runtime === "orca") {
+			if (terminal(attempt)) return null;
+			const run = await identify(sessionId, attempt.start?.pid);
+			if (!run || (attempt.runtime === "orca" && !run.verified)) return null;
+			const current = readAttempt(sessionId);
+			return current?.attempt === attempt.attempt && !terminal(current) ? run : null;
 		}
 		const run = readJson(runFile(sessionId), null);
 		if (run === null) return null;
-		if (Number.isInteger(run.pid) && run.pid > 0 && pidAlive(run.pid)) {
-			const commandLine = await commandLineOf(run.pid);
-			// A launch during the wait replaced the run file that was read above.
-			const started = handles.get(sessionId);
-			if (started) return { pid: started.pid, verified: true };
-			if (commandLine === null) return { pid: run.pid, verified: false };
-			if (commandLine.includes(sessionId)) return { pid: run.pid, verified: true };
-		}
+		const identified = await identify(sessionId, run.pid);
+		// A launch during the wait replaced the run file that was read above.
+		const started = handles.get(sessionId);
+		if (started) return { pid: started.pid, verified: true };
+		if (identified) return identified;
 		// The process is gone or its pid now belongs to another program.
 		forget(sessionId);
 		return null;
@@ -298,6 +474,8 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 			const checked = checkSpec(spec, isDir);
 			if (checked.error) return checked;
 			if (!isBelow(orgHome, checked.cwd)) return { error: "bad_cwd" };
+			const prior = await priorLaunch(spec);
+			if (prior) return prior;
 			const sink = env.INBOX_ORG_LAUNCH_SINK || (spec.runtime === "tab" && env.INBOX_ORG_TAB_SINK);
 			if (sink) {
 				appendFile(sink, `${JSON.stringify(spec)}\n`);
@@ -308,7 +486,15 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 			}
 			const plan = planOrgLaunch(spec, { env, exists, isDir });
 			if (plan.error) return plan;
-			if (plan.runtime === "headless") return startHeadless(plan, spec.sessionId);
+			if (plan.runtime === "headless") {
+				if (orgLaunch?.mode !== "headless") {
+					const result = await startOrca(plan, spec.sessionId, checked.name);
+					if (result.via) return result;
+					if (result.error) return refuseOrca(spec, result.attempt, result.reason);
+					log(`org launch ${spec.sessionId} orca fallback: ${result.reason}`);
+				}
+				return startHeadless(plan, spec.sessionId);
+			}
 			const prefix = newAttempt(spec.sessionId, "tab");
 			const [omo, ...engineArgs] = plan.args.slice(7);
 			const shim = /\.cmd$/i.test(omo);
@@ -338,16 +524,18 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 					alreadyEnded.add(attempt.attempt);
 					continue;
 				}
-				const pid = attempt.start?.pid;
-				if (!Number.isInteger(pid) || pid <= 0 || !pidAlive(pid)) continue;
+				const pid = attempt.runtime === "orca" && !attempt.start
+					? reconcileOrca(attempt.prefix).pid : attempt.start?.pid;
 				const held = attemptHandles.get(attempt.prefix);
-				if (held?.pid !== pid) {
+				if (held && held.pid === pid) {
+					if (!pidAlive(pid)) continue;
+				} else {
 					// A restarted headless launcher cannot create the missing exit receipt.
-					if (attempt.runtime !== "tab" || !(await commandLineOf(pid))?.includes(sessionId)) continue;
+					if (!["tab", "orca"].includes(attempt.runtime) || !(await identify(sessionId, pid))?.verified) continue;
 				}
 				if (terminal(readAttemptAt(sessionId, attempt.attempt))) continue;
 				const stopped = await runAttempts([{ via: "taskkill", cmd: "taskkill", args: ["/pid", String(pid), "/t", "/f"] }], { spawnImpl, setTimer, clearTimer });
-				if (stopped.ok) await waitForExit(sessionId, attempt.attempt);
+				if (stopped.ok) await waitForFile(root, () => terminal(readAttemptAt(sessionId, attempt.attempt)), { setTimer, clearTimer });
 			}
 			const missingAttemptIds = [];
 			const stoppedAttemptIds = [];
@@ -360,6 +548,11 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 			return ok;
 		},
 		async stop(sessionId) {
+			const attempt = readAttempt(sessionId);
+			if (attempt?.runtime === "orca" && !attempt.start) {
+				const outcome = reconcileOrca(attempt.prefix);
+				if (!outcome.via) return !outcome.error && terminal(readAttemptAt(sessionId, attempt.attempt));
+			}
 			const run = await findRun(sessionId);
 			if (!run?.verified) return false;
 			const stopped = await runAttempts([{ via: "taskkill", cmd: "taskkill", args: ["/pid", String(run.pid), "/t", "/f"] }], { spawnImpl, setTimer, clearTimer });

@@ -82,7 +82,7 @@ async function withOrg(t, { env = {}, orgHome = true, config = {}, fetchImpl, tm
 		home,
 		webDir,
 		port: 0,
-		config: { v: 1, port: 0, publicBase: null, pcTailnetIps: ["100.64.0.9"], ...config },
+		config: { v: 1, port: 0, publicBase: null, pcTailnetIps: ["100.64.0.9"], orgLaunch: { mode: "headless" }, ...config },
 		now: () => new Date(clock.at),
 		pusher,
 		setTimer: timers.setTimer,
@@ -857,7 +857,7 @@ function startupRuntime(t, { rows = [], spawnImpl = assert.fail } = {}) {
 			cancel() { next = undefined; },
 		},
 		threads: { list: () => rows }, store: { list: () => [] }, addItem: () => {},
-		isLive: () => false, cli: "inbox", config: {}, webDir: tmp.home,
+		isLive: () => false, cli: "inbox", config: { orgLaunch: { mode: "headless" } }, webDir: tmp.home,
 		sendJson: (_res, status, body) => { response = { status, body }; },
 		readBody: async (body) => body, allow: () => true, log: (line) => ctx.logs.push(line),
 	});

@@ -126,6 +126,7 @@ const nodes = new Map();
 let interimNode = null;
 const seen = new Set();
 const posted = new Set();
+const deliveries = new Map();
 const unsent = new Set();
 const pageCalls = new Set();
 const commandIds = new Map();
@@ -160,13 +161,15 @@ function postJson(path, body, signal) {
 	return fetch(path, { method: "POST", headers: POST_HEADERS, body: JSON.stringify(body), signal });
 }
 
-/** A post nobody waits for; `keepalive` lets it outlive the page. */
+/** A background post; `keepalive` lets it outlive the page. */
 async function leave(path, body) {
 	try {
 		const res = await fetch(path, { method: "POST", headers: POST_HEADERS, body: JSON.stringify(body), keepalive: true });
 		if (!res.ok) throw new Error(`HTTP ${res.status}`);
+		return true;
 	} catch (error) {
 		console.error(`live: ${body.verb || path} not recorded`, error);
+		return false;
 	}
 }
 
@@ -220,13 +223,19 @@ function dispatch(event) {
 		while (queue.length > 0) {
 			// After an idle or time-limit end, what comes next resumes the talk, the owner's turn that wakes it included.
 			if (state.restartVendor) resumedUtterances ??= 0;
-			const out = reduce(state, queue.shift());
+			const canAnnounce = vendor !== null && vendorKind !== "text" && !vendor.playing?.() && (vendor.canAnnounce?.() ?? true);
+			const out = reduce(state, queue.shift(), canAnnounce);
 			state = out.state;
 			noteTurns();
 			for (const effect of out.effects) runEffect(effect);
 		}
 	} finally {
 		draining = false;
+	}
+	// History must not clear the tab's resume marker before restore reads it.
+	if (restoring) {
+		if (restoreFailed) render();
+		return;
 	}
 	// The core releases the screen on a stop; a talk the vendor ended by itself (idle, time limit) ends here.
 	if (conversationOn()) sessionStorage.setItem(ON_KEY, onMark(vendorKind === "text"));
@@ -246,7 +255,7 @@ function noteTurns() {
 			log.push({ kind: "turn", id: turn.turnId });
 			if (turn.role === "owner" && resumedUtterances !== null) resumedUtterances += 1;
 		}
-		if (turn.role !== "assistant" || posted.has(turn.turnId) || !turn.text || !(turn.final || turn.interrupted)) continue;
+		if (turn.role !== "assistant" || turn.via === "chief" || posted.has(turn.turnId) || !turn.text || !(turn.final || turn.interrupted)) continue;
 		posted.add(turn.turnId);
 		postTurn(turn);
 	}
@@ -273,12 +282,27 @@ function runEffect(effect) {
 			restart();
 			return;
 		case "show_card":
-			if (effect.card.decision) removeDecision(effect.card.decision.id);
+			if (effect.card.decision) removeCard((entry) => entry.card?.decision?.id === effect.card.decision.id);
 			log.push({ kind: "card", card: effect.card });
 			return;
 		case "close_decision":
-			removeDecision(effect.id);
+			removeCard((entry) => entry.card?.decision?.id === effect.id);
 			return;
+		case "receipt":
+			deliveries.set(effect.key, { args: { docketId: effect.docketId, state: effect.state } });
+			return;
+		case "claim":
+			void recordInquiry(effect.key, true);
+			return;
+		case "accepted":
+			acknowledgeInquiry(effect.key, true);
+			return;
+		case "announce": {
+			const taken = vendor && !vendor.playing?.() && vendor.announce(effect.text);
+			// A synchronous vendor may already have queued its next listening event.
+			queue.unshift({ type: "announce_result", taken, echoes: vendor?.echoesAnnouncements });
+			return;
+		}
 		case "wake_acquire":
 			wakeWanted = true;
 			void acquireWake();
@@ -631,6 +655,66 @@ function stopWatch() {
 	watching = null;
 }
 
+async function recordInquiry(key, speak) {
+	const delivery = deliveries.get(key);
+	// Reuse a claim id after a lost response: a fresh command would lose an already granted voice.
+	const command = speak
+		? (delivery.claim ??= orgCommand("inquiry.heard", { ...delivery.args, speak: true }))
+		: orgCommand("inquiry.heard", delivery.args);
+	if (speak) delivery.claiming = true;
+	else delivery.sending = true;
+	let result;
+	try {
+		const res = await fetch("/api/org/cmd", {
+			method: "POST", headers: POST_HEADERS, body: JSON.stringify(command), keepalive: true, signal: AbortSignal.timeout(POST_TIMEOUT_MS),
+		});
+		const body = await res.json();
+		if (!res.ok || !body.ok) throw new Error(body.code || `HTTP ${res.status}`);
+		result = body.result;
+		if (!speak || result.stale) delivery.done = true;
+	} catch (error) {
+		console.error("live: inquiry.heard not recorded", error);
+	} finally {
+		if (speak) delivery.claiming = false;
+		else delivery.sending = false;
+	}
+	if (speak) {
+		dispatch({ type: "claim_result", key, speak: result?.speak, stale: result?.stale, failed: !result });
+		acknowledgeInquiry(key);
+	} else if (result) dispatch({ type: "chief_heard", key, stale: result.stale });
+}
+
+function acknowledgeInquiry(key, accepted = false) {
+	const delivery = deliveries.get(key);
+	if (delivery.done) return;
+	if (accepted || document.visibilityState === "visible") delivery.perceived = true;
+	if (delivery.perceived && !delivery.sending && !delivery.claiming) void recordInquiry(key, false);
+}
+
+function acknowledgeInquiries() {
+	if (state.announcements.length) dispatch({ type: "inquiry_retry" });
+	for (const key of deliveries.keys()) acknowledgeInquiry(key);
+}
+
+// Independent of the microphone. Start the first hold alongside resume, but apply history first.
+async function watchInquiries(resume) {
+	for (;;) {
+		let items;
+		try {
+			const res = await postJson("/api/live/inquiries", { convId, known: state.known }, AbortSignal.timeout(REQUEST_TIMEOUT_MS));
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			items = (await res.json()).items;
+		} catch (error) {
+			console.error("live: inquiry watch failed", error);
+			await new Promise((resolve) => setTimeout(resolve, WATCH_RETRY_MS));
+			continue;
+		}
+		await resume;
+		for (const item of items) dispatch({ type: "chief_item", item });
+		acknowledgeInquiries();
+	}
+}
+
 /** The vendor is no longer allowed: its microphone and connection close at once and the talk goes on typed. */
 function goTyped() {
 	if (!vendor || vendorKind === "text") return;
@@ -775,7 +859,7 @@ function onVendorEvent(event) {
 		if (event.state === "ended") releaseVendor();
 	}
 	dispatch({ type: "tick", nowMs: Date.now() });
-	dispatch({ type: "vendor", event });
+	dispatch({ type: "vendor", event, paid: PAID.has(vendorKind) });
 	if (state.interim && ticker === null) ticker = setInterval(tick, TICK_MS);
 	if (greetPending && event.type === "state" && event.state === "listening") {
 		greetPending = false;
@@ -853,13 +937,15 @@ async function restore() {
 		return;
 	}
 	state = restored(saved);
-	restoring = false;
 	for (const turn of saved.turns) if (turn.role === "assistant") posted.add(turn.turnId);
 	noteTurns();
 	for (const card of state.cards) runEffect({ type: "show_card", card });
+	for (const item of saved.inquiries ?? []) dispatch({ type: "chief_item", item, restore: true });
+	restoring = false;
 	if (saved.turns.length > 0) resumedUtterances = 0;
 	els.send.disabled = els.text.value.trim() === "";
 	render();
+	acknowledgeInquiries();
 	els.room.scrollTop = els.room.scrollHeight;
 	const was = sessionStorage.getItem(ON_KEY);
 	if (was === onMark(false)) startConversation();
@@ -987,8 +1073,8 @@ async function runSheet() {
 	els.sheetOk.disabled = false;
 }
 
-function removeDecision(id) {
-	const index = log.findIndex((entry) => entry.card?.decision?.id === id);
+function removeCard(matches) {
+	const index = log.findIndex(matches);
 	if (index === -1) return;
 	const [entry] = log.splice(index, 1);
 	const node = nodes.get(entry);
@@ -1421,6 +1507,7 @@ function loadRoster() {
 }
 
 document.addEventListener("visibilitychange", () => {
+	acknowledgeInquiries();
 	if (conversationOn()) dispatch({ type: "visibility", state: document.visibilityState });
 	if (document.visibilityState !== "visible") return;
 	loadRoster();
@@ -1445,7 +1532,7 @@ setTimeout(() => {
 applyWide();
 render();
 loadRoster();
-if (restoring) void restore();
+void watchInquiries(restoring ? restore() : null);
 // The vendor in use is shown before the talk starts; nothing is contacted and no microphone is opened for it.
 chooseVendor().then(
 	(choice) => {

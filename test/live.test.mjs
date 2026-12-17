@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { speakable as scrub } from "../src/brief.mjs";
-import { createLive, loadKeys, toolSchemas, vendorFor } from "../src/live.mjs";
+import { claimsWithoutTool, createLive, loadKeys, toolSchemas, vendorFor } from "../src/live.mjs";
 import { cancel, confirm, createDraft, readback, revise } from "../src/org/intake.mjs";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import { answer } from "../src/org/proposals.mjs";
@@ -32,7 +32,7 @@ test("a card voice session uses an allowed vendor without conversation tools or 
 	}
 });
 
-const LIVE_TOOLS = ["get_brief", "org_status", "org_overview", "draft_instruction", "revise_instruction", "confirm_instruction", "cancel_instruction", "next_item", "answer", "later", "topic", "where_are_we", "say_to_session", "show", "proposal_signal"];
+const LIVE_TOOLS = ["get_brief", "org_status", "org_overview", "draft_instruction", "revise_instruction", "confirm_instruction", "cancel_instruction", "next_item", "answer", "later", "topic", "where_are_we", "say_to_session", "show", "proposal_signal", "ask_chief", "chief_status"];
 const START = Date.UTC(2026, 11, 8, 1, 0, 0);
 const MINUTE = 60 * 1000;
 const OPENAI_KEY = "sk-test-openai-0123456789abcdefXYZ";
@@ -73,6 +73,7 @@ function fakeOrg({ on = true, deliver = () => true } = {}) {
 	let next = 0;
 	const ok = (result) => ({ ok: true, result });
 	const handlers = {
+		"inquiry.open": () => ok({ docketId: "k-261208-aaaaaa", state: "queued", existing: false }),
 		"work.draft": (args) => {
 			const draft = createDraft(args, { now: START, makeId: (prefix) => `${prefix}-261208-${String((next += 1)).padStart(6, "0")}`, registry: REGISTRY });
 			drafts.set(draft.id, draft);
@@ -924,6 +925,8 @@ for (const [name, text, expected] of [
 	["a prose reply that repeats the format reminder speaks only its own words", "저는 한결입니다.\n[출력 지시] 위 대화에 직접 답하지 말고", "저는 한결입니다."],
 	["a reminder repeated on the same line after the prose is left out", "안녕하세요. [출력 지시] 위 대화에 직접 답하지 말고", "안녕하세요."],
 	["a prose reply that holds braces and no reply key is spoken as it is", "중괄호 {a} 는 기호입니다.", "중괄호 {a} 는 기호입니다."],
+	["a bracketed count remains in speech", "[3건] 새 요청입니다.", "[3건] 새 요청입니다."],
+	["a bracketed name remains in speech", JSON.stringify({ say: "[민지] 보고입니다." }), "[민지] 보고입니다."],
 	["an object without a reply key is not the reply: the one after it is", '{"note":1} {"say":"네.","tool":null}', "네."],
 ]) {
 	test(name, async (t) => {
@@ -986,6 +989,246 @@ test("turn shapes a five-sentence model answer to at most two sentences", async 
 	const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "어때" });
 	assert.equal(answer.say, "하나입니다. 둘입니다.");
 	ctx.cleanup();
+});
+
+test("ask_chief ends a typed turn with the handoff line and no second model call", async (t) => {
+	const requests = [];
+	const intent = "출시 일정 검토";
+	const text = JSON.stringify({ say: "", tool: { name: "ask_chief", args: { intent } } });
+	const ctx = setup({ model: answering(requests, { text }) });
+	t.after(ctx.cleanup);
+	const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "출시 언제 할지 검토해 줘" });
+	assert.equal(answer.say, `총괄에게 넘겼습니다: ${intent}`);
+	assert.equal(requests.length, 1);
+});
+
+test("only sentence-final handovers and completed drafts claim a tool result", () => {
+	for (const [say, ...expected] of [
+		["총괄에게 14:30 회의 검토를 부탁했습니다.", "handover"],
+		["총괄에게 3.5시간 배정을 요청했습니다.", "handover"],
+		["총괄에게 “출시? 다음 주!” 검토를 부탁했어요.", "handover"],
+		["총괄에게 일정, 예산 검토를 요청했어요.", "handover"],
+		["제가 총괄한테 넘길게요.", "handover"],
+		["저는 총괄께 전달했습니다．", "handover"],
+		["총괄에게 계획이 일과에 맞는지 검토를 부탁했습니다.", "handover"],
+		["이 요청은 총괄에게 넘겼습니다.", "handover"],
+		["오늘은 총괄에게 넘겼습니다.", "handover"],
+		["초안을 새로이 작성했습니다.", "draft"],
+		["총괄에게 “초안을 준비했습니다.” 검토를 요청했습니다.", "handover"],
+		["초안을 작성했어요? 총괄에게 부탁했습니다.", "handover"],
+		["총괄에게 넘겼습니다: 초안을 준비했습니다.", "handover", "draft"],
+		["총괄에게 넘겼습니다. 초안을 준비했습니다.", "handover", "draft"],
+		["초안을 만들었어요\n총괄께 요청했어요！", "draft", "handover"],
+		["초안은 내가 준비했어요: 배포 계획", "draft"],
+		["그 초안은 제가 작성했습니다.", "draft"],
+		["총괄에게 검토를 부탁했습니다.", "handover"],
+		["총괄에게 넘기겠습니다.", "handover"],
+		["총괄께 전달했어요.", "handover"],
+		["총괄에게 맡겼어요!", "handover"],
+		["총괄에게 요청했습니다", "handover"],
+		["총괄에게 넘겼습니다: 일정 검토", "handover"],
+		["지시 초안을 만들었습니다. 카드를 눌러 주세요.", "draft"],
+		["초안을 작성했어요.", "draft"],
+		["초안을 준비했습니다.", "draft"],
+		["총괄에게 넘길까요?"],
+		["총괄에게 전달했어요?"],
+		["아까 총괄에게 부탁했던 요청은 답이 왔습니다."],
+		["총괄에게 넘길 수 있습니다."],
+		["총괄에게 넘기지 못했습니다."],
+		["총괄에게 물을까요? 개발팀에 요청했습니다."],
+		["초안을 작성할 수 있어요."],
+		["초안을 작성했어요？"],
+		["총괄에게 안 넘겼습니다."],
+		["총괄에게 검토를 부탁하지 않았습니다."],
+		["초안을 못 만들었어요."],
+		["총괄에게 넘겼습니다:일정 검토"],
+		["총괄에게 넘겼습니다, 라고 말했어요."],
+		["서준이 총괄에게 검토를 부탁했습니다."],
+		["민지는 총괄께 요청했어요."],
+		["팀장이 총괄한테 넘겼습니다: 배포"],
+		["그 초안은 민지가 작성했습니다."],
+		["초안은 민지가 직접 작성했습니다."],
+		["민지가 초안을 준비했습니다."],
+		["총괄에게 넘긴 요청은 검토 중입니다."],
+		["총괄에게 물었습니다． 팀에 요청했습니다."],
+		["팀은 두 개입니다."],
+		["총괄에게 부탁했습니다만 아직 답이 없습니다.", "handover"],
+		["총괄에게 요청했고, 답을 기다리는 중입니다.", "handover"],
+		["총괄에게 넘겼으니 곧 답이 올 거예요.", "handover"],
+		["총괄에게 넘겼다고 서준이 말했습니다."],
+		["아까 총괄에게 넘겼던 건은 끝났습니다."],
+		["제가 이 부분은 총괄에게 넘겼습니다.", "handover"],
+		["이 부분은 총괄에게 넘겼습니다.", "handover"],
+		["상황이 급해서 총괄에게 넘겼습니다.", "handover"],
+		["민지가 지시 초안을 작성했습니다."],
+		["민지가 그 초안을 작성했습니다."],
+		["개발은 총괄에게 검토를 요청했습니다."],
+		["외주 디자이너가 초안을 작성했습니다."],
+		["팀장님께서 총괄에게 전달했습니다."],
+		["제가 민지 대신 지시 초안을 작성했습니다.", "draft"],
+	]) assert.deepEqual(claimsWithoutTool(say, ["서준", "민지", "개발"]), new Set(expected), say);
+});
+
+for (const [say, open, missing] of [
+	["총괄에게 14:30 회의 검토를 부탁했습니다.", null, ["ask_chief"]],
+	["총괄에게 3.5시간 배정을 요청했습니다.", null, ["ask_chief"]],
+	["총괄에게 넘겼습니다. 초안을 준비했습니다.", "inquiry", ["draft_instruction"]],
+	["초안을 작성했어요. 총괄께 전달했어요.", "draft", ["ask_chief"]],
+	["총괄에게 맡겼어요. 초안을 만들었어요.", null, ["ask_chief", "draft_instruction"]],
+]) {
+	test(`one correction names only missing tools (${open ?? "nothing"} open): ${say}`, async (t) => {
+		const requests = [];
+		const ctx = setup({ model: answering(requests, { text: JSON.stringify({ say, tool: null }) }) });
+		t.after(ctx.cleanup);
+		ctx.org.query.inquiries = () => open === "inquiry" ? [{ state: "queued" }] : [];
+		if (open === "draft") await draftAndRead(ctx, "c1", { title: "배포", body: "점검해" });
+		const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "어떻게 됐어?" });
+		assert.equal(requests.length, 2);
+		assert.equal(answer.say, "처리하지 못했습니다.");
+		assert.deepEqual(new Set(requests[1].prompt.match(/ask_chief|draft_instruction/g)), new Set(missing));
+	});
+}
+
+test("a repeated hand-over statement stands only when a request of this talk ended in the last 30 minutes", async (t) => {
+	const say = "네, 총괄에게 넘겼습니다. 답도 왔습니다.";
+	const row = (askedMinAgo, closedMinAgo, state = "answered") => ({ id: "k1", state, createdAt: START - askedMinAgo * 60000, closedAt: START - closedMinAgo * 60000 });
+	// The third row was failed by dispatch 27 minutes ago, 31 minutes after it was asked: its close time decides, not its age.
+	for (const [rows, expected] of [[[row(5, 1)], say], [[row(90, 40)], "처리하지 못했습니다."], [[row(31, 27, "unanswered")], say], [[], "처리하지 못했습니다."]]) {
+		const requests = [];
+		const ctx = setup({ model: answering(requests, { text: JSON.stringify({ say, tool: null }) }) });
+		t.after(ctx.cleanup);
+		ctx.org.query.inquiries = () => rows;
+		const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "아까 그거 총괄한테 넘겼어?" });
+		assert.equal(answer.say, expected);
+		assert.equal(requests.length, 2);
+		assert.deepEqual(ctx.org.commands, []);
+	}
+});
+
+test("a fact label used as a word keeps the word, and an answer that shapes to no speech is asked again", async (t) => {
+	for (const [replies, expected, calls] of [
+		[[JSON.stringify({ say: "[총괄]에는 현재 하는 일이 없습니다.", tool: null })], "총괄에는 현재 하는 일이 없습니다.", 1],
+		[[JSON.stringify({ say: "[총괄]: 검토 중입니다.", tool: null })], "검토 중입니다.", 1],
+		[[JSON.stringify({ say: " \n ", tool: null }), JSON.stringify({ say: "팀은 두 개입니다.", tool: null })], "팀은 두 개입니다.", 2],
+		[[JSON.stringify({ say: "[총괄]", tool: null }), JSON.stringify({ say: " ", tool: null })], "처리하지 못했습니다.", 2],
+	]) {
+		const requests = [];
+		const ctx = setup({ model: { complete: async (request) => {
+			requests.push(request);
+			return { ok: true, text: replies.shift(), ms: 1 };
+		} } });
+		t.after(ctx.cleanup);
+		const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "총괄은 뭐 해?" });
+		assert.equal(answer.say, expected);
+		assert.equal(requests.length, calls);
+	}
+});
+
+test("an empty answer with no tool is asked again once and is never silence", async (t) => {
+	for (const [second, expected] of [[JSON.stringify({ say: "", tool: null }), "처리하지 못했습니다."], [JSON.stringify({ say: "팀은 두 개입니다.", tool: null }), "팀은 두 개입니다."]]) {
+		const replies = [JSON.stringify({ say: "", tool: null }), second];
+		const requests = [];
+		const ctx = setup({ model: { complete: async (request) => {
+			requests.push(request);
+			return { ok: true, text: replies.shift(), ms: 1 };
+		} } });
+		t.after(ctx.cleanup);
+		const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "팀이 몇 개야?" });
+		assert.equal(answer.say, expected);
+		assert.equal(requests.length, 2);
+	}
+});
+
+test("an explicit first person is a claim whatever stands before the chief, and a named colleague's draft is a report", async (t) => {
+	for (const [say, expected, calls] of [
+		["제가 이 부분은 총괄에게 넘겼습니다.", "처리하지 못했습니다.", 2],
+		["새봄이 지시 초안을 작성했습니다.", "새봄이 지시 초안을 작성했습니다.", 1],
+		["한결은 그 초안을 작성했습니다.", "한결은 그 초안을 작성했습니다.", 1],
+	]) {
+		const requests = [];
+		const ctx = setup({ model: answering(requests, { text: JSON.stringify({ say, tool: null }) }) });
+		t.after(ctx.cleanup);
+		ctx.org.query.inquiries = () => [];
+		const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "어떻게 됐어?" });
+		assert.equal(answer.say, expected);
+		assert.equal(requests.length, calls);
+	}
+});
+
+test("a tool that says nothing followed by an empty answer still ends in words, and the tool runs once", async (t) => {
+	const replies = [JSON.stringify({ say: "", tool: { name: "show", args: { title: "일정", lines: ["금요일"] } } }), JSON.stringify({ say: "", tool: null })];
+	const requests = [];
+	const ctx = setup({ model: { complete: async (request) => {
+		requests.push(request);
+		return { ok: true, text: replies.shift() ?? JSON.stringify({ say: "", tool: null }), ms: 1 };
+	} } });
+	t.after(ctx.cleanup);
+	const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "일정 보여 줘" });
+	assert.equal(answer.say, "처리했습니다.");
+	assert.equal(answer.cards.length, 1);
+	assert.equal(requests.length, 2);
+});
+
+test("a report of another person's draft is spoken without correction", async (t) => {
+	const say = "그 초안은 민지가 작성했습니다.";
+	const requests = [];
+	const ctx = setup({ model: answering(requests, { text: JSON.stringify({ say, tool: null }) }) });
+	t.after(ctx.cleanup);
+	const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "초안은 누가 작성했어?" });
+	assert.equal(answer.say, say);
+	assert.equal(requests.length, 1);
+});
+
+test("a similar completed inquiry elsewhere cannot back a handover: one correction opens one inquiry", async (t) => {
+	const intent = "이번 주 계획 검토";
+	const previous = { id: "old", intent, state: "answered", at: START };
+	const replies = [
+		"총괄에게 이번 주 계획을 일과와 비교해 검토하고 개선점을 제안해 달라고 부탁했습니다.",
+		JSON.stringify({ tool: { name: "ask_chief", args: { intent } } }),
+		"네.",
+	];
+	const requests = [];
+	const ctx = setup({ model: { complete: async (request) => {
+		requests.push(request);
+		return { ok: true, text: replies.shift(), ms: 500 };
+	} } });
+	t.after(ctx.cleanup);
+	ctx.org.query.state = () => ({ ...ORG_STATE, chief: { open: [], recent: [previous] } });
+	ctx.org.query.inquiries = ({ convId }) => convId === "other" ? [previous] : [];
+	const answer = await ctx.live.turn({ convId: "new", turnId: "u1", text: "이번 주 계획 검토해 줘" });
+	assert.deepEqual(ctx.org.commands.map(({ verb, args }) => [verb, args.convId, args.intent]), [["inquiry.open", "new", intent]]);
+	assert.equal(answer.say, `총괄에게 넘겼습니다: ${intent}`);
+	assert.equal(requests.length, 2);
+	await ctx.live.turn({ convId: "new", turnId: "u2", text: "고마워" });
+	assert.match(requests[2].prompt, /모델 1\.0초, 호출 2번/);
+});
+
+test("a repeated unsupported draft claim fails after one correction", async (t) => {
+	const requests = [];
+	const text = JSON.stringify({ say: "지시 초안을 만들었습니다. 카드를 눌러 주세요." });
+	const ctx = setup({ model: answering(requests, { text }) });
+	t.after(ctx.cleanup);
+	const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "지시 초안 만들어 줘" });
+	assert.equal(answer.say, "처리하지 못했습니다.");
+	assert.equal(requests.length, 2);
+});
+
+test("a correction retains earlier tool results and can report that nothing was done", async (t) => {
+	const replies = [JSON.stringify({ tool: { name: "get_brief" } }), "초안을 준비했습니다."];
+	const ctx = setup({ model: { complete: async ({ prompt }) => ({
+		ok: true, text: replies.shift() ?? (prompt.includes("세션: 2건.") ? "아직 만들지 않았습니다." : "모르겠습니다."),
+	}) } });
+	t.after(ctx.cleanup);
+	const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "브리핑 보고 초안 만들어 줘" });
+	assert.equal(answer.say, "아직 만들지 않았습니다.");
+});
+
+test("an answer that starts with a fact block's label is said without the label", async (t) => {
+	const text = JSON.stringify({ say: "[총괄] 계획을 검토하고 있어요.", tool: null });
+	const ctx = setup({ model: answering([], { text }) });
+	t.after(ctx.cleanup);
+	const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "총괄은 뭐 해?" });
+	assert.equal(answer.say, "계획을 검토하고 있어요.");
 });
 
 test("turn runs at most two tool hops", async (t) => {

@@ -6,9 +6,11 @@ import {
 	mapOpenAiEvent,
 	openAiToolResult,
 	openAiTypedText,
+	openAiAnnouncement,
 	mapGeminiMessage,
 	geminiToolResponse,
 	geminiText,
+	geminiAnnouncement,
 	geminiInterrupt,
 	geminiAudio,
 	floatTo16kPcm,
@@ -59,7 +61,6 @@ async function postTurn(deps, out, convId, text, turnId) {
 		return await postJson(deps.fetch, "/api/live/turn", { convId, turnId, text });
 	} catch (error) {
 		out.emit({ type: "error", code: codeOf(error) });
-		out.emit(LISTENING);
 		return null;
 	}
 }
@@ -111,12 +112,25 @@ function fake(deps, out) {
 	const record = { sent: [], toolResults: [], interrupts: 0, stops: 0 };
 	globalThis.__liveFake = record;
 	const timers = [];
+	let running = false;
+
+	function say(text) {
+		(record.spoken ??= []).push(text);
+		out.emit(SPEAKING);
+		out.emit(LISTENING);
+	}
+
 	return {
 		capabilities: { fullDuplex: true, bargeIn: true },
 		async start() {
-			for (const step of deps.script) timers.push(deps.setTimer(() => out.emit(step.event), step.at));
+			running = true;
+			for (const step of deps.script) timers.push(deps.setTimer(() => {
+				if (step.event.state === "ended") running = false;
+				out.emit(step.event);
+			}, step.at));
 		},
 		async stop() {
+			running = false;
 			record.stops += 1;
 			for (const timer of timers) deps.clearTimer(timer);
 			out.emit(ended("user"));
@@ -129,9 +143,11 @@ function fake(deps, out) {
 			record.sent.push({ text, turnId });
 			return true;
 		},
-		say() {
-			out.emit(SPEAKING);
-			out.emit(LISTENING);
+		say,
+		announce(text) {
+			if (!running) return false;
+			say(text);
+			return true;
 		},
 		toolResult(id, result) {
 			record.toolResults.push({ id, result });
@@ -142,6 +158,7 @@ function fake(deps, out) {
 function typedOnly(deps, out) {
 	let convId = null;
 	return {
+		announce: () => false,
 		capabilities: { fullDuplex: false, bargeIn: false },
 		async start(options) {
 			convId = options.convId;
@@ -155,11 +172,10 @@ function typedOnly(deps, out) {
 		},
 		async sendText(text, turnId) {
 			const reply = await postTurn(deps, out, convId, text, turnId);
-			if (!reply) return false;
 			// A turn the server merged into a later one has no reply of its own.
-			if (reply.say) out.emit({ type: "assistant_text", text: reply.say, final: true });
+			if (reply?.say) out.emit({ type: "assistant_text", text: reply.say, final: true });
 			out.emit(LISTENING);
-			return true;
+			return reply !== null;
 		},
 		toolResult() {},
 	};
@@ -291,7 +307,18 @@ function webSpeech(deps, out) {
 	let aborting = false;
 	let stopped = false;
 	let fragments = [];
+	let interim = false;
+	let replies = 0;
 	let timer = null;
+
+	function canAnnounce() {
+		return recognition && !stopped && !cardActive && !interim && !fragments.length && !replies && !utterances.size;
+	}
+
+	// Recognition can go quiet without producing any turn or changing the displayed phase.
+	function quiet() {
+		if (canAnnounce()) out.emit(LISTENING, true);
+	}
 
 	function flush() {
 		if (timer !== null) deps.clearTimer(timer);
@@ -323,7 +350,7 @@ function webSpeech(deps, out) {
 	}
 
 	function say(text) {
-		if (!recognition || stopped) return;
+		if (!recognition || stopped) return false;
 		const utterance = new deps.SpeechSynthesisUtterance(text);
 		utterance.lang = "ko-KR";
 		utterance.rate = rate;
@@ -338,6 +365,7 @@ function webSpeech(deps, out) {
 		pause();
 		out.emit(SPEAKING);
 		synthesis.speak(utterance);
+		return true;
 	}
 
 	function stop(reason, code) {
@@ -353,6 +381,7 @@ function webSpeech(deps, out) {
 
 	return {
 		capabilities: { fullDuplex: false, bargeIn: false },
+		canAnnounce,
 		playing: () => utterances.size > 0,
 		async start(options) {
 			convId = options.convId;
@@ -360,6 +389,9 @@ function webSpeech(deps, out) {
 			recognition = createKoreanRecognition(deps.SpeechRecognition, { continuous: true, interimResults: true });
 			recognition.onresult = (event) => {
 				if (!listening) return;
+				const wasInterim = interim;
+				// Non-final results form the tail of the current list and can disappear.
+				interim = event.results.length > 0 && !event.results[event.results.length - 1].isFinal;
 				for (let i = event.resultIndex; i < event.results.length; i += 1) {
 					const result = event.results[i];
 					const text = result[0].transcript.trim();
@@ -372,6 +404,7 @@ function webSpeech(deps, out) {
 				}
 				if (timer !== null) deps.clearTimer(timer);
 				if (fragments.length) timer = deps.setTimer(flush, SPEECH_PAUSE_MS);
+				else if (wasInterim && !interim) quiet();
 			};
 			recognition.onerror = (event) => {
 				if (FATAL_RECOGNITION_ERRORS.has(event.error)) stop(undefined, event.error);
@@ -379,8 +412,11 @@ function webSpeech(deps, out) {
 			recognition.onend = () => {
 				listening = false;
 				aborting = false;
+				const abandoned = interim && !fragments.length;
+				interim = false;
 				flush();
 				listen();
+				if (abandoned) quiet();
 			};
 			listen();
 			out.emit(LISTENING);
@@ -396,21 +432,22 @@ function webSpeech(deps, out) {
 			return () => {
 				cardActive = false;
 				listen();
+				quiet();
 			};
 		},
 		async sendText(text, turnId) {
+			replies += 1;
 			const reply = await postTurn(deps, out, convId, text, turnId);
-			if (!reply) return false;
-			// A turn the server merged into a later one has nothing to say: listening goes on.
-			if (!reply.say) {
-				out.emit(LISTENING);
-				return true;
-			}
-			out.emit({ type: "assistant_text", text: reply.say, final: true });
-			say(reply.say);
-			return true;
+			if (reply?.say) out.emit({ type: "assistant_text", text: reply.say, final: true, pendingSpeech: true });
+			replies -= 1;
+			if (reply?.say) say(reply.say);
+			else if (!replies && !utterances.size && !stopped) out.emit(LISTENING, true);
+			return reply !== null;
 		},
 		say,
+		announce(text) {
+			return canAnnounce() ? say(text) : false;
+		},
 		toolResult() {},
 	};
 }
@@ -515,6 +552,7 @@ function openAiLive(deps, out) {
 
 	return {
 		suspendInput: () => pauseTracks(stream),
+		echoesAnnouncements: true,
 		playing: () => replyTimer !== null && !gate,
 		capabilities: { fullDuplex: true, bargeIn: true },
 		async start({ convId, dictation: card = false }) {
@@ -565,6 +603,14 @@ function openAiLive(deps, out) {
 				openGate();
 			}
 			return send(openAiTypedText(text));
+		},
+		announce(text) {
+			if (done || dictation || !send(openAiAnnouncement(text))) return false;
+			if (gate) {
+				clearReply();
+				openGate();
+			}
+			return true;
 		},
 		toolResult(id, result) {
 			if (!openAiToolResult(id, result).every(send)) out.emit({ type: "error", code: "not_connected" });
@@ -703,6 +749,7 @@ function geminiLive(deps, out) {
 
 	return {
 		suspendInput: () => pauseTracks(stream),
+		echoesAnnouncements: true,
 		playing: () => playing.length > 0,
 		capabilities: { fullDuplex: false, bargeIn: false },
 		async start(options) {
@@ -742,6 +789,11 @@ function geminiLive(deps, out) {
 			gated = false;
 			return send(geminiText(text));
 		},
+		announce(text) {
+			if (done || dictation || !send(geminiAnnouncement(text))) return false;
+			gated = false;
+			return true;
+		},
 		toolResult(id, result) {
 			if (!send(geminiToolResponse(id, toolNames.get(id), result))) out.emit({ type: "error", code: "not_connected" });
 		},
@@ -762,9 +814,9 @@ export function createVendor(kind, deps) {
 	const listeners = new Set();
 	let state = null;
 	const out = {
-		emit(event) {
+		emit(event, repeat = false) {
 			if (event.type === "state") {
-				if (event.state === state && !event.reason) return;
+				if (event.state === state && !event.reason && !repeat) return;
 				state = event.state;
 			}
 			for (const listener of listeners) listener(event);
@@ -772,6 +824,7 @@ export function createVendor(kind, deps) {
 	};
 	return {
 		say() {},
+		echoesAnnouncements: false,
 		...factory(deps, out),
 		on(listener) {
 			listeners.add(listener);

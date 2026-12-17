@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+	openAiAnnouncement,
+	geminiAnnouncement,
 	mapOpenAiEvent,
 	openAiToolResult,
 	openAiTypedText,
@@ -86,6 +88,23 @@ test("openAiTypedText appends thinking with no delegation", () => {
 		type: "session.thinking.append",
 		delegation_id: null,
 		content: "I'm not feeling great.",
+	});
+});
+
+test("GPT-Live announces the chief answer as undelegated commentary", () => {
+	assert.deepEqual(openAiAnnouncement("첫 \"답\"\n다음"), {
+		type: "session.commentary.append",
+		delegation_id: null,
+		content: "[총괄의 답] 첫 \"답\"\n다음",
+	});
+});
+
+test("Gemini announces the chief answer as one complete user turn", () => {
+	assert.deepEqual(geminiAnnouncement("첫 \"답\"\n다음"), {
+		clientContent: {
+			turns: [{ role: "user", parts: [{ text: "[총괄의 답] 첫 \"답\"\n다음" }] }],
+			turnComplete: true,
+		},
 	});
 });
 

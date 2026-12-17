@@ -20,6 +20,7 @@ const headId = "qa-head";
 const firstId = "qa-first";
 const secondId = "qa-second";
 const chiefId = "qa-chief";
+const inquiryAnswer = "금요일에 출시하세요.\n목요일에 QA를 마치세요.\n";
 const criteria = ["Prepare the fixture", "Record the result"];
 const reviseText = "Name the week goal after the release check.";
 const surveyReport = {
@@ -290,12 +291,25 @@ function textOf(message) {
 	return typeof message?.content === "string" ? message.content : (message?.content ?? []).map((part) => part.text ?? "").join("");
 }
 
+const LAUNCH_TOKEN = /^org-(?:docket k|order w)-[a-z0-9-]+$/;
+const textParts = (message) => (typeof message?.content === "string" ? [message.content] : (message?.content ?? []).map(({ text }) => text));
+const blocksOf = (parts) => JSON.stringify(parts.map((part) => part?.slice(0, 240)));
+
 function launchToken(message) {
-	const parts = typeof message?.content === "string" ? [message.content] : (message?.content ?? []).map(({ text }) => text);
+	const parts = textParts(message);
 	// The engine inserts its own context and first-launch guidance as separate text blocks.
-	const tokens = parts.filter((text) => /^org-(?:docket k|order w)-[a-z0-9-]+$/.test(text));
-	assert.equal(tokens.length, 1, `Expected one stand-alone launch token in the user message (blocks: ${JSON.stringify(parts.map((part) => part?.slice(0, 240)))})`);
+	const tokens = parts.filter((text) => LAUNCH_TOKEN.test(text));
+	assert.equal(tokens.length, 1, `Expected one stand-alone launch token in the user message (blocks: ${blocksOf(parts)})`);
 	return tokens[0];
+}
+
+/** Since omo 5.1.135 the engine adds user messages of its own at tool boundaries (task guidance in an `<omo-...>` block). They are not prompts. */
+function isEngineNotice(message) {
+	if (message.role !== "user") return false;
+	const parts = textParts(message);
+	if (parts.some((text) => LAUNCH_TOKEN.test(text))) return false;
+	assert(parts.length > 0 && parts.every((text) => /^<omo-[a-z-]+>/.test(text ?? "")), `Unexpected user message without a launch token (blocks: ${blocksOf(parts)})`);
+	return true;
 }
 
 function reflectionAttachment(message, memoryRoot) {
@@ -573,11 +587,11 @@ async function runQa({ root, paths, env }) {
 		else children.get(pid)?.kill();
 		await children.get(pid)?.exited;
 	}
-	async function api(route, body) {
+	async function api(route, body, timeoutMs = 10_000) {
 		if (fault) throw fault;
 		const response = await fetch(endpoint + route, {
 			...(body ? { method: "POST", headers: { "content-type": "application/json", "x-inbox": "1" }, body: JSON.stringify(body) } : {}),
-			signal: AbortSignal.timeout(10_000),
+			signal: AbortSignal.timeout(timeoutMs),
 		});
 		const data = await response.json();
 		assert(response.ok, `${route}: ${response.status} ${JSON.stringify(data)}`);
@@ -667,13 +681,15 @@ async function runQa({ root, paths, env }) {
 						wake();
 						return streamingReply(null, `reflection_${reflections.length}`, true);
 					}
-					const first = launchToken(users[0]);
-					const user = users.at(-1);
+					const messages = body.messages.filter((message) => !isEngineNotice(message));
+					const prompts = messages.filter((message) => message.role === "user");
+					const first = launchToken(prompts[0]);
+					const user = prompts.at(-1);
 					const token = launchToken(user);
 					assert.equal(first, token, "Session carried different initial and current launch tokens");
-					const resumed = users.length > 1;
+					const resumed = prompts.length > 1;
 					const [, subject, subjectId] = /^org-(docket|order) ([a-z0-9-]+)$/.exec(token);
-					const latest = body.messages.at(-1);
+					const latest = messages.at(-1);
 					const entry = { messages: body.messages, tools: body.tools, token, latest, first, resumed };
 					requests.push(entry);
 					assert(body.tools.some((tool) => tool.function?.name === "eval"), "First persona did not offer eval");
@@ -722,6 +738,13 @@ async function runQa({ root, paths, env }) {
 								profileRun.facts = record.facts;
 								action = "profile-learn";
 								tool = callCli([["owner", "learn", "--file", file]], "File what was learned about the owner");
+							} else if (record.kind === "inquiry") {
+								const file = path.join(root, `${record.id}-answer.txt`);
+								action = "inquiry";
+								tool = evalCall([
+									[node, "-e", "require('node:fs').writeFileSync(process.argv[1], process.argv[2])", file, inquiryAnswer],
+									[node, cli, "org", "inquiry", "answer", record.id, "--file", file],
+								], "Write the chief's answer and file it from this docket's session");
 							} else if (record.kind === "weekplan") {
 								const { week, proposal } = record.facts;
 								const placements = proposal.placements.map(({ org: team, goalId, start, end }) => ({ org: team, goalId, start, end }));
@@ -919,7 +942,7 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 			NO_PROXY: `127.0.0.1:${port},127.0.0.1:${engineServer.port},127.0.0.1:${screenServer.port}`,
 			SCREENPIPE_API_KEY: screenKey,
 		});
-		const config = { v: 1, port, summary: { enabled: false } };
+		const config = { v: 1, port, orgLaunch: { mode: "headless" }, summary: { enabled: false } };
 		json(path.join(inbox, "config.json"), config);
 		json(path.join(inbox, "app", "source.json"), { channel: "checkout", source: repo });
 		const engineConfig = { telemetry: { enabled: false } };
@@ -1186,7 +1209,8 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 			record.kind === "spawn" && record.args.includes(`org-order ${workId}`)));
 		assert.equal(path.resolve(launched.cwd), path.resolve(role.home));
 		assert(systemOf(ord).includes(marker("persona", firstId, "role")));
-		assert(systemOf(ord).includes(`AGENT_ID: ${role.memoryId}`));
+		assert(systemOf(ord).includes(`AGENT_ID: ${role.memoryId}`),
+			`E2: expected AGENT_ID ${role.memoryId}; the first role order request has ${(systemOf(ord).match(/AGENT_ID: \S+/g) ?? []).join(", ") || "none"} (${requests.filter(({ token }) => token === ord.token).length} requests for it)`);
 		pass(2, "headless role order ran in its home with its charter and memory ID");
 		const catalog = loadCatalog();
 		const chosen = skills.map((name) => skillOf(catalog, name));
@@ -1527,6 +1551,36 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 		pass("P9", `goal set through the CLI led to weekplan docket ${weekDocket.id}; the chief filed ${chiefItems.length} chief placements inside active, non-quiet hours of here, clear of the owner's item, at most 30 minutes a day`);
 		console.log(`Calendar receipt ${JSON.stringify(chiefItems)}`);
 
+		const convId = "qa-inquiry";
+		const intent = "QA 앱 출시 날짜를 추천해 주세요";
+		const askChief = (id) => api("/api/live/tool", { convId, id, name: "ask_chief", args: { intent } });
+		const handover = await askChief("launch");
+		assert.deepEqual([handover.ok, handover.speech], [true, `총괄에게 넘겼습니다: ${intent}`]);
+		const { id: inquiryId } = handover.inquiry;
+		const answerTurn = await check("chief files the inquiry answer", () => followUp("inquiry"));
+		const inquiry = answerTurn.record;
+		assert.deepEqual([inquiry.id, inquiry.personaId, inquiry.state, inquiry.facts.intent], [inquiryId, chiefId, "launched", intent]);
+		assert(scopedRead(inquiryId, inquiry.sessionId));
+		assert(serverRecords.some((r) => r.kind === "command" && r.verb === "inquiry.answer" && r.sessionId === inquiry.sessionId && r.ok));
+		assert(textOf(answerTurn.latest).split(/\r?\n/).includes(`ok ${inquiryId}`));
+		const answered = await docketRecord(inquiryId);
+		assert.deepEqual([answered.state, answered.result], ["done", inquiryAnswer]);
+		const hold = () => api("/api/live/inquiries", { convId, known: [] }, 35_000);
+		const { items } = await hold();
+		assert.equal(items.length, 1);
+		assert.deepEqual([items[0].id, items[0].state, items[0].turnId], [inquiryId, "answered", `chief-${inquiryId}-answered`]);
+		assert.deepEqual(items[0].card.lines, [intent, ...inquiryAnswer.trimEnd().split("\n")]);
+		await cmd("inquiry.heard", { docketId: inquiryId, state: "answered" });
+		assert.deepEqual(await hold(), { items: [] });
+		pass("I1", `chief read ${inquiryId}, filed its full answer through the CLI and the next hold after inquiry.heard returned no items`);
+
+		await cmd("budget.set", { id: chiefId, usd: 0 });
+		const beforeRefusal = dockets().map(({ id }) => id).sort();
+		const denied = await askChief("over-budget");
+		assert.deepEqual([denied.ok, denied.code], [false, "chief_budget"]);
+		assert.deepEqual(dockets().map(({ id }) => id).sort(), beforeRefusal);
+		pass("I2", "a zero chief budget refused ask_chief with chief_budget and created no docket");
+
 		// Privacy: no planted marker anywhere the run stored, logged, sent or committed.
 		const found = [];
 		const scan = (where, text) => {
@@ -1558,7 +1612,7 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 
 		assert.equal(notices("owner:briefing"), 1, "P11: a second owner briefing reached the inbox");
 		pass("P11", "still exactly one owner:briefing notice at the end of the run");
-		assert.equal(expectedReceipt.size, 36);
+		assert.equal(expectedReceipt.size, 38);
 	} catch (error) {
 		if (error instanceof InboxIsolationError) throw error;
 		console.error(`Recent fake turns: ${JSON.stringify(requests.slice(-5).map(({ token, action, latest }) =>
@@ -1600,7 +1654,7 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 			console.log(`Process receipt ${JSON.stringify(processReceipt.map(({ pid, exe, stopped, code }) => ({ pid, exe: path.basename(exe), stopped, code })))}; run folder removed=${!fs.existsSync(root)}`);
 		}
 	}
-	console.log(`${expectedReceipt.size}/36 checks passed`);
+	console.log(`${expectedReceipt.size}/38 checks passed`);
 }
 
 try {

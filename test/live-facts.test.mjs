@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { greetingText, liveFacts, overviewCard, overviewSpeech } from "../src/live-facts.mjs";
+import { chiefLines, greetingText, liveFacts, overviewCard, overviewSpeech } from "../src/live-facts.mjs";
 
 const NOW = Date.UTC(2026, 11, 14, 6, 4); // 2026-12-14 15:04 KST, Monday
 const TZ = "+09:00";
@@ -321,4 +321,64 @@ test("live facts never render the owner routine count table, channel counts or s
 		routine: { ...OWNER.routine, table: [[985124]], channels: [{ id: "RawChannelId", total: 985125 }] },
 	};
 	assert.equal(render(makeState({ owner: extras })), render(state));
+});
+
+function makeChiefState() {
+	const state = makeState();
+	state.personas[0] = { ...state.personas[0], model: "anthropic-subscription/claude-opus-5-5", thinking: "high" };
+	state.chief = {
+		open: [
+			{ id: "k-1", kind: "inquiry", state: "launched", createdAt: NOW - 200000, launchedAt: NOW - 130000, intent: "이번 주 일정 검토" },
+			{ id: "k-2", kind: "profile", state: "queued", createdAt: NOW - 60000, launchedAt: null, intent: null },
+		],
+		recent: [
+			{ id: "k-3", intent: "예산 점검", state: "answered", at: NOW - 180000 },
+			{ id: "k-4", intent: "채용 의견", state: "unanswered", at: NOW - 60000 },
+		],
+	};
+	return state;
+}
+
+const CHIEF_LINES = [
+	"본 세션 모델: claude-opus-5-5 (anthropic-subscription), 생각 깊이 high",
+	'하는 일: 요청 "이번 주 일정 검토" (2분째)',
+	"기다리는 일: 소유자 프로필 정리 (1분째)",
+	'끝난 요청: "예산 점검" 답함 (3분 전)',
+	'끝난 요청: "채용 의견" 답하지 못함 (1분 전)',
+];
+
+test("the [총괄] block names the chief session's model, what it works on with minutes, and ended requests", () => {
+	const lines = liveFacts({ state: makeChiefState(), runtime: makeRuntime(), timing: null, nowMs: NOW, tz: TZ }).split("\n");
+	const at = lines.indexOf("[총괄]");
+	assert.ok(at > lines.indexOf("[조직]") && at < lines.indexOf("[실행]"));
+	assert.deepEqual(lines.slice(at, at + 1 + CHIEF_LINES.length), ["[총괄]", ...CHIEF_LINES]);
+});
+
+test("with nothing open the [총괄] block says so", () => {
+	const state = makeChiefState();
+	state.chief = { open: [], recent: [] };
+	const lines = liveFacts({ state, runtime: makeRuntime(), timing: null, nowMs: NOW, tz: TZ }).split("\n");
+	const at = lines.indexOf("[총괄]");
+	assert.ok(at >= 0);
+	assert.deepEqual(lines.slice(at, at + 3), ["[총괄]", CHIEF_LINES[0], "하는 일: 없음"]);
+});
+
+test("without state.chief there is no [총괄] block", () => {
+	for (const chief of [null, undefined]) {
+		const state = { ...makeChiefState(), chief };
+		const lines = liveFacts({ state, runtime: makeRuntime(), timing: null, nowMs: NOW, tz: TZ }).split("\n");
+		assert.equal(lines.includes("[총괄]"), false);
+	}
+});
+
+test("chiefLines is exported and gives the same lines without the header", () => {
+	const state = makeChiefState();
+	assert.deepEqual(chiefLines(state, NOW), CHIEF_LINES);
+	assert.deepEqual(chiefLines({ ...state, chief: null }, NOW), []);
+	const noModel = makeChiefState();
+	noModel.personas[0] = { ...noModel.personas[0], model: null };
+	assert.deepEqual(chiefLines(noModel, NOW), CHIEF_LINES.slice(1));
+	const noDepth = makeChiefState();
+	noDepth.personas[0] = { ...noDepth.personas[0], thinking: undefined };
+	assert.equal(chiefLines(noDepth, NOW)[0], CHIEF_LINES[0].replace(/, 생각 깊이 .*$/u, ""));
 });

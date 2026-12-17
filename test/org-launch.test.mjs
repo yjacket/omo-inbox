@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { createOrgLauncher, planOrgLaunch } from "../src/org-launch.mjs";
-import { makeTmpHome } from "./helpers/tmp-home.mjs";
+import { makeLaunchHome as makeTmpHome } from "./helpers/org-launch-home.mjs";
 
 const SID = "01a251cf-27c2-7026-ba08-666d36ea5b73";
 const WT = "C:\\bin\\wt.exe";
@@ -31,7 +31,7 @@ function setup(t, { env = {}, files = [WT, OMO], pidAlive = () => false, pidComm
 		if (cmd === WT || cmd === "taskkill") queueMicrotask(() => child.emit("close", exitCode));
 		return child;
 	};
-	const deps = { env: { PATH: "C:\\bin;", ...env }, home: tmp.home, orgHome: path.dirname(tmp.home), exists: (p) => files.includes(p), spawnImpl, pidAlive, pidCommandLine, now: () => 1000 };
+	const deps = { ...tmp.config, env: { PATH: "C:\\bin;", ...env }, home: tmp.home, orgHome: path.dirname(tmp.home), exists: (p) => files.includes(p), spawnImpl, pidAlive, pidCommandLine, now: () => 1000 };
 	const spec = (extra) => ({ runtime: "tab", cwd: tmp.home, sessionId: SID, resume: false, model: "provider/model-1", thinking: "high", name: "Head", message: "org-order w-261207-abc123", ...extra });
 	const plan = (extra) => planOrgLaunch(spec(extra), { env: deps.env, exists: deps.exists, isDir: () => true });
 	return { home: tmp.home, deps, launcher: createOrgLauncher(deps), spawned, spec, plan, runFile: path.join(tmp.home, "data", "org-runs", `${SID}.json`) };

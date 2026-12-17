@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { greetingText, liveFacts, overviewCard, overviewSpeech } from "./live-facts.mjs";
+import { FACT_LABELS, greetingText, liveFacts, overviewCard, overviewSpeech } from "./live-facts.mjs";
+import { createLiveInquiry, INQUIRY_TOOLS } from "./live-inquiry.mjs";
 import { redact } from "./redact.mjs";
 import { shapeSpeech } from "./org/digest.mjs";
 import { dueText, readback } from "./org/intake.mjs";
@@ -54,8 +55,9 @@ const REPLY_MARK = REPLY_FORMAT.slice(0, REPLY_FORMAT.indexOf("]") + 1);
 const BRAIN_RULES = [
 	"## 서버 응답 생성 규칙",
 	"입력은 대화 기록입니다. 마지막 owner 발화에 대한 음성 합성용 JSON을 만드세요. assistant 기록은 이미 읽은 말이며 출력 양식이 아닙니다.",
-	"[나], [조직], [소유자], [실행], [시각]과 도구 결과로 답하고, 거기 없는 것은 모른다고 하세요. 원인, 숫자, 이름을 지어내지 않습니다.",
+	"[나], [조직], [총괄], [소유자], [실행], [시각]과 도구 결과로 답하고, 거기 없는 것은 모른다고 하세요. 원인, 숫자, 이름을 지어내지 않습니다.",
 	"이름과 역할은 [나]에 적힌 그대로이고, 다른 비서나 모델이라고 하지 않습니다. 모델을 물으면 두뇌 모델 줄의 괄호 앞 이름을 그대로 말하세요.",
+	"총괄 본 세션의 모델을 물으면 [총괄]의 본 세션 모델 줄에서 답하세요.",
 	"[나]는 당신(총괄비서)이고 [소유자]는 지금 말하는 상대입니다. 상대를 부를 때 [나]의 이름을 쓰지 않습니다. [소유자]의 이름이 모름이면 이름 없이 말합니다.",
 	"느리다고 하거나 왜 느렸는지 물으면 [실행]의 직전 답 줄에 적힌 대기와 모델 시간을 초 숫자 그대로 말하고, 원인은 기록에 없으니 모른다고 말합니다. 직전 답 줄이 없으면 걸린 시간도 모른다고 말합니다.",
 	"이미지 생성, 파일 생성과 웹 검색은 금지합니다. next_item은 소식, 보고, 기다리는 일을 요청할 때만 씁니다.",
@@ -90,6 +92,7 @@ const TOOLS = [
 	["say_to_session", "Draft a message to an inbox session; only the card sends it.", { thread: str, text: str }, ["thread", "text"]],
 	["show", "Show a card on the screen.", { title: str, lines: { type: "array", items: str }, href: str }, ["title", "lines"]],
 	["proposal_signal", "Record how the owner reacted to a decision.", { proposalId: str, signal: str }, ["proposalId", "signal"]],
+	...INQUIRY_TOOLS,
 ];
 const TOOL_NAMES = TOOLS.map(([name]) => name);
 
@@ -169,7 +172,7 @@ function objectAt(text, start) {
 }
 
 /** The reply object of a model answer: the first JSON object that holds `say` or `tool`. Text around it is left out. */
-function parseReply(text) {
+export function parseReply(text) {
 	for (let start = text.indexOf("{"); start >= 0; start = text.indexOf("{", start + 1)) {
 		const value = objectAt(text, start);
 		if (value && (Object.hasOwn(value, "say") || Object.hasOwn(value, "tool"))) return value;
@@ -186,6 +189,65 @@ function looseSay(text) {
 	} catch {
 		return "";
 	}
+}
+
+/** An answer never starts with the label of a fact block such as `[총괄]`: that is a heading of the facts, not speech. */
+function unlabeled(say) {
+	if (typeof say !== "string") return say;
+	const text = say.trimStart();
+	const label = Object.values(FACT_LABELS).find((value) => text.startsWith(value));
+	if (!label) return say;
+	const rest = text.slice(label.length);
+	// A heading ("[총괄] …") goes; a label used as a word ("[총괄]에는 …") keeps the word without its brackets.
+	return /^(?:[\s:：]|$)/u.test(rest) ? rest.replace(/^[\s:：]+/u, "") : label.slice(1, -1) + rest;
+}
+
+const FIRST_PERSON = /(?:^|\s)(?:제가|저는|내가|나는|저희가|저희는|우리가|우리는)(?=\s|$)/u;
+const ROLE_END = /(?:팀장|리더|담당자|팀원|직원|컨설턴트|님|씨)$/u;
+// Abstract subjects and adverbs in 이 that name nobody who acted.
+const NO_ACTOR = /^(?:이것|그것|저것|무엇|뭐|상황|문제|계획|일정|요청|질문|내용|안건|건|부분|답|결과|시간|초안|검토|작업|같|많|깊|굳|새로|일일)$/u;
+const CONNECTIVE = /(?:서|고|니|니까|면|지만|는데|며|도록|해)$/u;
+
+/**
+ * Who the words before a statement's object name as its actor: the speaker, someone else, or nobody.
+ * A heuristic over particles, not a parser: a name of the organization counts with any particle, another word only
+ * with a subject particle, and a subject followed by a connective belongs to a clause of its own ("상황이 급해서 …").
+ */
+function actorIn(prefix, actors) {
+	if (FIRST_PERSON.test(prefix)) return "self";
+	const words = prefix.trim().split(/\s+/u).filter(Boolean);
+	for (const [index, word] of words.entries()) {
+		const [, stem, particle] = /^(.+?)(께서|이|가|은|는)$/u.exec(word) ?? [];
+		if (!stem) continue;
+		const known = actors.includes(stem) || ROLE_END.test(stem);
+		if (!known && (particle === "은" || particle === "는" || NO_ACTOR.test(stem))) continue;
+		if (words.slice(index + 1).some((later) => CONNECTIVE.test(later))) continue;
+		return "other";
+	}
+	return null;
+}
+
+export function claimsWithoutTool(say, actors = []) {
+	const claims = new Set();
+	// Quoted titles can contain sentence punctuation or even a whole claim.
+	const text = say.replace(/“[^”\r\n]*”|‘[^’\r\n]*’|"[^"\r\n]*"|'[^'\r\n]*'|「[^」\r\n]*」|『[^』\r\n]*』/gu, "…");
+	for (const part of text.split(/[\r\n]|(?<=[.!?．。！？])(?=\s|$)/u)) {
+		// Keep question marks so even "전달했어요?" is not a receipt.
+		const sentence = part.trim().replace(/[.!．。！]+$/u, "").trimEnd();
+		const verbs = /(?:(?<draft>(?:만들었|작성했|준비했)(?:습니다|어요))|(?:넘겼|넘기겠|(?:부탁|전달|요청)했|맡겼)(?:습니다|어요)|넘길게요)(?=$|: )|(?:넘겼|(?:부탁|전달|요청)했|맡겼)(?:습니다만|지만|는데|으니까|으니|고|으며)(?=[\s,])/gu;
+		for (const verb of sentence.matchAll(verbs)) {
+			const before = sentence.slice(0, verb.index);
+			if (/\s(?:안|못)\s*$/u.test(before)) continue;
+			if (verb.groups.draft) {
+				if (before.includes("초안") && actorIn(before, actors) !== "other") claims.add("draft");
+			} else {
+				// A subject inside the request itself ("총괄에게 계획이 맞는지 …") is not the one handing it over.
+				const chief = before.search(/총괄(?:에게|께|한테)/u);
+				if (chief >= 0 && actorIn(before.slice(0, chief), actors) !== "other") claims.add("handover");
+			}
+		}
+	}
+	return claims;
 }
 
 const numberPattern = /[+−-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)/g;
@@ -239,6 +301,11 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 
 	const speak = (text) => shapeSpeech(String(text ?? ""), { ...policy().voice, speakable }).speech;
 	const refused = (code, text = SPEECH[code] ?? SPEECH.failed) => ({ ok: false, code, speech: speak(text) });
+	const relay = createLiveInquiry({
+		org, command, now, resumeMs: RESUME_MS, watchMs: WATCH_MS, setTimer, clearTimer, model, policy, speak, refused,
+		replyText: (text) => parseReply(text)?.say ?? looseSay(text),
+		serial, loadState, readTurns, record, saveState: (convId, state) => writeJsonIfChanged(stateFile(convId), state),
+	});
 
 	// A read-back is never shortened: the whole sentence, scrubbed only, or null when voice cannot carry it
 	// (longer than maxChars, or altered by the scrub).
@@ -516,6 +583,10 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		if (name === "show") return { ok: true, speech: "", card: { title: args.title, lines: args.lines, href: args.href ?? null } };
 		if (!org.exists()) return refused("org_off");
 		switch (name) {
+			case "ask_chief":
+				return relay.ask(convId, id, args.intent);
+			case "chief_status":
+				return relay.status();
 			case "org_status": {
 				const status = await org.query.state();
 				const open = Object.entries(status.counts ?? {}).filter(([key]) => key !== "done" && key !== "cancelled").reduce((sum, [, count]) => sum + count, 0);
@@ -646,37 +717,66 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	}
 
 	/** Answers one owner text; `timing` gathers the brain's calls and their milliseconds. */
+	/** The names a report can be about: the organization's personas and teams. */
+	async function actorNames() {
+		if (!org.exists()) return [];
+		const { personas = [], orgs = [] } = await org.query.state();
+		return [...personas, ...orgs].map(({ name }) => name).filter((name) => typeof name === "string" && name);
+	}
+
 	async function brain(convId, state, turnId, text, context, timing) {
 		const request = brainRequest();
 		let prompt = [...context, `owner: ${text}`].filter(Boolean).join("\n\n");
 		const cards = [];
 		let last = null;
+		let corrected = false;
 		let closedDecision;
 		const result = (say) => ({ say, cards, ...(closedDecision ? { closedDecision } : {}) });
-		for (let hop = 0; ; hop += 1) {
+		for (let hop = 0; ; ) {
 			const reply = await model.complete({ purpose: "intake", ...request, prompt: `${prompt}\n${REPLY_FORMAT}`, warm: true });
 			timing.calls += 1;
 			timing.modelMs += reply.ms ?? 0;
 			if (!reply.ok) {
+				if (corrected) return result(speak(SPEECH.failed));
 				if (hop === 0) last = await fallback(convId, state, turnId, text);
 				if (last?.card) cards.push(last.card);
 				closedDecision = last?.closedDecision ?? closedDecision;
-				return result(last?.speech ?? "");
+				return result(last?.speech || speak(last?.ok ? SPEECH.done : SPEECH.failed));
 			}
 			// The model may repeat the reminder it was given; from its first token to the end of that line is never part of its answer.
 			const written = reply.text.split("\n").map((line) => line.split(REPLY_MARK)[0]).join("\n");
 			const parsed = parseReply(written);
-			const say = parsed ? parsed.say : looseSay(written);
+			const say = unlabeled(parsed ? parsed.say : looseSay(written));
 			const wanted = isPlain(parsed?.tool) && typeof parsed.tool.name === "string" ? parsed.tool : null;
 			if (!wanted || hop === MAX_HOPS) {
-				if (typeof say === "string" && say) return result(speak(say));
-				// Nothing to say: the tool's own words. A reply that was no JSON object and held no words is a failure, not silence.
-				return result(last?.speech ?? (parsed ? "" : speak(SPEECH.failed)));
+				// What will be heard decides: an answer that shapes to no speech is as empty as no answer.
+				const spoken = typeof say === "string" ? speak(say).trim() : "";
+				if (spoken) {
+					const claims = claimsWithoutTool(say, /총괄(?:에게|께|한테)|초안/u.test(say) ? await actorNames() : []);
+					// A hand-over statement is true with an open request of this talk, may mean one that just ended, and is false with none.
+					const backing = claims.has("handover") ? await relay.backing(convId) : "open";
+					const noDraft = claims.has("draft") && !state.draft;
+					const missing = [...(backing === "open" ? [] : ["ask_chief"]), ...(noDraft ? ["draft_instruction"] : [])];
+					if (!missing.length) return result(spoken);
+					if (corrected) return result(!noDraft && backing === "recent" ? spoken : speak(SPEECH.failed));
+					corrected = true;
+					prompt += `\n${missing.join(", ")} 도구를 호출하지 않았습니다. 지금 호출하거나 하지 않았다고 분명히 말하세요. 이미 끝난 요청을 말한 것이면 그렇게 말하세요.`;
+					continue;
+				}
+				// Nothing to say: the tool's own words. Without any, silence is never an answer: an empty reply object is asked
+				// again once, and a reply that was no JSON object and held no words is a failure at once.
+				// After a tool the model is not asked again (the tool must not run twice): its words, or that it was done.
+				if (last) return result(last.speech || speak(last.ok ? SPEECH.done : SPEECH.failed));
+				if (!parsed || corrected) return result(speak(SPEECH.failed));
+				corrected = true;
+				prompt += "\n답이 비어 있습니다. 도구를 호출하거나 한 문장으로 답하세요.";
+				continue;
 			}
 			last = await runTool(convId, state, { id: `${turnId}-${hop}`, name: wanted.name, args: wanted.args });
+			hop += 1;
 			if (last.card) cards.push(last.card);
 			closedDecision = last.closedDecision ?? closedDecision;
-			if (last.draft || last.code === "needs_tap" || last.closedDecision) return result(last.speech);
+			if (wanted.name === "ask_chief" || last.draft || last.code === "needs_tap" || last.closedDecision) return result(last.speech);
 			prompt += `\n\ntool ${wanted.name}: ${JSON.stringify(last)}`;
 		}
 	}
@@ -874,6 +974,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 
 	// A server that stops answers every held watch at once, so none keeps its connection open.
 	function close() {
+		relay.close();
 		for (const entry of [...watchers]) entry.settle({ vendorAllowed: stillAllowed(entry) });
 	}
 
@@ -904,8 +1005,10 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		const shown = new Set(Object.values(state.tools).map(({ card }) => card?.decision?.id).filter(Boolean));
 		for (const id of Object.keys(state.decisions)) shown.add(id);
 		const decisions = (await Promise.all([...shown].map((id) => decisionCard(id)))).filter(Boolean);
-		return { turns: readTurns(convId), draft: state.draft, topic: await topicOf(), decisions, decision: decisions.at(-1) ?? null };
+		const inquiries = await relay.history(convId, state);
+		return { turns: readTurns(convId), inquiries, draft: state.draft, topic: await topicOf(), decisions, decision: decisions.at(-1) ?? null };
 	}
 
-	return { choose, inputVendors, models, session, sessionEnded, tool, appendTurn, turn, greet, watch, policyChanged, draftClosed, conversation, close };
+	const { inquiries, inquiriesChanged } = relay;
+	return { choose, inputVendors, models, session, sessionEnded, tool, appendTurn, turn, greet, watch, policyChanged, draftClosed, conversation, inquiries, inquiriesChanged, close };
 }

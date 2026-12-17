@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { cardDictation, createVendor } from "../web/live-vendors.js";
+import * as proto from "../web/live-proto.js";
 import { initialState, reduce } from "../web/live-core.js";
 
 const LIMITS = { idleEndMin: 5, maxSessionMin: 30, rate: 1 };
@@ -188,7 +189,7 @@ function openAiDeps(net) {
 	return deps({ fetch: net.fetch, getUserMedia: async () => makeStream(), RTCPeerConnection: FakePeer, Audio: FakeAudio });
 }
 
-async function startOpenAi() {
+async function startOpenAi({ open = true } = {}) {
 	const net = fakeFetch({ "/api/live/session": { status: 200, body: { vendor: "openai-live", sdp: "answer-sdp", limits: LIMITS } } });
 	const microphone = [];
 	const d = deps({
@@ -205,7 +206,7 @@ async function startOpenAi() {
 	await vendor.start({ convId: "c1", instructions: "", tools: [], voice: null, limits: LIMITS });
 	const peer = FakePeer.last;
 	const channel = peer.channels[0];
-	channel.open();
+	if (open) channel.open();
 	return { vendor, events, peer, channel, net, microphone, clock: d.clock };
 }
 
@@ -239,6 +240,18 @@ test("openai-live sendText resolves true on an open channel and false before it 
 	assert.equal(channel.sent.at(-1).type, "session.thinking.append");
 	channel.readyState = "closing";
 	assert.equal(await vendor.sendText("hello", "t2"), false);
+});
+
+test("openai-live announces once only on an open channel in a running talk", async () => {
+	const { vendor, channel } = await startOpenAi({ open: false });
+	assert.equal(vendor.announce("early"), false);
+	assert.deepEqual(channel.sent, []);
+	channel.open();
+	assert.equal(vendor.announce("x"), true);
+	assert.deepEqual(channel.sent, [proto.openAiAnnouncement("x")]);
+	channel.receive({ type: "session.closed" });
+	assert.equal(vendor.announce("late"), false);
+	assert.deepEqual(channel.sent, [proto.openAiAnnouncement("x")]);
 });
 
 test("openai-live ends itself with reason idle after idleEndMin without owner speech", async () => {
@@ -521,7 +534,7 @@ class FakeWorkletNode {
 	disconnect() {}
 }
 
-async function startGemini() {
+async function startGemini({ open = true } = {}) {
 	FakeSocket.all = [];
 	let microphone;
 	let n = 0;
@@ -544,7 +557,7 @@ async function startGemini() {
 	const vendor = createVendor("gemini-live", d);
 	const events = collect(vendor);
 	await vendor.start({ convId: "c2", instructions: "", tools: [], voice: null, limits: LIMITS });
-	FakeSocket.all[0].open();
+	if (open) FakeSocket.all[0].open();
 	return { vendor, events, net, clock: d.clock, microphone };
 }
 
@@ -555,6 +568,19 @@ test("gemini-live posts convId and kind, opens the socket with the token and sen
 	const socket = FakeSocket.all[0];
 	assert.match(socket.url, /^wss:\/\/example\.invalid\/live\?access_token=tok1$/);
 	assert.deepEqual(Object.keys(socket.sent[0]), ["setup"]);
+});
+
+test("gemini-live announces once only on an open socket in a running talk", async () => {
+	const { vendor } = await startGemini({ open: false });
+	const socket = FakeSocket.all[0];
+	assert.equal(vendor.announce("early"), false);
+	assert.deepEqual(socket.sent, []);
+	socket.open();
+	assert.equal(vendor.announce("x"), true);
+	assert.deepEqual(socket.sent.slice(1), [proto.geminiAnnouncement("x")]);
+	await vendor.stop();
+	assert.equal(vendor.announce("late"), false);
+	assert.deepEqual(socket.sent.slice(1), [proto.geminiAnnouncement("x")]);
 });
 
 test("gemini-live reconnects with the stored handle after goAway", async () => {
@@ -836,6 +862,62 @@ test("webspeech say uses reply playback without posting a turn", async () => {
 	assert.deepEqual(net.calls, []);
 });
 
+for (const stage of ["interim", "buffered final", "browser turn"]) {
+	test(`webspeech defers an announcement during ${stage} until the whole reply ends`, async () => {
+		const { vendor, recognition, synthesis, clock, events } = await startWebSpeech();
+		let reply;
+		const offers = [];
+		vendor.on((event) => {
+			if (event.type === "user_text") reply = vendor.sendText(event.text, "owner");
+			if (event.type === "assistant_text" || event.state === "listening") offers.push(vendor.announce("총괄"));
+		});
+		recognition.onresult({ resultIndex: 0, results: [[{ transcript: "질" }]] });
+		if (stage === "interim") assert.equal(vendor.announce("총괄"), false);
+		recognition.onresult(speechResult("질문"));
+		if (stage === "buffered final") assert.equal(vendor.announce("총괄"), false);
+		clock.advance(1500);
+		if (stage === "browser turn") assert.equal(vendor.announce("총괄"), false);
+		assert.equal(await reply, true);
+		assert.equal(vendor.announce("총괄"), false);
+		assert.deepEqual(events.filter((event) => event.needsSend).map((event) => event.text), ["질문"]);
+		assert.deepEqual(synthesis.spoken.map((line) => line.text), ["네"]);
+		synthesis.spoken[0].onend();
+		assert.deepEqual(offers, [false, true]);
+		assert.deepEqual(synthesis.spoken.map((line) => line.text), ["네", "총괄"]);
+		assert.equal(synthesis.cancels, 0);
+	});
+}
+
+test("webspeech offers a fresh pause when an interim ends without an owner turn", async () => {
+	const { vendor, recognition, events } = await startWebSpeech();
+	recognition.onresult({ resultIndex: 0, results: [[{ transcript: "어" }]] });
+	recognition.onend();
+	assert.deepEqual(events.map((event) => event.state), ["listening", "listening"]);
+	assert.equal(vendor.announce("총괄"), true);
+});
+
+test("only paid voice adapters expect an announcement transcript", () => {
+	for (const kind of ["openai-live", "gemini-live", "webspeech", "fake", "text"]) {
+		assert.equal(createVendor(kind, deps()).echoesAnnouncements, kind === "openai-live" || kind === "gemini-live", kind);
+	}
+});
+
+test("webspeech announces verbatim with recognition paused until playback ends", async () => {
+	const { vendor, recognition, synthesis, events, net } = await startWebSpeech();
+	assert.equal(vendor.announce("답입니다."), true);
+	assert.deepEqual(synthesis.spoken.map((utterance) => utterance.text), ["답입니다."]);
+	assert.equal(events.at(-1).state, "speaking");
+	assert.equal(recognition.starts, 1);
+	recognition.onresult(speechResult("잔향"));
+	synthesis.spoken[0].onend();
+	assert.equal(recognition.starts, 2);
+	assert.equal(events.at(-1).state, "listening");
+	await vendor.stop();
+	assert.equal(vendor.announce("late"), false);
+	assert.equal(synthesis.spoken.length, 1);
+	assert.deepEqual(net.calls, []);
+});
+
 test("webspeech says nothing for a turn the server merged into a later one and goes on listening", async () => {
 	const { vendor, synthesis, recognition, events } = await startWebSpeech({ "/api/live/turn": { status: 200, body: { say: "", cards: [], merged: true, draft: null } } });
 	assert.equal(await vendor.sendText("지금", "t1"), true);
@@ -958,6 +1040,30 @@ test("fake say emits the playback states without sending a turn", async () => {
 	assert.deepEqual(events.slice(1), [{ type: "state", state: "speaking" }, { type: "state", state: "listening" }]);
 	assert.deepEqual(globalThis.__liveFake.sent, []);
 	assert.deepEqual(d.touched, []);
+});
+
+test("text declines announcements without emitting or sending anything", async () => {
+	const d = deps();
+	const vendor = createVendor("text", d);
+	await vendor.start({ convId: "c4" });
+	const events = collect(vendor);
+	assert.equal(vendor.announce("x"), false);
+	assert.deepEqual(events, []);
+	assert.deepEqual(d.touched, []);
+});
+
+test("fake records announcements alongside greetings only during a talk", async () => {
+	const vendor = createVendor("fake", deps());
+	const events = collect(vendor);
+	assert.equal(vendor.announce("early"), false);
+	await vendor.start();
+	vendor.say("안녕");
+	assert.equal(vendor.announce("답"), true);
+	await vendor.stop();
+	assert.equal(vendor.announce("late"), false);
+	assert.deepEqual(globalThis.__liveFake.spoken, ["안녕", "답"]);
+	assert.deepEqual(globalThis.__liveFake.sent, []);
+	assert.deepEqual(events.map((event) => event.state), ["speaking", "listening", "speaking", "listening", "ended"]);
 });
 
 for (const kind of ["text", "openai-live", "gemini-live"]) {
