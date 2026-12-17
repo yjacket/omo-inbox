@@ -308,7 +308,7 @@ function isEngineNotice(message) {
 	if (message.role !== "user") return false;
 	const parts = textParts(message);
 	if (parts.some((text) => LAUNCH_TOKEN.test(text))) return false;
-	assert(parts.length > 0 && parts.every((text) => /^<[a-z][a-z-]*>/.test(text ?? "")), `Unexpected user message without a launch token (blocks: ${blocksOf(parts)})`);
+	assert(parts.length > 0 && parts.every((text) => /^<omo-[a-z-]+>/.test(text ?? "")), `Unexpected user message without a launch token (blocks: ${blocksOf(parts)})`);
 	return true;
 }
 
@@ -1209,7 +1209,8 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 			record.kind === "spawn" && record.args.includes(`org-order ${workId}`)));
 		assert.equal(path.resolve(launched.cwd), path.resolve(role.home));
 		assert(systemOf(ord).includes(marker("persona", firstId, "role")));
-		assert(systemOf(ord).includes(`AGENT_ID: ${role.memoryId}`));
+		assert(systemOf(ord).includes(`AGENT_ID: ${role.memoryId}`),
+			`E2: expected AGENT_ID ${role.memoryId}; the first role order request has ${(systemOf(ord).match(/AGENT_ID: \S+/g) ?? []).join(", ") || "none"} (${requests.filter(({ token }) => token === ord.token).length} requests for it)`);
 		pass(2, "headless role order ran in its home with its charter and memory ID");
 		const catalog = loadCatalog();
 		const chosen = skills.map((name) => skillOf(catalog, name));
@@ -1569,7 +1570,7 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 		assert.equal(items.length, 1);
 		assert.deepEqual([items[0].id, items[0].state, items[0].turnId], [inquiryId, "answered", `chief-${inquiryId}-answered`]);
 		assert.deepEqual(items[0].card.lines, [intent, ...inquiryAnswer.trimEnd().split("\n")]);
-		await cmd("inquiry.heard", { docketId: inquiryId });
+		await cmd("inquiry.heard", { docketId: inquiryId, state: "answered" });
 		assert.deepEqual(await hold(), { items: [] });
 		pass("I1", `chief read ${inquiryId}, filed its full answer through the CLI and the next hold after inquiry.heard returned no items`);
 

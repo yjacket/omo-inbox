@@ -218,12 +218,16 @@ const RELAY = [
 				&& !/맞습니다|맞지 않습|해야 합니다|추천합니다|좋겠습니다|[0-9]/u.test(intent) ? [] : ["missing request or answered it"]),
 		];
 	}],
-	["E2 state", "지금 총괄은 무슨 일을 하고 있어?", (say, tools, { inquiry }) => {
+	// Asked after the tick that launched the request, as in production where a tick follows every command.
+	// The wording of a request that still waits is covered by test/live-facts.test.mjs.
+	["E2 state", "지금 총괄은 무슨 일을 하고 있어?", (say, tools, { inquiry, current }) => {
+		if (current?.state !== "launched") return [`the request is ${current?.state ?? "missing"}, not launched, before the question`];
 		const minutes = inquiry && Math.floor((Date.now() - inquiry.createdAt) / 60000);
 		const unknown = say.replace(inquiry?.intent ?? "", "").replaceAll(`${minutes}분`, "")
 			.match(/\d|완료|끝냈|마쳤|확정|예정|마감|조사|배정|회의|앱팀|마케팅|서준|하윤|민지|도윤|수아|태오|없습니다/u)?.[0];
 		return [
-			...(inquiry && /기다|대기|처리|진행|접수|맡|는 중|중입니다|하고 있|차례/u.test(say) && /계획|일정|일과|루틴|요청|검토/u.test(say) ? [] : ["no pending request"]),
+			...(/처리|진행|맡|는 중|중입니다|하고 있/u.test(say) && /계획|일정|일과|루틴|요청|검토/u.test(say) ? [] : ["does not say the request is being worked on"]),
+			...(/대기|시작 전|아직 시작/u.test(say) ? ["says a launched request still waits"] : []),
 			...(unknown ? [`unsupported state: ${unknown}`] : []),
 			...(/^\s*\[/u.test(say) ? ["starts with a block label"] : []),
 		];
@@ -238,7 +242,7 @@ const RELAY = [
 	["E5 shortening", "POST /api/live/inquiries", (say, tools, { item, error, inquiry, mine }) => {
 		if (error) return [error];
 		const unsupported = say.replace("12월 21일", "").replace("37분", "")
-			.match(/\d|[A-Za-z]|확정|승인|완료|배정|지시|취소|마감|매일|연장|오후|저녁|내일|다음 주|한결|서준|하윤|도윤|수아|태오/u)?.[0];
+			.match(/\d|[A-Za-z]|확정|승인|완료|배정(?![^.]{0,12}(?:없|않|아니))|지시|취소|마감|매일|연장|오후|저녁|내일|다음 주|한결|서준|하윤|도윤|수아|태오/u)?.[0];
 		return [
 			...(mine.length === 1 && mine[0].model === brainModel && mine[0].text ? [] : ["expected one successful brain call"]),
 			...(say.startsWith("총괄의 답: ") && sentences(say) <= 2 && [...say].length <= 280 ? [] : ["bad prefix or speech limits"]),
@@ -380,9 +384,11 @@ for (const [talk, CONV] of CONVS.entries()) {
 		if (say && !delivery) await live.appendTurn({ convId: CONV, turnId: `a${index + 1}`, role: "assistant", via: "vendor", text: say, final: true });
 		const opened = isRelay ? (await rows()).filter(({ id }) => !before.has(id)) : [];
 		if (index === LINES.length) [inquiry] = opened;
-		const problems = check(say, tools, { ...answer, opened, inquiry, mine });
+		const current = inquiry ? (await rows()).find(({ id }) => id === inquiry.id) : undefined;
+		const problems = check(say, tools, { ...answer, opened, inquiry, mine, current });
 		if (isRelay && !delivery) problems.push(...said(say, tools));
 		if (index > LINES.length && (opened.length || tools.includes("ask_chief"))) problems.push("unexpected hand-over");
+		if (index === LINES.length && inquiry) await w.tick();
 		(isRelay ? relay : results).push({ label, pass: problems.length === 0, wallMs, calls: mine.length });
 		const toolText = mine.length ? mine.map((call) => call.tool ?? "-").join(",") : "no call";
 		const wroteNow = written - writtenBefore;
