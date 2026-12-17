@@ -199,15 +199,39 @@ function unlabeled(say) {
 	return label ? text.slice(label.length).trimStart() : say;
 }
 
+function otherSubject(prefix) {
+	const word = /(?:^|\s)([\p{L}\d]+)\s+(?:(?:직접|이미|대신|먼저)\s+)?$/u.exec(prefix)?.[1];
+	if (!word || /^(?:제가|저는|내가|나는|저희가|저희는|우리가|우리는)$/u.test(word)) return false;
+	// Time and task topics, and adverbs ending in 이, do not name an actor.
+	if (/^(?:오늘은|어제는|이번에는|지금은|새로이|같이|많이)$/u.test(word)) return false;
+	if (/(?:요청|질문|검토|작업|계획|일정|초안|내용|건|안건)[은는]$/u.test(word)) return false;
+	return /.(?:이|가|은|는|께서)$/u.test(word);
+}
+
 export function claimsWithoutTool(say) {
-	// Keep question marks on their sentences so even "전달했어요?" is not a receipt.
-	for (const part of say.split(/[.!。！:\n]|(?<=[?？])/u)) {
-		const sentence = part.trimEnd();
-		if (/총괄(?:에게|께|한테)/u.test(sentence) &&
-			/(?<!\s안 |\s못 )(?:(?:넘겼|넘기겠|(?:부탁|전달|요청)했|맡겼)(?:습니다|어요)|넘길게요)$/u.test(sentence)) return "handover";
-		if (sentence.includes("초안") && /(?<!\s안 |\s못 )(?:만들었|작성했|준비했)(?:습니다|어요)$/u.test(sentence)) return "draft";
+	const claims = new Set();
+	// Quoted titles can contain sentence punctuation or even a whole claim.
+	const text = say.replace(/“[^”\r\n]*”|‘[^’\r\n]*’|"[^"\r\n]*"|'[^'\r\n]*'|「[^」\r\n]*」|『[^』\r\n]*』/gu, "…");
+	for (const part of text.split(/[\r\n]|(?<=[.!?．。！？])(?=\s|$)/u)) {
+		// Keep question marks so even "전달했어요?" is not a receipt.
+		const sentence = part.trim().replace(/[.!．。！]+$/u, "").trimEnd();
+		const verbs = /(?:(?<draft>(?:만들었|작성했|준비했)(?:습니다|어요))|(?:넘겼|넘기겠|(?:부탁|전달|요청)했|맡겼)(?:습니다|어요)|넘길게요)(?=$|: )|(?:넘겼|(?:부탁|전달|요청)했|맡겼)(?:습니다만|지만|는데|으니까|으니|고|으며)(?=[\s,])/gu;
+		for (const verb of sentence.matchAll(verbs)) {
+			const before = sentence.slice(0, verb.index);
+			if (/\s(?:안|못)\s*$/u.test(before)) continue;
+			if (verb.groups.draft) {
+				// The actor may precede the object ("민지가 초안을") or follow it ("초안은 민지가").
+				const object = before.lastIndexOf("초안");
+				if (object < 0 || otherSubject(before.slice(0, object))) continue;
+				if (!otherSubject(before.slice(object + 2))) claims.add("draft");
+			} else {
+				// A subject in the request itself is not the actor handing it over.
+				const chief = before.search(/총괄(?:에게|께|한테)/u);
+				if (chief >= 0 && !otherSubject(before.slice(0, chief))) claims.add("handover");
+			}
+		}
 	}
-	return null;
+	return claims;
 }
 
 const numberPattern = /[+−-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)/g;
@@ -703,12 +727,15 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			const wanted = isPlain(parsed?.tool) && typeof parsed.tool.name === "string" ? parsed.tool : null;
 			if (!wanted || hop === MAX_HOPS) {
 				if (typeof say === "string" && say) {
-					const claim = claimsWithoutTool(say);
-					const missing = claim === "handover" ? !(await relay.hasOpen(convId)) : claim === "draft" && !state.draft;
-					if (!missing) return result(speak(say));
-					if (corrected) return result(speak(SPEECH.failed));
+					const claims = claimsWithoutTool(say);
+					// A hand-over statement is true with an open request of this talk, may mean one that just ended, and is false with none.
+					const backing = claims.has("handover") ? await relay.backing(convId) : "open";
+					const noDraft = claims.has("draft") && !state.draft;
+					const missing = [...(backing === "open" ? [] : ["ask_chief"]), ...(noDraft ? ["draft_instruction"] : [])];
+					if (!missing.length) return result(speak(say));
+					if (corrected) return result(speak(!noDraft && backing === "recent" ? say : SPEECH.failed));
 					corrected = true;
-					prompt += `\n${claim === "handover" ? "ask_chief" : "draft_instruction"} 도구를 호출하지 않았습니다. 지금 호출하거나 하지 않았다고 분명히 말하세요.`;
+					prompt += `\n${missing.join(", ")} 도구를 호출하지 않았습니다. 지금 호출하거나 하지 않았다고 분명히 말하세요. 이미 끝난 요청을 말한 것이면 그렇게 말하세요.`;
 					continue;
 				}
 				// Nothing to say: the tool's own words. A reply that was no JSON object and held no words is a failure, not silence.

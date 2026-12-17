@@ -1003,7 +1003,24 @@ test("ask_chief ends a typed turn with the handoff line and no second model call
 });
 
 test("only sentence-final handovers and completed drafts claim a tool result", () => {
-	for (const [say, expected] of [
+	for (const [say, ...expected] of [
+		["총괄에게 14:30 회의 검토를 부탁했습니다.", "handover"],
+		["총괄에게 3.5시간 배정을 요청했습니다.", "handover"],
+		["총괄에게 “출시? 다음 주!” 검토를 부탁했어요.", "handover"],
+		["총괄에게 일정, 예산 검토를 요청했어요.", "handover"],
+		["제가 총괄한테 넘길게요.", "handover"],
+		["저는 총괄께 전달했습니다．", "handover"],
+		["총괄에게 계획이 일과에 맞는지 검토를 부탁했습니다.", "handover"],
+		["이 요청은 총괄에게 넘겼습니다.", "handover"],
+		["오늘은 총괄에게 넘겼습니다.", "handover"],
+		["초안을 새로이 작성했습니다.", "draft"],
+		["총괄에게 “초안을 준비했습니다.” 검토를 요청했습니다.", "handover"],
+		["초안을 작성했어요? 총괄에게 부탁했습니다.", "handover"],
+		["총괄에게 넘겼습니다: 초안을 준비했습니다.", "handover", "draft"],
+		["총괄에게 넘겼습니다. 초안을 준비했습니다.", "handover", "draft"],
+		["초안을 만들었어요\n총괄께 요청했어요！", "draft", "handover"],
+		["초안은 내가 준비했어요: 배포 계획", "draft"],
+		["그 초안은 제가 작성했습니다.", "draft"],
 		["총괄에게 검토를 부탁했습니다.", "handover"],
 		["총괄에게 넘기겠습니다.", "handover"],
 		["총괄께 전달했어요.", "handover"],
@@ -1013,14 +1030,79 @@ test("only sentence-final handovers and completed drafts claim a tool result", (
 		["지시 초안을 만들었습니다. 카드를 눌러 주세요.", "draft"],
 		["초안을 작성했어요.", "draft"],
 		["초안을 준비했습니다.", "draft"],
-		["총괄에게 넘길까요?", null],
-		["총괄에게 전달했어요?", null],
-		["아까 총괄에게 부탁했던 요청은 답이 왔습니다.", null],
-		["총괄에게 넘길 수 있습니다.", null],
-		["총괄에게 넘기지 못했습니다.", null],
-		["총괄에게 물을까요? 개발팀에 요청했습니다.", null],
-		["초안을 작성할 수 있어요.", null],
-	]) assert.equal(claimsWithoutTool(say), expected, say);
+		["총괄에게 넘길까요?"],
+		["총괄에게 전달했어요?"],
+		["아까 총괄에게 부탁했던 요청은 답이 왔습니다."],
+		["총괄에게 넘길 수 있습니다."],
+		["총괄에게 넘기지 못했습니다."],
+		["총괄에게 물을까요? 개발팀에 요청했습니다."],
+		["초안을 작성할 수 있어요."],
+		["초안을 작성했어요？"],
+		["총괄에게 안 넘겼습니다."],
+		["총괄에게 검토를 부탁하지 않았습니다."],
+		["초안을 못 만들었어요."],
+		["총괄에게 넘겼습니다:일정 검토"],
+		["총괄에게 넘겼습니다, 라고 말했어요."],
+		["서준이 총괄에게 검토를 부탁했습니다."],
+		["민지는 총괄께 요청했어요."],
+		["팀장이 총괄한테 넘겼습니다: 배포"],
+		["그 초안은 민지가 작성했습니다."],
+		["초안은 민지가 직접 작성했습니다."],
+		["민지가 초안을 준비했습니다."],
+		["총괄에게 넘긴 요청은 검토 중입니다."],
+		["총괄에게 물었습니다． 팀에 요청했습니다."],
+		["팀은 두 개입니다."],
+		["총괄에게 부탁했습니다만 아직 답이 없습니다.", "handover"],
+		["총괄에게 요청했고, 답을 기다리는 중입니다.", "handover"],
+		["총괄에게 넘겼으니 곧 답이 올 거예요.", "handover"],
+		["총괄에게 넘겼다고 서준이 말했습니다."],
+		["아까 총괄에게 넘겼던 건은 끝났습니다."],
+	]) assert.deepEqual(claimsWithoutTool(say), new Set(expected), say);
+});
+
+for (const [say, open, missing] of [
+	["총괄에게 14:30 회의 검토를 부탁했습니다.", null, ["ask_chief"]],
+	["총괄에게 3.5시간 배정을 요청했습니다.", null, ["ask_chief"]],
+	["총괄에게 넘겼습니다. 초안을 준비했습니다.", "inquiry", ["draft_instruction"]],
+	["초안을 작성했어요. 총괄께 전달했어요.", "draft", ["ask_chief"]],
+	["총괄에게 맡겼어요. 초안을 만들었어요.", null, ["ask_chief", "draft_instruction"]],
+]) {
+	test(`one correction names only missing tools (${open ?? "nothing"} open): ${say}`, async (t) => {
+		const requests = [];
+		const ctx = setup({ model: answering(requests, { text: JSON.stringify({ say, tool: null }) }) });
+		t.after(ctx.cleanup);
+		ctx.org.query.inquiries = () => open === "inquiry" ? [{ state: "queued" }] : [];
+		if (open === "draft") await draftAndRead(ctx, "c1", { title: "배포", body: "점검해" });
+		const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "어떻게 됐어?" });
+		assert.equal(requests.length, 2);
+		assert.equal(answer.say, "처리하지 못했습니다.");
+		assert.deepEqual(new Set(requests[1].prompt.match(/ask_chief|draft_instruction/g)), new Set(missing));
+	});
+}
+
+test("a repeated hand-over statement stands only when a request of this talk ended in the last 30 minutes", async (t) => {
+	const say = "네, 총괄에게 넘겼습니다. 답도 왔습니다.";
+	const row = (askedMinAgo, answeredMinAgo) => ({ id: "k1", state: "answered", createdAt: START - askedMinAgo * 60000, answeredAt: START - answeredMinAgo * 60000, endedAt: null });
+	for (const [rows, expected] of [[[row(5, 1)], say], [[row(90, 40)], "처리하지 못했습니다."], [[], "처리하지 못했습니다."]]) {
+		const requests = [];
+		const ctx = setup({ model: answering(requests, { text: JSON.stringify({ say, tool: null }) }) });
+		t.after(ctx.cleanup);
+		ctx.org.query.inquiries = () => rows;
+		const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "아까 그거 총괄한테 넘겼어?" });
+		assert.equal(answer.say, expected);
+		assert.equal(requests.length, 2);
+		assert.deepEqual(ctx.org.commands, []);
+	}
+});
+
+test("a report of another person's draft is spoken without correction", async (t) => {
+	const say = "그 초안은 민지가 작성했습니다.";
+	const requests = [];
+	const ctx = setup({ model: answering(requests, { text: JSON.stringify({ say, tool: null }) }) });
+	t.after(ctx.cleanup);
+	const answer = await ctx.live.turn({ convId: "c1", turnId: "u1", text: "초안은 누가 작성했어?" });
+	assert.equal(answer.say, say);
+	assert.equal(requests.length, 1);
 });
 
 test("a similar completed inquiry elsewhere cannot back a handover: one correction opens one inquiry", async (t) => {

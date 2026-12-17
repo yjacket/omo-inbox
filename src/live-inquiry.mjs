@@ -24,8 +24,12 @@ export function createLiveInquiry({
 	const inFlight = new Map();
 	const rowsFor = (convId) => org.exists() ? org.query.inquiries({ convId }) : [];
 
-	async function hasOpen(convId) {
-		return (await rowsFor(convId)).some(({ state }) => state === "queued" || state === "launched");
+	/** What a statement about a hand-over can refer to: a request of this talk that is still open, one that ended inside the resume window ("recent"), or nothing. */
+	async function backing(convId) {
+		const rows = await rowsFor(convId);
+		if (rows.some(({ state }) => state === "queued" || state === "launched")) return "open";
+		const from = now() - resumeMs;
+		return rows.some(({ answeredAt, endedAt, createdAt }) => (answeredAt ?? endedAt ?? createdAt) >= from) ? "recent" : "none";
 	}
 
 	async function history(convId, state) {
@@ -152,5 +156,5 @@ export function createLiveInquiry({
 		for (const entry of held) entry.settle([]);
 	}
 
-	return { ask, status, hasOpen, history, inquiries, inquiriesChanged, close };
+	return { ask, status, backing, history, inquiries, inquiriesChanged, close };
 }
