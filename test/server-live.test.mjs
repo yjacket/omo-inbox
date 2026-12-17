@@ -34,12 +34,12 @@ function fakeTimers(clock) {
 	};
 }
 
-async function withServer(t, { keys } = {}) {
+async function withServer(t, { keys, owner } = {}) {
 	const tmp = makeTmpHome("server-live-");
 	const home = path.join(tmp.home, "inbox");
 	fs.mkdirSync(home, { recursive: true });
 	if (keys) fs.writeFileSync(path.join(home, "live-keys.json"), JSON.stringify(keys));
-	const ctx = await boot(tmp, home);
+	const ctx = await boot(tmp, home, owner);
 	t.after(async () => {
 		await ctx.server.close();
 		tmp.cleanup();
@@ -48,22 +48,27 @@ async function withServer(t, { keys } = {}) {
 }
 
 /** A server over an existing temp home; the caller closes it. */
-async function boot(tmp, home) {
+async function boot(tmp, home, owner = null) {
 	const clock = { at: START };
 	const timers = fakeTimers(clock);
 	const fetches = [];
 	// What the voice vendor answers; a test sets another status to play a refusal.
 	const vendor = { status: 200 };
+	const pusher = createPusher({ dir: path.join(home, "push"), sink: path.join(tmp.home, "push.jsonl"), now: () => clock.at });
 	const server = createServer({
 		home,
 		webDir: path.join(tmp.home, "web"),
 		port: 0,
-		config: { v: 1, port: 0, publicBase: null, pcTailnetIps: [] },
+		config: { v: 1, port: 0, publicBase: null, pcTailnetIps: [], owner, orgLaunch: { mode: "headless" } },
 		now: () => new Date(clock.at),
-		pusher: createPusher({ dir: path.join(home, "push"), sink: path.join(tmp.home, "push.jsonl"), now: () => clock.at }),
+		pusher,
 		setTimer: timers.setTimer,
 		clearTimer: timers.clearTimer,
-		env: { OMO_ORG_HOME: path.join(tmp.home, "org"), INBOX_ORG_MODEL_SINK: tmp.home, INBOX_ORG_LAUNCH_SINK: path.join(tmp.home, "launches.jsonl") },
+		env: {
+			OMO_ORG_HOME: path.join(tmp.home, "org"), OMO_CODING_AGENT_DIR: path.join(tmp.home, "agent"),
+			INBOX_ORG_MEMORY_ROOT: path.join(tmp.home, "memory"), INBOX_ORG_MODEL_SINK: tmp.home,
+			INBOX_ORG_LAUNCH_SINK: path.join(tmp.home, "launches.jsonl"),
+		},
 		fetchImpl: async (url, init = {}) => {
 			fetches.push({ url, method: init.method ?? "GET" });
 			return new Response(JSON.stringify({ name: "auth_tokens/eph-1" }), { status: vendor.status, headers: { "content-type": "application/json" } });
@@ -71,7 +76,7 @@ async function boot(tmp, home) {
 	});
 	const { port } = await server.listen();
 	const base = `http://127.0.0.1:${port}`;
-	return { tmp, home, clock, timers, server, fetches, vendor, base, n: 0 };
+	return { tmp, home, clock, timers, server, fetches, vendor, base, pusher, n: 0 };
 }
 
 async function postJson(ctx, p, body) {
@@ -188,6 +193,193 @@ async function cardCommand(ctx, subject, revision, choice, verb, args, cardEpoch
 const liveTool = (ctx, id, name, args) => postJson(ctx, "/api/live/tool", { convId: "live-card", id, name, args });
 const spoken = (ctx, turnId, role, text, via = "voice") => postJson(ctx, "/api/live/turns", { convId: "live-card", turnId, role, via, text, final: true });
 const typed = (ctx, turnId, text) => postJson(ctx, "/api/live/turn", { convId: "live-card", turnId, text });
+const intent = "출시 일정 검토";
+const handover = (ctx) => liveTool(ctx, "ask", "ask_chief", { intent });
+const docketDir = (ctx) => path.join(ctx.tmp.home, "org", "dockets");
+const docket = (ctx, id) => JSON.parse(fs.readFileSync(path.join(docketDir(ctx), `${id}.json`), "utf8"));
+
+test("ask_chief queues one chief inquiry with the last twelve bounded turns", async (t) => {
+	const ctx = await withServer(t);
+	await initOrg(ctx);
+	await spoken(ctx, "old", "owner", "이전 질문");
+	const talk = Array.from({ length: 12 }, (_, i) => ({
+		role: i % 2 ? "owner" : "assistant", text: i === 11 ? "월".repeat(300) : `일정 ${i}`,
+	}));
+	for (const [i, { role, text }] of talk.entries()) {
+		assert.equal((await spoken(ctx, `t${i}`, role, i === 11 ? `${text}요일` : text)).status, 200);
+	}
+	const { status, body } = await handover(ctx);
+	assert.deepEqual([status, body.ok, body.speech], [200, true, `총괄에게 넘겼습니다: ${intent}`]);
+	const ids = fs.readdirSync(docketDir(ctx)).map((file) => path.basename(file, ".json")).filter((id) => docket(ctx, id).kind === "inquiry");
+	assert.deepEqual(ids, [body.inquiry.id]);
+	const record = docket(ctx, ids[0]);
+	assert.deepEqual([record.state, record.personaId, record.facts], ["queued", "chief", { convId: "live-card", intent, talk }]);
+});
+
+function sink(ctx, name) {
+	const file = path.join(ctx.tmp.home, `${name}.jsonl`);
+	return fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
+}
+
+async function tick(ctx) {
+	const pending = () => ctx.server.scheduler.pending().find(({ key }) => key === "org:tick");
+	const { atMs } = pending();
+	assert.ok(atMs <= ctx.clock.at);
+	for (const [id, timer] of [...ctx.timers.timers].reverse()) {
+		if (timer.at !== atMs) continue;
+		ctx.timers.timers.delete(id);
+		timer.fn();
+		if (!pending()) break;
+	}
+	assert.equal(pending(), undefined);
+	// The runtime re-arms org:tick in finally, after dispatch and notice delivery.
+	while (!pending()) await ctx.timers.armed();
+}
+
+async function launchedInquiry(t) {
+	const ctx = await withServer(t);
+	await initOrg(ctx);
+	const org = path.join(ctx.tmp.home, "org");
+	const { personas } = JSON.parse(fs.readFileSync(path.join(org, "registry.json"), "utf8"));
+	for (const persona of personas) fs.mkdirSync(path.join(ctx.tmp.home, "memory", "agents", persona.memoryId, "repo"), { recursive: true });
+	// No onboarding or background owner observation in this tick.
+	fs.mkdirSync(path.join(org, "office", "owner"), { recursive: true });
+	fs.writeFileSync(path.join(org, "office", "owner", "observe.json"), JSON.stringify({ at: START }));
+	const { id } = (await handover(ctx)).body.inquiry;
+	await tick(ctx);
+	return { ctx, id, sessionId: docket(ctx, id).sessionId };
+}
+
+test("a tick launches the inquiry in the chief home and exposes it in chief.open", async (t) => {
+	const { ctx, id, sessionId } = await launchedInquiry(t);
+	const state = await (await fetch(`${ctx.base}/api/org/state`)).json();
+	const chief = state.personas.find((persona) => persona.id === "chief");
+	assert.ok(sessionId);
+	assert.deepEqual(sink(ctx, "launches").filter((row) => row.message === `org-docket ${id}`).map((row) => [row.sessionId, row.cwd]), [[sessionId, chief.home]]);
+	assert.deepEqual(state.chief.open.filter((row) => row.id === id).map((row) => [row.kind, row.state, row.intent]), [["inquiry", "launched", intent]]);
+});
+
+const answerText = "금요일 출시를 권합니다.\n\n목요일에 검증하세요.\n";
+const answerInquiry = ({ ctx, id, sessionId }) => postJson(ctx, "/api/org/cmd", {
+	commandId: `answer-${++ctx.n}`, verb: "inquiry.answer", sessionId, args: { docketId: id, text: answerText },
+});
+const watchArmed = (ctx) => [...ctx.timers.timers.values()].some((timer) => timer.ms === WATCH_MS);
+
+async function heldInquiries(ctx, known = []) {
+	const pending = postJson(ctx, "/api/live/inquiries", { convId: "live-card", known });
+	assert.equal(await Promise.race([pending, watchHeld(ctx).then(() => "armed")]), "armed");
+	// Even an immediate result arms a timer. Cross a second HTTP request before checking that it stayed armed.
+	await (await fetch(`${ctx.base}/api/health`)).json();
+	assert.equal(watchArmed(ctx), true);
+	return { pending };
+}
+
+test("inquiry.answer wakes the held request with the full card before timeout", async (t) => {
+	const launch = await launchedInquiry(t);
+	const { ctx, id } = launch;
+	const { pending } = await heldInquiries(ctx);
+	assert.equal((await answerInquiry(launch)).status, 200);
+	assert.equal(watchArmed(ctx), false);
+	const { status, body: { items } } = await pending;
+	assert.equal(status, 200);
+	assert.equal(items.length, 1);
+	const { say, ...item } = items[0];
+	assert.match(say, /^총괄의 답: .+/);
+	assert.deepEqual(item, {
+		id, state: "answered", intent, turnId: `chief-${id}-answered`,
+		card: { title: "총괄의 답", lines: [intent, "금요일 출시를 권합니다.", "목요일에 검증하세요."], href: null },
+	});
+	const history = await (await fetch(`${ctx.base}/api/live/conversation/live-card`)).json();
+	assert.deepEqual(history.inquiries, items);
+});
+
+test("a known untold inquiry waits until the hold timer", async (t) => {
+	const launch = await launchedInquiry(t);
+	const { ctx, id } = launch;
+	assert.equal((await answerInquiry(launch)).status, 200);
+	const { pending } = await heldInquiries(ctx, [`${id}:answered`]);
+	releaseWatches(ctx);
+	assert.deepEqual(await pending, { status: 200, body: { items: [] } });
+});
+
+for (const heard of [true, false]) {
+	test(`an inquiry heard=${heard} sends ${heard ? "no push" : "one push"} after sixty seconds`, async (t) => {
+		const launch = await launchedInquiry(t);
+		const { ctx, id } = launch;
+		ctx.pusher.subscribe({ endpoint: "https://example.invalid/phone", keys: { p256dh: "test", auth: "test" } });
+		assert.equal((await answerInquiry(launch)).status, 200);
+		if (heard) {
+			const ack = await postJson(ctx, "/api/org/cmd", { commandId: "heard", verb: "inquiry.heard", args: { docketId: id } });
+			assert.equal(ack.status, 200);
+			const { pending } = await heldInquiries(ctx);
+			releaseWatches(ctx);
+			assert.deepEqual(await pending, { status: 200, body: { items: [] } });
+		}
+		const pushes = () => sink(ctx, "push").map(({ payload }) => ctx.server.threads.getItem(payload.itemId).raw.notice.dedupeKey)
+			.filter((key) => key.startsWith("inquiry:"));
+		const expected = heard ? [] : [`inquiry:${id}:answered`];
+		for (const elapsed of [60000, 120000]) {
+			ctx.clock.at = START + elapsed;
+			await tick(ctx);
+			for (const [key, timer] of [...ctx.timers.timers]) {
+				if (timer.at > ctx.clock.at) continue;
+				ctx.timers.timers.delete(key);
+				timer.fn();
+			}
+			await ctx.server.drain();
+			assert.deepEqual(pushes(), expected);
+		}
+	});
+}
+
+test("a different chief session and the owner cannot answer the launched inquiry", async (t) => {
+	const { ctx, id } = await launchedInquiry(t);
+	const before = docket(ctx, id);
+	const other = (await liveTool(ctx, "other", "ask_chief", { intent: "예산 검토" })).body.inquiry.id;
+	await tick(ctx);
+	const sessionId = docket(ctx, other).sessionId;
+	assert.ok(sessionId && sessionId !== before.sessionId);
+	for (const [session, status, code] of [[sessionId, 400, "bad_state"], [undefined, 403, "forbidden"]]) {
+		const out = await answerInquiry({ ctx, id, sessionId: session });
+		assert.deepEqual([out.status, out.body.ok, out.body.code], [status, false, code]);
+		assert.deepEqual(docket(ctx, id), before);
+	}
+});
+
+test("inquiries and greet allow only the configured tailnet owner through the live POST guard", async (t) => {
+	const owner = "owner@example.invalid";
+	const ctx = await withServer(t, { owner });
+	for (const route of ["greet", "inquiries"]) {
+		for (const [login, status] of [[owner, 400], ["other@example.invalid", 403]]) {
+			const res = await fetch(`${ctx.base}/api/live/${route}`, {
+				method: "POST", headers: {
+					"content-type": "application/json", "x-inbox": "1",
+					"x-forwarded-for": "100.64.0.1", "tailscale-user-login": login,
+				},
+				// A bad ID gets past access control but never opens a hold.
+				body: JSON.stringify({ convId: "../x" }),
+			});
+			assert.equal(res.status, status, `${route}: ${login}`);
+		}
+	}
+});
+
+test("without an organization both chief tools speak org_off and create no organization data", async (t) => {
+	const ctx = await withServer(t);
+	for (const [name, args] of [["ask_chief", { intent }], ["chief_status", {}]]) {
+		const { status, body } = await liveTool(ctx, name, name, args);
+		assert.deepEqual([status, body.ok, body.code, body.speech], [200, false, "org_off", "팀이 아직 없습니다."]);
+		assert.equal(fs.existsSync(path.join(ctx.tmp.home, "org")), false);
+	}
+});
+
+test("inquiries rejects a bad conversation with 400 before arming a hold", async (t) => {
+	const ctx = await withServer(t);
+	const response = postJson(ctx, "/api/live/inquiries", { convId: "../x", known: [] });
+	const out = await Promise.race([response, ctx.timers.armed().then(() => "armed")]);
+	assert.deepEqual(out, { status: 400, body: { ok: false, code: "bad_conv" } });
+});
+
 const liveCard = async (ctx) => (await (await fetch(`${ctx.base}/api/live/conversation/live-card`)).json()).draft;
 const tapDraft = (ctx, draft) => cardCommand(ctx, { type: "draft", id: draft.id }, draft.revision, "confirm", "work.confirm", { draftId: draft.id });
 function items(ctx) {

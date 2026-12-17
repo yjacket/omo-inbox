@@ -61,7 +61,7 @@ async function setup(t, { orgHome, at = START } = {}) {
 		home,
 		webDir,
 		port: 0,
-		config: { v: 1, port: 0, publicBase: null, pcTailnetIps: [], owner: null },
+		config: { v: 1, port: 0, publicBase: null, pcTailnetIps: [], owner: null, orgLaunch: { mode: "headless" } },
 		now: () => new Date(clock.at),
 		setTimer: timers.setTimer,
 		clearTimer: timers.clearTimer,
@@ -602,6 +602,31 @@ test("org owner observe writes the summary and never calls the server", async (t
 	const summary = JSON.parse(json.lines[0]);
 	assert.deepEqual(summary, JSON.parse(fs.readFileSync(summaryPath, "utf8")));
 	assert.equal(summary.recent.projects[0].name, "project");
+});
+
+test("org inquiry answer sends the entire UTF-8 file and distinguishes refusal from a missing file", async (t) => {
+	const tmp = makeTmpHome("org-inquiry-cli-");
+	t.after(tmp.cleanup);
+	const docketId = "k-261207-aaaaaa";
+	const text = "금요일에 출시하세요.\n\n검증은 목요일까지입니다.\n";
+	const file = path.join(tmp.home, "answer.txt");
+	const argv = ["inquiry", "answer", docketId, "--file", file];
+	const readFile = fs.promises.readFile;
+	const missing = await runMapped(argv, { readFile });
+	assert.deepEqual([missing.code, missing.lines], [2, []]);
+	assert.match(missing.errors[0], /^usage: --file .*answer\.txt: ENOENT/);
+
+	fs.writeFileSync(file, text);
+	const sent = [];
+	const call = async (...request) => {
+		sent.push(request);
+		return { status: 200, json: { ok: true, result: { docketId, state: "done" } } };
+	};
+	const result = await runMapped(argv, { call, readFile });
+	assert.deepEqual(sent, [["POST", "/api/org/cmd", { commandId: "u", verb: "inquiry.answer", args: { docketId, text } }]]);
+	assert.deepEqual(result, { code: 0, lines: [`ok ${docketId}`], errors: [] });
+	const refuse = async () => ({ status: 400, json: { ok: false, code: "bad_state" } });
+	assert.deepEqual(await runMapped(argv, { call: refuse, readFile }), { code: 1, lines: [], errors: ["bad_state"] });
 });
 
 test("a refused org week place prints the code and the index, and with --json the answer", async () => {
