@@ -919,7 +919,7 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 			NO_PROXY: `127.0.0.1:${port},127.0.0.1:${engineServer.port},127.0.0.1:${screenServer.port}`,
 			SCREENPIPE_API_KEY: screenKey,
 		});
-		const config = { v: 1, port, summary: { enabled: false } };
+		const config = { v: 1, port, orgLaunch: { mode: "headless" }, summary: { enabled: false } };
 		json(path.join(inbox, "config.json"), config);
 		json(path.join(inbox, "app", "source.json"), { channel: "checkout", source: repo });
 		const engineConfig = { telemetry: { enabled: false } };

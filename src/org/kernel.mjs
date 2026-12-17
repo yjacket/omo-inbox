@@ -762,13 +762,16 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		const { sessionId } = intent.launch;
 		const line = intent.session;
 		try {
-			if (sessionList().some((entry) => entry.commandId === line.commandId)) return {};
+			const recorded = sessionList().find((entry) => entry.commandId === line.commandId);
+			if (recorded) return { via: recorded.via };
 			const registry = registryData();
 			const persona = registry?.personas.find(({ id }) => id === line.personaId);
 			if (!persona || persona.state !== "active") return { error: "persona_fired" };
 			if (await launcher.isRunning(sessionId)) {
-				appendJsonl(P.sessions, line);
-				return {};
+				const runtime = launcher.sessionEvidence?.(sessionId)?.runtime;
+				const via = runtime === "tab" ? "wt" : runtime;
+				appendJsonl(P.sessions, { ...line, via });
+				return { via };
 			}
 			// Recovery can replay an intent from a different budget period or after more usage.
 			const policy = policyNow();
@@ -781,7 +784,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			for (const name of missing) log(`org skill ${persona.id} ${name} missing`);
 			const launched = await launcher.launch({ ...intent.launch, skills: dirs });
 			if (launched.error) return launched;
-			appendJsonl(P.sessions, line);
+			appendJsonl(P.sessions, { ...line, via: launched.via });
 			return launched;
 		} catch (error) {
 			log(`org kernel: launch for ${command.commandId} failed: ${error.message}`);
@@ -2687,6 +2690,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				const item = workId ? itemOf(workId) : null;
 				rows.push({
 					sessionId: entry.sessionId,
+					...(includeVia ? { via: entry.via ?? null } : {}),
 					personaId: entry.personaId,
 					personaName: persona?.name ?? null,
 					org: persona?.org ?? null,

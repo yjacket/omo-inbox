@@ -58,7 +58,7 @@ const modelSink = path.join(tmp, "model-sink");
 const launchSink = path.join(tmp, "launch.jsonl");
 for (const dir of [home, path.join(tmp, "agent"), memoryRoot, modelSink]) fs.mkdirSync(dir, { recursive: true });
 if (OUT) fs.mkdirSync(OUT, { recursive: true });
-fs.writeFileSync(path.join(home, "config.json"), fmt({ v: 1, port: PORT, publicBase: null, pcTailnetIps: [], owner: null }));
+fs.writeFileSync(path.join(home, "config.json"), fmt({ v: 1, port: PORT, orgLaunch: { mode: "headless" }, publicBase: null, pcTailnetIps: [], owner: null }));
 // What every child gets: the caller's environment without its omo, session, inbox and voice-key variables.
 const clean = {};
 for (const [key, value] of Object.entries(process.env)) {

@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { RUNTIMES, THINKING_LEVELS } from "./org/registry.mjs";
 import { readJson, writeJsonIfChanged } from "./org/store.mjs";
-import { SID_RE, omoPathFor, pathExists, runAttempts, safePath, safeTitle, wtPathFor } from "./reopen.mjs";
+import { SID_RE, omoPathFor, orcaPathFor, pathExists, runAttempts, safePath, safeTitle, wtPathFor } from "./reopen.mjs";
 
 const MESSAGE_RE = /^org-(order|docket) [a-z0-9-]{3,40}$/;
 const MODEL_RE = /^[A-Za-z0-9._\/:-]{1,80}$/;
@@ -15,7 +15,7 @@ const COMMAND_LINE_TIMEOUT_MS = 5000;
 const EXIT_RECEIPT_TIMEOUT_MS = 5000;
 const SUPERVISOR = fileURLToPath(import.meta.url);
 
-function superviseTab(prefix, verbatim, cmd, args) {
+function supervise(prefix, { cmd, args, cwd, verbatim }, env) {
 	let child;
 	const start = (pid) => writeJsonIfChanged(`${prefix}.start.json`, { pid });
 	const end = (pid, code, signal, error) => {
@@ -26,7 +26,7 @@ function superviseTab(prefix, verbatim, cmd, args) {
 		}
 	};
 	try {
-		child = spawn(cmd, args, { stdio: "inherit", windowsVerbatimArguments: verbatim === "1" });
+		child = spawn(cmd, args, { cwd, env, stdio: "inherit", windowsVerbatimArguments: verbatim === true });
 	} catch (error) {
 		start(null);
 		end(null, null, null, error.code ?? "spawn_failed");
@@ -42,9 +42,42 @@ function superviseTab(prefix, verbatim, cmd, args) {
 	});
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url && process.argv[2] === "--org-tab-supervisor") {
-	const [prefix, verbatim, cmd, ...args] = process.argv.slice(3);
-	superviseTab(prefix, verbatim, cmd, args);
+function waitForFile(dir, ready, { setTimer = setTimeout, clearTimer = clearTimeout, timeout = EXIT_RECEIPT_TIMEOUT_MS } = {}) {
+	return new Promise((resolve) => {
+		let timer;
+		const done = (value) => {
+			watch.close();
+			clearTimer(timer);
+			resolve(value);
+		};
+		const check = () => {
+			if (ready()) done(true);
+		};
+		const watch = fs.watch(dir, check);
+		watch.once("error", () => done(false));
+		timer = setTimer(() => done(false), timeout);
+		check();
+	});
+}
+
+// The CLI may lose its reply after opening a terminal. Only a successful reply
+// releases a ticket, and either the supervisor or the fallback can take it.
+async function superviseOrca({ prefix, plan, paths }) {
+	const ticket = `${prefix}.go`;
+	if (!await waitForFile(path.dirname(prefix), () => fs.existsSync(ticket), { timeout: 20000 })) return;
+	try {
+		fs.renameSync(ticket, `${prefix}.claimed`);
+	} catch (error) {
+		if (error.code === "ENOENT") return;
+		throw error;
+	}
+	supervise(prefix, plan, { ...process.env, ...paths });
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+	const [mode, prefix, verbatim, cmd, ...args] = process.argv.slice(2);
+	if (mode === "--org-tab-supervisor") supervise(prefix, { cmd, args, verbatim: verbatim === "1" });
+	if (mode === "--org-orca-supervisor") await superviseOrca(JSON.parse(Buffer.from(prefix, "base64url")));
 }
 
 function isDirectory(p) {
@@ -145,7 +178,8 @@ export function planOrgLaunch(spec, { env, exists, isDir }) {
 	return { runtime, cwd, cmd: env.ComSpec ?? "cmd.exe", args: ["/d", "/s", "/c", `"${line}"`], verbatim: true };
 }
 
-export function createOrgLauncher({ env = process.env, home, orgHome, exists = pathExists, isDir = isDirectory, spawnImpl = spawn, appendFile = appendLine, kill = process.kill, pidAlive = (pid) => processAlive(pid, kill), pidCommandLine, setTimer = setTimeout, clearTimer = clearTimeout, log = () => {}, now = Date.now }) {
+export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch, exists = pathExists, isDir = isDirectory, spawnImpl = spawn, appendFile = appendLine, kill = process.kill, pidAlive = (pid) => processAlive(pid, kill), pidCommandLine, setTimer = setTimeout, clearTimer = clearTimeout, log = () => {}, now = Date.now }) {
+	const worktree = typeof orgLaunch?.worktree === "string" ? orgLaunch.worktree.trim() : "";
 	const commandLineOf = pidCommandLine ?? ((pid) => readCommandLine(pid, { spawnImpl, setTimer, clearTimer, log }));
 	const handles = new Map();
 	const attemptHandles = new Map();
@@ -157,8 +191,7 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 	const prefixOf = (id, attempt) => path.join(root, `${id}.${attempt}`);
 	const receiptOf = (prefix, kind) => readJson(`${prefix}.${kind}.json`, null);
 
-	function newAttempt(sessionId, runtime) {
-		const attempt = randomUUID();
+	function newAttempt(sessionId, runtime, attempt = randomUUID()) {
 		const prefix = prefixOf(sessionId, attempt);
 		writeJsonIfChanged(`${prefix}.attempt.json`, { attempt, runtime });
 		writeJsonIfChanged(latestFile(sessionId), { attempt, runtime });
@@ -194,25 +227,48 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 	const terminal = ({ start, exit }) => Boolean(start && exit && start.pid === exit.pid &&
 		(start.pid === null ? typeof exit.error === "string" : Number.isInteger(exit.code) || typeof exit.signal === "string"));
 
-	function waitForExit(sessionId, attempt) {
-		return new Promise((resolve) => {
-			let settled = false;
-			let timer;
-			const done = (value) => {
-				if (settled) return;
-				settled = true;
-				watch.close();
-				clearTimer(timer);
-				resolve(value);
-			};
-			const check = () => {
-				if (terminal(readAttemptAt(sessionId, attempt))) done(true);
-			};
-			const watch = fs.watch(root, check);
-			watch.once("error", () => done(false));
-			timer = setTimer(() => done(false), EXIT_RECEIPT_TIMEOUT_MS);
-			check();
-		});
+	async function startOrca(plan, sessionId, title) {
+		if (!worktree) return { reason: "missing_selector" };
+		const cmd = orcaPathFor(env, exists);
+		if (!cmd) return { reason: "missing_binary" };
+		const script = safePath(SUPERVISOR);
+		if (!script || script.includes("!")) return { reason: "unsafe_supervisor_path" };
+		const attempt = randomUUID();
+		const prefix = prefixOf(sessionId, attempt);
+		fs.mkdirSync(root, { recursive: true });
+		// Orca starts its own shell. Carry only home overrides, never credentials or shell arguments.
+		const paths = Object.fromEntries(["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR",
+			"OMO_INBOX_HOME", "OMO_ORG_HOME", "OMO_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR", "SENPI_CODING_AGENT_DIR",
+			"INBOX_AGENT_DIR", "INBOX_USER_HOME", "INBOX_ORG_MEMORY_ROOT"].filter((key) => env[key]).map((key) => [key, env[key]]));
+		const payload = Buffer.from(JSON.stringify({ prefix, plan, paths })).toString("base64url");
+		const command = `node "${script}" --org-orca-supervisor ${payload}`;
+		const args = ["terminal", "create", "--worktree", worktree, "--title", title, "--command", command, "--json"];
+		const result = await runAttempts([{ via: "orca", cmd, args }], { spawnImpl, setTimer, clearTimer });
+		if (!result.ok) {
+			const [failure] = result.tried;
+			return { reason: failure.error ?? `exit_${failure.code}` };
+		}
+		const { ok, result: created } = JSON.parse(result.output);
+		const handle = created.terminal?.handle ?? created.handle ?? created.terminalHandle;
+		if (ok === false || typeof handle !== "string" || !/^term_[\w-]+$/.test(handle)) return { reason: "invalid_output" };
+		newAttempt(sessionId, "orca", attempt);
+		const ticket = `${prefix}.go`;
+		writeJsonIfChanged(ticket, { handle });
+		const started = await waitForFile(root, () => fs.existsSync(`${prefix}.start.json`), { setTimer, clearTimer });
+		if (!started) {
+			try {
+				fs.renameSync(ticket, `${prefix}.cancelled`);
+				writeJsonIfChanged(`${prefix}.start.json`, { pid: null });
+				writeJsonIfChanged(`${prefix}.exit.json`, { pid: null, error: "supervisor_timeout" });
+				return { reason: "supervisor_timeout" };
+			} catch (error) {
+				// The supervisor won the rename race. Never start a second engine.
+				if (error.code !== "ENOENT") throw error;
+			}
+		}
+		const start = receiptOf(prefix, "start");
+		if (start?.pid === null) return { reason: "supervisor_spawn" };
+		return { via: "orca", pid: start?.pid ?? null, handle };
 	}
 
 	function startHeadless(plan, sessionId) {
@@ -271,7 +327,7 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 		const held = handles.get(sessionId);
 		if (held) return { pid: held.pid, verified: true };
 		const attempt = readAttempt(sessionId);
-		if (attempt?.runtime === "tab") {
+		if (attempt?.runtime === "tab" || attempt?.runtime === "orca") {
 			const pid = attempt.start?.pid;
 			if (terminal(attempt) || !Number.isInteger(pid) || pid <= 0 || !pidAlive(pid)) return null;
 			const line = await commandLineOf(pid);
@@ -308,7 +364,14 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 			}
 			const plan = planOrgLaunch(spec, { env, exists, isDir });
 			if (plan.error) return plan;
-			if (plan.runtime === "headless") return startHeadless(plan, spec.sessionId);
+			if (plan.runtime === "headless") {
+				if (orgLaunch?.mode !== "headless") {
+					const result = await startOrca(plan, spec.sessionId, checked.name);
+					if (result.via) return result;
+					log(`org launch ${spec.sessionId} orca fallback: ${result.reason}`);
+				}
+				return startHeadless(plan, spec.sessionId);
+			}
 			const prefix = newAttempt(spec.sessionId, "tab");
 			const [omo, ...engineArgs] = plan.args.slice(7);
 			const shim = /\.cmd$/i.test(omo);
@@ -343,11 +406,11 @@ export function createOrgLauncher({ env = process.env, home, orgHome, exists = p
 				const held = attemptHandles.get(attempt.prefix);
 				if (held?.pid !== pid) {
 					// A restarted headless launcher cannot create the missing exit receipt.
-					if (attempt.runtime !== "tab" || !(await commandLineOf(pid))?.includes(sessionId)) continue;
+					if (!["tab", "orca"].includes(attempt.runtime) || !(await commandLineOf(pid))?.includes(sessionId)) continue;
 				}
 				if (terminal(readAttemptAt(sessionId, attempt.attempt))) continue;
 				const stopped = await runAttempts([{ via: "taskkill", cmd: "taskkill", args: ["/pid", String(pid), "/t", "/f"] }], { spawnImpl, setTimer, clearTimer });
-				if (stopped.ok) await waitForExit(sessionId, attempt.attempt);
+				if (stopped.ok) await waitForFile(root, () => terminal(readAttemptAt(sessionId, attempt.attempt)), { setTimer, clearTimer });
 			}
 			const missingAttemptIds = [];
 			const stoppedAttemptIds = [];
