@@ -19,7 +19,7 @@ export const ORG_USAGE = [
 	"org owner observe",
 	"org owner learn --file items.json | forget --list <preferences|corrections> --text <text>",
 	"org week place --file plan.json",
-	"org inquiry answer <docketId> --file answer.txt",
+	"org inquiry answer <docketId> --file answer.txt | progress <docketId> --text <one line>",
 	"org survey report --file report.json",
 	"org consultant hire --name <name> [--mission <text>]",
 	"org plan propose --file plan.json",
@@ -238,6 +238,11 @@ export const VERBS = {
 		pos: 1,
 		need: ["file"],
 		run: async (c) => c.command("inquiry.answer", { docketId: c.pos[0], text: await c.text() }, (result) => `ok ${result.docketId}`),
+	},
+	"inquiry progress": {
+		pos: 1,
+		need: ["text"],
+		run: (c) => c.command("inquiry.progress", { docketId: c.pos[0], text: c.opts.text }, (result) => `ok ${result.docketId} ${result.n}`),
 	},
 	"survey report": {
 		need: ["file"],

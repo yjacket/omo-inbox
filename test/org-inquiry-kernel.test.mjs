@@ -41,10 +41,11 @@ test("handover queues owner facts, never a chief work order", async (t) => {
 		id: d.id, kind: "inquiry", org: "office", personaId: "chief", subject: { type: "owner", id: "inquiry" },
 		workId: null, proposalId: null, facts: request, attempt: 0, launchedAt: null, state: "queued", sessionId: null,
 		createdAt: START, result: null, answeredAt: null, endedAt: null, failedAt: null, toldAt: null, noticedAt: null, spokenAt: null,
+		progress: [], reason: null,
 	}]);
 	assert.deepEqual((await w.kernel.query.docket(d.id)).facts, {
-		intent, talk, askedAt: START, routine: { known: true, lines: routineSummary(ROUTINE) },
-		profile: { preferences: ["lists"], corrections: ["units"] },
+		intent, talk, askedAt: START, limits: { silentMin: 10, closesAt: START + 30 * MIN }, earlier: [],
+		routine: { known: true, lines: routineSummary(ROUTINE) }, profile: { preferences: ["lists"], corrections: ["units"] },
 	});
 });
 
@@ -59,8 +60,11 @@ test("one fresh headless chief session can answer after restart and expose the f
 	w.restart();
 	w.clock += MIN;
 	assert.deepEqual(await w.ok(actor, "inquiry.answer", { docketId: id, text }), { docketId: id, state: "done" });
-	assert.deepEqual(items(w), [{ id, intent, text, state: "answered", createdAt: START, launchedAt: START, answeredAt: w.clock, endedAt: null, closedAt: w.clock, toldAt: null }]);
-	assert.deepEqual((await w.kernel.query.state()).chief, { open: [], recent: [{ id, intent, state: "answered", at: w.clock }] });
+	assert.deepEqual(items(w), [{
+		id, intent, text, state: "answered", createdAt: START, launchedAt: START, answeredAt: w.clock, endedAt: null, closedAt: w.clock, toldAt: null,
+		progress: [], reason: null,
+	}]);
+	assert.deepEqual((await w.kernel.query.state()).chief, { open: [], recent: [{ id, intent, state: "answered", reason: null, at: w.clock }] });
 	assert.equal((await w.exec(actor, "inquiry.answer", { docketId: id, text: "replace" })).code, "bad_state");
 });
 
@@ -256,4 +260,115 @@ test("a stopped session is not completion and a dispatch failure is not a timeou
 	w.clock += 1;
 	await w.tick();
 	assert.equal(w.noticesFor(key).length, 1);
+});
+
+const launchesOf = (w, docketId) => w.launches.filter((l) => l.message === `org-docket ${docketId}`);
+
+test("the launched session reports progress lines that the talk's rows and the chief view carry", async (t) => {
+	const w = await start(t);
+	const { docketId, actor } = await launch(w);
+	const before = stored(w);
+	for (const [who, line, code] of [
+		[CHIEF, "a", "bad_state"], [{ ...CHIEF, sessionId: "other" }, "a", "bad_state"], [OWNER, "a", "forbidden"],
+		[actor, "a\nb", "bad_progress"], [actor, " ", "bad_progress"], [actor, "가".repeat(121), "bad_progress"],
+	]) {
+		assert.equal((await w.exec(who, "inquiry.progress", { docketId, text: line })).code, code);
+		assert.equal(stored(w), before);
+	}
+	w.clock += MIN;
+	const line = { n: 1, text: "로그를 읽는 중", at: START + MIN };
+	assert.deepEqual(await w.ok(actor, "inquiry.progress", { docketId, text: ` ${line.text} ` }, "p1"), { docketId, n: 1 });
+	w.restart();
+	w.clock += MIN;
+	assert.deepEqual(await w.ok(actor, "inquiry.progress", { docketId, text: line.text }, "p1"), { docketId, n: 1 });
+	assert.deepEqual(items(w)[0].progress, [line]);
+	assert.deepEqual((await w.kernel.query.state()).chief.open.map(({ id, progress }) => [id, progress]), [[docketId, line]]);
+	await w.ok(actor, "inquiry.answer", { docketId, text });
+	assert.equal((await w.exec(actor, "inquiry.progress", { docketId, text: "late" })).code, "bad_state");
+});
+
+test("progress keeps a working request open past ten minutes and ten silent minutes end it", async (t) => {
+	const w = await start(t);
+	const { docketId, actor } = await launch(w);
+	w.clock += 9 * MIN;
+	await w.ok(actor, "inquiry.progress", { docketId, text: "1" });
+	w.clock += 10 * MIN - 1;
+	await w.tick();
+	assert.equal(items(w)[0].state, "launched");
+	w.clock += 1;
+	await w.tick();
+	const [row] = items(w);
+	assert.deepEqual([row.state, row.reason, row.closedAt], ["unanswered", "silent", w.clock]);
+});
+
+test("thirty minutes after it was made a request ends whatever progress comes, and its late answer still counts", async (t) => {
+	const w = await start(t);
+	const { docketId, actor } = await launch(w);
+	for (const n of [1, 2, 3]) {
+		w.clock += 9 * MIN;
+		await w.ok(actor, "inquiry.progress", { docketId, text: `단계 ${n}` });
+		await w.tick();
+	}
+	w.clock = START + 30 * MIN - 1;
+	await w.tick();
+	assert.equal(items(w)[0].state, "launched");
+	w.clock += 1;
+	await w.tick();
+	assert.deepEqual([items(w)[0].state, items(w)[0].reason], ["unanswered", "overdue"]);
+	w.clock += MIN;
+	await w.tick();
+	const [notice] = w.noticesFor(`inquiry:${docketId}:unanswered`);
+	assert.equal(notice.body, `${intent}\n30분 넘김\n마지막 진행: 단계 3`);
+	await w.ok(actor, "inquiry.answer", { docketId, text });
+	assert.equal(items(w)[0].state, "answered");
+});
+
+test("a session that provably ended is started once more at the next tick, and a second end closes the request at once", async (t) => {
+	const w = await start(t);
+	const { docketId, actor } = await launch(w);
+	// The fake launcher's evidence: a session that no longer runs has an exit receipt for every attempt.
+	w.running.delete(actor.sessionId);
+	w.clock += MIN;
+	await w.tick();
+	assert.deepEqual(launchesOf(w, docketId).map(({ sessionId, resume }) => [sessionId, resume]), [[actor.sessionId, false], [actor.sessionId, true]]);
+	const [d] = inquiries(w);
+	assert.deepEqual([d.state, d.attempt, d.launchedAt], ["launched", 2, w.clock]);
+	w.running.delete(actor.sessionId);
+	w.clock += MIN;
+	await w.tick();
+	const [row] = items(w);
+	assert.deepEqual([row.state, row.reason, row.closedAt], ["unanswered", "ended", w.clock]);
+	assert.equal(launchesOf(w, docketId).length, 2);
+	assert.equal((await w.exec(actor, "inquiry.answer", { docketId, text })).code, "bad_state");
+	assert.deepEqual((await w.kernel.query.state()).chief.recent.map(({ reason }) => reason), ["ended"]);
+});
+
+for (const [name, evidence] of [
+	["no exit receipt yet", { attempts: [{ terminal: false }] }],
+	["only a sink record", { attempts: [{ terminal: true }], exit: { pid: null, code: null, signal: null, error: "launch_sink" } }],
+]) {
+	test(`a session with ${name} is not taken for ended`, async (t) => {
+		const w = await start(t);
+		const { docketId, actor } = await launch(w);
+		w.running.delete(actor.sessionId);
+		w.evidence.set(actor.sessionId, evidence);
+		w.clock += 9 * MIN;
+		await w.tick();
+		assert.equal(launchesOf(w, docketId).length, 1);
+		assert.equal(items(w)[0].state, "launched");
+	});
+}
+
+test("a follow-up's docket shows its talk's earlier answer whole and its own limits", async (t) => {
+	const w = await start(t);
+	const { docketId: first, actor } = await launch(w);
+	const answer = "첫 답입니다.\n근거: notes/plan.md";
+	await w.ok(actor, "inquiry.answer", { docketId: first, text: answer });
+	const answeredAt = w.clock;
+	w.clock += 5 * MIN;
+	const { docketId: second } = await open(w, { intent: "이어서 정리" });
+	await open(w, { convId: "elsewhere", intent: "다른 대화" });
+	const { facts } = await w.kernel.query.docket(second);
+	assert.deepEqual(facts.earlier, [{ intent, state: "answered", answer, closedAt: answeredAt }]);
+	assert.deepEqual(facts.limits, { silentMin: 10, closesAt: w.clock + 30 * MIN });
 });

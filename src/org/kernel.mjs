@@ -1625,6 +1625,12 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			d.kind === kind && (d.proposalId ?? null) === proposalId) ?? fail("bad_state");
 	}
 
+	/** Every attempt of the session left its exit receipt and nothing of it runs. */
+	async function provenEnded(sessionId, proof = launcher.sessionEvidence?.(sessionId)) {
+		return Boolean(proof?.attempts?.length) && proof.attempts.every(({ terminal }) => terminal === true) &&
+			!await (isRunning ?? launcher.isRunning)(sessionId);
+	}
+
 	async function unprovenSessions(id, assigned) {
 		const sessions = new Set([
 			...sessionList().filter(({ personaId }) => personaId === id).map(({ sessionId }) => sessionId),
@@ -1632,12 +1638,22 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			...allDockets().filter(({ personaId }) => personaId === id).map(({ sessionId }) => sessionId),
 		].filter(Boolean));
 		const sessionIds = [];
-		for (const sessionId of [...sessions].sort()) {
-			const proof = launcher.sessionEvidence?.(sessionId);
-			if (!proof?.attempts?.length || proof.attempts.some(({ terminal }) => terminal !== true) ||
-				await (isRunning ?? launcher.isRunning)(sessionId)) sessionIds.push(sessionId);
-		}
+		for (const sessionId of [...sessions].sort()) if (!await provenEnded(sessionId)) sessionIds.push(sessionId);
 		return sessionIds;
+	}
+
+	/**
+	 * The launched inquiries whose session ran and ended without an answer: the owner waits on them, so dispatch
+	 * does not leave them for the acknowledgement time. A sink records a launch that never ran, so it proves no end.
+	 */
+	async function endedInquiries(dockets) {
+		const ended = new Set();
+		for (const { kind, state, sessionId } of dockets) {
+			if (kind !== "inquiry" || state !== "launched" || !sessionId) continue;
+			const proof = launcher.sessionEvidence?.(sessionId);
+			if (proof?.exit?.error !== "launch_sink" && await provenEnded(sessionId, proof)) ended.add(sessionId);
+		}
+		return ended;
 	}
 
 	function inquiryVerb(ctx) {
@@ -2282,6 +2298,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			return { docketId: docket.id, state: docket.state, existing };
 		},
 		"inquiry.answer": inquiryVerb,
+		"inquiry.progress": inquiryVerb,
 		"inquiry.expire": inquiryVerb,
 		"inquiry.heard": inquiryVerb,
 		"inquiry.noticed": inquiryVerb,
@@ -2307,7 +2324,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 			if (docket.kind !== "inquiry") return { state: "failed" };
 			if (docket.state !== "launched") fail("bad_state");
 			// Not endedAt: only the bound's expiry lets the session file a late answer.
-			return { state: "failed", failedAt: ctx.at };
+			return { state: "failed", failedAt: ctx.at, reason: "ended" };
 		}),
 		"docket.done": docketVerb((docket, ctx) => {
 			if (docket.kind === "inquiry") fail("bad_state");
@@ -2428,6 +2445,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				uuid: crypto.randomUUID,
 				memoryExists,
 				running: await runningSet(snap.items, snap.dockets),
+				ended: await endedInquiries(snap.dockets),
 			});
 			let applied = false;
 			for (const action of actions) {
@@ -2738,6 +2756,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 				goals: goalsOf(docket.org),
 				proposal,
 				proposals,
+				dockets,
 				policy,
 				startup: startupView({ registry, proposals, dockets, state: readJson(P.startup, null) }),
 				...(consult || ["survey", "profile", "weekplan", "inquiry"].includes(docket.kind) ? ownerContext(registry, policy, at, docket.kind) : {}),

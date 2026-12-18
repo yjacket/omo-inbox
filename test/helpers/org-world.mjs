@@ -79,6 +79,8 @@ export function world({ fetchImpl, model, notify, notifyBriefing } = {}) {
 		clock: START,
 		launches: [],
 		running: new Set(),
+		// sessionId -> what sessionEvidence returns instead of the evidence the fake derives from `running`.
+		evidence: new Map(),
 		stops: [],
 		closes: [],
 		// Independent delivery scripts: a briefing must not consume a scripted
@@ -165,6 +167,7 @@ export function world({ fetchImpl, model, notify, notifyBriefing } = {}) {
 			return spec.runtime === "tab" ? { via: "wt", pid: null } : { via: "headless", pid: 1 };
 		},
 		sessionEvidence(sessionId) {
+			if (w.evidence.has(sessionId)) return w.evidence.get(sessionId);
 			if (!w.launches.some((launch) => launch.sessionId === sessionId)) return null;
 			return { attempts: [{ terminal: !w.running.has(sessionId) }] };
 		},

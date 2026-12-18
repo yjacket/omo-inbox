@@ -87,7 +87,8 @@ export function budgetCard({ scope, org, name, cap, used }, period) {
 	};
 }
 
-export function planDispatch({ items, events, dockets, proposals, registry, usage, policy, nowMs, uuid, memoryExists, running }) {
+/** `ended` holds the sessions the kernel proved ended without finishing their docket; it asks only for inquiries. */
+export function planDispatch({ items, events, dockets, proposals, registry, usage, policy, nowMs, uuid, memoryExists, running, ended = new Set() }) {
 	const personas = new Map(registry.personas.map((persona) => [persona.id, persona]));
 	const orgs = new Map(registry.orgs.map((org) => [org.id, org]));
 	const chief = registry.personas.find((persona) => persona.kind === "chief");
@@ -307,9 +308,10 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 		if (persona?.state === "active" && !budgetOf(persona)) command("work.resume", { workId: item.id });
 	}
 
-	// Rule 17.
+	// Rule 17. A session proven ended is not given the acknowledgement time.
 	for (const docket of dockets) {
-		if (docket.state !== "launched" || running.has(docket.sessionId) || nowMs - docket.launchedAt < ackMs) continue;
+		if (docket.state !== "launched" || running.has(docket.sessionId)) continue;
+		if (!ended.has(docket.sessionId) && nowMs - docket.launchedAt < ackMs) continue;
 		if (docket.attempt >= 2) command("docket.fail", { docketId: docket.id });
 		else launchDocket(docket, true);
 	}

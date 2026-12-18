@@ -2,8 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { validateNotice } from "../src/notices.mjs";
 import { ORG_PRODUCER } from "../src/policy.mjs";
-import { chiefView, inquiryFacts, planInquiries } from "../src/org/inquiry.mjs";
+import {
+	changeInquiry, chiefView, conversationInquiries, earlierInquiries, INQUIRY_MAX_MS, INQUIRY_WAIT_MS, inquiryFacts, inquiryLimits,
+	planInquiries, REASON_LINES,
+} from "../src/org/inquiry.mjs";
 
+const MIN = 60000;
 const nowMs = 86400000;
 const facts = { convId: "a_b-3", intent: "plan it", talk: [] };
 const queued = {
@@ -26,19 +30,35 @@ test("handover normalizes intent, bounds talk and accepts only live IDs and role
 	]) assert.equal(read(patch), null);
 });
 
-test("expiration includes exactly ten minutes for queued and launched inquiries", () => {
-	const dockets = [queued, { ...queued, id: "l", state: "launched", launchedAt: nowMs - 1 }];
-	assert.deepEqual(planInquiries({ nowMs: nowMs - 1, dockets }).commands, []);
-	assert.deepEqual(planInquiries({ nowMs, dockets }).commands, ["q", "l"].map((docketId) => ({ verb: "inquiry.expire", args: { docketId } })));
+test("an open request ends ten minutes after its latest sign of life, and thirty minutes after it was made whatever comes", () => {
+	const wait = INQUIRY_WAIT_MS;
+	const max = INQUIRY_MAX_MS;
+	const launched = (patch) => ({ ...queued, state: "launched", ...patch });
+	const said = (at) => [{ n: 1, text: "a", at }];
+	const cases = [
+		["made", { createdAt: nowMs - wait }, "silent"],
+		["made-young", { createdAt: nowMs - wait + 1 }, null],
+		["started", launched({ createdAt: nowMs - 2 * wait, launchedAt: nowMs - wait }), "silent"],
+		["started-young", launched({ createdAt: nowMs - 2 * wait, launchedAt: nowMs - wait + 1 }), null],
+		["reported", launched({ createdAt: nowMs - 2 * wait, launchedAt: nowMs - 2 * wait, progress: said(nowMs - wait) }), "silent"],
+		["reported-young", launched({ createdAt: nowMs - 2 * wait, launchedAt: nowMs - 2 * wait, progress: said(nowMs - wait + 1) }), null],
+		["overdue", launched({ createdAt: nowMs - max, launchedAt: nowMs - max, progress: said(nowMs - 1) }), "overdue"],
+		["overdue-young", launched({ createdAt: nowMs - max + 1, launchedAt: nowMs - max + 1, progress: said(nowMs - 1) }), null],
+		["overdue-silent", launched({ createdAt: nowMs - max, launchedAt: nowMs - max }), "overdue"],
+	];
+	const dockets = cases.map(([id, patch]) => ({ ...queued, ...patch, id }));
+	assert.deepEqual(planInquiries({ nowMs, dockets }).commands,
+		cases.filter(([, , reason]) => reason).map(([docketId, , reason]) => ({ verb: "inquiry.expire", args: { docketId, reason } })));
 });
 
 test("each unseen result has one linked notice at sixty seconds, timed from the latest answer", () => {
 	const failed = { ...queued, state: "failed", endedAt: nowMs - 60000 };
-	for (const [docket, state, title] of [
-		[failed, "unanswered", "총괄이 답하지 못했습니다"],
+	for (const [docket, state, title, preview] of [
+		// Records from before reasons existed: a timeout was silence, a dispatch failure was the session ending.
+		[failed, "unanswered", "총괄이 답하지 못했습니다", REASON_LINES.silent],
 		// Ended by dispatch (its session died): timed from the failure, not from the epoch.
-		[{ ...queued, state: "failed", failedAt: nowMs - 60000 }, "unanswered", "총괄이 답하지 못했습니다"],
-		[{ ...done, endedAt: nowMs - 120000 }, "answered", "총괄의 답"],
+		[{ ...queued, state: "failed", failedAt: nowMs - 60000 }, "unanswered", "총괄이 답하지 못했습니다", REASON_LINES.ended],
+		[{ ...done, endedAt: nowMs - 120000 }, "answered", "총괄의 답", "가".repeat(120)],
 	]) {
 		const dockets = [docket, { ...docket, id: "t", toldAt: nowMs }, { ...docket, id: "n", noticedAt: nowMs }];
 		assert.deepEqual(planInquiries({ nowMs: nowMs - 1, dockets }).notices, []);
@@ -48,8 +68,15 @@ test("each unseen result has one linked notice at sixty seconds, timed from the 
 		assert.equal(docketId, "q");
 		assert.deepEqual(notice, { key: `inquiry:q:${state}`, title, urgency: "now", href: "/live?c=a_b-3" });
 		assert.ok(body.startsWith(facts.intent));
-		assert.equal(body.slice(facts.intent.length).trim(), state === "answered" ? "가".repeat(120) : "");
+		assert.equal(body.slice(facts.intent.length).trim(), preview);
 	}
+});
+
+test("an unanswered notice names why it ended and the last progress line", () => {
+	const progress = [{ n: 4, text: "로그 확인", at: nowMs - 70000 }, { n: 5, text: "원인 정리", at: nowMs - 65000 }];
+	const docket = { ...queued, state: "failed", endedAt: nowMs - 60000, reason: "overdue", progress };
+	const [{ notice }] = planInquiries({ nowMs, dockets: [docket] }).notices;
+	assert.equal(notice.body, `${facts.intent}\n${REASON_LINES.overdue}\n마지막 진행: 원인 정리`);
 });
 
 test("maximum astral requests keep a whole answer preview in a valid phone notice", () => {
@@ -65,6 +92,15 @@ test("maximum astral requests keep a whole answer preview in a valid phone notic
 		assert.ok(notice.body.isWellFormed());
 		assert.equal(preview, letter.repeat(120));
 	}
+	const progress = [{ n: 1, text: "🌎".repeat(120), at: nowMs - 70000 }];
+	const ended = { ...queued, facts: { ...facts, intent }, state: "failed", failedAt: nowMs - 60000, reason: "ended", progress };
+	const [{ notice }] = planInquiries({ nowMs, dockets: [ended] }).notices;
+	const { key, href, ...fields } = notice;
+	const checked = validateNotice({ v: 1, producer: ORG_PRODUCER, dedupeKey: key, url: href, ...fields });
+	assert.equal(checked.ok, true, checked.errors?.join("; "));
+	const [request, reason, last] = notice.body.split("\n");
+	assert.ok(request && intent.startsWith(request) && notice.body.isWellFormed());
+	assert.deepEqual([reason, last], [REASON_LINES.ended, `마지막 진행: ${"🌎".repeat(120)}`]);
 });
 
 test("mixed docket order and unrelated kinds do not change which inquiries expire or notify", () => {
@@ -104,14 +140,140 @@ test("chief view orders open work and shows only the five newest results within 
 	assert.deepEqual(view([queued, survey, { ...queued, personaId: "head" }, failed, died,
 		{ ...failed, id: "old", endedAt: failed.endedAt - 1 }, { ...done, kind: "survey" }]), {
 		open: [
-			{ id: "s", kind: "survey", state: "launched", createdAt: 1, launchedAt: 2, intent: null },
-			{ id: "q", kind: "inquiry", state: "queued", createdAt: queued.createdAt, launchedAt: null, intent: facts.intent },
+			{ id: "s", kind: "survey", state: "launched", createdAt: 1, launchedAt: 2, intent: null, progress: null },
+			{ id: "q", kind: "inquiry", state: "queued", createdAt: queued.createdAt, launchedAt: null, intent: facts.intent, progress: null },
 		],
 		recent: [
-			{ id: "f", state: "unanswered", intent: facts.intent, at: died.failedAt },
-			{ id: "q", state: "unanswered", intent: facts.intent, at: failed.endedAt },
+			{ id: "f", state: "unanswered", reason: "ended", intent: facts.intent, at: died.failedAt },
+			{ id: "q", state: "unanswered", reason: "silent", intent: facts.intent, at: failed.endedAt },
 		],
 	});
 	const recent = view(Array.from({ length: 8 }, (_, i) => ({ ...done, id: String(i), answeredAt: done.answeredAt + i }))).recent;
 	assert.deepEqual(recent.map(({ id }) => id), ["7", "6", "5", "4", "3"]);
+});
+
+const CHIEF_ACTOR = { kind: "chief", personaId: "chief" };
+const working = { ...queued, state: "launched", sessionId: "s-1", launchedAt: nowMs - 500000, progress: [] };
+const report = (docket, text, patch = {}) =>
+	changeInquiry("inquiry.progress", docket, { at: nowMs, sessionId: "s-1", actor: CHIEF_ACTOR, args: { docketId: docket.id, text }, ...patch });
+
+test("only the launched session reports progress: one trimmed line of at most 120 characters, the newest five kept", () => {
+	for (const [docket, patch] of [
+		[queued, {}],
+		[working, { sessionId: "s-2" }],
+		[working, { sessionId: null }],
+		[working, { actor: { ...CHIEF_ACTOR, personaId: "other" } }],
+		[{ ...working, state: "done" }, {}],
+		[{ ...working, state: "failed", endedAt: nowMs - 1 }, {}],
+	]) assert.throws(() => report(docket, "a", patch), { code: "bad_state" });
+	for (const text of ["", "   ", "가".repeat(121), "a\nb", "a\tb", "a\u0000", 7, null]) {
+		assert.throws(() => report(working, text), { code: "bad_progress" });
+	}
+	const longest = "💡".repeat(120);
+	assert.deepEqual(report(working, `  ${longest} `), { next: { ...working, progress: [{ n: 1, text: longest, at: nowMs }] }, result: { docketId: "q", n: 1 } });
+	let docket = working;
+	for (let i = 1; i <= 7; i++) docket = report(docket, `step ${i}`).next;
+	assert.deepEqual(docket.progress.map(({ n, text }) => [n, text]), [3, 4, 5, 6, 7].map((n) => [n, `step ${n}`]));
+	assert.equal(docket.state, "launched");
+	// A record from before progress existed starts at line one.
+	const { progress: _, ...older } = working;
+	assert.deepEqual(report(older, "a").next.progress, [{ n: 1, text: "a", at: nowMs }]);
+});
+
+test("expiry records its reason, and only silence or the thirty-minute bound can expire a request", () => {
+	for (const reason of ["silent", "overdue"]) {
+		const { next } = changeInquiry("inquiry.expire", working, { at: nowMs, args: { docketId: "q", reason } });
+		assert.deepEqual([next.state, next.endedAt, next.reason], ["failed", nowMs, reason]);
+	}
+	for (const reason of [undefined, "ended", "x"]) {
+		assert.throws(() => changeInquiry("inquiry.expire", working, { at: nowMs, args: { docketId: "q", reason } }), { code: "bad_inquiry" });
+	}
+});
+
+test("a conversation's rows carry each request's progress and why an unanswered one ended", () => {
+	const progress = [{ n: 1, text: "a", at: 5 }];
+	const dockets = [
+		{ ...working, id: "o", progress },
+		{ ...queued, id: "s", state: "failed", endedAt: nowMs - 1 },
+		{ ...queued, id: "x", state: "failed", failedAt: nowMs - 1 },
+		{ ...queued, id: "v", state: "failed", endedAt: nowMs - 1, reason: "overdue", progress },
+		{ ...done, id: "d", reason: "silent", endedAt: nowMs - 2 },
+	];
+	const rows = conversationInquiries({ convId: facts.convId, nowMs, dockets });
+	assert.deepEqual(Object.fromEntries(rows.map(({ id, progress: lines, reason }) => [id, [lines, reason]])), {
+		o: [progress, null], s: [[], "silent"], x: [[], "ended"], v: [progress, "overdue"], d: [[], null],
+	});
+});
+
+test("chief view carries the last progress line of open work and why each ended request went unanswered", () => {
+	const progress = [{ n: 1, text: "a", at: 5 }, { n: 2, text: "b", at: 6 }];
+	const ended = { ...queued, id: "e", state: "failed", failedAt: nowMs - 1, reason: "ended", progress };
+	const view = chiefView({ nowMs, chief: { id: "chief" }, dockets: [{ ...working, progress }, ended, done] });
+	assert.deepEqual(view.open.map(({ id, progress: last }) => [id, last]), [["q", progress[1]]]);
+	assert.deepEqual(view.recent.map(({ id, reason }) => [id, reason]), [["e", "ended"], ["q", null]]);
+});
+
+test("a request's limits are ten silent minutes and thirty minutes after it was made", () => {
+	assert.deepEqual(inquiryLimits(queued), { silentMin: 10, closesAt: queued.createdAt + 30 * MIN });
+});
+
+test("a follow-up's facts hold the newest three ended requests of its talk, answers whole, within thirty minutes before it", () => {
+	const asked = { ...queued, id: "new", createdAt: nowMs };
+	const answered = (id, at, patch = {}) => ({ ...done, id, createdAt: at - 5000, answeredAt: at, result: `answer ${id}`, ...patch });
+	const shown = (dockets) => earlierInquiries(asked, dockets).map(({ intent, state, answer, closedAt }) => [intent, state, answer, closedAt - nowMs]);
+	const unanswered = { ...queued, id: "c", state: "failed", createdAt: nowMs - 200000, endedAt: nowMs - 3 * MIN };
+	const noise = [
+		asked,
+		{ ...queued, id: "open", createdAt: nowMs - 5000 },
+		answered("other", nowMs - MIN, { facts: { ...facts, convId: "else" } }),
+		{ ...answered("survey", nowMs - MIN), kind: "survey" },
+		answered("later", nowMs + MIN, { createdAt: nowMs + 1 }),
+	];
+	assert.deepEqual(shown([...noise, answered("a", nowMs - MIN), answered("b", nowMs - 2 * MIN), unanswered, answered("d", nowMs - 4 * MIN)]), [
+		[facts.intent, "answered", "answer a", -MIN],
+		[facts.intent, "answered", "answer b", -2 * MIN],
+		[facts.intent, "unanswered", null, -3 * MIN],
+	]);
+	assert.deepEqual(shown([...noise, answered("edge", nowMs - 30 * MIN), answered("out", nowMs - 30 * MIN - 1)]), [[facts.intent, "answered", "answer edge", -30 * MIN]]);
+	// A late answer to an earlier request counts once it exists, even when it came after the follow-up was made.
+	assert.deepEqual(shown([...noise, answered("late", nowMs + 2 * MIN, { createdAt: nowMs - 10 * MIN })]), [[facts.intent, "answered", "answer late", 2 * MIN]]);
+});
+
+test("seeded runs: every open request ends by the thirty-minute bound and never before ten silent minutes", () => {
+	let seed = 4242;
+	const draw = (n) => {
+		seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+		return Math.floor(seed / 4294967296 * n);
+	};
+	for (let run = 0; run < 400; run++) {
+		let docket = { ...queued, id: "p", createdAt: 0, sessionId: null, progress: [] };
+		let lastSign = 0;
+		let t = 0;
+		let endedAt = null;
+		while (endedAt === null) {
+			t += 1 + draw(3 * MIN);
+			// A tick sees the record as it was before anything else at this instant.
+			const [command, ...rest] = planInquiries({ nowMs: t, dockets: [docket] }).commands;
+			assert.deepEqual(rest, []);
+			const silent = t - lastSign >= INQUIRY_WAIT_MS;
+			const overdue = t >= INQUIRY_MAX_MS;
+			if (command) {
+				assert.ok(silent || overdue, `run ${run}: ended at ${t} with a sign of life at ${lastSign}`);
+				assert.equal(command.args.reason, overdue ? "overdue" : "silent");
+				docket = changeInquiry("inquiry.expire", docket, { at: t, args: command.args }).next;
+				endedAt = t;
+				continue;
+			}
+			assert.ok(!silent && !overdue, `run ${run}: still open at ${t}`);
+			const roll = draw(3);
+			if (docket.state === "queued" && roll === 0) {
+				docket = { ...docket, state: "launched", launchedAt: t, sessionId: "s" };
+				lastSign = t;
+			} else if (docket.state === "launched" && roll !== 2) {
+				docket = changeInquiry("inquiry.progress", docket, { at: t, sessionId: "s", actor: CHIEF_ACTOR, args: { text: "x" } }).next;
+				lastSign = t;
+			}
+		}
+		assert.ok(endedAt < INQUIRY_MAX_MS + 3 * MIN);
+	}
 });
