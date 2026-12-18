@@ -21,6 +21,7 @@ const EVIDENCE = /^\s*근거\s*:/;
 // Every line end an answer can carry: CRLF, LF, CR and the Unicode line and paragraph separators.
 const LINE_BREAK = /\r\n|[\n\r\u2028\u2029]/;
 const POINTER = "총괄의 답이 카드에 있습니다.";
+const LETTERS = new Intl.Segmenter("ko", { granularity: "grapheme" });
 
 /** The page's key for a request in one state; an open request's key also moves with each progress line. */
 function inquiryKey(row) {
@@ -47,10 +48,15 @@ function withoutEvidence(text) {
 function unansweredLine(prefix, request, last, maxChars) {
 	const tail = last ? `; 마지막 진행: ${last}.` : ".";
 	const room = maxChars - `${prefix}: `.length - tail.length;
-	// Without room for one letter and the ellipsis the request goes, delimiter and all, so the progress still fits.
-	if (!request || (request.length > room && room < 2)) return `${prefix}${tail}`;
-	const fitted = request.length <= room ? request : `${request.slice(0, room - 1).trimEnd()}…`;
-	return `${prefix}: ${fitted}${tail}`;
+	if (request.length <= room) return request ? `${prefix}: ${request}${tail}` : `${prefix}${tail}`;
+	// Whole letters only, and room for the ellipsis; with none the request goes, colon and all, so the progress still fits.
+	let fitted = "";
+	for (const { segment } of LETTERS.segment(request)) {
+		if (fitted.length + segment.length + 1 > room) break;
+		fitted += segment;
+	}
+	fitted = fitted.trimEnd();
+	return fitted ? `${prefix}: ${fitted}…${tail}` : `${prefix}${tail}`;
 }
 
 export function createLiveInquiry({

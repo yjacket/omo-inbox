@@ -165,10 +165,11 @@ test("each digest item names its sender first and carries the DIGEST fields", ()
 	assert.deepEqual(reminded.card, reminder.card);
 });
 
-test("an id inside a link never leaves the rest of the link to be heard, and an id on its own still is dropped", () => {
+test("an id inside a link or a path never leaves the rest of it to be heard, and an id on its own still is dropped", () => {
 	const linked = shape("결과는 https://example.invalid/w-261207-abc123?token=ABCD 에 있습니다.", speakable);
-	assert.equal(linked.speech, "결과는 에 있습니다.");
-	assert.equal(linked.overflow, false);
+	assert.deepEqual(linked, { speech: `결과는 에 있습니다. ${SCREEN_POINTER}`, overflow: true });
+	const pathed = shape("파일은 /home/w-261207-abc123/PRIVATE 와 C:\\Users\\w-261207-abc123\\PRIVATE 에 있습니다.", speakable);
+	assert.ok(!pathed.speech.includes("PRIVATE") && !pathed.speech.includes("w-261207"), pathed.speech);
 	const bare = shape(`일감 ${WORK_ID} 확인했습니다.`, speakable);
 	assert.deepEqual(bare, { speech: `일감 확인했습니다. ${SCREEN_POINTER}`, overflow: true });
 });
