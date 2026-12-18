@@ -302,6 +302,7 @@ test("a hand-over wakes a held request at once with the request's open card", as
 	await initOrg(ctx);
 	const { pending } = await heldInquiries(ctx);
 	const { id } = (await handover(ctx)).body.inquiry;
+	assert.equal(watchArmed(ctx), false);
 	const { status, body: { items } } = await pending;
 	assert.equal(status, 200);
 	assert.deepEqual(items.map(({ id: itemId, key, state, card }) => [itemId, key, state, card]),
@@ -312,8 +313,14 @@ test("a progress line of the launched session wakes a held request with the chan
 	const { ctx, id, sessionId } = await launchedInquiry(t);
 	const { pending } = await heldInquiries(ctx, [`${id}:launched:0`]);
 	const line = "일정표를 읽는 중";
+	for (const [n, bad] of ["일정\u2028표", "일정\u2029표", "일정\n표"].entries()) {
+		const refused = await postJson(ctx, "/api/org/cmd", { commandId: `progress-bad-${n}`, verb: "inquiry.progress", sessionId, args: { docketId: id, text: bad } });
+		assert.deepEqual([refused.body.ok, refused.body.code], [false, "bad_progress"]);
+	}
+	assert.deepEqual([docket(ctx, id).progress, watchArmed(ctx)], [[], true]);
 	const sent = await postJson(ctx, "/api/org/cmd", { commandId: "progress-1", verb: "inquiry.progress", sessionId, args: { docketId: id, text: line } });
 	assert.deepEqual(sent.body, { ok: true, result: { docketId: id, n: 1 } });
+	assert.equal(watchArmed(ctx), false);
 	const { body: { items } } = await pending;
 	const [{ at }] = docket(ctx, id).progress;
 	const { policy } = await (await fetch(`${ctx.base}/api/org/state`)).json();

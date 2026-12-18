@@ -65,13 +65,23 @@ export function openInquiry(args, { id, at, chief, paused, dockets, refusal, pro
 
 export const inquiryLimits = (docket) => ({ silentMin: INQUIRY_WAIT_MS / 60000, closesAt: docket.createdAt + INQUIRY_MAX_MS });
 
-/** What a follow-up builds on: requests of the same talk made before it that ended at most RECENT_MS before it was made, newest first. */
+/** How a request stood just before `t`: answered or unanswered and since when, or null while it was still open. */
+function endedBefore(d, t) {
+	if (d.answeredAt != null && d.answeredAt < t) return { state: "answered", answer: d.result, closedAt: d.answeredAt };
+	const ended = d.endedAt ?? d.failedAt;
+	return ended != null && ended < t ? { state: "unanswered", answer: null, closedAt: ended } : null;
+}
+
+/**
+ * What a follow-up builds on: the requests of the same talk as they stood when it was made, ended at most RECENT_MS
+ * before, newest first. Read at any later time the list stays the same.
+ */
 export function earlierInquiries(docket, dockets) {
 	const from = docket.createdAt - RECENT_MS;
-	return dockets.filter((d) => d.kind === "inquiry" && d.facts.convId === docket.facts.convId && d.createdAt < docket.createdAt &&
-		!isOpen(d) && closedAt(d) >= from)
-		.sort((a, b) => closedAt(b) - closedAt(a)).slice(0, EARLIER_MAX)
-		.map((d) => ({ intent: d.facts.intent, state: publicState(d), answer: d.state === "done" ? d.result : null, closedAt: closedAt(d) }));
+	return dockets.filter((d) => d.kind === "inquiry" && d.facts.convId === docket.facts.convId)
+		.map((d) => ({ intent: d.facts.intent, ...endedBefore(d, docket.createdAt) }))
+		.filter(({ closedAt: at }) => at >= from)
+		.sort((a, b) => b.closedAt - a.closedAt).slice(0, EARLIER_MAX);
 }
 
 /** Only expiry sets endedAt. Dispatch failure does not grant permission to file late. */
@@ -92,7 +102,7 @@ export function changeInquiry(verb, docket, { at, sessionId, actor, args }) {
 				throw new OrgError("bad_state");
 			}
 			const text = typeof args.text === "string" ? args.text.trim() : "";
-			if (!text || !fits(text, PROGRESS_MAX) || /\p{Cc}/u.test(text)) throw new OrgError("bad_progress");
+			if (!text || !fits(text, PROGRESS_MAX) || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(text)) throw new OrgError("bad_progress");
 			const n = (docket.progress?.at(-1)?.n ?? 0) + 1;
 			const progress = [...(docket.progress ?? []), { n, text, at }].slice(-PROGRESS_KEEP);
 			return { next: { ...docket, progress }, result: { docketId, n } };

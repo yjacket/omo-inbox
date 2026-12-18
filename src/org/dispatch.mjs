@@ -87,7 +87,7 @@ export function budgetCard({ scope, org, name, cap, used }, period) {
 	};
 }
 
-/** `ended` holds the sessions the kernel proved ended without finishing their docket; it asks only for inquiries. */
+/** `ended` holds the inquiry sessions the kernel proved ended without an answer. */
 export function planDispatch({ items, events, dockets, proposals, registry, usage, policy, nowMs, uuid, memoryExists, running, ended = new Set() }) {
 	const personas = new Map(registry.personas.map((persona) => [persona.id, persona]));
 	const orgs = new Map(registry.orgs.map((org) => [org.id, org]));
@@ -308,10 +308,10 @@ export function planDispatch({ items, events, dockets, proposals, registry, usag
 		if (persona?.state === "active" && !budgetOf(persona)) command("work.resume", { workId: item.id });
 	}
 
-	// Rule 17. A session proven ended is not given the acknowledgement time.
+	// Rule 17. An inquiry acts only on a proven end: its progress may be the only sign its session lives, and silence ends it anyway.
 	for (const docket of dockets) {
 		if (docket.state !== "launched" || running.has(docket.sessionId)) continue;
-		if (!ended.has(docket.sessionId) && nowMs - docket.launchedAt < ackMs) continue;
+		if (docket.kind === "inquiry" ? !ended.has(docket.sessionId) : nowMs - docket.launchedAt < ackMs) continue;
 		if (docket.attempt >= 2) command("docket.fail", { docketId: docket.id });
 		else launchDocket(docket, true);
 	}

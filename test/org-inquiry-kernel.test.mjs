@@ -343,21 +343,96 @@ test("a session that provably ended is started once more at the next tick, and a
 	assert.deepEqual((await w.kernel.query.state()).chief.recent.map(({ reason }) => reason), ["ended"]);
 });
 
-for (const [name, evidence] of [
-	["no exit receipt yet", { attempts: [{ terminal: false }] }],
-	["only a sink record", { attempts: [{ terminal: true }], exit: { pid: null, code: null, signal: null, error: "launch_sink" } }],
-]) {
-	test(`a session with ${name} is not taken for ended`, async (t) => {
-		const w = await start(t);
-		const { docketId, actor } = await launch(w);
-		w.running.delete(actor.sessionId);
-		w.evidence.set(actor.sessionId, evidence);
-		w.clock += 9 * MIN;
-		await w.tick();
-		assert.equal(launchesOf(w, docketId).length, 1);
-		assert.equal(items(w)[0].state, "launched");
-	});
+const SINK = { attempts: [{ terminal: true }], exit: { pid: null, code: null, signal: null, error: "launch_sink" } };
+
+for (const [name, evidence] of [["no exit receipt yet", { attempts: [{ terminal: false }] }], ["only a sink record", SINK]]) {
+	for (const outcome of ["answer", "silence"]) {
+		test(`a session with ${name} that reports progress is never restarted or ended, and ${outcome === "answer" ? "its answer counts" : "silence still ends it"}`, async (t) => {
+			const w = await start(t);
+			const { docketId, actor } = await launch(w);
+			for (const [minute, report] of [[9, true], [10, false], [18, true], [20, false]]) {
+				w.clock = START + minute * MIN;
+				if (report) await w.ok(actor, "inquiry.progress", { docketId, text: `${minute}분째 확인` });
+				w.running.delete(actor.sessionId);
+				w.evidence.set(actor.sessionId, evidence);
+				await w.tick();
+				const [d] = inquiries(w);
+				assert.deepEqual([d.state, d.attempt], ["launched", 1], `minute ${minute}`);
+			}
+			assert.equal(launchesOf(w, docketId).length, 1);
+			if (outcome === "answer") {
+				await w.ok(actor, "inquiry.answer", { docketId, text });
+				assert.equal(items(w)[0].state, "answered");
+				return;
+			}
+			w.clock = START + 28 * MIN - 1;
+			await w.tick();
+			assert.equal(items(w)[0].state, "launched");
+			w.clock += 1;
+			await w.tick();
+			assert.deepEqual([items(w)[0].state, items(w)[0].reason], ["unanswered", "silent"]);
+		});
+	}
 }
+
+test("seeded lifecycles: a request ends only after ten silent minutes, at the thirty-minute bound or on its second proven end", async () => {
+	let seed = 2026;
+	const draw = (n) => {
+		seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+		return Math.floor(seed / 4294967296 * n);
+	};
+	const seen = new Set();
+	for (let run = 0; run < 40; run++) {
+		const w = await setup();
+		try {
+			const { docketId } = await launch(w);
+			let lastSign = START;
+			let proven = false;
+			for (;;) {
+				const d = inquiries(w)[0];
+				const session = d.sessionId;
+				// Sometimes land exactly on a deadline, so the check at the bound itself is observed.
+				const step = (1 + draw(4)) * MIN;
+				const bounds = [lastSign + 10 * MIN, START + 30 * MIN].filter((at) => at > w.clock && at <= w.clock + step);
+				w.clock = bounds.length && draw(2) ? Math.min(...bounds) : w.clock + step;
+				// Mostly progress, sometimes a proven end, rarely an end with no receipt or only a sink record.
+				const roll = draw(16);
+				if (roll < 9 && w.running.has(session)) {
+					await w.ok({ ...CHIEF, sessionId: session }, "inquiry.progress", { docketId, text: "x" });
+					lastSign = w.clock;
+				} else if (roll === 9) {
+					w.running.delete(session);
+					w.evidence.delete(session);
+					proven = true;
+				} else if (roll === 10 || roll === 11) {
+					w.running.delete(session);
+					w.evidence.set(session, roll === 10 ? { attempts: [{ terminal: false }] } : SINK);
+				}
+				await w.tick();
+				const after = inquiries(w)[0];
+				const silent = w.clock - lastSign >= 10 * MIN;
+				const overdue = w.clock - START >= 30 * MIN;
+				if (after.state === "failed") {
+					const expected = overdue ? "overdue" : silent ? "silent" : "ended";
+					assert.equal(after.reason, expected, `run ${run} at ${w.clock - START} ms`);
+					if (expected === "ended") assert.ok(proven && d.attempt === 2, `run ${run}: ended without a second proven end`);
+					seen.add(expected);
+					break;
+				}
+				assert.ok(!silent && !overdue, `run ${run}: still open at ${w.clock - START} ms, last sign ${lastSign - START} ms`);
+				if (proven) {
+					// A proven end is acted on at the next tick: the same session starts once more.
+					assert.deepEqual([after.attempt, after.launchedAt], [d.attempt + 1, w.clock], `run ${run}`);
+					lastSign = w.clock;
+					proven = false;
+				} else assert.equal(after.attempt, d.attempt, `run ${run}: restarted without a proven end`);
+			}
+		} finally {
+			w.cleanup();
+		}
+	}
+	assert.deepEqual([...seen].sort(), ["ended", "overdue", "silent"]);
+});
 
 test("a follow-up's docket shows its talk's earlier answer whole and its own limits", async (t) => {
 	const w = await start(t);
