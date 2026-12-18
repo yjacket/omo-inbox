@@ -941,7 +941,7 @@ async function chiefAnswers(docket) {
 	fs.writeFileSync(answers, fmt(Array(prior.length + 1).fill(answerLines[0])));
 	const result = await asSession(docket.sessionId, "inquiry.answer", { docketId: docket.id, text: answerLines.join("\n") });
 	if (!result.body.ok) throw new Error(`inquiry.answer ${result.status}: ${fmt(result.body)}`);
-	await waitFor(`${holds}.some((e, i, all) => e.reply?.items.some((item) => item.id === ${fmt(docket.id)}) && all[i + 1])`, "answer delivered and hold renewed");
+	await waitFor(`${holds}.some((e, i, all) => e.reply?.items.some((item) => item.id === ${fmt(docket.id)} && item.state === "answered") && all[i + 1])`, "answer delivered and hold renewed");
 }
 
 async function answerLog(docket) {
@@ -976,7 +976,7 @@ async function hiddenChief(size) {
 	for (let i = 0; i < 4; i++) await frames();
 	const requests = await ev(`(() => {
 		const all = ${holds};
-		const delivered = all.findIndex((e) => e.reply?.items.some((item) => item.id === ${fmt(docket.id)}));
+		const delivered = all.findIndex((e) => e.reply?.items.some((item) => item.id === ${fmt(docket.id)} && item.state === "answered"));
 		return { renewals: all.length - delivered - 1, open: all.filter((e) => e.open).length };
 	})()`);
 	const hidden = await answerLog(docket);
@@ -1068,10 +1068,10 @@ async function chiefRelay(size) {
 	const heard = await ev(receiptLog);
 	const next = await ev(`(() => {
 		const requests = ${holds};
-		return requests[requests.findIndex((e) => e.reply?.items.some((item) => item.id === ${fmt(docket.id)})) + 1].body;
+		return requests[requests.findIndex((e) => e.reply?.items.some((item) => item.id === ${fmt(docket.id)} && item.state === "answered")) + 1].body;
 	})()`);
 	check(`S-b ${width} one full card and spoken line without another owner turn, heard once and held by key`,
-		answer.complete && after.cards === before.cards + 1 && after.agent === before.agent + 1 && after.owner === before.owner &&
+		answer.complete && after.cards === before.cards && after.agent === before.agent + 1 && after.owner === before.owner &&
 		fmt(announced) === fmt([answer.text]) && voiced(heard, docket, answer.text) &&
 		next.convId === id && next.known?.includes(`${docket.id}:answered`) && answer.scroll === width && answer.width > 0 &&
 		answer.left >= 0 && answer.right <= width, fmt({ before, after, answer, announced, heard, next }));
@@ -1119,6 +1119,72 @@ async function chiefRelay(size) {
 	check(`S-f ${width} stopped talk shows the card and line silently`,
 		silent.complete && await chip() === "끝남" && fmt(final) === fmt(prior) &&
 		silentReceipts.length === 1 && receiptFor(silentReceipts[0], stopped), fmt({ silent, prior, final, silentReceipts }));
+}
+
+async function chiefOpenCard(size) {
+	await fresh("", size);
+	await startTalk();
+	const id = await convId();
+	const intent = "행사장을 물색해 줘";
+	const docket = await handOver(intent);
+	const cardList = `[...document.querySelectorAll("#log [data-card]")].map((n) => ({ title: n.querySelector(".card-title")?.textContent ?? "", lines: [...n.querySelectorAll(".card-lines li")].map((li) => li.textContent) }))`;
+	const cardState = () => ev(cardList);
+	const parseProgress = (line) => {
+		const match = /^(\d{2}:\d{2}) (.*)$/s.exec(line ?? "");
+		return match ? { clock: match[1], text: match[2] } : null;
+	};
+	await waitFor(`${cardList}.length === 1 && ${cardList}[0].title === "총괄이 하는 중" && JSON.stringify(${cardList}[0].lines) === ${fmt(JSON.stringify([intent]))}`, "open card launched");
+	const initial = await cardState();
+	check(`S-o-a ${width} after handOver the log holds one open card titled 총괄이 하는 중 with only the intent line`,
+		initial.length === 1 && initial[0].title === "총괄이 하는 중" && fmt(initial[0].lines) === fmt([intent]) && docket.state === "launched", fmt(initial));
+
+	const spokenBefore = (await spoken()).length;
+	const turnsBefore = await ev(`document.querySelectorAll("#log .msg[data-turn]").length`);
+	const progress1 = "견적처 세 곳을 추리는 중";
+	const p1 = await asSession(docket.sessionId, "inquiry.progress", { docketId: docket.id, text: progress1 });
+	if (!p1.body.ok) throw new Error(`inquiry.progress ${p1.status}: ${fmt(p1.body)}`);
+	await waitFor(`${cardList}.length === 1 && ${cardList}[0].lines.length === 2 && ${cardList}[0].lines[1].endsWith(${fmt(` ${progress1}`)})`, "first progress line on the open card");
+	await frames();
+	const afterOne = await cardState();
+	const first = parseProgress(afterOne[0]?.lines?.[1]);
+	const spokenAfter = (await spoken()).length;
+	const turnsAfter = await ev(`document.querySelectorAll("#log .msg[data-turn]").length`);
+	check(`S-o-b ${width} one progress line updates the same open card without adding a card, a turn or speech`,
+		afterOne.length === 1 && afterOne[0].title === "총괄이 하는 중" && !afterOne.some((card) => card.title === "총괄에게 넘김") &&
+		afterOne[0].lines.length === 2 && afterOne[0].lines[0] === intent && first?.text === progress1 && /^\d{2}:\d{2}$/.test(first.clock) &&
+		spokenAfter === spokenBefore && turnsAfter === turnsBefore, fmt({ afterOne, spokenBefore, spokenAfter, turnsBefore, turnsAfter }));
+
+	const progress2 = "답 초안을 쓰는 중";
+	const p2 = await asSession(docket.sessionId, "inquiry.progress", { docketId: docket.id, text: progress2 });
+	if (!p2.body.ok) throw new Error(`inquiry.progress ${p2.status}: ${fmt(p2.body)}`);
+	await waitFor(`${cardList}.length === 1 && ${cardList}[0].lines.length === 3 && ${cardList}[0].lines[2].endsWith(${fmt(` ${progress2}`)})`, "second progress line on the open card");
+	await frames();
+	const afterTwo = await cardState();
+	const second = parseProgress(afterTwo[0]?.lines?.[2]);
+	check(`S-o-c ${width} a second progress line updates the same card to three lines`,
+		afterTwo.length === 1 && afterTwo[0].title === "총괄이 하는 중" && afterTwo[0].lines.length === 3 &&
+		afterTwo[0].lines[0] === intent && parseProgress(afterTwo[0].lines[1])?.text === progress1 && second?.text === progress2 && /^\d{2}:\d{2}$/.test(second.clock), fmt({ afterTwo }));
+
+	const overflow = await ev(`({ scroll: document.documentElement.scrollWidth, client: document.documentElement.clientWidth })`);
+	check(`S-o-d ${width} the open card with two progress lines does not overflow horizontally`, overflow.scroll <= overflow.client, fmt(overflow));
+	await shot("S-o-open");
+
+	await visit(`?c=${id}`);
+	await waitChip("듣는 중");
+	await waitFor(`${cardList}.length === 1 && ${cardList}[0].title === "총괄이 하는 중" && ${cardList}[0].lines.length === 3`, "open card after reload");
+	await frames();
+	const restored = await cardState();
+	check(`S-o-f ${width} reload restores the open card with the same lines`,
+		restored.length === 1 && restored[0].title === "총괄이 하는 중" && fmt(restored[0].lines) === fmt(afterTwo[0].lines), fmt({ before: afterTwo, restored }));
+
+	await chiefAnswers(docket);
+	await waitCmd("inquiry.heard", 2);
+	await frames();
+	const finalCards = await cardState();
+	const answer = await answerLog(docket);
+	const openLeft = finalCards.filter((card) => card.title === "총괄이 하는 중").length;
+	check(`S-o-g ${width} the answer replaces the open card with one 총괄의 답 card and the answer turn`,
+		openLeft === 0 && answer.complete && fmt(finalCards.map((card) => card.title)) === fmt(["총괄의 답"]), fmt({ finalCards, answer }));
 }
 
 async function sStale() {
@@ -1170,6 +1236,7 @@ try {
 	await sStale();
 	await s1(WIDE);
 	for (const size of [NARROW, WIDE]) await chiefRelay(size);
+	for (const size of [NARROW, WIDE]) await chiefOpenCard(size);
 	await competingTalks();
 	await harvest();
 } catch (error) {
