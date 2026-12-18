@@ -42,6 +42,18 @@ function heardLines(text) {
 	return { text: kept.join("\n"), dropped };
 }
 
+/**
+ * Text as one clause that shapeSpeech keeps whole inside a longer sentence: no organization id, what speakable leaves
+ * (no table marks, so no line reads as a table), its sentence ends turned into commas and no question mark left.
+ */
+export function spokenClause(text, speakable) {
+	return speakable(text.replace(ORG_ID, " "), Infinity)
+		.replace(/[.?!…。？！]+["'”’)\]]*(?=\s|$)/gu, ",")
+		.replace(/[?？]/gu, "")
+		.replace(/\s*,[\s,]*/gu, ", ")
+		.replace(/^[,\s]+|[,\s]+$/gu, "");
+}
+
 export function shapeSpeech(text, { maxSentences, maxQuestions, maxChars, speakable }) {
 	const heard = heardLines(text);
 	// The pointer takes one of the allowed sentences, and its characters and the space before it.

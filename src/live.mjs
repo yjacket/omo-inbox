@@ -302,7 +302,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 	const speak = (text) => shapeSpeech(String(text ?? ""), { ...policy().voice, speakable }).speech;
 	const refused = (code, text = SPEECH[code] ?? SPEECH.failed) => ({ ok: false, code, speech: speak(text) });
 	const relay = createLiveInquiry({
-		org, command, now, resumeMs: RESUME_MS, watchMs: WATCH_MS, setTimer, clearTimer, model, policy, speak, refused,
+		org, command, now, resumeMs: RESUME_MS, watchMs: WATCH_MS, setTimer, clearTimer, model, policy, speak, speakable, refused,
 		replyText: (text) => parseReply(text)?.say ?? looseSay(text),
 		serial, loadState, readTurns, record, saveState: (convId, state) => writeJsonIfChanged(stateFile(convId), state),
 	});

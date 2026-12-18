@@ -262,7 +262,7 @@ test("a late answer wakes a page holding the timeout and records both assistant 
 	ctx.rows.push(unanswered);
 	const first = await ctx.live.inquiries({ convId });
 	assert.deepEqual(first.items, [{
-		id, key: `${id}:unanswered`, intent, state: "unanswered", turnId: `chief-${id}-unanswered`, say: `총괄이 아직 답하지 못했습니다: ${intent}`,
+		id, key: `${id}:unanswered`, intent, state: "unanswered", turnId: `chief-${id}-unanswered`, say: `총괄이 아직 답하지 못했습니다: ${intent}.`,
 		card: { title: "총괄의 답 없음", lines: [intent, "10분 동안 소식 없음"], href: null, inquiry: id },
 	}]);
 	assert.equal(ctx.calls.length, 0);
@@ -357,11 +357,11 @@ test("unanswered speech and card carry the reason and the last progress", async 
 	);
 	const { items } = await ctx.live.inquiries({ convId });
 	const byId = new Map(items.map((item) => [item.id, item]));
-	assert.equal(byId.get("a").say, `총괄이 30분 안에 답하지 못했습니다: ${intent}. 마지막 진행: 자료 확인`);
+	assert.equal(byId.get("a").say, `총괄이 30분 안에 답하지 못했습니다: ${intent}; 마지막 진행: 자료 확인.`);
 	assert.deepEqual(byId.get("a").card, { title: "총괄의 답 없음", lines: [intent, "30분 넘김", "마지막 진행: 자료 확인"], href: null, inquiry: "a" });
-	assert.equal(byId.get("b").say, `총괄 세션이 답 없이 끝났습니다: ${intent}. 마지막 진행: 자료 확인`);
+	assert.equal(byId.get("b").say, `총괄 세션이 답 없이 끝났습니다: ${intent}; 마지막 진행: 자료 확인.`);
 	assert.deepEqual(byId.get("b").card.lines, [intent, "세션이 답 없이 끝남", "마지막 진행: 자료 확인"]);
-	assert.equal(byId.get("c").say, `총괄이 아직 답하지 못했습니다: ${intent}`);
+	assert.equal(byId.get("c").say, `총괄이 아직 답하지 못했습니다: ${intent}.`);
 	assert.deepEqual(byId.get("c").card.lines, [intent, "10분 동안 소식 없음"]);
 	assert.equal(byId.get("c").key, "c:unanswered");
 });
@@ -418,29 +418,77 @@ test("stored cards without inquiry regain it in history and inquiries", async (t
 });
 
 // setup() speaks through createLive, so these go through the real shaper and speakable.
-test("unanswered speech with the real shaper keeps the whole last progress", async (t) => {
-	const ctx = setup(t);
-	const fullIntent = "자료 확인. 일정 검토";
-	const last = "기록 확인";
-	ctx.rows.push({ id: "a", intent: fullIntent, state: "unanswered", toldAt: null, text: null, reason: "silent", progress: [{ n: 1, text: last, at: ctx.ms }] });
-	const { items } = await ctx.live.inquiries({ convId });
-	const say = items[0].say;
-	assert.ok(say.includes("자료 확인, 일정 검토"));
-	assert.match(say, /마지막 진행: 기록 확인[.?!…。？！]*$/);
-	assert.deepEqual(items[0].card, {
-		title: "총괄의 답 없음", lines: [fullIntent, "10분 동안 소식 없음", `마지막 진행: ${last}`], href: null, inquiry: "a",
-	});
+test("an unanswered line is one sentence the shaper keeps whole: questions, marks and ids drop nothing", async (t) => {
+	for (const [n, [request, last, said]] of [
+		["출시 일정은?", "승인 여부 확인?", "총괄이 아직 답하지 못했습니다: 출시 일정은; 마지막 진행: 승인 여부 확인."],
+		["**자료 확인.** 일정 검토", "기록 확인", "총괄이 아직 답하지 못했습니다: 자료 확인, 일정 검토; 마지막 진행: 기록 확인."],
+		["일정 k-261208-aaaaaa 확인", "기록 확인", "총괄이 아직 답하지 못했습니다: 일정 확인; 마지막 진행: 기록 확인."],
+		["자료 확인. 일정 검토", "A | B | C 비교 중", "총괄이 아직 답하지 못했습니다: 자료 확인, 일정 검토; 마지막 진행: A B C 비교 중."],
+	].entries()) {
+		const ctx = setup(t);
+		ctx.rows.push({ id: `k${n}`, intent: request, state: "unanswered", toldAt: null, text: null, reason: "silent", progress: [{ n: 1, text: last, at: ctx.ms }] });
+		const { items } = await ctx.live.inquiries({ convId });
+		assert.equal(items[0].say, said);
+		assert.deepEqual(items[0].card.lines, [request, "10분 동안 소식 없음", `마지막 진행: ${last}`]);
+	}
 });
 
-test("unanswered speech shortens a long intent so the whole last progress survives", async (t) => {
+test("seeded requests and progress lines: the reason and every speakable word of the last progress are heard, nothing unspeakable is", async (t) => {
+	let seed = 3301;
+	const draw = (n) => {
+		seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+		return Math.floor(seed / 4294967296 * n);
+	};
+	const WORDS = ["자료", "일정", "검토", "견적", "기록", "확인", "승인", "출시", "3.5배", "v2"];
+	const MARKS = [".", "?", "!", "…", "**", "`", "#", "|", ">", ",", ";", ":", "- ", "(", ")", "\"", "？", "。"];
+	const UNSAFE = ["k-261208-aaaaaa", "w-261208-bbbbbb", "https://example.invalid/a/b", "C:/dev/secret/file.txt", "deadbeefcafe12"];
+	const REASONS = { silent: "총괄이 아직 답하지 못했습니다", overdue: "총괄이 30분 안에 답하지 못했습니다", ended: "총괄 세션이 답 없이 끝났습니다" };
+	const piece = (count, max) => {
+		const tokens = [];
+		for (let i = 0; i < count; i++) {
+			const roll = draw(10);
+			tokens.push(roll < 6 ? WORDS[draw(WORDS.length)] : roll < 9 ? MARKS[draw(MARKS.length)] : UNSAFE[draw(UNSAFE.length)]);
+			if (tokens.join(" ").length > max) tokens.pop();
+		}
+		return tokens.length ? tokens : [WORDS[0]];
+	};
 	const ctx = setup(t);
-	const longIntent = "가".repeat(200);
-	const last = "나".repeat(120);
-	ctx.rows.push({ id: "b", intent: longIntent, state: "unanswered", toldAt: null, text: null, reason: "ended", progress: [{ n: 2, text: last, at: ctx.ms }] });
+	const runs = [];
+	for (let run = 0; run < 300; run++) {
+		const request = piece(1 + draw(40), 200);
+		const last = piece(1 + draw(20), 120);
+		const reason = Object.keys(REASONS)[draw(3)];
+		runs.push({ id: `k${run}`, request, last, reason });
+		ctx.rows.push({ id: `k${run}`, intent: request.join(" "), state: "unanswered", toldAt: null, text: null, reason, progress: [{ n: 1, text: last.join(" "), at: ctx.ms }] });
+	}
 	const { items } = await ctx.live.inquiries({ convId });
-	const say = items[0].say;
-	assert.ok(say.length <= DEFAULT_POLICY.voice.maxChars);
-	assert.ok(say.endsWith(`마지막 진행: ${last}`));
-	assert.ok(say.includes("…"));
-	assert.deepEqual(items[0].card.lines, [longIntent, "세션이 답 없이 끝남", `마지막 진행: ${last}`]);
+	const byId = new Map(items.map((entry) => [entry.id, entry]));
+	for (const { id: rowId, last, reason } of runs) {
+		const { say } = byId.get(rowId);
+		const where = `${rowId}: ${say}`;
+		assert.ok(say.startsWith(REASONS[reason]), where);
+		assert.ok(say.length <= DEFAULT_POLICY.voice.maxChars, where);
+		assert.ok(!/[?？]/.test(say) && !say.includes("화면에서 보세요"), where);
+		for (const bad of UNSAFE) assert.ok(!say.includes(bad), where);
+		const heard = say.slice(say.indexOf("마지막 진행: "));
+		let from = 0;
+		// Every word the speech rules keep (code between backticks is never read) must be heard, in order.
+		for (const word of speakable(last.join(" "), Infinity).split(/\s+/).filter((token) => WORDS.includes(token))) {
+			const at = heard.indexOf(word, from);
+			assert.ok(at >= 0, `${where} (missing ${word})`);
+			from = at + word.length;
+		}
+	}
+});
+
+test("evidence after any line end stays out of the model and the fallback speech, and the card keeps every line", async (t) => {
+	for (const end of ["\n", "\r\n", "\r", "\u2028", "\u2029"]) {
+		const ctx = setup(t);
+		ctx.complete = () => ({ ok: false });
+		ctx.rows.push({ ...answered, text: `금요일${end}근거: SECRET-FILE` });
+		const { items } = await ctx.live.inquiries({ convId });
+		assert.equal(ctx.calls[0].prompt, "금요일", JSON.stringify(end));
+		assert.equal(items[0].say, "총괄의 답: 금요일");
+		assert.deepEqual(items[0].card.lines, [intent, "금요일", "근거: SECRET-FILE"]);
+	}
 });

@@ -1,5 +1,6 @@
 import { chiefLines } from "./live-facts.mjs";
 import { INQUIRY_MAX_MS, REASON_LINES, TALK_MAX, TALK_TEXT_MAX } from "./org/inquiry.mjs";
+import { spokenClause } from "./org/digest.mjs";
 import { localIso } from "./org/ownerweek.mjs";
 
 export const INQUIRY_TOOLS = [
@@ -17,10 +18,9 @@ const REFUSALS = {
 const chiefTurnId = (id, state) => `chief-${id}-${state}`;
 const isOpen = (state) => state === "queued" || state === "launched";
 const EVIDENCE = /^\s*근거\s*:/;
+// Every line end an answer can carry: CRLF, LF, CR and the Unicode line and paragraph separators.
+const LINE_BREAK = /\r\n|[\n\r\u2028\u2029]/;
 const POINTER = "총괄의 답이 카드에 있습니다.";
-// Same sentence ends shapeSpeech splits on, consumed together with the space so the clause joins with ", ".
-const SENTENCE_END = /[.?!…。？！]["'”’)\]]*\s+/g;
-const ENDS_SENTENCE = /[.?!…。？！]["'”’)\]]*$/;
 
 /** The page's key for a request in one state; an open request's key also moves with each progress line. */
 function inquiryKey(row) {
@@ -33,28 +33,27 @@ const item = (id, stored) => ({
 	card: { ...stored.card, inquiry: id },
 });
 
+const answerLines = (text) => text.split(LINE_BREAK);
+
 /** The chief's evidence lines are for the card; the spoken answer leaves them out. */
 function withoutEvidence(text) {
-	return text.split(/\r?\n/).filter((line) => !EVIDENCE.test(line)).join("\n");
+	return answerLines(text).filter((line) => !EVIDENCE.test(line)).join("\n");
 }
 
-const oneClause = (text) => text.replace(SENTENCE_END, ", ").trim();
-
-/** Fits the progress after the intent; a long intent loses its tail so the whole last progress stays hearable. */
-function unansweredLine(prefix, intent, last, maxChars) {
-	const intentText = oneClause(intent);
-	if (!last) return `${prefix}: ${intentText}`;
-	const lastText = oneClause(last);
-	const full = `${prefix}: ${intentText}${ENDS_SENTENCE.test(intentText) ? "" : "."} 마지막 진행: ${lastText}`;
-	if (full.length <= maxChars) return full;
-	const tail = `… 마지막 진행: ${lastText}`;
-	const room = maxChars - `${prefix}: `.length - tail.length;
-	const short = intentText.slice(0, Math.max(0, room)).trimEnd().replace(/[\s,.;:?!…。？！]+$/u, "");
-	return `${prefix}: ${short}${tail}`;
+/**
+ * One sentence the speech shaper keeps whole: the reason, the request clause shortened to fit, and the whole last
+ * progress clause. Both clauses come from spokenClause, so the shaper finds nothing to drop.
+ */
+function unansweredLine(prefix, request, last, maxChars) {
+	const head = request ? `${prefix}: ` : prefix;
+	const tail = last ? `; 마지막 진행: ${last}.` : ".";
+	const room = maxChars - head.length - tail.length;
+	const fitted = request.length <= room ? request : `${request.slice(0, Math.max(0, room - 1)).trimEnd()}…`;
+	return `${head}${fitted}${tail}`;
 }
 
 export function createLiveInquiry({
-	org, command, now, resumeMs, watchMs, setTimer, clearTimer, model, policy, speak, refused, replyText,
+	org, command, now, resumeMs, watchMs, setTimer, clearTimer, model, policy, speak, speakable, refused, replyText,
 	serial, loadState, saveState, readTurns, record,
 }) {
 	const held = new Set();
@@ -139,12 +138,13 @@ export function createLiveInquiry({
 				const prefix = why === "overdue" ? `총괄이 ${INQUIRY_MAX_MS / 60000}분 안에 답하지 못했습니다`
 					: why === "ended" ? `총괄 세션이 답 없이 끝났습니다`
 					: `총괄이 아직 답하지 못했습니다`;
-				say = speak(unansweredLine(prefix, intent, last, policy().voice.maxChars));
+				const clause = (line) => spokenClause(line, speakable);
+				say = speak(unansweredLine(prefix, clause(intent), last ? clause(last) : "", policy().voice.maxChars));
 			}
 		}
 		const title = answered ? "총괄의 답" : "총괄의 답 없음";
 		const lines = answered
-			? [intent, ...text.split(/\r?\n/).filter((line) => line.trim())]
+			? [intent, ...answerLines(text).filter((line) => line.trim())]
 			: [intent, REASON_LINES[why], ...(last ? [`마지막 진행: ${last}`] : [])];
 		return { state, intent, say, card: { title, lines, href: null, inquiry: id } };
 	}
