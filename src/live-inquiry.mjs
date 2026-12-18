@@ -1,3 +1,4 @@
+import { clipLetters } from "./brief.mjs";
 import { chiefLines } from "./live-facts.mjs";
 import { INQUIRY_MAX_MS, REASON_LINES, TALK_MAX, TALK_TEXT_MAX } from "./org/inquiry.mjs";
 import { spokenClause } from "./org/digest.mjs";
@@ -21,7 +22,6 @@ const EVIDENCE = /^\s*근거\s*:/;
 // Every line end an answer can carry: CRLF, LF, CR and the Unicode line and paragraph separators.
 const LINE_BREAK = /\r\n|[\n\r\u2028\u2029]/;
 const POINTER = "총괄의 답이 카드에 있습니다.";
-const LETTERS = new Intl.Segmenter("ko", { granularity: "grapheme" });
 
 /** The page's key for a request in one state; an open request's key also moves with each progress line. */
 function inquiryKey(row) {
@@ -46,17 +46,12 @@ function withoutEvidence(text) {
  * progress clause. Both clauses come from spokenClause, so the shaper finds nothing to drop.
  */
 function unansweredLine(prefix, request, last, maxChars) {
-	const tail = last ? `; 마지막 진행: ${last}.` : ".";
-	const room = maxChars - `${prefix}: `.length - tail.length;
-	if (request.length <= room) return request ? `${prefix}: ${request}${tail}` : `${prefix}${tail}`;
-	// Whole letters only, and room for the ellipsis; with none the request goes, colon and all, so the progress still fits.
-	let fitted = "";
-	for (const { segment } of LETTERS.segment(request)) {
-		if (fitted.length + segment.length + 1 > room) break;
-		fitted += segment;
-	}
-	fitted = fitted.trimEnd();
-	return fitted ? `${prefix}: ${fitted}…${tail}` : `${prefix}${tail}`;
+	// Only when the reason and the progress alone pass the limit is the progress cut, between whole letters.
+	const shown = last && clipLetters(last, maxChars - `${prefix}; 마지막 진행: .`.length);
+	const tail = shown ? `; 마지막 진행: ${shown}.` : ".";
+	// The request takes what room is left; with no whole letter fitting it goes, colon and all.
+	const fitted = clipLetters(request, maxChars - `${prefix}: `.length - tail.length);
+	return fitted ? `${prefix}: ${fitted}${tail}` : `${prefix}${tail}`;
 }
 
 export function createLiveInquiry({

@@ -326,3 +326,15 @@ test("spoken text drops paths, URLs, ids, code and table marks and keeps the sam
 		["deferred", "미뤄 둔 일", 0, 0],
 	]);
 });
+
+test("speakable cuts a long text only between whole letters, the ellipsis within the limit", () => {
+	assert.equal(speakable("가나다라", 3), "가나…");
+	assert.equal(speakable("𠮷𠮷𠮷", 4), "𠮷…");
+	assert.equal(speakable("𠮷田𠮷田", 5), "𠮷田…");
+	assert.equal(speakable("가👍🏽나", 5), "가…");
+	assert.equal(speakable("𠮷𠮷", 2), "");
+	for (let limit = 0; limit <= 12; limit++) {
+		const said = speakable("𠮷田 👍🏽 가\u0301 검토", limit);
+		assert.ok(said.isWellFormed() && said.length <= limit, `${limit}: ${JSON.stringify(said)}`);
+	}
+});

@@ -435,54 +435,61 @@ test("an unanswered line is one sentence the shaper keeps whole: questions, mark
 	}
 });
 
-test("seeded requests and progress lines: the reason and every speakable word of the last progress are heard, nothing unspeakable is", async (t) => {
+test("seeded requests and progress lines at limits from 40 to 280: the reason is heard whole, the last progress from its start, nothing unspeakable", async (t) => {
 	let seed = 3301;
 	const draw = (n) => {
 		seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
 		return Math.floor(seed / 4294967296 * n);
 	};
-	const WORDS = ["자료", "일정", "검토", "견적", "기록", "확인", "승인", "출시", "3.5배", "v2", "𠮷田", "👍🏽"];
-	const MARKS = [".", "?", "!", "…", "**", "`", "#", "|", ">", ",", ";", ":", "- ", "(", ")", "\"", "？", "。"];
+	const WORDS = ["자료", "일정", "검토", "견적", "기록", "확인", "승인", "출시", "3.5배", "v2", "𠮷田", "👍🏽", "가\u0301", "U.S.", "e.g."];
+	const MARKS = [".", "?", "!", "…", "。", "！", "？", "**", "#", "|", ">", ",", ";", ":", "- ", "(", ")", "\"", "“", "”", "[", "]"];
+	// Every unsafe form carries LEAK or an org id, and neither may ever be heard.
 	const UNSAFE = [
-		"k-261208-aaaaaa", "w-261208-bbbbbb", "https://example.invalid/a/b", "C:/dev/secret/file.txt", "deadbeefcafe12",
-		"https://example.invalid/k-261208-cccccc?token=LEAK", "/srv/w-261208-dddddd/secret.txt", "/home/k-261208-eeeeee/PRIVATE",
+		"https://example.invalid/k-261208-aaaaaa?q=LEAK", "http://example.invalid/LEAK", "/home/k-261208-aaaaaa/LEAK", "/srv/LEAK.txt",
+		"C:\\x\\k-261208-aaaaaa\\LEAK", "C:/x/k-261208-aaaaaa/LEAK", "`k-261208-aaaaaa LEAK`", "```LEAK```",
+		"k-261208-aaaaaa", "w-261208-bbbbbb", "(k-261208-aaaaaa)", "\"w-261208-bbbbbb\"",
 	];
 	const REASONS = { silent: "총괄이 아직 답하지 못했습니다", overdue: "총괄이 30분 안에 답하지 못했습니다", ended: "총괄 세션이 답 없이 끝났습니다" };
 	const piece = (count, max) => {
 		const tokens = [];
 		for (let i = 0; i < count; i++) {
 			const roll = draw(10);
-			tokens.push(roll < 6 ? WORDS[draw(WORDS.length)] : roll < 9 ? MARKS[draw(MARKS.length)] : UNSAFE[draw(UNSAFE.length)]);
-			if (tokens.join(" ").length > max) tokens.pop();
+			tokens.push(roll < 5 ? WORDS[draw(WORDS.length)] : roll < 8 ? MARKS[draw(MARKS.length)] : UNSAFE[draw(UNSAFE.length)]);
+			if ([...tokens.join(" ")].length > max) tokens.pop();
 		}
-		return tokens.length ? tokens : [WORDS[0]];
+		return tokens.length ? tokens.join(" ") : WORDS[0];
 	};
-	const ctx = setup(t);
-	const runs = [];
-	for (let run = 0; run < 300; run++) {
-		const request = piece(1 + draw(40), 200);
-		const last = piece(1 + draw(20), 120);
-		const reason = Object.keys(REASONS)[draw(3)];
-		runs.push({ id: `k${run}`, request, last, reason });
-		ctx.rows.push({ id: `k${run}`, intent: request.join(" "), state: "unanswered", toldAt: null, text: null, reason, progress: [{ n: 1, text: last.join(" "), at: ctx.ms }] });
-	}
-	const { items } = await ctx.live.inquiries({ convId });
-	const byId = new Map(items.map((entry) => [entry.id, entry]));
-	for (const { id: rowId, last, reason } of runs) {
-		const { say } = byId.get(rowId);
-		const where = `${rowId}: ${say}`;
-		assert.ok(say.startsWith(REASONS[reason]), where);
-		assert.ok(say.length <= DEFAULT_POLICY.voice.maxChars, where);
-		assert.ok(!/[?？]/.test(say) && !say.includes("화면에서 보세요"), where);
-		for (const bad of [...UNSAFE, "token", "LEAK", "secret", "PRIVATE"]) assert.ok(!say.includes(bad), where);
-		assert.ok(say.isWellFormed(), where);
-		const heard = say.slice(say.indexOf("마지막 진행: "));
-		let from = 0;
-		// Every word the speech rules keep (code between backticks is never read) must be heard, in order.
-		for (const word of speakable(last.join(" "), Infinity).split(/\s+/).filter((token) => WORDS.includes(token))) {
-			const at = heard.indexOf(word, from);
-			assert.ok(at >= 0, `${where} (missing ${word})`);
-			from = at + word.length;
+	for (const maxChars of [40, 48, 52, 60, 80, 120, 200, 280]) {
+		const ctx = setup(t, { ...DEFAULT_POLICY, voice: { ...DEFAULT_POLICY.voice, maxChars } });
+		const runs = [];
+		for (let run = 0; run < 40; run++) {
+			const request = piece(1 + draw(30), 200);
+			const last = draw(5) === 0 ? null : piece(1 + draw(15), 120);
+			const reason = Object.keys(REASONS)[draw(3)];
+			runs.push({ id: `k${run}`, last, reason });
+			ctx.rows.push({ id: `k${run}`, intent: request, state: "unanswered", toldAt: null, text: null, reason, progress: last ? [{ n: 1, text: last, at: ctx.ms }] : [] });
+		}
+		const { items } = await ctx.live.inquiries({ convId });
+		const byId = new Map(items.map((entry) => [entry.id, entry]));
+		for (const { id: rowId, last, reason } of runs) {
+			const { say } = byId.get(rowId);
+			const where = `${maxChars} ${rowId}: ${say}`;
+			assert.ok(say.isWellFormed() && say.length <= maxChars && say.startsWith(REASONS[reason]), where);
+			assert.ok(!/LEAK|[wtpdk]-\d{6}-[a-z0-9]{6}|[?？]|화면에서 보세요/.test(say), where);
+			assert.ok(!/\(\s*\)|"\s*"|“\s*”|\[\s*\]/.test(say), where);
+			if (!last) continue;
+			// Every word the speech rules keep is heard in order, up to where the progress had to be cut.
+			const heard = say.slice(say.indexOf("마지막 진행: "));
+			const cut = heard.includes("…");
+			let from = 0;
+			for (const word of speakable(last, Infinity).split(/\s+/).filter((token) => WORDS.includes(token))) {
+				const at = heard.indexOf(word.replace(/\.$/, ""), from);
+				if (at < 0) {
+					assert.ok(cut, `${where} (missing ${word})`);
+					break;
+				}
+				from = at + word.length - 1;
+			}
 		}
 	}
 });

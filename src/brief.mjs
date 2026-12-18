@@ -25,6 +25,20 @@ const UNSPEAKABLE = [
 const ASK_LABEL = { question: "질문", permission: "권한 요청" };
 const STOP_PREFIX = { blocked: "막힘", stalled: "진행 없음", aborted: "중단함" };
 
+const LETTERS = new Intl.Segmenter("ko", { granularity: "grapheme" });
+
+/** The text cut between whole letters to at most `limit` UTF-16 units, the ellipsis included; "" when no letter fits. */
+export function clipLetters(text, limit) {
+	if (text.length <= limit) return text;
+	let kept = "";
+	for (const { segment } of LETTERS.segment(text)) {
+		if (kept.length + segment.length + 1 > limit) break;
+		kept += segment;
+	}
+	kept = kept.trimEnd();
+	return kept ? `${kept}…` : "";
+}
+
 /** Session text made fit to hear: no secrets, paths, URLs, ids, code or table marks, one line, clipped. */
 export function speakable(text, limit) {
 	let value = stripPaths(redact(typeof text === "string" ? text : "").replace(URL_PATTERN, " "));
@@ -33,7 +47,7 @@ export function speakable(text, limit) {
 		.replace(/\s+/g, " ").trim()
 		.replace(/^[,;:\s]+|[,;:\s]+$/g, "");
 	if (!/[\p{L}\p{N}]/u.test(value)) return "";
-	return value.length <= limit ? value : `${value.slice(0, Math.max(0, limit - 1)).trimEnd()}…`;
+	return clipLetters(value, limit);
 }
 
 function sentence(text) {

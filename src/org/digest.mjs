@@ -9,7 +9,8 @@ const LIST_ITEMS_SPOKEN = 3;
 const LIST_MARK = /^\s*(?:[-*+•]|\d+[.)])\s+/;
 const ORG_ID = /\b[wtpdk]-\d{6}-[a-z0-9]{6}\b/g;
 // Ids go after speakable, which drops links, paths and code whole: cutting an id out first would split them and leave the rest heard.
-const withoutOrgIds = (text) => text.replace(ORG_ID, " ").replace(/\s{2,}/g, " ").replace(/^[,;:\s]+|[,;:\s]+$/g, "");
+const withoutOrgIds = (text) => text.replace(ORG_ID, " ").replace(/\(\s*\)|\[\s*\]|"\s*"|“\s*”|'\s*'/g, " ")
+	.replace(/\s{2,}/g, " ").replace(/^[,;:\s]+|[,;:\s]+$/g, "");
 const SENTENCE_BREAK = /(?<=[.?!…。？！]["'”’)\]]*)\s+/;
 const QUESTION = /[?？]["'”’)\]]*$/;
 
