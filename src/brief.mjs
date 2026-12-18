@@ -1,5 +1,5 @@
-import { redact } from "./redact.mjs";
-import { stripPaths } from "./summary.mjs";
+import { redact, redactSecrets } from "./redact.mjs";
+import { stripCode, stripPaths } from "./summary.mjs";
 
 // The brief: three short parts written to be read on the phone or heard (README "Brief").
 const PART_LIMIT = 5;
@@ -12,8 +12,10 @@ const DETAIL_LIMIT = 60;
 const DEFER_LIMIT = 80;
 const NO_TITLE = "이름 없는 세션";
 
-// URLs go first: stripPaths would take their path and leave `https:/` behind.
+// URLs go before paths: stripPaths would take their path and leave `https:/` behind.
 const URL_PATTERN = /\bhttps?:\/\/\S+/gi;
+// A whole token that starts as a path (/, \, ~/, ./, ../ or a drive), whatever it holds after: year=2026, //, ids.
+const PATH_TOKEN = /(?<!\S)(?:[A-Za-z]:|~|\.{1,2})?[\\/]\S+/g;
 const UNSPEAKABLE = [
 	/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
 	/\b[id]-\d{6}-[a-z0-9]{6}\b/gi,
@@ -44,8 +46,10 @@ export function clipLetters(text, limit) {
 export const speaks = (text) => /[\p{L}\p{N}]/u.test(text);
 
 export function speakable(text, limit) {
-	// Links, code and paths go whole before redaction: its long-token rule would cut them and leave a tail heard.
-	let value = redact(stripPaths((typeof text === "string" ? text : "").replace(URL_PATTERN, " ")));
+	// Each thing goes whole before anything can cut it: credentials with their whole value, then code, links and path
+	// tokens, and the long-token mask last.
+	const whole = stripCode(redactSecrets(typeof text === "string" ? text : "")).replace(URL_PATTERN, " ").replace(PATH_TOKEN, " ");
+	let value = redact(stripPaths(whole));
 	for (const pattern of UNSPEAKABLE) value = value.replace(pattern, " ");
 	value = value.replace(/\uFFFD+/gu, " ")
 		.replace(/\s+/g, " ").trim()

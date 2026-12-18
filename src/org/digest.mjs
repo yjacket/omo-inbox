@@ -12,20 +12,24 @@ const LIST_MARK = /^\s*(?:[-*+•]|\d+[.)])\s+/;
 const ORG_ID = /(?<![A-Za-z0-9])[wtpdk]-\d{6}-[a-z0-9]{6}(?![A-Za-z0-9])/g;
 const ORG_ID_WITH_UNDERSCORES = new RegExp(`_*${ORG_ID.source}_*`, "g");
 // Ids go after speakable, which drops links, paths and code whole: cutting an id out first would split them and leave the rest heard.
-const EMPTY_PAIR = /\(\s*\)|\[\s*\]|"\s*"|“\s*”|'\s*'|「\s*」|『\s*』/g;
-function withoutOrgIds(text) {
-	let out = text.replace(ORG_ID_WITH_UNDERSCORES, " ");
-	// A removed id can empty nested pairs one level at a time: "[ (k-…) ]".
+// A pair holding no letter, number or emoji, as a removed id or moved punctuation can leave: "( )", "(“, ”)".
+const HOLLOW_PAIR = /\([^()\p{L}\p{N}\p{Extended_Pictographic}]*\)|\[[^[\]\p{L}\p{N}\p{Extended_Pictographic}]*\]|"[^"\p{L}\p{N}\p{Extended_Pictographic}]*"|“[^“”\p{L}\p{N}\p{Extended_Pictographic}]*”|'[^'\p{L}\p{N}\p{Extended_Pictographic}]*'|「[^「」\p{L}\p{N}\p{Extended_Pictographic}]*」|『[^『』\p{L}\p{N}\p{Extended_Pictographic}]*』/gu;
+function withoutHollowPairs(text) {
+	let out = text;
+	// Nested pairs empty one level at a time: "[ (k-…) ]".
 	for (let before = ""; before !== out;) {
 		before = out;
-		out = out.replace(EMPTY_PAIR, " ");
+		out = out.replace(HOLLOW_PAIR, " ");
 	}
-	return out.replace(/\s{2,}/g, " ").replace(/^[,;:\s]+|[,;:\s]+$/g, "");
+	return out;
+}
+function withoutOrgIds(text) {
+	return withoutHollowPairs(text.replace(ORG_ID_WITH_UNDERSCORES, " ")).replace(/\s{2,}/g, " ").replace(/^[,;:\s]+|[,;:\s]+$/g, "");
 }
 const SENTENCE_BREAK = /(?<=[.?!…。？！]["'”’)\]]*)\s+/;
 const CLOSERS = "\"'”’)\\]」』";
-// These end a sentence spaced or not, so between two values they leave a comma rather than joining them.
-const TERMINAL = new RegExp(`[?!…。？！]+([${CLOSERS}]*)`, "gu");
+// A run holding any of these ends a sentence, spaced or not, and goes as one: between two values it leaves a comma.
+const TERMINAL = new RegExp(`[.?!…。？！]*[?!…。？！][.?!…。？！]*([${CLOSERS}]*)`, "gu");
 // A period ends one only before a space or the end: 3.5, v2.0 and U.S inside stay.
 const PERIOD = new RegExp(`\\.+([${CLOSERS}]*)(?=\\s|$)`, "gu");
 const QUESTION = /[?？]["'”’)\]]*$/;
@@ -65,9 +69,7 @@ function heardLines(text) {
  * (no table marks, so no line reads as a table), its sentence ends turned into commas and no question mark left.
  */
 export function spokenClause(text, speakable) {
-	const clause = withoutOrgIds(speakable(text, Infinity))
-		.replace(TERMINAL, "$1, ")
-		.replace(PERIOD, "$1, ")
+	const clause = withoutHollowPairs(withoutOrgIds(speakable(text, Infinity)).replace(TERMINAL, "$1, ").replace(PERIOD, "$1, "))
 		.replace(/\s*,[\s,]*/gu, ", ")
 		.replace(/^[,;:\s]+|[,;:\s]+$/gu, "");
 	return speaks(clause) ? clause : "";

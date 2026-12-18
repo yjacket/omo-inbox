@@ -338,3 +338,9 @@ test("speakable cuts a long text only between whole letters, the ellipsis within
 		assert.ok(said.isWellFormed() && said.length <= limit, `${limit}: ${JSON.stringify(said)}`);
 	}
 });
+
+test("speakable drops a token that starts as a path whole and keeps a slash or a pair of words joined by one", () => {
+	assert.equal(speakable("확인 /data/year=2026/month=LEAK 완료", Infinity), "확인 완료");
+	assert.equal(speakable("확인 ~/x/LEAK ../y/LEAK C:\\x\\LEAK 완료", Infinity), "확인 완료");
+	assert.equal(speakable("50 / 50, A/B 테스트", Infinity), "50 / 50, A/B 테스트");
+});
