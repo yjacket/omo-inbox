@@ -460,7 +460,8 @@ function keyId(key) {
 }
 
 function keyRank(key) {
-	if (key.endsWith(":answered") || key.endsWith(":unanswered")) return Infinity;
+	if (key.endsWith(":answered")) return 2e9;
+	if (key.endsWith(":unanswered")) return 1e9;
 	const parts = key.split(":");
 	const n = Number(parts[2]);
 	if (parts[1] === "launched" && Number.isFinite(n)) return 1 + n;
@@ -471,7 +472,7 @@ function chiefItem(state, effects, { item, restore }) {
 	const key = typeof item.key === "string" ? item.key : inquiryKey(item);
 	if (state.known.includes(key)) return false;
 	const rank = keyRank(key);
-	if (Number.isFinite(rank) && state.known.some((known) => keyId(known) === item.id && keyRank(known) >= rank)) return false;
+	if (state.known.some((known) => keyId(known) === item.id && keyRank(known) >= rank)) return false;
 	state.known = [...state.known, key];
 	const { turnId, say, card } = item;
 	state.cards = state.cards.filter((existing) => existing?.inquiry !== item.id);

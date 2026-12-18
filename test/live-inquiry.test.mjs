@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { test } from "node:test";
 import { speakable } from "../src/brief.mjs";
 import { createLive } from "../src/live.mjs";
-import { inquiryKey } from "../src/live-inquiry.mjs";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 
@@ -18,7 +19,7 @@ function setup(t, policy = DEFAULT_POLICY) {
 	t.after(cleanup);
 	const queried = Promise.withResolvers();
 	const ctx = {
-		ms: Date.UTC(2026, 11, 8), timers: [], commands: [], calls: [], rows: [], queried: queried.promise,
+		home, ms: Date.UTC(2026, 11, 8), timers: [], commands: [], calls: [], rows: [], queried: queried.promise,
 		chief: { open: [], recent: [] },
 		open: { ok: true, result: { docketId: id, existing: false, state: "queued" } },
 		complete: () => ({ ok: true, text: "금요일 출시입니다." }),
@@ -292,13 +293,6 @@ test("close releases a held inquiry request and clears its timer", async (t) => 
 	assert.equal(ctx.timers[0].cleared, true);
 });
 
-test("inquiryKey uses last progress n for open requests and state only for closed ones", () => {
-	assert.equal(inquiryKey({ id: "k", state: "queued", progress: [] }), "k:queued:0");
-	assert.equal(inquiryKey({ id: "k", state: "launched", progress: [{ n: 2, text: "a" }, { n: 5, text: "b" }] }), "k:launched:5");
-	assert.equal(inquiryKey({ id: "k", state: "answered", progress: [{ n: 7, text: "b" }] }), "k:answered");
-	assert.equal(inquiryKey({ id: "k", state: "unanswered" }), "k:unanswered");
-});
-
 test("open requests come back oldest first as cards and never call the model or touch the log", async (t) => {
 	const ctx = setup(t, { ...DEFAULT_POLICY, tz: "+09:00" });
 	const progress = [
@@ -383,11 +377,70 @@ test("answered speech drops evidence lines while the card keeps the whole answer
 	assert.deepEqual(items[0].card.lines, [intent, "금요일입니다.", "근거: 커밋 abc", "  근거 : 다른", "둘째 줄"]);
 });
 
-test("an answer that is only evidence lines is shortened from the original text", async (t) => {
+test("an answer that is only evidence lines points to the card without calling the model", async (t) => {
 	const ctx = setup(t);
 	const text = "근거: 하나\n \n근거: 둘";
 	ctx.rows.push({ ...answered, text });
 	const { items } = await ctx.live.inquiries({ convId });
-	assert.equal(ctx.calls[0].prompt, text);
-	assert.equal(items[0].say, "총괄의 답: 금요일 출시입니다.");
+	assert.equal(ctx.calls.length, 0);
+	assert.equal(items[0].say, "총괄의 답이 카드에 있습니다.");
+	assert.deepEqual(items[0].card.lines, [intent, "근거: 하나", "근거: 둘"]);
+});
+
+test("a failing shortening model falls back to the answer without evidence lines", async (t) => {
+	const ctx = setup(t);
+	const text = "금요일입니다.\n근거: 커밋 abc\n둘째 줄";
+	ctx.rows.push({ ...answered, text });
+	ctx.complete = () => {
+		throw new Error("offline");
+	};
+	const { items } = await ctx.live.inquiries({ convId });
+	assert.equal(ctx.calls.length, 1);
+	assert.equal(items[0].say, "총괄의 답: 금요일입니다. 둘째 줄");
+	assert.deepEqual(items[0].card.lines, [intent, "금요일입니다.", "근거: 커밋 abc", "둘째 줄"]);
+});
+
+test("stored cards without inquiry regain it in history and inquiries", async (t) => {
+	const ctx = setup(t);
+	const stored = {
+		state: "unanswered", intent, say: `총괄이 아직 답하지 못했습니다: ${intent}`,
+		card: { title: "총괄의 답 없음", lines: [intent, "10분 동안 소식 없음"], href: null },
+	};
+	const dir = path.join(ctx.home, "data", "live", convId);
+	fs.mkdirSync(dir, { recursive: true });
+	fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ inquiries: { [id]: stored } }));
+	ctx.rows.push({ id, intent, state: "unanswered", toldAt: null, text: null });
+	const { items } = await ctx.live.inquiries({ convId });
+	assert.equal(items[0].card.inquiry, id);
+	assert.deepEqual(items[0].card, { ...stored.card, inquiry: id });
+	const view = await ctx.live.conversation(convId);
+	assert.equal(view.inquiries[0].card.inquiry, id);
+});
+
+// setup() speaks through createLive, so these go through the real shaper and speakable.
+test("unanswered speech with the real shaper keeps the whole last progress", async (t) => {
+	const ctx = setup(t);
+	const fullIntent = "자료 확인. 일정 검토";
+	const last = "기록 확인";
+	ctx.rows.push({ id: "a", intent: fullIntent, state: "unanswered", toldAt: null, text: null, reason: "silent", progress: [{ n: 1, text: last, at: ctx.ms }] });
+	const { items } = await ctx.live.inquiries({ convId });
+	const say = items[0].say;
+	assert.ok(say.includes("자료 확인, 일정 검토"));
+	assert.match(say, /마지막 진행: 기록 확인[.?!…。？！]*$/);
+	assert.deepEqual(items[0].card, {
+		title: "총괄의 답 없음", lines: [fullIntent, "10분 동안 소식 없음", `마지막 진행: ${last}`], href: null, inquiry: "a",
+	});
+});
+
+test("unanswered speech shortens a long intent so the whole last progress survives", async (t) => {
+	const ctx = setup(t);
+	const longIntent = "가".repeat(200);
+	const last = "나".repeat(120);
+	ctx.rows.push({ id: "b", intent: longIntent, state: "unanswered", toldAt: null, text: null, reason: "ended", progress: [{ n: 2, text: last, at: ctx.ms }] });
+	const { items } = await ctx.live.inquiries({ convId });
+	const say = items[0].say;
+	assert.ok(say.length <= DEFAULT_POLICY.voice.maxChars);
+	assert.ok(say.endsWith(`마지막 진행: ${last}`));
+	assert.ok(say.includes("…"));
+	assert.deepEqual(items[0].card.lines, [longIntent, "세션이 답 없이 끝남", `마지막 진행: ${last}`]);
 });

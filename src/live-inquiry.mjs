@@ -16,21 +16,41 @@ const REFUSALS = {
 
 const chiefTurnId = (id, state) => `chief-${id}-${state}`;
 const isOpen = (state) => state === "queued" || state === "launched";
+const EVIDENCE = /^\s*근거\s*:/;
+const POINTER = "총괄의 답이 카드에 있습니다.";
+// Same sentence ends shapeSpeech splits on, consumed together with the space so the clause joins with ", ".
+const SENTENCE_END = /[.?!…。？！]["'”’)\]]*\s+/g;
+const ENDS_SENTENCE = /[.?!…。？！]["'”’)\]]*$/;
 
 /** The page's key for a request in one state; an open request's key also moves with each progress line. */
-export function inquiryKey(row) {
+function inquiryKey(row) {
 	if (!isOpen(row.state)) return `${row.id}:${row.state}`;
 	return `${row.id}:${row.state}:${row.progress.at(-1)?.n ?? 0}`;
 }
 
 const item = (id, stored) => ({
 	id, turnId: chiefTurnId(id, stored.state), ...stored, key: inquiryKey({ id, state: stored.state }),
+	card: { ...stored.card, inquiry: id },
 });
 
 /** The chief's evidence lines are for the card; the spoken answer leaves them out. */
 function withoutEvidence(text) {
-	const kept = text.split(/\r?\n/).filter((line) => !/^\s*근거\s*:/.test(line)).join("\n");
-	return kept.trim() ? kept : text;
+	return text.split(/\r?\n/).filter((line) => !EVIDENCE.test(line)).join("\n");
+}
+
+const oneClause = (text) => text.replace(SENTENCE_END, ", ").trim();
+
+/** Fits the progress after the intent; a long intent loses its tail so the whole last progress stays hearable. */
+function unansweredLine(prefix, intent, last, maxChars) {
+	const intentText = oneClause(intent);
+	if (!last) return `${prefix}: ${intentText}`;
+	const lastText = oneClause(last);
+	const full = `${prefix}: ${intentText}${ENDS_SENTENCE.test(intentText) ? "" : "."} 마지막 진행: ${lastText}`;
+	if (full.length <= maxChars) return full;
+	const tail = `… 마지막 진행: ${lastText}`;
+	const room = maxChars - `${prefix}: `.length - tail.length;
+	const short = intentText.slice(0, Math.max(0, room)).trimEnd().replace(/[\s,.;:?!…。？！]+$/u, "");
+	return `${prefix}: ${short}${tail}`;
 }
 
 export function createLiveInquiry({
@@ -112,12 +132,14 @@ export function createLiveInquiry({
 		const last = progress?.at(-1)?.text;
 		let say = recorded?.text;
 		if (say == null) {
-			if (answered) say = speak(`총괄의 답: ${await shorten(withoutEvidence(text))}`);
-			else {
-				const base = why === "overdue" ? `총괄이 ${INQUIRY_MAX_MS / 60000}분 안에 답하지 못했습니다: ${intent}`
-					: why === "ended" ? `총괄 세션이 답 없이 끝났습니다: ${intent}`
-					: `총괄이 아직 답하지 못했습니다: ${intent}`;
-				say = speak(last ? `${base}. 마지막 진행: ${last}` : base);
+			if (answered) {
+				const body = withoutEvidence(text);
+				say = body.trim() ? speak(`총괄의 답: ${await shorten(body)}`) : speak(POINTER);
+			} else {
+				const prefix = why === "overdue" ? `총괄이 ${INQUIRY_MAX_MS / 60000}분 안에 답하지 못했습니다`
+					: why === "ended" ? `총괄 세션이 답 없이 끝났습니다`
+					: `총괄이 아직 답하지 못했습니다`;
+				say = speak(unansweredLine(prefix, intent, last, policy().voice.maxChars));
 			}
 		}
 		const title = answered ? "총괄의 답" : "총괄의 답 없음";

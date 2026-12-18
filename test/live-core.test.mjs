@@ -969,18 +969,50 @@ test("a launched:2 update after launched:1 replaces the card and keeps one card 
 	assert.deepEqual(state.known, [first.key, second.key]);
 });
 
-test("stale open items (launched:1 after launched:2, queued:0 after launched:1) are ignored with no effects", () => {
-	const pending = openItem("o3", "queued", 0);
-	const launched1 = openItem("o3", "launched", 1);
+test("stale open items (launched:1 after launched:2, queued:0 after launched:2) are ignored with no effects", () => {
 	const launched2 = openItem("o3", "launched", 2);
-	let state = reduce(listening(), { type: "chief_item", item: pending }).state;
-	state = reduce(state, { type: "chief_item", item: launched1 }).state;
-	state = reduce(state, { type: "chief_item", item: launched2 }).state;
+	const launched1 = openItem("o3", "launched", 1);
+	const pending = openItem("o3", "queued", 0);
+	const first = reduce(listening(), { type: "chief_item", item: launched2 });
+	assert.deepEqual(only(first.effects, "show_card").map(({ card }) => card), [launched2.card]);
+	assert.deepEqual(first.state.cards, [launched2.card]);
+	assert.deepEqual(first.state.known, [launched2.key]);
 	for (const stale of [launched1, pending]) {
-		const result = reduce(state, { type: "chief_item", item: stale });
+		assert.equal(first.state.known.includes(stale.key), false);
+		const result = reduce(first.state, { type: "chief_item", item: stale });
 		assert.deepEqual(result.effects, []);
-		assert.deepEqual(result.state, state);
+		assert.deepEqual(result.state, first.state);
 	}
+});
+
+test("a stale unanswered item after the answered item is ignored and keeps the answer card", () => {
+	const timeout = {
+		...chief, state: "unanswered", turnId: "chief-k1-unanswered", told: false,
+		say: "아직 답하지 못했습니다.",
+		card: { title: "총괄의 답 없음", lines: ["일정"], href: null, inquiry: "k1" },
+	};
+	const answered = reduce(listening(), arrival).state;
+	assert.deepEqual(answered.cards, [chief.card]);
+	assert.deepEqual(answered.announcements.map(({ key }) => key), ["k1:answered"]);
+	const stale = reduce(answered, { type: "chief_item", item: timeout });
+	assert.deepEqual(stale, { state: answered, effects: [] });
+	assert.deepEqual(stale.state.cards, [chief.card]);
+	assert.deepEqual(stale.state.announcements.map(({ key }) => key), ["k1:answered"]);
+});
+
+test("a stale unanswered item after an answered item restored from history is ignored without a receipt", () => {
+	const restored = reduce(listening(), { type: "chief_item", item: { ...chief, told: false }, restore: true });
+	assert.deepEqual(restored.state.cards, [chief.card]);
+	assert.deepEqual(restored.state.known, ["k1:answered"]);
+	const timeout = {
+		...chief, state: "unanswered", turnId: "chief-k1-unanswered", told: false,
+		say: "아직 답하지 못했습니다.",
+		card: { title: "총괄의 답 없음", lines: ["일정"], href: null, inquiry: "k1" },
+	};
+	const stale = reduce(restored.state, { type: "chief_item", item: timeout });
+	assert.deepEqual(stale, { state: restored.state, effects: [] });
+	assert.deepEqual(restored.state.cards, [chief.card]);
+	assert.deepEqual(restored.state.announcements, []);
 });
 
 test("an open item after the closed item of the same id is ignored", () => {
