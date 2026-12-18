@@ -164,3 +164,11 @@ test("each digest item names its sender first and carries the DIGEST fields", ()
 	assert.deepEqual([report.card.href, report.workId, report.proposalId], ["/org#w-one", "w-one", null]);
 	assert.deepEqual(reminded.card, reminder.card);
 });
+
+test("an id inside a link never leaves the rest of the link to be heard, and an id on its own still is dropped", () => {
+	const linked = shape("결과는 https://example.invalid/w-261207-abc123?token=ABCD 에 있습니다.", speakable);
+	assert.equal(linked.speech, "결과는 에 있습니다.");
+	assert.equal(linked.overflow, false);
+	const bare = shape(`일감 ${WORK_ID} 확인했습니다.`, speakable);
+	assert.deepEqual(bare, { speech: `일감 확인했습니다. ${SCREEN_POINTER}`, overflow: true });
+});

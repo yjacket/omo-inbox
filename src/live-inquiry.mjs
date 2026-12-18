@@ -45,11 +45,12 @@ function withoutEvidence(text) {
  * progress clause. Both clauses come from spokenClause, so the shaper finds nothing to drop.
  */
 function unansweredLine(prefix, request, last, maxChars) {
-	const head = request ? `${prefix}: ` : prefix;
 	const tail = last ? `; 마지막 진행: ${last}.` : ".";
-	const room = maxChars - head.length - tail.length;
-	const fitted = request.length <= room ? request : `${request.slice(0, Math.max(0, room - 1)).trimEnd()}…`;
-	return `${head}${fitted}${tail}`;
+	const room = maxChars - `${prefix}: `.length - tail.length;
+	// Without room for one letter and the ellipsis the request goes, delimiter and all, so the progress still fits.
+	if (!request || (request.length > room && room < 2)) return `${prefix}${tail}`;
+	const fitted = request.length <= room ? request : `${request.slice(0, room - 1).trimEnd()}…`;
+	return `${prefix}: ${fitted}${tail}`;
 }
 
 export function createLiveInquiry({

@@ -8,6 +8,9 @@ export const SCREEN_POINTER = "나머지는 화면에서 보세요.";
 const LIST_ITEMS_SPOKEN = 3;
 const LIST_MARK = /^\s*(?:[-*+•]|\d+[.)])\s+/;
 const ORG_ID = /\b[wtpdk]-\d{6}-[a-z0-9]{6}\b/g;
+// An id inside a link is left for speakable, which drops the whole link: cutting the id out would leave the rest of the link heard.
+const LINK_OR_ORG_ID = new RegExp(String.raw`\b[Hh][Tt][Tt][Pp][Ss]?:\/\/\S+|${ORG_ID.source}`, "g");
+const withoutOrgIds = (text) => text.replace(LINK_OR_ORG_ID, (match) => (/^https?:/i.test(match) ? match : ""));
 const SENTENCE_BREAK = /(?<=[.?!…。？！]["'”’)\]]*)\s+/;
 const QUESTION = /[?？]["'”’)\]]*$/;
 
@@ -35,7 +38,7 @@ function heardLines(text) {
 		}
 		// The marker goes too: "1." would otherwise count as a sentence.
 		const body = mark ? line.slice(mark[0].length) : line;
-		const spoken = body.replace(ORG_ID, "");
+		const spoken = withoutOrgIds(body);
 		if (spoken !== body) dropped = true;
 		kept.push(spoken);
 	}
@@ -47,11 +50,11 @@ function heardLines(text) {
  * (no table marks, so no line reads as a table), its sentence ends turned into commas and no question mark left.
  */
 export function spokenClause(text, speakable) {
-	return speakable(text.replace(ORG_ID, " "), Infinity)
+	return speakable(withoutOrgIds(text), Infinity)
 		.replace(/[.?!…。？！]+["'”’)\]]*(?=\s|$)/gu, ",")
 		.replace(/[?？]/gu, "")
 		.replace(/\s*,[\s,]*/gu, ", ")
-		.replace(/^[,\s]+|[,\s]+$/gu, "");
+		.replace(/^[,;:\s]+|[,;:\s]+$/gu, "");
 }
 
 export function shapeSpeech(text, { maxSentences, maxQuestions, maxChars, speakable }) {

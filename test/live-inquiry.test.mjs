@@ -424,6 +424,7 @@ test("an unanswered line is one sentence the shaper keeps whole: questions, mark
 		["**자료 확인.** 일정 검토", "기록 확인", "총괄이 아직 답하지 못했습니다: 자료 확인, 일정 검토; 마지막 진행: 기록 확인."],
 		["일정 k-261208-aaaaaa 확인", "기록 확인", "총괄이 아직 답하지 못했습니다: 일정 확인; 마지막 진행: 기록 확인."],
 		["자료 확인. 일정 검토", "A | B | C 비교 중", "총괄이 아직 답하지 못했습니다: 자료 확인, 일정 검토; 마지막 진행: A B C 비교 중."],
+		["링크 https://example.invalid/k-261208-aaaaaa?token=ABCD 확인", "결과 k-261208-bbbbbb 정리", "총괄이 아직 답하지 못했습니다: 링크 확인; 마지막 진행: 결과 정리."],
 	].entries()) {
 		const ctx = setup(t);
 		ctx.rows.push({ id: `k${n}`, intent: request, state: "unanswered", toldAt: null, text: null, reason: "silent", progress: [{ n: 1, text: last, at: ctx.ms }] });
@@ -441,7 +442,10 @@ test("seeded requests and progress lines: the reason and every speakable word of
 	};
 	const WORDS = ["자료", "일정", "검토", "견적", "기록", "확인", "승인", "출시", "3.5배", "v2"];
 	const MARKS = [".", "?", "!", "…", "**", "`", "#", "|", ">", ",", ";", ":", "- ", "(", ")", "\"", "？", "。"];
-	const UNSAFE = ["k-261208-aaaaaa", "w-261208-bbbbbb", "https://example.invalid/a/b", "C:/dev/secret/file.txt", "deadbeefcafe12"];
+	const UNSAFE = [
+		"k-261208-aaaaaa", "w-261208-bbbbbb", "https://example.invalid/a/b", "C:/dev/secret/file.txt", "deadbeefcafe12",
+		"https://example.invalid/k-261208-cccccc?token=LEAK", "/srv/w-261208-dddddd/secret.txt",
+	];
 	const REASONS = { silent: "총괄이 아직 답하지 못했습니다", overdue: "총괄이 30분 안에 답하지 못했습니다", ended: "총괄 세션이 답 없이 끝났습니다" };
 	const piece = (count, max) => {
 		const tokens = [];
@@ -469,7 +473,7 @@ test("seeded requests and progress lines: the reason and every speakable word of
 		assert.ok(say.startsWith(REASONS[reason]), where);
 		assert.ok(say.length <= DEFAULT_POLICY.voice.maxChars, where);
 		assert.ok(!/[?？]/.test(say) && !say.includes("화면에서 보세요"), where);
-		for (const bad of UNSAFE) assert.ok(!say.includes(bad), where);
+		for (const bad of [...UNSAFE, "token", "LEAK", "secret"]) assert.ok(!say.includes(bad), where);
 		const heard = say.slice(say.indexOf("마지막 진행: "));
 		let from = 0;
 		// Every word the speech rules keep (code between backticks is never read) must be heard, in order.
@@ -490,5 +494,24 @@ test("evidence after any line end stays out of the model and the fallback speech
 		assert.equal(ctx.calls[0].prompt, "금요일", JSON.stringify(end));
 		assert.equal(items[0].say, "총괄의 답: 금요일");
 		assert.deepEqual(items[0].card.lines, [intent, "금요일", "근거: SECRET-FILE"]);
+	}
+});
+
+test("at any speech limit from the exact fit up, the whole last progress is heard and the request takes only the room left", async (t) => {
+	const prefix = "총괄이 아직 답하지 못했습니다";
+	const request = "출시 일정 검토";
+	const last = "기록 확인";
+	const bare = `${prefix}; 마지막 진행: ${last}.`;
+	const whole = `${prefix}: ${request}; 마지막 진행: ${last}.`;
+	for (let maxChars = bare.length; maxChars <= whole.length + 1; maxChars++) {
+		const ctx = setup(t, { ...DEFAULT_POLICY, voice: { ...DEFAULT_POLICY.voice, maxChars } });
+		ctx.rows.push({ id: "k", intent: request, state: "unanswered", toldAt: null, text: null, reason: "silent", progress: [{ n: 1, text: last, at: ctx.ms }] });
+		const { items: [{ say }] } = await ctx.live.inquiries({ convId });
+		const where = `${maxChars}: ${say}`;
+		assert.ok(say.length <= maxChars && say.endsWith(`; 마지막 진행: ${last}.`) && say.startsWith(prefix), where);
+		const room = maxChars - `${prefix}: `.length - `; 마지막 진행: ${last}.`.length;
+		if (room >= request.length) assert.equal(say, whole, where);
+		else if (room >= 2) assert.match(say, new RegExp(`^${prefix}: \\S.*…; `), where);
+		else assert.equal(say, bare, where);
 	}
 });
