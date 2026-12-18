@@ -1,4 +1,4 @@
-import { clipLetters } from "./brief.mjs";
+import { clipLetters, speaks } from "./brief.mjs";
 import { chiefLines } from "./live-facts.mjs";
 import { INQUIRY_MAX_MS, REASON_LINES, TALK_MAX, TALK_TEXT_MAX } from "./org/inquiry.mjs";
 import { spokenClause } from "./org/digest.mjs";
@@ -19,8 +19,8 @@ const REFUSALS = {
 const chiefTurnId = (id, state) => `chief-${id}-${state}`;
 const isOpen = (state) => state === "queued" || state === "launched";
 const EVIDENCE = /^\s*근거\s*:/;
-// Every line end an answer can carry: CRLF, LF, CR and the Unicode line and paragraph separators.
-const LINE_BREAK = /\r\n|[\n\r\u2028\u2029]/;
+// Every mandatory line break an answer can carry: CRLF, then LF, VT, FF, CR, NEL and the Unicode line and paragraph separators.
+const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
 const POINTER = "총괄의 답이 카드에 있습니다.";
 
 /** The page's key for a request in one state; an open request's key also moves with each progress line. */
@@ -45,12 +45,18 @@ function withoutEvidence(text) {
  * One sentence the speech shaper keeps whole: the reason, the request clause shortened to fit, and the whole last
  * progress clause. Both clauses come from spokenClause, so the shaper finds nothing to drop.
  */
+/** The clause cut between whole letters to fit, or "" when what fits holds nothing to hear. */
+const fit = (clause, room) => {
+	const cut = clipLetters(clause, room);
+	return speaks(cut) ? cut : "";
+};
+
 function unansweredLine(prefix, request, last, maxChars) {
 	// Only when the reason and the progress alone pass the limit is the progress cut, between whole letters.
-	const shown = last && clipLetters(last, maxChars - `${prefix}; 마지막 진행: .`.length);
+	const shown = fit(last, maxChars - `${prefix}; 마지막 진행: .`.length);
 	const tail = shown ? `; 마지막 진행: ${shown}.` : ".";
-	// The request takes what room is left; with no whole letter fitting it goes, colon and all.
-	const fitted = clipLetters(request, maxChars - `${prefix}: `.length - tail.length);
+	// The request takes what room is left; with no letter of it fitting it goes, colon and all.
+	const fitted = fit(request, maxChars - `${prefix}: `.length - tail.length);
 	return fitted ? `${prefix}: ${fitted}${tail}` : `${prefix}${tail}`;
 }
 
@@ -141,7 +147,8 @@ export function createLiveInquiry({
 					: why === "ended" ? `총괄 세션이 답 없이 끝났습니다`
 					: `총괄이 아직 답하지 못했습니다`;
 				const clause = (line) => spokenClause(line, speakable);
-				say = speak(unansweredLine(prefix, clause(intent), last ? clause(last) : "", policy().voice.maxChars));
+				// Built from scrubbed clauses and fitted already: another shaping pass could only reclassify it.
+				say = unansweredLine(prefix, clause(intent), last ? clause(last) : "", policy().voice.maxChars);
 			}
 		}
 		const title = answered ? "총괄의 답" : "총괄의 답 없음";

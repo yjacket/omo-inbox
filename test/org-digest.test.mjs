@@ -71,13 +71,13 @@ test("two questions keep only the last one", () => {
 	assert.deepEqual(shape("First? Fact. Second?"), { speech: "Fact. Second?", overflow: true });
 });
 
-test("the injected scrub gets the policy's maxChars and its result is spoken", () => {
+test("the injected scrub runs whole first, then again with the policy's maxChars, and that result is spoken", () => {
 	const limits = [];
 	const { speech } = shape("See https://example.com/a now.", (text, limit) => {
 		limits.push(limit);
 		return identity(text.replace(/https?:\/\/\S+/g, ""));
 	});
-	assert.deepEqual(limits, [DEFAULT_POLICY.voice.maxChars]);
+	assert.deepEqual(limits, [Infinity, DEFAULT_POLICY.voice.maxChars]);
 	assert.ok(!speech.includes("http"));
 });
 

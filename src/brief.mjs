@@ -40,13 +40,17 @@ export function clipLetters(text, limit) {
 }
 
 /** Session text made fit to hear: no secrets, paths, URLs, ids, code or table marks, one line, clipped. */
+/** Whether text holds anything to hear: a letter or a number. */
+export const speaks = (text) => /[\p{L}\p{N}]/u.test(text);
+
 export function speakable(text, limit) {
-	let value = stripPaths(redact(typeof text === "string" ? text : "").replace(URL_PATTERN, " "));
+	// Links, code and paths go whole before redaction: its long-token rule would cut them and leave a tail heard.
+	let value = redact(stripPaths((typeof text === "string" ? text : "").replace(URL_PATTERN, " ")));
 	for (const pattern of UNSPEAKABLE) value = value.replace(pattern, " ");
 	value = value.replace(/\uFFFD+/gu, " ")
 		.replace(/\s+/g, " ").trim()
 		.replace(/^[,;:\s]+|[,;:\s]+$/g, "");
-	if (!/[\p{L}\p{N}]/u.test(value)) return "";
+	if (!speaks(value)) return "";
 	return clipLetters(value, limit);
 }
 
