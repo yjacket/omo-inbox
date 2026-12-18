@@ -1,5 +1,6 @@
 import { chiefLines } from "./live-facts.mjs";
-import { TALK_MAX, TALK_TEXT_MAX } from "./org/inquiry.mjs";
+import { INQUIRY_MAX_MS, REASON_LINES, TALK_MAX, TALK_TEXT_MAX } from "./org/inquiry.mjs";
+import { localIso } from "./org/ownerweek.mjs";
 
 export const INQUIRY_TOOLS = [
 	["ask_chief", "Hand a question needing judgement, planning or research to the chief's own session. Returns at once; the answer comes later.", { intent: { type: "string" } }, ["intent"]],
@@ -14,7 +15,23 @@ const REFUSALS = {
 };
 
 const chiefTurnId = (id, state) => `chief-${id}-${state}`;
-const item = (id, stored) => ({ id, turnId: chiefTurnId(id, stored.state), ...stored });
+const isOpen = (state) => state === "queued" || state === "launched";
+
+/** The page's key for a request in one state; an open request's key also moves with each progress line. */
+export function inquiryKey(row) {
+	if (!isOpen(row.state)) return `${row.id}:${row.state}`;
+	return `${row.id}:${row.state}:${row.progress.at(-1)?.n ?? 0}`;
+}
+
+const item = (id, stored) => ({
+	id, turnId: chiefTurnId(id, stored.state), ...stored, key: inquiryKey({ id, state: stored.state }),
+});
+
+/** The chief's evidence lines are for the card; the spoken answer leaves them out. */
+function withoutEvidence(text) {
+	const kept = text.split(/\r?\n/).filter((line) => !/^\s*근거\s*:/.test(line)).join("\n");
+	return kept.trim() ? kept : text;
+}
 
 export function createLiveInquiry({
 	org, command, now, resumeMs, watchMs, setTimer, clearTimer, model, policy, speak, refused, replyText,
@@ -27,19 +44,35 @@ export function createLiveInquiry({
 	/** What a statement about a hand-over can refer to: a request of this talk that is still open, one that ended inside the resume window ("recent"), or nothing. */
 	async function backing(convId) {
 		const rows = await rowsFor(convId);
-		if (rows.some(({ state }) => state === "queued" || state === "launched")) return "open";
+		if (rows.some(({ state }) => isOpen(state))) return "open";
 		const from = now() - resumeMs;
 		return rows.some(({ closedAt, createdAt }) => (closedAt ?? createdAt) >= from) ? "recent" : "none";
 	}
 
+	function openItem(row) {
+		const { progress } = row;
+		const { tz } = policy();
+		return {
+			id: row.id, key: inquiryKey(row), state: row.state, intent: row.intent,
+			createdAt: row.createdAt, launchedAt: row.launchedAt, progress,
+			card: {
+				title: row.state === "queued" ? "총괄에게 넘김" : "총괄이 하는 중",
+				lines: [row.intent, ...progress.map(({ at, text }) => `${localIso(at, tz).slice(11, 16)} ${text}`)],
+				href: null, inquiry: row.id,
+			},
+		};
+	}
+
 	async function history(convId, state) {
-		if (!state.inquiries) return [];
-		const rows = new Map((await rowsFor(convId)).map((row) => [row.id, row]));
-		return Object.entries(state.inquiries).map(([id, stored]) => {
-			const row = rows.get(id);
+		const rows = await rowsFor(convId);
+		const byId = new Map(rows.map((row) => [row.id, row]));
+		const closed = Object.entries(state.inquiries ?? {}).map(([id, stored]) => {
+			const row = byId.get(id);
 			const told = !row || (row.state === stored.state && row.toldAt != null);
 			return { ...item(id, stored), told };
 		});
+		const open = rows.filter((row) => isOpen(row.state)).sort((a, b) => a.createdAt - b.createdAt).map(openItem);
+		return [...closed, ...open];
 	}
 
 	async function ask(convId, id, intent) {
@@ -73,12 +106,25 @@ export function createLiveInquiry({
 		return (typeof short === "string" && speak(short)) || speak(text);
 	}
 
-	async function make({ state, intent, text }, recorded) {
+	async function make({ id, state, intent, text, progress, reason }, recorded) {
 		const answered = state === "answered";
-		const say = recorded?.text ?? speak(answered ? `총괄의 답: ${await shorten(text)}` : `총괄이 아직 답하지 못했습니다: ${intent}`);
+		const why = REASON_LINES[reason] ? reason : "silent";
+		const last = progress?.at(-1)?.text;
+		let say = recorded?.text;
+		if (say == null) {
+			if (answered) say = speak(`총괄의 답: ${await shorten(withoutEvidence(text))}`);
+			else {
+				const base = why === "overdue" ? `총괄이 ${INQUIRY_MAX_MS / 60000}분 안에 답하지 못했습니다: ${intent}`
+					: why === "ended" ? `총괄 세션이 답 없이 끝났습니다: ${intent}`
+					: `총괄이 아직 답하지 못했습니다: ${intent}`;
+				say = speak(last ? `${base}. 마지막 진행: ${last}` : base);
+			}
+		}
 		const title = answered ? "총괄의 답" : "총괄의 답 없음";
-		const lines = answered ? [intent, ...text.split(/\r?\n/).filter((line) => line.trim())] : [intent];
-		return { state, intent, say, card: { title, lines, href: null } };
+		const lines = answered
+			? [intent, ...text.split(/\r?\n/).filter((line) => line.trim())]
+			: [intent, REASON_LINES[why], ...(last ? [`마지막 진행: ${last}`] : [])];
+		return { state, intent, say, card: { title, lines, href: null, inquiry: id } };
 	}
 
 	function prepare(convId, row) {
@@ -109,10 +155,14 @@ export function createLiveInquiry({
 
 	async function deliver(convId, known) {
 		const rows = await rowsFor(convId);
-		const closed = rows.filter(({ id, state, toldAt }) => toldAt === null
-			&& (state === "answered" || state === "unanswered") && !known.has(`${id}:${state}`));
 		const items = [];
-		for (const row of closed.reverse()) {
+		// Rows arrive newest first; the page reads requests oldest first.
+		for (const row of [...rows].reverse()) {
+			if (isOpen(row.state)) {
+				if (!known.has(inquiryKey(row))) items.push(openItem(row));
+				continue;
+			}
+			if (row.toldAt !== null || known.has(inquiryKey(row))) continue;
 			const result = await prepare(convId, row);
 			if (result) items.push(result);
 		}
@@ -122,7 +172,7 @@ export function createLiveInquiry({
 	// Register before querying so a concurrent answer cannot fall between the read and the wait.
 	function inquiries({ convId, known }) {
 		const keys = new Set(Array.isArray(known) && known.every((key) =>
-			typeof key === "string" && /^[A-Za-z0-9_-]+:(answered|unanswered)$/.test(key)) ? known : []);
+			typeof key === "string" && /^[A-Za-z0-9_-]+:(answered|unanswered|(queued|launched):\d{1,6})$/.test(key)) ? known : []);
 		return new Promise((resolve, reject) => {
 			// loadState goes through live's convDir validator before any hold is registered.
 			loadState(convId);

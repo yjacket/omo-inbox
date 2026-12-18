@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { speakable } from "../src/brief.mjs";
 import { createLive } from "../src/live.mjs";
+import { inquiryKey } from "../src/live-inquiry.mjs";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 
@@ -12,7 +13,7 @@ const ask = { convId, id: "call", name: "ask_chief", args: { intent } };
 const answered = { id, intent, state: "answered", toldAt: null, text: "가".repeat(3000) };
 const unanswered = { id, intent, state: "unanswered", toldAt: null, text: null };
 
-function setup(t) {
+function setup(t, policy = DEFAULT_POLICY) {
 	const { home, cleanup } = makeTmpHome("live-inquiry-");
 	t.after(cleanup);
 	const queried = Promise.withResolvers();
@@ -23,7 +24,7 @@ function setup(t) {
 		complete: () => ({ ok: true, text: "금요일 출시입니다." }),
 	};
 	ctx.start = () => createLive({
-		home, now: () => ctx.ms, policy: () => DEFAULT_POLICY, speakable,
+		home, now: () => ctx.ms, policy: () => policy, speakable,
 		org: {
 			exists: () => ctx.open !== null,
 			execute: async (command) => {
@@ -105,13 +106,13 @@ test("chief_status keeps all requests beyond the speech limit and refuses withou
 		{ state: "queued", kind: "inquiry", intent: first, createdAt: ctx.ms - 120000 },
 		{ state: "launched", kind: "inquiry", intent: second, launchedAt: ctx.ms - 60000 },
 	);
-	ctx.chief.recent.push({ state: "answered", intent, at: ctx.ms }, { state: "unanswered", intent: "예산", at: ctx.ms - 60000 });
+	ctx.chief.recent.push({ state: "answered", intent, at: ctx.ms }, { state: "unanswered", reason: "silent", intent: "예산", at: ctx.ms - 60000 });
 	const status = { convId, name: "chief_status", id: "on" };
 	const { ok, lines, speech } = await ctx.live.tool(status);
 	assert.equal(ok, true);
 	assert.deepEqual(lines, [
 		"본 세션 모델: model", `기다리는 일: 요청 "${first}" (2분째)`, `하는 일: 요청 "${second}" (1분째)`,
-		`끝난 요청: "${intent}" 답함 (0분 전)`, "끝난 요청: \"예산\" 답하지 못함 (1분 전)",
+		`끝난 요청: "${intent}" 답함 (0분 전)`, "끝난 요청: \"예산\" 답하지 못함, 10분 동안 소식 없음 (1분 전)",
 	]);
 	assert.ok(speech.includes(`기다리는 일: 요청 "${first}" (2분째)`));
 	assert.ok(speech.length <= DEFAULT_POLICY.voice.maxChars);
@@ -128,8 +129,8 @@ test("a bad conversation id rejects before registering a hold or timer", async (
 
 test("open and heard inquiries stay pending until the watch timeout", async (t) => {
 	const ctx = setup(t);
-	ctx.rows.push({ ...answered, toldAt: ctx.ms }, { ...unanswered, state: "launched" });
-	const pending = ctx.live.inquiries({ convId });
+	ctx.rows.push({ ...answered, toldAt: ctx.ms }, { ...unanswered, state: "launched", progress: [] });
+	const pending = ctx.live.inquiries({ convId, known: [`${id}:launched:0`] });
 	assert.deepEqual(await ctx.queried, { convId });
 	await ctx.live.inquiriesChanged();
 	assert.equal(await Promise.race([pending, "pending"]), "pending");
@@ -166,8 +167,8 @@ test("an answer wakes the page and is shortened and recorded once across retries
 	const second = ctx.live.inquiries({ convId });
 	const response = await pending;
 	const say = speakable(`총괄의 답: 금요일입니다. ${"나".repeat(400)}`, DEFAULT_POLICY.voice.maxChars);
-	const card = { title: "총괄의 답", lines: [intent, answered.text], href: null };
-	assert.deepEqual(response.items, [{ id, intent, state: "answered", turnId: `chief-${id}-answered`, say, card }]);
+	const card = { title: "총괄의 답", lines: [intent, answered.text], href: null, inquiry: id };
+	assert.deepEqual(response.items, [{ id, key: `${id}:answered`, intent, state: "answered", turnId: `chief-${id}-answered`, say, card }]);
 	assert.deepEqual(await second, response);
 	ctx.live.close();
 	const restarted = ctx.start();
@@ -260,8 +261,8 @@ test("a late answer wakes a page holding the timeout and records both assistant 
 	ctx.rows.push(unanswered);
 	const first = await ctx.live.inquiries({ convId });
 	assert.deepEqual(first.items, [{
-		id, intent, state: "unanswered", turnId: `chief-${id}-unanswered`, say: `총괄이 아직 답하지 못했습니다: ${intent}`,
-		card: { title: "총괄의 답 없음", lines: [intent], href: null },
+		id, key: `${id}:unanswered`, intent, state: "unanswered", turnId: `chief-${id}-unanswered`, say: `총괄이 아직 답하지 못했습니다: ${intent}`,
+		card: { title: "총괄의 답 없음", lines: [intent, "10분 동안 소식 없음"], href: null, inquiry: id },
 	}]);
 	assert.equal(ctx.calls.length, 0);
 	const pending = ctx.live.inquiries({ convId, known: [`${id}:unanswered`] });
@@ -289,4 +290,104 @@ test("close releases a held inquiry request and clears its timer", async (t) => 
 	ctx.live.close();
 	assert.deepEqual(await held, { items: [] });
 	assert.equal(ctx.timers[0].cleared, true);
+});
+
+test("inquiryKey uses last progress n for open requests and state only for closed ones", () => {
+	assert.equal(inquiryKey({ id: "k", state: "queued", progress: [] }), "k:queued:0");
+	assert.equal(inquiryKey({ id: "k", state: "launched", progress: [{ n: 2, text: "a" }, { n: 5, text: "b" }] }), "k:launched:5");
+	assert.equal(inquiryKey({ id: "k", state: "answered", progress: [{ n: 7, text: "b" }] }), "k:answered");
+	assert.equal(inquiryKey({ id: "k", state: "unanswered" }), "k:unanswered");
+});
+
+test("open requests come back oldest first as cards and never call the model or touch the log", async (t) => {
+	const ctx = setup(t, { ...DEFAULT_POLICY, tz: "+09:00" });
+	const progress = [
+		{ n: 1, text: "조사 중", at: Date.UTC(2026, 11, 8, 0, 5) },
+		{ n: 2, text: "정리 중", at: Date.UTC(2026, 11, 8, 0, 9) },
+	];
+	const queued = { id: "k-1", intent: "하나", state: "queued", createdAt: ctx.ms, launchedAt: null, progress: [], toldAt: null, text: null };
+	const launched = { id: "k-2", intent: "둘", state: "launched", createdAt: ctx.ms + 1, launchedAt: ctx.ms + 2, progress, toldAt: null, text: null };
+	ctx.rows.push(launched, queued);
+	const { items } = await ctx.live.inquiries({ convId });
+	assert.deepEqual(items, [
+		{ id: "k-1", key: "k-1:queued:0", state: "queued", intent: "하나", createdAt: ctx.ms, launchedAt: null, progress: [],
+			card: { title: "총괄에게 넘김", lines: ["하나"], href: null, inquiry: "k-1" } },
+		{ id: "k-2", key: "k-2:launched:2", state: "launched", intent: "둘", createdAt: ctx.ms + 1, launchedAt: ctx.ms + 2, progress,
+			card: { title: "총괄이 하는 중", lines: ["둘", "09:05 조사 중", "09:09 정리 중"], href: null, inquiry: "k-2" } },
+	]);
+	assert.equal(ctx.calls.length, 0);
+	assert.deepEqual((await ctx.live.conversation(convId)).turns, []);
+});
+
+test("known open keys hold the request and an invalid known list falls back to empty", async (t) => {
+	const ctx = setup(t, { ...DEFAULT_POLICY, tz: "+09:00" });
+	const row = { id: "k-1", intent, state: "launched", createdAt: ctx.ms, launchedAt: ctx.ms, progress: [{ n: 3, text: "중", at: ctx.ms }], toldAt: null, text: null };
+	ctx.rows.push(row);
+	assert.deepEqual(await ctx.live.inquiries({ convId, known: ["k-1:launched:abc"] }), { items: [{
+		id: "k-1", key: "k-1:launched:3", state: "launched", intent, createdAt: ctx.ms, launchedAt: ctx.ms, progress: row.progress,
+		card: { title: "총괄이 하는 중", lines: [intent, "09:00 중"], href: null, inquiry: "k-1" },
+	}] });
+	const pending = ctx.live.inquiries({ convId, known: ["k-1:launched:3", "k-1:answered"] });
+	await ctx.live.inquiriesChanged();
+	assert.equal(await Promise.race([pending, "pending"]), "pending");
+	ctx.timers.at(-1).fn();
+	assert.deepEqual(await pending, { items: [] });
+});
+
+test("history appends current open rows after stored closed items", async (t) => {
+	const ctx = setup(t);
+	ctx.rows.push(answered);
+	await ctx.live.inquiries({ convId });
+	const open = { id: "k-2", intent: "다음", state: "launched", createdAt: ctx.ms + 1, launchedAt: ctx.ms + 2, progress: [], toldAt: null, text: null };
+	ctx.rows.push(open);
+	const view = await ctx.live.conversation(convId);
+	assert.deepEqual(view.inquiries.map((item) => [item.id, item.key, item.told, item.card.inquiry]), [
+		[id, `${id}:answered`, false, id],
+		["k-2", "k-2:launched:0", undefined, "k-2"],
+	]);
+	assert.deepEqual(view.inquiries[1], {
+		id: "k-2", key: "k-2:launched:0", state: "launched", intent: "다음", createdAt: ctx.ms + 1, launchedAt: ctx.ms + 2, progress: [],
+		card: { title: "총괄이 하는 중", lines: ["다음"], href: null, inquiry: "k-2" },
+	});
+	ctx.open = null;
+	assert.deepEqual((await ctx.live.conversation(convId)).inquiries.map((item) => item.id), [id]);
+});
+
+test("unanswered speech and card carry the reason and the last progress", async (t) => {
+	const ctx = setup(t);
+	const progress = [{ n: 1, text: "자료 확인", at: ctx.ms }];
+	ctx.rows.push(
+		{ id: "a", intent, state: "unanswered", toldAt: null, text: null, reason: "overdue", progress },
+		{ id: "b", intent, state: "unanswered", toldAt: null, text: null, reason: "ended", progress },
+		{ id: "c", intent, state: "unanswered", toldAt: null, text: null, reason: "silent", progress: [] },
+	);
+	const { items } = await ctx.live.inquiries({ convId });
+	const byId = new Map(items.map((item) => [item.id, item]));
+	assert.equal(byId.get("a").say, `총괄이 30분 안에 답하지 못했습니다: ${intent}. 마지막 진행: 자료 확인`);
+	assert.deepEqual(byId.get("a").card, { title: "총괄의 답 없음", lines: [intent, "30분 넘김", "마지막 진행: 자료 확인"], href: null, inquiry: "a" });
+	assert.equal(byId.get("b").say, `총괄 세션이 답 없이 끝났습니다: ${intent}. 마지막 진행: 자료 확인`);
+	assert.deepEqual(byId.get("b").card.lines, [intent, "세션이 답 없이 끝남", "마지막 진행: 자료 확인"]);
+	assert.equal(byId.get("c").say, `총괄이 아직 답하지 못했습니다: ${intent}`);
+	assert.deepEqual(byId.get("c").card.lines, [intent, "10분 동안 소식 없음"]);
+	assert.equal(byId.get("c").key, "c:unanswered");
+});
+
+test("answered speech drops evidence lines while the card keeps the whole answer", async (t) => {
+	const ctx = setup(t);
+	const text = "금요일입니다.\n근거: 커밋 abc\n  근거 : 다른\n둘째 줄";
+	ctx.rows.push({ ...answered, text });
+	ctx.complete = () => ({ ok: true, text: "금요일입니다." });
+	const { items } = await ctx.live.inquiries({ convId });
+	assert.equal(ctx.calls[0].prompt, "금요일입니다.\n둘째 줄");
+	assert.equal(items[0].say, "총괄의 답: 금요일입니다.");
+	assert.deepEqual(items[0].card.lines, [intent, "금요일입니다.", "근거: 커밋 abc", "  근거 : 다른", "둘째 줄"]);
+});
+
+test("an answer that is only evidence lines is shortened from the original text", async (t) => {
+	const ctx = setup(t);
+	const text = "근거: 하나\n \n근거: 둘";
+	ctx.rows.push({ ...answered, text });
+	const { items } = await ctx.live.inquiries({ convId });
+	assert.equal(ctx.calls[0].prompt, text);
+	assert.equal(items[0].say, "총괄의 답: 금요일 출시입니다.");
 });

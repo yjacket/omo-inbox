@@ -328,12 +328,15 @@ function makeChiefState() {
 	state.personas[0] = { ...state.personas[0], model: "anthropic-subscription/claude-opus-5-5", thinking: "high" };
 	state.chief = {
 		open: [
-			{ id: "k-1", kind: "inquiry", state: "launched", createdAt: NOW - 200000, launchedAt: NOW - 130000, intent: "이번 주 일정 검토" },
-			{ id: "k-2", kind: "profile", state: "queued", createdAt: NOW - 60000, launchedAt: null, intent: null },
+			{ id: "k-1", kind: "inquiry", state: "launched", createdAt: NOW - 200000, launchedAt: NOW - 130000, intent: "이번 주 일정 검토",
+				progress: { n: 2, text: "캘린더를 읽는 중", at: NOW - 70000 } },
+			{ id: "k-2", kind: "profile", state: "queued", createdAt: NOW - 60000, launchedAt: null, intent: null, progress: null },
+			{ id: "k-5", kind: "inquiry", state: "launched", createdAt: NOW - 50000, launchedAt: NOW - 40000, intent: "견적 비교", progress: null },
 		],
 		recent: [
-			{ id: "k-3", intent: "예산 점검", state: "answered", at: NOW - 180000 },
-			{ id: "k-4", intent: "채용 의견", state: "unanswered", at: NOW - 60000 },
+			{ id: "k-3", intent: "예산 점검", state: "answered", reason: null, at: NOW - 180000 },
+			{ id: "k-4", intent: "채용 의견", state: "unanswered", reason: "ended", at: NOW - 60000 },
+			{ id: "k-6", intent: "광고 점검", state: "unanswered", reason: "overdue", at: NOW - 120000 },
 		],
 	};
 	return state;
@@ -341,10 +344,12 @@ function makeChiefState() {
 
 const CHIEF_LINES = [
 	"본 세션 모델: claude-opus-5-5 (anthropic-subscription), 생각 깊이 high",
-	'하는 일: 요청 "이번 주 일정 검토" (2분째)',
+	'하는 일: 요청 "이번 주 일정 검토" (2분째), 진행 2번, 마지막 "캘린더를 읽는 중" (1분 전)',
 	"기다리는 일: 소유자 프로필 정리 (1분째)",
+	'하는 일: 요청 "견적 비교" (0분째)',
 	'끝난 요청: "예산 점검" 답함 (3분 전)',
-	'끝난 요청: "채용 의견" 답하지 못함 (1분 전)',
+	'끝난 요청: "채용 의견" 답하지 못함, 세션이 답 없이 끝남 (1분 전)',
+	'끝난 요청: "광고 점검" 답하지 못함, 30분 넘김 (2분 전)',
 ];
 
 test("the [총괄] block names the chief session's model, what it works on with minutes, and ended requests", () => {
