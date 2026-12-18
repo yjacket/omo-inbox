@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { validateNotice } from "../src/notices.mjs";
 import { ORG_PRODUCER } from "../src/policy.mjs";
+import { planDispatch } from "../src/org/dispatch.mjs";
+import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import * as inquiry from "../src/org/inquiry.mjs";
 import { changeInquiry, chiefView, conversationInquiries, inquiryFacts, planInquiries } from "../src/org/inquiry.mjs";
 
@@ -246,41 +248,126 @@ test("a follow-up's facts hold the newest three ended requests of its talk, answ
 	assert.deepEqual(shown([...noise, stillOpen, expiredThen]), [[facts.intent, "unanswered", null, -2 * MIN]]);
 });
 
-test("seeded runs: every open request ends by the thirty-minute bound and never before ten silent minutes", () => {
+test("seeded lifecycles: every open request ends exactly at ten silent minutes, the thirty-minute bound, or a second proven end", () => {
 	let seed = 4242;
 	const draw = (n) => {
 		seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
 		return Math.floor(seed / 4294967296 * n);
 	};
+	const chief = {
+		id: "chief", org: "office", kind: "chief", name: "chief", model: null, thinking: "high", runtime: "headless",
+		home: "C:/org/office/chief", memoryId: "chief-mem", budget: { period: "week", usd: 10 }, state: "active",
+	};
+	const registry = {
+		v: 1,
+		orgs: [{ id: "office", name: "Office", headId: null, budget: { period: "week", usd: 100 }, remote: null }],
+		personas: [chief],
+		bannedNames: [],
+	};
+	let counter = 0;
+	const uuid = () => `00000000-0000-4000-8000-${(++counter).toString(16).padStart(12, "0")}`;
+	const reasonCounts = { silent: 0, overdue: 0, ended: 0 };
+	let relaunchedRuns = 0;
 	for (let run = 0; run < 400; run++) {
-		let docket = { ...queued, id: "p", createdAt: 0, sessionId: null, progress: [] };
+		let docket = {
+			id: "k-261218-aaaaaa", kind: "inquiry", org: "office", personaId: chief.id,
+			subject: { type: "owner", id: "inquiry" }, workId: null, proposalId: null,
+			facts: { convId: "a_b-3", intent: "plan it", talk: [] },
+			attempt: 1, launchedAt: 0, state: "launched", sessionId: "s-1", createdAt: 0,
+			result: null, answeredAt: null, endedAt: null, failedAt: null, toldAt: null, noticedAt: null, spokenAt: null,
+			progress: [], reason: null,
+		};
+		let status = "running";
 		let lastSign = 0;
-		let t = 0;
-		let endedAt = null;
-		while (endedAt === null) {
-			t += 1 + draw(3 * MIN);
-			// A tick sees the record as it was before anything else at this instant.
-			const [command, ...rest] = planInquiries({ nowMs: t, dockets: [docket] }).commands;
-			assert.deepEqual(rest, []);
-			const silent = t - lastSign >= WAIT;
-			const overdue = t >= BOUND;
-			if (command) {
-				assert.ok(silent || overdue, `run ${run}: ended at ${t} with a sign of life at ${lastSign}`);
-				assert.equal(command.args.reason, overdue ? "overdue" : "silent");
-				docket = changeInquiry("inquiry.expire", docket, { at: t, args: command.args }).next;
-				endedAt = t;
-				continue;
+		let now = 0;
+		let relaunched = false;
+		const observe = () => {
+			const expected = now >= BOUND ? "overdue" : now - lastSign >= WAIT ? "silent" : null;
+			const { commands, notices } = planInquiries({ nowMs: now, dockets: [docket] });
+			if (expected) {
+				assert.equal(commands.length, 1, `run ${run}: one expiry at ${now}`);
+				assert.deepEqual([commands[0].verb, commands[0].args.docketId, commands[0].args.reason], ["inquiry.expire", docket.id, expected]);
+				assert.deepEqual(notices, []);
+				docket = changeInquiry("inquiry.expire", docket, { at: now, args: commands[0].args }).next;
+				assert.deepEqual([docket.state, docket.reason, docket.endedAt, docket.failedAt], ["failed", expected, now, null]);
+				if (expected === "overdue") assert.equal(now, BOUND, `run ${run}: overdue at ${now}`);
+				else {
+					assert.equal(now, lastSign + WAIT, `run ${run}: silent at ${now}`);
+					assert.equal(now - lastSign, WAIT);
+					assert.ok(now < BOUND, `run ${run}: silent at or after the bound`);
+				}
+				reasonCounts[expected] += 1;
+				return;
 			}
-			assert.ok(!silent && !overdue, `run ${run}: still open at ${t}`);
-			const roll = draw(3);
-			if (docket.state === "queued" && roll === 0) {
-				docket = { ...docket, state: "launched", launchedAt: t, sessionId: "s" };
-				lastSign = t;
-			} else if (docket.state === "launched" && roll !== 2) {
-				docket = changeInquiry("inquiry.progress", docket, { at: t, sessionId: "s", actor: CHIEF_ACTOR, args: { text: "x" } }).next;
-				lastSign = t;
+			assert.deepEqual(commands, [], `run ${run}: open at ${now} with a sign of life at ${lastSign}`);
+			const running = new Set(status === "running" ? [docket.sessionId] : []);
+			const ended = new Set(status === "proven-ended" ? [docket.sessionId] : []);
+			const actions = planDispatch({
+				items: [], events: [], dockets: [docket], proposals: [], registry,
+				usage: { personas: {}, orgs: {} }, policy: DEFAULT_POLICY, nowMs: now, uuid,
+				memoryExists: () => true, running, ended,
+			});
+			const mine = actions.filter((action) =>
+				(action.type === "launch" && action.docketId === docket.id) ||
+				(action.type === "command" && action.command.args?.docketId === docket.id));
+			assert.equal(actions.length, mine.length, `run ${run}: unexpected dispatch actions at ${now}`);
+			if (status === "proven-ended") {
+				assert.equal(mine.length, 1, `run ${run}: one action after a proven end at ${now}`);
+				if (docket.attempt >= 2) {
+					const [fail] = mine;
+					assert.equal(fail.type, "command");
+					assert.deepEqual([fail.command.verb, fail.command.args.docketId], ["docket.fail", docket.id]);
+					docket = { ...docket, state: "failed", failedAt: now, reason: "ended" };
+					assert.deepEqual([docket.state, docket.reason, docket.failedAt, docket.endedAt], ["failed", "ended", now, null]);
+					assert.ok(now < BOUND && now - lastSign < WAIT, `run ${run}: ended instead of expiring at ${now}`);
+					reasonCounts.ended += 1;
+				} else {
+					const [launch] = mine;
+					assert.equal(launch.type, "launch");
+					assert.deepEqual([launch.spec.resume, launch.spec.sessionId], [true, docket.sessionId]);
+					docket = { ...docket, state: "launched", attempt: docket.attempt + 1, launchedAt: now, sessionId: launch.spec.sessionId };
+					status = "running";
+					lastSign = now;
+					relaunched = true;
+				}
+			} else {
+				assert.deepEqual(mine, [], `run ${run}: dispatched without a proven end at ${now} (${status})`);
 			}
+			if (docket.state === "launched") {
+				assert.ok(now < BOUND, `run ${run}: still open at the bound`);
+				assert.ok(now - lastSign < WAIT, `run ${run}: still open after ten silent minutes`);
+				assert.equal(docket.reason, null);
+			}
+			assert.equal(lastSign, Math.max(0, docket.launchedAt ?? 0, docket.progress.at(-1)?.at ?? 0), `run ${run}: last sign`);
+		};
+		for (;;) {
+			const t = now + (1 + draw(4)) * MIN;
+			const deadline = Math.min(lastSign + WAIT, BOUND);
+			if (deadline <= t) {
+				now = deadline;
+				observe();
+				assert.equal(docket.state, "failed", `run ${run}: open at deadline ${now}`);
+				break;
+			}
+			now = t;
+			const roll = draw(10);
+			if (roll < 4) {
+				if (status === "running") {
+					docket = changeInquiry("inquiry.progress", docket, {
+						at: now, sessionId: docket.sessionId, actor: CHIEF_ACTOR, args: { docketId: docket.id, text: "x" },
+					}).next;
+					lastSign = now;
+				}
+			} else if (roll < 7) status = "proven-ended";
+			else if (roll === 7) status = "no-receipt";
+			else if (roll === 8) status = "sink";
+			observe();
+			if (docket.state === "failed") break;
 		}
-		assert.ok(endedAt < BOUND + 3 * MIN);
+		if (relaunched) relaunchedRuns += 1;
 	}
+	assert.ok(reasonCounts.silent > 0, "silent reason occurred");
+	assert.ok(reasonCounts.overdue > 0, "overdue reason occurred");
+	assert.ok(reasonCounts.ended > 0, "ended reason occurred");
+	assert.ok(relaunchedRuns >= 100, `at least 100 runs relaunched, got ${relaunchedRuns}`);
 });

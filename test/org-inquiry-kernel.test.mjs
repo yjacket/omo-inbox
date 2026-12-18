@@ -391,25 +391,30 @@ test("seeded lifecycles: a request ends only after ten silent minutes, at the th
 			for (;;) {
 				const d = inquiries(w)[0];
 				const session = d.sessionId;
-				// Sometimes land exactly on a deadline, so the check at the bound itself is observed.
-				const step = (1 + draw(4)) * MIN;
-				const bounds = [lastSign + 10 * MIN, START + 30 * MIN].filter((at) => at > w.clock && at <= w.clock + step);
-				w.clock = bounds.length && draw(2) ? Math.min(...bounds) : w.clock + step;
-				// Mostly progress, sometimes a proven end, rarely an end with no receipt or only a sink record.
-				const roll = draw(16);
-				if (roll < 9 && w.running.has(session)) {
-					await w.ok({ ...CHIEF, sessionId: session }, "inquiry.progress", { docketId, text: "x" });
-					lastSign = w.clock;
-				} else if (roll === 9) {
-					w.running.delete(session);
-					w.evidence.delete(session);
-					proven = true;
-				} else if (roll === 10 || roll === 11) {
-					w.running.delete(session);
-					w.evidence.set(session, roll === 10 ? { attempts: [{ terminal: false }] } : SINK);
+				// Always land exactly on the earliest pending deadline, so closure is observed at that instant.
+				const next = w.clock + (1 + draw(4)) * MIN;
+				const deadline = Math.min(lastSign + 10 * MIN, START + 30 * MIN);
+				const atDeadline = deadline > w.clock && deadline <= next;
+				w.clock = atDeadline ? deadline : next;
+				// On a deadline instant only the tick observes, so nothing can reset the deadline before it.
+				if (!atDeadline) {
+					// Mostly progress, sometimes a proven end, rarely an end with no receipt or only a sink record.
+					const roll = draw(16);
+					if (roll < 9 && w.running.has(session)) {
+						await w.ok({ ...CHIEF, sessionId: session }, "inquiry.progress", { docketId, text: "x" });
+						lastSign = w.clock;
+					} else if (roll === 9) {
+						w.running.delete(session);
+						w.evidence.delete(session);
+						proven = true;
+					} else if (roll === 10 || roll === 11) {
+						w.running.delete(session);
+						w.evidence.set(session, roll === 10 ? { attempts: [{ terminal: false }] } : SINK);
+					}
 				}
 				await w.tick();
 				const after = inquiries(w)[0];
+				if (atDeadline) assert.equal(after.state, "failed", `run ${run}: still open at deadline ${w.clock - START} ms`);
 				const silent = w.clock - lastSign >= 10 * MIN;
 				const overdue = w.clock - START >= 30 * MIN;
 				if (after.state === "failed") {
