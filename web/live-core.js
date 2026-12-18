@@ -454,13 +454,30 @@ export function inquiryKey({ id, state }) {
 	return `${id}:${state}`;
 }
 
+function keyId(key) {
+	const colon = key.indexOf(":");
+	return colon === -1 ? key : key.slice(0, colon);
+}
+
+function keyRank(key) {
+	if (key.endsWith(":answered") || key.endsWith(":unanswered")) return Infinity;
+	const parts = key.split(":");
+	const n = Number(parts[2]);
+	if (parts[1] === "launched" && Number.isFinite(n)) return 1 + n;
+	return 0;
+}
+
 function chiefItem(state, effects, { item, restore }) {
-	const key = inquiryKey(item);
-	if (state.known.includes(key)) return;
+	const key = typeof item.key === "string" ? item.key : inquiryKey(item);
+	if (state.known.includes(key)) return false;
+	const rank = keyRank(key);
+	if (Number.isFinite(rank) && state.known.some((known) => keyId(known) === item.id && keyRank(known) >= rank)) return false;
 	state.known = [...state.known, key];
 	const { turnId, say, card } = item;
+	state.cards = state.cards.filter((existing) => existing?.inquiry !== item.id);
 	state.cards.push(card);
 	effects.push({ type: "show_card", card });
+	if (item.state !== "answered" && item.state !== "unanswered") return false;
 	if (!state.turns.some((turn) => turn.turnId === turnId)) {
 		state.turns.push({ seq: null, role: "assistant", via: "chief", text: say, final: true, interrupted: false, turnId });
 	}
