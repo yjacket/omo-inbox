@@ -28,6 +28,8 @@ const LIVE_RUNTIMES = new Set(["orca", "hc", "herdr"]);
 // The hc location an attach must reach when the server uses its own core (QA); a real server has none of these.
 const HC_LOCATION = ["HC_SESSION", "HC_SOCKET", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"];
 const ORG_SPACE = "omo-org";
+// herdr numbers workspaces and panes in readable base32 (w1, wM, p1, pA).
+export const HERDR_PANE_RE = /^w[0-9A-Za-z]{1,13}:p[0-9A-Za-z]{1,13}$/;
 
 /** A live session's own variables belong to its engine alone; anything else it starts gets an env without them. */
 export function withoutLiveSessionEnv(env) {
@@ -317,7 +319,8 @@ export function planOrgLaunch(spec, { env, exists, isDir }, { interactive = fals
 
 export function createOrgLauncher({ env: given = process.env, home, orgHome, orgLaunch, closeTab = true, exists = pathExists, isDir = isDirectory, spawnImpl = spawn, appendFile = appendLine, kill = process.kill, pidAlive = (pid) => processAlive(pid, kill), pidCommandLine, setTimer = setTimeout, clearTimer = clearTimeout, log = () => {}, now = Date.now }) {
 	const env = withoutLiveSessionEnv(given);
-	let target = orgLaunch?.target ?? "orca";
+	// Only an omitted target is the default; any other value, null included, is named in the log.
+	let target = orgLaunch?.target === undefined ? "orca" : orgLaunch.target;
 	if (!TARGETS.has(target)) {
 		log(`org launch target ${JSON.stringify(target)} unknown; using orca`);
 		target = "orca";
@@ -538,19 +541,29 @@ export function createOrgLauncher({ env: given = process.env, home, orgHome, org
 			if (!herdr) return { reason: "missing_binary" };
 			// The pane runs PowerShell; the paths are quoted, and a path PowerShell would read as code is refused.
 			if ([command.node, command.script].some((part) => /["$`]/.test(part))) return { reason: "unsafe_supervisor_path" };
-			const listed = await cli("herdr", herdr, ["workspace", "list"]);
-			if (listed.reason) return listed;
-			const home = listed.value.result?.workspaces?.find((workspace) => workspace.label === ORG_SPACE)?.workspace_id;
-			const opened = await cli("herdr", herdr, home
-				? ["tab", "create", "--workspace", home, "--label", title, "--cwd", cwd, "--no-focus"]
-				: ["workspace", "create", "--label", ORG_SPACE, "--cwd", cwd, "--no-focus"]);
+			// One at a time: herdr labels a workspace after creating it and never refuses a second `omo-org`.
+			const turn = herdrTurn.then(() => openHerdrPane(herdr, title, cwd));
+			herdrTurn = turn.then(() => {}, () => {});
+			const opened = await turn;
 			if (opened.reason) return opened;
-			const pane = opened.value.result?.root_pane?.pane_id;
-			if (typeof pane !== "string" || !/^w\d{1,6}:p\d{1,6}$/.test(pane)) return { reason: "invalid_output" };
+			const { pane } = opened;
 			const ran = await cli("herdr", herdr, ["pane", "run", pane, `& "${command.node}" "${command.script}" --org-orca-supervisor ${command.payload}`]);
 			return ran.reason ? ran : { ticket: { pane } };
 		},
 	};
+
+	let herdrTurn = Promise.resolve();
+	async function openHerdrPane(herdr, title, cwd) {
+		const listed = await cli("herdr", herdr, ["workspace", "list"]);
+		if (listed.reason) return listed;
+		const home = listed.value.result?.workspaces?.find((workspace) => workspace.label === ORG_SPACE)?.workspace_id;
+		const opened = await cli("herdr", herdr, home
+			? ["tab", "create", "--workspace", home, "--label", title, "--cwd", cwd, "--no-focus"]
+			: ["workspace", "create", "--label", ORG_SPACE, "--cwd", cwd, "--no-focus"]);
+		if (opened.reason) return opened;
+		const pane = opened.value.result?.root_pane?.pane_id;
+		return typeof pane === "string" && HERDR_PANE_RE.test(pane) ? { pane } : { reason: "invalid_output" };
+	}
 
 	async function startLive(plan, sessionId, title, runtime) {
 		const script = safePath(SUPERVISOR);

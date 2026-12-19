@@ -44,6 +44,23 @@ test("herdr creates the omo-org workspace once when it is missing and runs the f
 	assert.deepEqual(herdr[2].slice(0, 3), ["pane", "run", "w1:p1"]);
 });
 
+test("herdr ids are herdr's own readable ones (wM:p1, w1:pA), not only digits", async (t) => {
+	for (const ids of [["wM", "p1", "pA"], ["w1", "pA", "pB"]]) {
+		const { launcher, spec, calls } = orcaFixture(t, { target: "herdr", herdrIds: ids });
+		assert.deepEqual(await launcher.launch(spec), { via: "herdr", pid: 77, pane: `${ids[0]}:${ids[1]}` }, JSON.stringify(ids));
+		assert.equal(calls.some(({ cmd }) => cmd === omo), false, "no headless fallback");
+	}
+});
+
+test("concurrent first launches make one omo-org workspace; the later one opens a tab in it", async (t) => {
+	const { launcher, spec, calls } = orcaFixture(t, { target: "herdr" });
+	const results = await Promise.all([launcher.launch(spec), launcher.launch({ ...spec, sessionId: "87654321-abcd", message: "org-order w-def456" })]);
+	assert.deepEqual(results.map(({ via, pane }) => [via, pane]), [["herdr", "w1:p1"], ["herdr", "w1:p2"]]);
+	const herdr = calls.filter(({ cmd }) => cmd === herdrExe).map(({ args }) => args.slice(0, 2).join(" "));
+	assert.deepEqual(herdr.filter((call) => call === "workspace create"), ["workspace create"]);
+	assert.deepEqual(herdr.filter((call) => call === "tab create"), ["tab create"]);
+});
+
 test("orca+hc runs the session in hc and opens an Orca tab that only attaches to it and closes with it", async (t) => {
 	const { launcher, spec, calls } = orcaFixture(t, { target: "orca+hc", env: { HC_SESSION: "qa-core", XDG_STATE_HOME: "C:\\qa\\it's" } });
 	assert.deepEqual(await launcher.launch(spec), { via: "hc", pid: 77, address: "t7", view: "term_view" });
@@ -70,11 +87,20 @@ for (const [target, fault] of [["hc", "missing"], ["hc", "refuse"], ["herdr", "m
 	});
 }
 
-test("an unknown target is logged once and treated as orca", async (t) => {
-	const { launcher, spec, calls, logs } = orcaFixture(t, { mode: "orca", target: "tmux" });
+for (const [value, name] of [["tmux", "tmux"], [null, "null"]]) {
+	test(`an unknown target (${name}) is logged once and treated as orca`, async (t) => {
+		const { launcher, spec, calls, logs } = orcaFixture(t, { mode: "orca", target: value });
+		assert.equal((await launcher.launch(spec)).via, "orca");
+		assert.equal((await launcher.launch({ ...spec, sessionId: "87654321-abcd", message: "org-order w-def456" })).via, "orca");
+		assert.equal(calls.some(({ cmd }) => cmd === orca), true);
+		assert.equal(logs.filter((line) => line.includes(`target ${JSON.stringify(value)}`)).length, 1);
+	});
+}
+
+test("an omitted target is orca and logs nothing", async (t) => {
+	const { launcher, spec, logs } = orcaFixture(t, { mode: "orca" });
 	assert.equal((await launcher.launch(spec)).via, "orca");
-	assert.equal(calls.some(({ cmd }) => cmd === orca), true);
-	assert.equal(logs.filter((line) => /tmux/.test(line)).length, 1);
+	assert.deepEqual(logs, []);
 });
 
 test("a herdr session's supervisor closes its pane after the exit record; an hc session's closes nothing (hc removes it)", async (t) => {

@@ -26,7 +26,8 @@ const model = "fake/fake-1";
 const ownerLine = "추가 지시: 한 줄만 더";
 const ownerReply = "추가 지시를 반영했습니다.";
 const marker = "QA_TOOL_RESULT_48";
-const tokens = { hc: "org-docket k-261219-hc0001", herdr: "org-docket k-261219-hd0001", orcahc: "org-docket k-261219-oh0001", failing: "org-docket k-261219-hf0001" };
+const tokens = { hc: "org-docket k-261219-hc0001", herdr: "org-docket k-261219-hd0001", orcahc: "org-docket k-261219-oh0001" };
+const failing = { hc: "org-docket k-261219-hf0001", herdr: "org-docket k-261219-hf0002", orcahc: "org-docket k-261219-hf0003" };
 const checks = [];
 const check = (name, ok, detail = "") => {
 	checks.push({ name, ok });
@@ -120,7 +121,7 @@ const server = Bun.serve({
 		const users = body.messages.filter((message) => message.role === "user").map(textOf);
 		const latest = body.messages.at(-1);
 		if (latest?.role === "tool") toolResults.push(textOf(latest));
-		if (users[0]?.includes(tokens.failing)) return Response.json({ error: { message: "Invalid QA input", type: "invalid_request_error" } }, { status: 400 });
+		if (Object.values(failing).some((token) => users[0]?.includes(token))) return Response.json({ error: { message: "Invalid QA input", type: "invalid_request_error" } }, { status: 400 });
 		const token = Object.values(tokens).find((value) => users[0]?.includes(value));
 		if (!token) return stream({ content: "확인했습니다." }, "stop");
 		if (users.some((text) => text.includes(ownerLine))) return stream({ content: ownerReply }, "stop");
@@ -181,6 +182,14 @@ async function liveScenario(name, token, { start, screen, send, gone }) {
 	return result;
 }
 
+// The same target with a model request that fails: the session runs there, records code 1 as omo -p, and its surface goes.
+async function failingScenario(name, start, identity, gone) {
+	const { sessionId, result } = await start();
+	const exit = await until(`${name} failing exit record`, () => receiptOf(sessionId, "exit"), { timeoutMs: 120000 });
+	check(`${name}: a failing model request runs there and records exit code 1, as omo -p`, identity(result) && exit.code === 1 && exit.pid === result.pid, JSON.stringify({ result, exit }));
+	check(`${name}: the failing session's surface is gone afterwards`, await until(`${name} failing gone`, () => gone(result), { timeoutMs: 30000 }));
+}
+
 const hc = (args, extra = {}) => output([hcExe, ...args], { env: { ...hcEnv, ...extra } });
 const herdr = (args) => output([herdrExe, "--session", herdrSession, ...args], { env: herdrEnv });
 const orca = async (...args) => json((await output([orcaExe, ...args, "--json"])).stdout)?.result;
@@ -203,26 +212,40 @@ try {
 	const started = json((await hc(["--json", "server", "start"])).stdout);
 	hcStarted = Boolean(started?.core?.id);
 	check("hc: an isolated core starts, apart from the owner's", hcStarted && started.core.id !== before.hcCore, JSON.stringify({ isolated: started?.core?.id, real: before.hcCore }));
-	const hcGone = async ({ address }) => !(json((await hc(["--json", "ls", "--all"])).stdout)?.terminals ?? []).some((terminal) => terminal.address === address);
+	// Gone only on a well-formed list that lacks it; a failed or unreadable list proves nothing.
+	const hcGone = async ({ address }) => {
+		const listed = await hc(["--json", "ls", "--all"]);
+		const terminals = json(listed.stdout)?.terminals;
+		return listed.code === 0 && Array.isArray(terminals) && !terminals.some((terminal) => terminal.address === address);
+	};
+	const orcaGone = async ({ view }) => {
+		const terminals = (await orca("terminal", "list", "--worktree", worktree))?.terminals;
+		return Array.isArray(terminals) && !terminals.some((terminal) => terminal.handle === view);
+	};
+	const herdrGone = async ({ pane }) => {
+		const listed = await herdr(["pane", "list"]);
+		const panes = json(listed.stdout)?.result?.panes;
+		return listed.code === 0 && Array.isArray(panes) && !panes.some((entry) => entry.pane_id === pane);
+	};
 	await liveScenario("hc", tokens.hc, {
 		start: () => launch("hc", tokens.hc, hcEnv),
 		screen: async ({ address }) => (await hc(["read", address])).stdout,
 		send: ({ address }, text) => hc(["send", address, text]),
 		gone: hcGone,
 	});
-	const failing = await launch("hc", tokens.failing, hcEnv);
-	const failed = await until("the failing exit record", () => receiptOf(failing.sessionId, "exit"), { timeoutMs: 120000 });
-	check("hc: a failing model request records exit code 1, as omo -p", failed.code === 1, JSON.stringify(failed));
+	await failingScenario("hc", () => launch("hc", failing.hc, hcEnv), (result) => result.via === "hc" && Boolean(result.address), hcGone);
 
-	// orca+hc
+	// orca+hc: the view tab is opened through the Orca CLI, which finds the running app through its own variable.
+	const viewEnv = { ...hcEnv, ORCA_USER_DATA_PATH: process.env.ORCA_USER_DATA_PATH ?? path.join(process.env.APPDATA, "orca") };
 	const orcahc = await liveScenario("orca+hc", tokens.orcahc, {
-		// The view tab is opened through the Orca CLI, which finds the running app through its own variable.
-		start: () => launch("orca+hc", tokens.orcahc, { ...hcEnv, ORCA_USER_DATA_PATH: process.env.ORCA_USER_DATA_PATH ?? path.join(process.env.APPDATA, "orca") }),
+		start: () => launch("orca+hc", tokens.orcahc, viewEnv),
 		screen: async ({ view }) => ((await orca("terminal", "read", "--terminal", view, "--screen", "--limit", "200"))?.terminal?.tail ?? []).join("\n"),
 		send: ({ view }, text) => output([orcaExe, "terminal", "send", "--terminal", view, "--text", text, "--enter", "--json"]),
-		gone: async (result) => await hcGone(result) && !((await orca("terminal", "list", "--worktree", worktree))?.terminals ?? []).some((terminal) => terminal.handle === result.view),
+		gone: async (result) => await hcGone(result) && await orcaGone(result),
 	});
 	check("orca+hc: the Orca tab only attaches; it closes by itself when the hc session ends", Boolean(orcahc.view));
+	await failingScenario("orca+hc", () => launch("orca+hc", failing.orcahc, viewEnv), (result) => result.via === "hc" && Boolean(result.address) && Boolean(result.view),
+		async (result) => await hcGone(result) && await orcaGone(result));
 
 	// herdr
 	herdrServer = Bun.spawn([herdrExe, "--session", herdrSession, "server"], { env: herdrEnv, stdin: "ignore", stdout: "pipe", stderr: "pipe", windowsHide: true });
@@ -231,8 +254,9 @@ try {
 		start: () => launch("herdr", tokens.herdr, herdrEnv),
 		screen: async ({ pane }) => (await herdr(["pane", "read", pane])).stdout,
 		send: ({ pane }, text) => herdr(["pane", "run", pane, text]),
-		gone: async ({ pane }) => !(json((await herdr(["pane", "list"])).stdout)?.result?.panes ?? []).some((entry) => entry.pane_id === pane),
+		gone: herdrGone,
 	});
+	await failingScenario("herdr", () => launch("herdr", failing.herdr, herdrEnv), (result) => result.via === "herdr" && Boolean(result.pane), herdrGone);
 } finally {
 	for (const { release } of holds.values()) release.resolve();
 	if (herdrServer) {

@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 
 const TERMINAL_RE = /^[A-Za-z0-9_:.-]{1,120}$/;
-const PANE_RE = /^w\d{1,6}:p\d{1,6}$/;
+// herdr numbers workspaces and panes in readable base32 (w1, wM, p1, pA).
+const PANE_RE = /^w[0-9A-Za-z]{1,13}:p[0-9A-Za-z]{1,13}$/;
 
 function defaultIsAlive(pid) {
 	try {

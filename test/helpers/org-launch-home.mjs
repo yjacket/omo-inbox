@@ -45,7 +45,7 @@ export const herdrExe = "C:\\bin\\herdr.exe";
 export const nodeExe = "C:\\bin\\node.exe";
 const reply = JSON.stringify({ ok: true, result: { terminal: { handle: "term_qa" } } });
 
-export function orcaFixture(t, { mode, fault, orgHome, automatic, known, deadline, closeTab, env: extraEnv = {}, target, hcFault, herdrFault, viewFault, herdrKnown } = {}) {
+export function orcaFixture(t, { mode, fault, orgHome, automatic, known, deadline, closeTab, env: extraEnv = {}, target, hcFault, herdrFault, viewFault, herdrKnown, herdrIds = ["w1", "p1", "p2"] } = {}) {
 	const tmp = makeLaunchHome("org-orca-");
 	t.after(tmp.cleanup);
 	const folder = { id: "project", kind: "folder", path: orgHome ?? path.dirname(tmp.home) };
@@ -90,9 +90,14 @@ export function orcaFixture(t, { mode, fault, orgHome, automatic, known, deadlin
 				const [noun, verb] = args;
 				if (herdrFault === "refuse") return child.emit("close", 1);
 				let result = {};
-				if (noun === "workspace" && verb === "list") result = { type: "workspace_list", workspaces: herdrKnown ? [{ workspace_id: "w1", label: "omo-org" }] : [] };
-				if (noun === "workspace" && verb === "create") result = { workspace: { workspace_id: "w1" }, tab: { tab_id: "w1:t1" }, root_pane: { pane_id: "w1:p1" } };
-				if (noun === "tab" && verb === "create") result = { tab: { tab_id: "w1:t2" }, root_pane: { pane_id: "w1:p2" } };
+				// herdr keeps the workspaces it made, as the real server does, so a later list finds them.
+				const [workspace, firstPane, nextPane] = herdrIds;
+				if (noun === "workspace" && verb === "list") result = { type: "workspace_list", workspaces: herdrKnown ? [{ workspace_id: workspace, label: "omo-org" }] : [] };
+				if (noun === "workspace" && verb === "create") {
+					herdrKnown = true;
+					result = { workspace: { workspace_id: workspace }, tab: { tab_id: `${workspace}:t1` }, root_pane: { pane_id: `${workspace}:${firstPane}` } };
+				}
+				if (noun === "tab" && verb === "create") result = { tab: { tab_id: `${workspace}:t2` }, root_pane: { pane_id: `${workspace}:${nextPane}` } };
 				if (noun !== "pane") child.stdout.emit("data", JSON.stringify({ id: `cli:${noun}:${verb}`, result }));
 				child.emit("close", 0);
 				if (noun === "pane" && verb === "run") supervised(JSON.parse(Buffer.from(args.at(-1).match(/--org-orca-supervisor ([A-Za-z0-9_-]+)/)[1], "base64url")));
