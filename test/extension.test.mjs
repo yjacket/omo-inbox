@@ -1242,6 +1242,24 @@ test("agent_settled posts a turn item after the injected settle delay", async ()
 	h.cleanup();
 });
 
+test("an organization session with the settled-exit flag shuts down once when the agent settles; any other session never does", async () => {
+	for (const [env, expected] of [[{ INBOX_ORG_EXIT_WHEN_SETTLED: "1" }, 1], [{}, 0], [{ INBOX_ORG_EXIT_WHEN_SETTLED: "0" }, 0]]) {
+		const s = setup({ env });
+		let shutdowns = 0;
+		s.ctx.shutdown = () => {
+			shutdowns += 1;
+		};
+		await s.pi.emit("session_start", s.ctx);
+		await s.pi.emit("agent_start", s.ctx);
+		await s.pi.emit("agent_end", s.ctx, { messages: [{ role: "assistant", content: [{ type: "text", text: "끝났습니다." }] }] });
+		assert.equal(shutdowns, 0, "the end of a run alone ends nothing");
+		await s.pi.emit("agent_settled", s.ctx);
+		await s.pi.emit("agent_settled", s.ctx);
+		assert.equal(shutdowns, expected, JSON.stringify(env));
+		s.cleanup();
+	}
+});
+
 test("the turn item's dedupe key is the send time of the last assistant reply", async () => {
 	const h = tuiHarness();
 	await h.fire("session_start");

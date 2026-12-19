@@ -40,7 +40,7 @@ export const omo = "C:\\bin\\omo.exe";
 export const orca = "C:\\bin\\orca.exe";
 const reply = JSON.stringify({ ok: true, result: { terminal: { handle: "term_qa" } } });
 
-export function orcaFixture(t, { mode, fault, orgHome, automatic, known, deadline } = {}) {
+export function orcaFixture(t, { mode, fault, orgHome, automatic, known, deadline, closeTab, env: extraEnv = {} } = {}) {
 	const tmp = makeLaunchHome("org-orca-");
 	t.after(tmp.cleanup);
 	const folder = { id: "project", kind: "folder", path: orgHome ?? path.dirname(tmp.home) };
@@ -90,8 +90,9 @@ export function orcaFixture(t, { mode, fault, orgHome, automatic, known, deadlin
 		model: "fake/test", thinking: "high", name: "Head Report", message: "org-order w-abc123",
 	};
 	const restart = ({ pidAlive = (pid) => pid === 77, pidCommandLine = async () => payload.plan.args.join(" ") } = {}) => createOrgLauncher({
-		home: tmp.home, orgHome: folder.path, env: { PATH: "C:\\bin;" },
+		home: tmp.home, orgHome: folder.path, env: { PATH: "C:\\bin;", ...extraEnv },
 		...automatic ? {} : { orgLaunch: { mode, worktree } },
+		...closeTab === undefined ? {} : { closeTab },
 		exists: (file) => file === omo || (file === orca && fault !== "missing"),
 		spawnImpl, log: (line) => logs.push(line), pidAlive, pidCommandLine,
 		setTimer: (fn, ms) => {

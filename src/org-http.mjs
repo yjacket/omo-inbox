@@ -657,7 +657,7 @@ export function createOrgRuntime({
 	const P = orgPaths(orgDir);
 	const hooksEnv = moduleEnv(env, home, homedir);
 	const memoryRoot = env.INBOX_ORG_MEMORY_ROOT || path.join(homedir(), ".omo", "memory");
-	const launcher = createOrgLauncher({ env: hooksEnv, home, orgHome: orgDir, orgLaunch: config?.orgLaunch, setTimer, clearTimer, log, now });
+	const launcher = createOrgLauncher({ env: hooksEnv, home, orgHome: orgDir, orgLaunch: config?.orgLaunch, closeTab: config?.next?.closeTab !== false, setTimer, clearTimer, log, now });
 	const policy = () => loadPolicy(readJson(P.policy, {}));
 	// The kept-alive voice brain; it stops itself when idle and with the server.
 	const brain = createBrain({ env: hooksEnv, spawnImpl: spawn, setTimer, clearTimer, now, log });

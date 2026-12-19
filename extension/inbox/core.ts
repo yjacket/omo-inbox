@@ -51,6 +51,7 @@ const ANSWER_WINDOW_DEFAULT_MIN = 30;
 
 export function createInbox(pi, deps = {}) {
 	const env = deps.env ?? process.env;
+	let settledExit = false;
 	if (CHILD_ENV.some((key) => String(env[key] ?? "").length > 0)) return null;
 	const home = resolveHome(env, deps.home);
 	const deskHome = deps.deskHome ?? env.INBOX_DESK_HOME ?? path.join(env.INBOX_USER_HOME || os.homedir(), ".omo-desk");
@@ -884,6 +885,11 @@ export function createInbox(pi, deps = {}) {
 		pi?.on?.("agent_settled", capturing("agent_settled", (_event, c) => {
 			capture.onAgentSettled(c);
 			void status(false, TOOL_REFRESH_TIMEOUT_MS);
+			// An organization session opened in Orca quits where `omo -p` would: once its work has settled.
+			if (env.INBOX_ORG_EXIT_WHEN_SETTLED === "1" && !settledExit) {
+				settledExit = true;
+				(c ?? ctx)?.shutdown?.();
+			}
 		}));
 		pi?.on?.("input", capturing("input", (event, c) => capture.onInput(event, c)));
 		// pi.events listeners are synchronous: ask-user:asked installs the bridge before ask-user re-reads ctx.ui.question (C8).

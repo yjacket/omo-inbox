@@ -14,8 +14,11 @@ const STDERR_TAIL = 2000;
 const COMMAND_LINE_TIMEOUT_MS = 5000;
 const EXIT_RECEIPT_TIMEOUT_MS = 5000;
 const SUPERVISOR = fileURLToPath(import.meta.url);
+const CLOSE_TAB = fileURLToPath(new URL("../bin/close-tab.mjs", import.meta.url));
+// The inbox extension reads this to quit where `omo -p` would: once the session's work has settled.
+export const SETTLED_EXIT = "INBOX_ORG_EXIT_WHEN_SETTLED";
 
-function supervise(prefix, { cmd, args, cwd, verbatim }, { env, spawnImpl = spawn } = {}) {
+function supervise(prefix, { cmd, args, cwd, verbatim, env: extra, closeTab }, { env, spawnImpl = spawn } = {}) {
 	let child;
 	const start = (pid) => writeJsonIfChanged(`${prefix}.start.json`, { pid });
 	const end = (pid, code, signal, error) => {
@@ -24,9 +27,18 @@ function supervise(prefix, { cmd, args, cwd, verbatim }, { env, spawnImpl = spaw
 		} catch (writeError) {
 			console.error(`org tab exit receipt not written: ${writeError.message}`);
 		}
+		// After the receipt: close-tab waits for this supervisor to exit, then closes the whole Orca tab.
+		const handle = env?.ORCA_TERMINAL_HANDLE;
+		if (closeTab && handle) {
+			try {
+				spawnImpl(process.execPath, [CLOSE_TAB, "--pid", String(process.pid), "--terminal", handle], { detached: true, stdio: "ignore", windowsHide: true, env })?.unref?.();
+			} catch (closeError) {
+				console.error(`org tab not closed: ${closeError.message}`);
+			}
+		}
 	};
 	try {
-		child = spawnImpl(cmd, args, { cwd, env, stdio: "inherit", windowsVerbatimArguments: verbatim === true });
+		child = spawnImpl(cmd, args, { cwd, env: extra ? { ...env, ...extra } : env, stdio: "inherit", windowsVerbatimArguments: verbatim === true });
 	} catch (error) {
 		start(null);
 		end(null, null, null, error.code ?? "spawn_failed");
@@ -72,7 +84,7 @@ function moveTicket(prefix, from, to) {
 
 // Only a successful CLI reply releases a ticket. Revocation competes with
 // each rename; once spawning, the launcher must check the supervisor.
-export async function superviseOrca({ prefix, plan, paths }, { spawnImpl, setTimer, clearTimer } = {}) {
+export async function superviseOrca({ prefix, plan, paths }, { spawnImpl, setTimer, clearTimer, env = process.env } = {}) {
 	const ready = () => fs.existsSync(`${prefix}.go`) || fs.existsSync(`${prefix}.cancelled`);
 	if (!await waitForFile(path.dirname(prefix), ready, { timeout: 20000, setTimer, clearTimer })) return;
 	if (!fs.existsSync(`${prefix}.go`)) return;
@@ -84,7 +96,7 @@ export async function superviseOrca({ prefix, plan, paths }, { spawnImpl, setTim
 	}
 	if (!moveTicket(prefix, "go", "claimed")) return;
 	if (!moveTicket(prefix, "claimed", "spawning")) return;
-	supervise(prefix, plan, { env: { ...process.env, ...paths }, spawnImpl });
+	supervise(prefix, plan, { env: { ...env, ...paths }, spawnImpl });
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
@@ -171,7 +183,8 @@ function checkSpec(spec, isDir) {
 	return { runtime, cwd, name, skills, args };
 }
 
-export function planOrgLaunch(spec, { env, exists, isDir }) {
+/** `interactive` drops `-p`: the engine draws its own screen in the terminal it runs in. */
+export function planOrgLaunch(spec, { env, exists, isDir }, { interactive = false } = {}) {
 	const checked = checkSpec(spec, isDir);
 	if (checked.error) return checked;
 	const { runtime, cwd, name, skills, args } = checked;
@@ -185,13 +198,14 @@ export function planOrgLaunch(spec, { env, exists, isDir }) {
 		if (!wt) return { error: "no_launcher" };
 		return { runtime, cwd, cmd: wt, args: ["-w", "org", "new-tab", "-d", cwd, "--title", name, omo, ...args] };
 	}
-	if (!shim) return { runtime, cwd, cmd: omo, args: ["-p", ...args] };
+	const print = interactive ? [] : ["-p"];
+	if (!shim) return { runtime, cwd, cmd: omo, args: [...print, ...args] };
 	// Node refuses to spawn a batch file itself; every argument was checked above, so quoting each one is enough.
-	const line = [omo, "-p", ...args].map((arg) => `"${arg}"`).join(" ");
+	const line = [omo, ...print, ...args].map((arg) => `"${arg}"`).join(" ");
 	return { runtime, cwd, cmd: env.ComSpec ?? "cmd.exe", args: ["/d", "/s", "/c", `"${line}"`], verbatim: true };
 }
 
-export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch, exists = pathExists, isDir = isDirectory, spawnImpl = spawn, appendFile = appendLine, kill = process.kill, pidAlive = (pid) => processAlive(pid, kill), pidCommandLine, setTimer = setTimeout, clearTimer = clearTimeout, log = () => {}, now = Date.now }) {
+export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch, closeTab = true, exists = pathExists, isDir = isDirectory, spawnImpl = spawn, appendFile = appendLine, kill = process.kill, pidAlive = (pid) => processAlive(pid, kill), pidCommandLine, setTimer = setTimeout, clearTimer = clearTimeout, log = () => {}, now = Date.now }) {
 	const worktree = typeof orgLaunch?.worktree === "string" ? orgLaunch.worktree.trim() : "";
 	const commandLineOf = pidCommandLine ?? ((pid) => readCommandLine(pid, { spawnImpl, setTimer, clearTimer, log }));
 	const handles = new Map();
@@ -372,10 +386,11 @@ export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch,
 		const attempt = randomUUID();
 		const prefix = prefixOf(sessionId, attempt);
 		fs.mkdirSync(root, { recursive: true });
-		// Orca starts its own shell. Carry only home overrides, never credentials or shell arguments.
+		// Orca starts its own shell. Carry only home overrides and the telemetry opt-out a headless run would inherit, never
+		// credentials or shell arguments.
 		const paths = Object.fromEntries(["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR",
 			"OMO_INBOX_HOME", "OMO_ORG_HOME", "OMO_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR", "SENPI_CODING_AGENT_DIR",
-			"INBOX_AGENT_DIR", "INBOX_USER_HOME", "INBOX_ORG_MEMORY_ROOT"].filter((key) => env[key]).map((key) => [key, env[key]]));
+			"INBOX_AGENT_DIR", "INBOX_USER_HOME", "INBOX_ORG_MEMORY_ROOT", "DO_NOT_TRACK"].filter((key) => env[key]).map((key) => [key, env[key]]));
 		const payload = Buffer.from(JSON.stringify({ prefix, plan, paths })).toString("base64url");
 		const command = `node "${script}" --org-orca-supervisor ${payload}`;
 		const result = await orca(cmd, ["terminal", "create", "--worktree", target.selector, "--title", title, "--command", command]);
@@ -488,7 +503,9 @@ export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch,
 			if (plan.error) return plan;
 			if (plan.runtime === "headless") {
 				if (orgLaunch?.mode !== "headless") {
-					const result = await startOrca(plan, spec.sessionId, checked.name);
+					// Orca shows the session's own screen; it quits by itself once its work settles and then closes its tab.
+					const live = { ...planOrgLaunch(spec, { env, exists, isDir }, { interactive: true }), env: { [SETTLED_EXIT]: "1" }, closeTab };
+					const result = await startOrca(live, spec.sessionId, checked.name);
 					if (result.via) return result;
 					if (result.error) return refuseOrca(spec, result.attempt, result.reason);
 					log(`org launch ${spec.sessionId} orca fallback: ${result.reason}`);
