@@ -131,24 +131,26 @@ export function createLiveInquiry({
 		return (typeof short === "string" && speak(short)) || speak(text);
 	}
 
-	async function make({ id, state, intent, text, progress, reason, createdAt }, recorded) {
-		const answered = state === "answered";
+	/** An unanswered row's speech and card, built from the row as it is now: no stored or logged sentence is reused. */
+	function unanswered({ id, intent, progress, reason, createdAt }) {
 		const why = REASON_LINES[reason] ? reason : "silent";
-		const last = progress?.at(-1)?.text;
+		const last = progress?.at(-1);
+		return {
+			state: "unanswered", intent,
+			say: unansweredLine({ why, createdAt, last, nowMs: now(), tz: policy().tz }),
+			card: { title: "총괄의 답 없음", lines: [intent, REASON_LINES[why], ...(last ? [`마지막 진행: ${last.text}`] : [])], href: null, inquiry: id },
+		};
+	}
+
+	async function make(row, recorded) {
+		if (row.state !== "answered") return unanswered(row);
+		const { id, intent, text } = row;
 		let say = recorded?.text;
 		if (say == null) {
-			if (answered) {
-				const body = withoutEvidence(text);
-				say = body.trim() ? speak(`총괄의 답: ${await shorten(body)}`) : speak(POINTER);
-			} else {
-				say = unansweredLine({ why, createdAt, last: progress?.at(-1), nowMs: now(), tz: policy().tz });
-			}
+			const body = withoutEvidence(text);
+			say = body.trim() ? speak(`총괄의 답: ${await shorten(body)}`) : speak(POINTER);
 		}
-		const title = answered ? "총괄의 답" : "총괄의 답 없음";
-		const lines = answered
-			? [intent, ...answerLines(text).filter((line) => line.trim())]
-			: [intent, REASON_LINES[why], ...(last ? [`마지막 진행: ${last}`] : [])];
-		return { state, intent, say, card: { title, lines, href: null, inquiry: id } };
+		return { state: "answered", intent, say, card: { title: "총괄의 답", lines: [intent, ...answerLines(text).filter((line) => line.trim())], href: null, inquiry: id } };
 	}
 
 	function prepare(convId, row) {
@@ -156,7 +158,9 @@ export function createLiveInquiry({
 		const key = `${id}:${row.state}`;
 		if (inFlight.has(key)) return inFlight.get(key);
 		const saved = loadState(convId).inquiries?.[id];
-		if (saved?.state === row.state) return item(id, saved);
+		// An unheard timeout is said as the row stands at this delivery: its age moves, and an older build's sentence
+		// may hold free text. The turn is still appended once.
+		if (saved?.state === row.state) return item(id, row.state === "unanswered" ? unanswered(row) : saved);
 		if (saved?.state === "answered") return null;
 
 		// A crash after the append but before saveState leaves the canonical speech in the log.

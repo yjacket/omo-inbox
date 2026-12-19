@@ -402,7 +402,7 @@ test("a failing shortening model falls back to the answer without evidence lines
 	assert.deepEqual(items[0].card.lines, [intent, "금요일입니다.", "근거: 커밋 abc", "둘째 줄"]);
 });
 
-test("stored cards without inquiry regain it in history and inquiries", async (t) => {
+test("an unheard timeout saved by an older build is said again from the row, and its stored card regains the request id", async (t) => {
 	const ctx = setup(t);
 	const stored = {
 		state: "unanswered", intent, say: `총괄이 아직 답하지 못했습니다: ${intent}`,
@@ -411,12 +411,35 @@ test("stored cards without inquiry regain it in history and inquiries", async (t
 	const dir = path.join(ctx.home, "data", "live", convId);
 	fs.mkdirSync(dir, { recursive: true });
 	fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ inquiries: { [id]: stored } }));
-	ctx.rows.push({ id, intent, state: "unanswered", toldAt: null, text: null });
+	ctx.rows.push(unanswered);
 	const { items } = await ctx.live.inquiries({ convId });
-	assert.equal(items[0].card.inquiry, id);
+	assert.equal(items[0].say, "8시 45분에 넘긴 요청에 총괄이 아직 답하지 못했고, 진행 보고는 없었습니다.");
 	assert.deepEqual(items[0].card, { ...stored.card, inquiry: id });
 	const view = await ctx.live.conversation(convId);
 	assert.equal(view.inquiries[0].card.inquiry, id);
+});
+
+test("an unheard timeout whose sentence only the log holds is said from the row, and no second turn is written", async (t) => {
+	const ctx = setup(t);
+	await ctx.live.appendTurn({ convId, turnId: `chief-${id}-unanswered`, role: "assistant", text: `총괄이 아직 답하지 못했습니다: ${intent}`, final: true });
+	ctx.rows.push(unanswered);
+	const { items } = await ctx.live.inquiries({ convId });
+	assert.equal(items[0].say, "8시 45분에 넘긴 요청에 총괄이 아직 답하지 못했고, 진행 보고는 없었습니다.");
+	const view = await ctx.live.conversation(convId);
+	assert.equal(view.turns.filter(({ turnId }) => turnId === `chief-${id}-unanswered`).length, 1);
+});
+
+test("a timeout delivered again before anyone heard it says the progress age at the new delivery", async (t) => {
+	const ctx = setup(t);
+	ctx.rows.push({ ...unanswered, reason: "overdue", progress: [{ n: 7, text: "자료 확인", at: ctx.ms - 59999 }] });
+	const first = await ctx.live.inquiries({ convId });
+	assert.equal(first.items[0].say, "8시 45분에 넘긴 요청에 총괄이 30분 안에 답하지 못했고, 진행 보고는 7번, 마지막은 방금입니다.");
+	ctx.ms += 120001;
+	const again = await ctx.live.inquiries({ convId, known: [] });
+	assert.equal(again.items[0].say, "8시 45분에 넘긴 요청에 총괄이 30분 안에 답하지 못했고, 진행 보고는 7번, 마지막은 3분 전입니다.");
+	assert.equal(again.items[0].turnId, first.items[0].turnId);
+	const view = await ctx.live.conversation(convId);
+	assert.equal(view.turns.filter(({ turnId }) => turnId === `chief-${id}-unanswered`).length, 1);
 });
 
 test("seeded requests and progress lines never reach the unanswered line: it says the time, the reason and the count in one fixed form", async (t) => {
