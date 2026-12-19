@@ -950,6 +950,8 @@ pi.events.on("inbox:action", (event) => {
 
 조직 홈을 등록하지 않고 다른 작업 공간을 쓰려면 인박스 `config.json`에 `"orgLaunch": { "worktree": "path:<absolutePath>" }`를 넣으세요(`orca worktree list --json`의 `id:<repoId>::<worktreePath>`도 가능). Orca를 아예 쓰지 않으려면 `"orgLaunch": { "mode": "headless" }`로 설정하세요. 설정을 바꾼 뒤에는 서버를 다시 시작합니다.
 
+`"orgLaunch": { "target": ... }`는 대화형 세션이 어디서 돌지 고릅니다. 어디서 돌든 세션은 같습니다. 자기 화면, 주인 입력, `omo -p`와 같은 시점의 종료와 같은 종료 기록, 펼친 도구 출력이 그대로입니다. `"orca"`(기본값)는 위의 Orca 탭입니다. `"hc"`는 hc 코어(herdr-core)의 터미널에서 돌립니다. 폰의 doriterm에서 `omo-org` 공간에 페르소나와 일 이름으로 보이고, 세션이 끝나면 터미널이 지워집니다. `"herdr"`는 단독 herdr 서버의 `omo-org` 작업 공간에 탭을 열어 돌리고, 종료 기록을 쓴 뒤 탭이 닫힙니다. `"orca+hc"`는 `"hc"`처럼 hc에서 돌리면서 `hc attach`로 그 세션을 비추는 Orca 탭도 엽니다. 그 탭을 닫아도 세션은 hc에서 계속 돌고, 세션이 끝나면 탭도 스스로 닫힙니다. 비추는 탭을 열지 못하면 기록만 남기고 세션은 그대로 돕니다. 그 밖의 값은 `"orca"`로 봅니다. hc나 herdr가 없거나 실행을 거부하면 아래처럼 headless로 돌리고 이유를 기록합니다. 종료 기록을 쓰지 못하면 `logs/org-sessions.log`에도 남깁니다.
+
 Orca가 없거나 꺼져 있을 때, 작업 공간 조회·등록이나 터미널 생성이 실패하거나 쓸 수 없는 JSON을 반환하거나 시간 안에 응답하지 않을 때는 서버 로그에 사유를 한 번 남기고 대신 백그라운드에서 실행합니다. 실행 결과와 `sessions.jsonl`, `GET /api/org/sessions`의 `via`에는 실제 실행 방식(`orca` 또는 `headless`, Windows Terminal 탭은 `wt`)이 남습니다. `orca`는 엔진이 시작된 것이 확인된 뒤에만 남습니다. 시작을 확인하지 못한 Orca 시도는 백그라운드 실행 전에 취소하고, 취소할 수도 없고 죽은 것을 확인할 수도 없으면 사유를 로그에 남기고 실행을 거부한 뒤 다음 점검에서 세션을 두 번 띄우지 않고 다시 시도합니다.
 
 페르소나 세션을 띄울 때마다(headless, 탭, 다시 열기) 카탈로그에 있는 스킬마다 목록 순서대로 `--skill <폴더>`를 넘깁니다. 카탈로그에서 사라진 스킬은 빼고 서버 로그에 한 줄(`org skill <personaId> <name> missing`)을 남깁니다.
