@@ -1638,6 +1638,17 @@ test("greet warms once with the same system prompt, models and thinking as the n
 	for (const field of ["systemPrompt", "models", "thinking"]) assert.deepEqual(warms[0][field], completes[0][field], field);
 });
 
+test("greet with store false leaves the greeting for a vendor that stores its own transcript of it", async (t) => {
+	const ctx = setup();
+	t.after(ctx.cleanup);
+	const first = await ctx.live.greet({ convId: "c1", store: false });
+	assert.ok(first.say.includes("단비"));
+	assert.deepEqual((await ctx.live.conversation("c1")).turns, []);
+	await say(ctx.live, "c1", "assistant", first.say);
+	assert.deepEqual(await ctx.live.greet({ convId: "c1", store: false }), { say: "말씀하세요." });
+	assert.deepEqual((await ctx.live.conversation("c1")).turns.map((turn) => [turn.role, turn.text]), [["assistant", first.say]]);
+});
+
 test("greet still warms when a recent turn makes it say only that it listens", async (t) => {
 	const warms = [];
 	const ctx = setup({ model: { warm: (request) => warms.push(request) } });

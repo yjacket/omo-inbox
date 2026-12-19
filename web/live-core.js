@@ -367,9 +367,11 @@ function handleVendor(state, effects, vendor) {
 		}
 		case "interrupted": {
 			const turn = openAssistant(state);
-			if (turn) turn.interrupted = true;
-			// What was cut ends here: no more of an expected echo is coming.
-			state.echoOf = null;
+			if (turn) {
+				turn.interrupted = true;
+				// A cut echo ends here; a tap that cut nothing leaves an expected echo expected.
+				if (turn.echoOf) state.echoOf = null;
+			}
 			flushHeard(state, effects);
 			state.phase = "listening";
 			return;
@@ -445,17 +447,18 @@ function handleSendResult(state, effects, event) {
 	emitPersist(state, effects);
 }
 
-// The server's greeting is already stored there, so it is a turn on the screen only, never in the outbox. It is said
-// only into a quiet talk (nothing playing, owed, claimed, queued or echoing, the owner not speaking), so a vendor's
-// transcript of it can't be taken for anything else; that echo is marked and neither shown again nor stored.
-function handleGreeting(state, effects, event) {
+// The greeting is said only into a quiet talk: the vendor free to speak (`canAnnounce`), nothing owed, claimed, queued or
+// echoing, the owner not speaking. A vendor that transcribes its own speech shows a greeting it says through that
+// transcript, which is then its reply like any other; any other greeting is a turn on the screen only, never in the
+// outbox, since the server stored it.
+function handleGreeting(state, effects, event, canAnnounce) {
 	const text = textOf(event.text);
 	if (!text) return;
-	const turnId = nextTurnId(state, event.turnId);
-	state.turns.push({ seq: null, role: "assistant", via: "greet", text, final: true, interrupted: false, turnId });
-	if (state.phase !== "listening" || state.interim || state.echoOf || state.claiming || state.announcements.length || awaitingReply(state)) return;
-	if (event.echoes) state.echoOf = turnId;
-	effects.push({ type: "say", text });
+	const quiet = canAnnounce && state.phase === "listening" && !state.interim && !state.echoOf && !state.claiming && !state.announcements.length && !awaitingReply(state);
+	if (!quiet || !event.transcribed) {
+		state.turns.push({ seq: null, role: "assistant", via: "greet", text, final: true, interrupted: false, turnId: nextTurnId(state, event.turnId) });
+	}
+	if (quiet) effects.push({ type: "say", text });
 }
 
 /** The line under the chip for what a paid talk reported using (README "Live voice", Use); `null` parts are left out. */
@@ -609,7 +612,7 @@ export function reduce(state, event, canAnnounce = true) {
 			handleSendResult(next, effects, event);
 			break;
 		case "greeting":
-			handleGreeting(next, effects, event);
+			handleGreeting(next, effects, event, canAnnounce);
 			break;
 		case "chief_item":
 			offer = chiefItem(next, effects, event);
