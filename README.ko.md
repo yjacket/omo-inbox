@@ -946,7 +946,7 @@ pi.events.on("inbox:action", (event) => {
 
 `persona.skills`가 스킬을 바꿉니다: `{personaId?, add | remove | preset}`에서 `add`(이름), `remove`(이름), `preset`(id, 목록을 통째로 바꿈) 중 정확히 하나를 줍니다. `personaId`가 없으면 명령을 낸 페르소나입니다. 주인과 그 페르소나 자신(자기 세션에서)만 쓸 수 있습니다(`forbidden`). 카탈로그에 없는 이름을 더하면 `bad_skill`(카탈로그에서 사라진 이름도 뺄 수는 있음), 모르는 프리셋은 `bad_preset`, 20개를 넘으면 `too_many_skills`, 바꿀 것이 없거나 둘 이상이면 `bad_args`, 해고된 페르소나는 `unknown_persona`입니다. 바뀌면 등록부와 그 페르소나 헌장의 사실을 커밋 하나(`skills <personaId>`)로 씁니다. 바뀌는 것이 없으면 아무것도 쓰지 않고 `unchanged: true`로 답합니다. 다음 실행부터 적용되고, 이미 실행 중인 세션은 그대로입니다.
 
-실행. 지시와 안건(총괄의 조사 포함)은 별도 설정 없이 기본으로 Orca에서 열립니다. 서버는 `headless` 런타임을 처음 실행할 때 Orca에 등록된 조직 홈을 재사용하고, 없으면 폴더 프로젝트로 한 번 등록합니다. PC나 폰에서 해당 작업 공간을 열고 페르소나와 일 이름이 붙은 탭을 찾으세요. 탭에는 세션이 일하는 화면이 그대로 보입니다. 글과 도구 호출, 그 결과가 실시간으로 나옵니다. 일하는 동안 다른 세션처럼 탭에 직접 입력할 수 있습니다. 끝나는 때는 `omo -p`와 같습니다. 할 일이 모두 끝나면 세션이 스스로 종료해 같은 종료 기록을 남기고, 그다음 탭이 닫힙니다(`config.json`의 `next.closeTab: false`면 남겨 둠). 전체 기록은 세션 파일에 남습니다. Orca를 쓰지 않으면(아래) 같은 세션이 화면 없이 `omo -p`로 돕니다. `tab`과 온보딩은 계속 Windows Terminal을 씁니다.
+실행. 지시와 안건(총괄의 조사 포함)은 별도 설정 없이 기본으로 Orca에서 열립니다. 서버는 `headless` 런타임을 처음 실행할 때 Orca에 등록된 조직 홈을 재사용하고, 없으면 폴더 프로젝트로 한 번 등록합니다. PC나 폰에서 해당 작업 공간을 열고 페르소나와 일 이름이 붙은 탭을 찾으세요. 탭에는 세션이 일하는 화면이 그대로 보입니다. 글과 도구 호출, 그 결과가 실시간으로 나오고 도구 출력은 펼쳐져 있습니다. 일하는 동안 다른 세션처럼 탭에 직접 입력할 수 있습니다. 끝나는 때는 `omo -p`와 같습니다. 대기 중인 차례와 백그라운드 작업까지 할 일이 모두 끝나면 세션이 스스로 종료해 같은 종료 기록을 남기고, 마지막 답이 실패했거나 취소됐으면 코드는 1입니다. 그다음 탭이 닫히고(`config.json`의 `next.closeTab: false`면 남겨 둠), 닫지 못하면 그 이유를 종료 기록 옆에 기록합니다. 종료 기록을 쓰지 못하면 탭은 오류를 보여 준 채 남습니다. 전체 기록은 세션 파일에 남습니다. Orca를 쓰지 않으면(아래) 같은 세션이 화면도 창도 없이 `omo -p`로 돕니다. 콘솔 없이 뜬 작은 감독자가 창 없는 콘솔에서 세션을 돌리고 시작과 종료 기록을 씁니다. 세션이 띄우는 프로그램도 그 콘솔을 함께 써서 창이 뜨지 않습니다. `tab`과 온보딩은 계속 Windows Terminal을 씁니다.
 
 조직 홈을 등록하지 않고 다른 작업 공간을 쓰려면 인박스 `config.json`에 `"orgLaunch": { "worktree": "path:<absolutePath>" }`를 넣으세요(`orca worktree list --json`의 `id:<repoId>::<worktreePath>`도 가능). Orca를 아예 쓰지 않으려면 `"orgLaunch": { "mode": "headless" }`로 설정하세요. 설정을 바꾼 뒤에는 서버를 다시 시작합니다.
 
@@ -1049,7 +1049,7 @@ node --test "test/**/*.test.mjs"
 
 기획안 페이지 브라우저 QA(Bun 1.4 이상과 Chrome 필요, `node --test` 에는 들어가지 않음): `bun qa/send-qa.mjs`, `bun qa/viewer-qa.mjs`, `bun qa/read-aloud-qa.mjs`. 각각 임시 home에서 `src/server.mjs` 를 띄우고(포트 4391, 4392, 4393) 휴대폰·데스크톱 너비로 헤드리스 Chrome을 움직인 뒤 `N/N checks passed` 로 끝나고, 스크린샷은 출력한 임시 폴더에 남깁니다.
 
-Inbox 차례 흐름 브라우저 QA: `bun qa/turn-list-qa.mjs`(포트 4395), `bun qa/turn-thread-qa.mjs`(4396), `bun qa/turn-bubble-qa.mjs`(4397)도 같은 방식입니다. `bun qa/orca-live-qa.mjs --worktree <Orca 선택자>` 는 격리된 홈과 가짜 모델로 조직 세션 하나를 실제 실행기에서 실제 Orca 탭으로 띄워, 화면, 주인 입력, 종료 코드 0으로 스스로 끝나기, 탭 닫힘을 확인합니다. `bun qa/reopen-launch-qa.mjs` 는 실제 실행기를 씁니다. 진짜 Orca 터미널과 Windows Terminal 창을 열었다 닫습니다.
+Inbox 차례 흐름 브라우저 QA: `bun qa/turn-list-qa.mjs`(포트 4395), `bun qa/turn-thread-qa.mjs`(4396), `bun qa/turn-bubble-qa.mjs`(4397)도 같은 방식입니다. `bun qa/orca-live-qa.mjs --worktree <Orca 선택자>` 는 격리된 홈과 가짜 모델로 조직 세션을 실제 실행기에서 실제 Orca 탭으로 띄웁니다. 한 세션은 키를 누르지 않아도 화면에 도구 결과를 보여 주고, 주인 입력에 답하고, 종료 코드 0으로 끝나 탭을 닫습니다. 모델 요청이 실패하는 세션은 같은 실패의 `omo -p`처럼 종료 코드 1을 기록합니다. 서버처럼 Node에서 띄운 headless 세션은 도구로 콘솔 프로그램을 실행하고 종료 코드 0으로 끝납니다. `bun qa/org-engine-qa.mjs --inquiry-orca <Orca 선택자>` 는 총괄 조사 I1을 `omo -p` 대신 Orca 탭에서 돌립니다. 두 QA 모두 실행 중에 콘솔 창이 하나라도 뜨면 실패합니다. `bun qa/reopen-launch-qa.mjs` 는 실제 실행기를 씁니다. 진짜 Orca 터미널과 Windows Terminal 창을 열었다 닫습니다.
 
 다음 행동 브라우저 QA: `bun qa/next-qa.mjs`(포트 4402)도 같은 방식입니다. `bun qa/session-qa.mjs` 의 S25, S26은 실제 세션으로 닫기와 새 세션을 확인하고, `reopen-launch-qa` 는 닫기가 Orca 탭을 닫는지도 확인합니다.
 
