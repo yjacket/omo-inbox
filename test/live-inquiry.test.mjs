@@ -122,6 +122,24 @@ test("chief_status keeps all requests beyond the speech limit and refuses withou
 	assert.deepEqual(await ctx.live.tool({ ...status, id: "off" }), { ok: false, code: "org_off", speech: "팀이 아직 없습니다." });
 });
 
+test("chief_status ends with the talk's newest answer, also after the resume window", async (t) => {
+	const ctx = setup(t);
+	const status = (n) => ctx.live.tool({ convId, name: "chief_status", id: `s${n}` });
+	// The org gives this talk's requests of the last day. Answered at 08:20 in +09:00, 40 minutes before the clock;
+	// an older answer and an unanswered request are not it.
+	ctx.rows.push(
+		{ ...answered, answeredAt: ctx.ms - 40 * 60000, text: "금요일에 출시합니다.\n근거: 일정표" },
+		{ ...answered, id: "k-261207-bbbbbb", answeredAt: ctx.ms - 50 * 60000, text: "이전 답" },
+		{ ...unanswered, id: "k-261207-dddddd" },
+	);
+	assert.deepEqual((await status(1)).lines.slice(-2), ["하는 일: 없음", "마지막 답 (08:20): 금요일에 출시합니다."]);
+	// Once its short answer is made, that is what the line holds, without its "총괄의 답: ".
+	await ctx.live.inquiries({ convId, known: [] });
+	assert.equal((await status(2)).lines.at(-1), "마지막 답 (08:20): 금요일 출시입니다.");
+	ctx.rows.splice(0, 2);
+	assert.equal((await status(3)).lines.at(-1), "하는 일: 없음");
+});
+
 test("a bad conversation id rejects before registering a hold or timer", async (t) => {
 	const ctx = setup(t);
 	await assert.rejects(ctx.live.inquiries({ convId: "../bad" }), { code: "bad_conv" });

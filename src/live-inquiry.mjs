@@ -20,6 +20,7 @@ const EVIDENCE = /^\s*근거\s*:/;
 // Every mandatory line break an answer can carry: CRLF, then LF, VT, FF, CR, NEL and the Unicode line and paragraph separators.
 const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
 const POINTER = "총괄의 답이 카드에 있습니다.";
+const ANSWER_PREFIX = "총괄의 답: ";
 /** The page's key for a request in one state; an open request's key also moves with each progress line. */
 function inquiryKey(row) {
 	if (!isOpen(row.state)) return `${row.id}:${row.state}`;
@@ -110,8 +111,24 @@ export function createLiveInquiry({
 		return { ok: true, speech: speak(`${prefix}: ${intent}`), inquiry: { id: opened.result.docketId } };
 	}
 
-	async function status() {
-		const lines = chiefLines(await org.query.state(), now());
+	/**
+	 * The newest answer the chief gave to a request of this talk (the rows hold the requests of the last day), `{at, text}` or
+	 * null: the short answer already said for it, else the answer without its evidence lines, so a talk begun after the
+	 * resume window still has it.
+	 */
+	async function lastAnswer(convId) {
+		const row = (await rowsFor(convId))
+			.filter(({ state }) => state === "answered")
+			.sort((a, b) => b.answeredAt - a.answeredAt)[0];
+		if (!row) return null;
+		const said = loadState(convId).inquiries?.[row.id];
+		if (said?.state === "answered") return { at: row.answeredAt, text: said.say.startsWith(ANSWER_PREFIX) ? said.say.slice(ANSWER_PREFIX.length) : said.say };
+		const body = withoutEvidence(row.text);
+		return { at: row.answeredAt, text: speak(body.trim() ? body : POINTER) };
+	}
+
+	async function status(convId) {
+		const lines = chiefLines(await org.query.state(), now(), { tz: policy().tz, last: await lastAnswer(convId) });
 		return { ok: true, speech: speak(lines.join("\n")), lines };
 	}
 
@@ -148,7 +165,7 @@ export function createLiveInquiry({
 		let say = recorded?.text;
 		if (say == null) {
 			const body = withoutEvidence(text);
-			say = body.trim() ? speak(`총괄의 답: ${await shorten(body)}`) : speak(POINTER);
+			say = body.trim() ? speak(`${ANSWER_PREFIX}${await shorten(body)}`) : speak(POINTER);
 		}
 		return { state: "answered", intent, say, card: { title: "총괄의 답", lines: [intent, ...answerLines(text).filter((line) => line.trim())], href: null, inquiry: id } };
 	}
@@ -234,5 +251,5 @@ export function createLiveInquiry({
 		for (const entry of held) entry.settle([]);
 	}
 
-	return { ask, status, backing, history, inquiries, inquiriesChanged, close };
+	return { ask, status, lastAnswer, backing, history, inquiries, inquiriesChanged, close };
 }

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { mapGeminiMessage } from "../web/live-proto.js";
 import { initialState, reduce } from "../web/live-core.js";
+import * as core from "../web/live-core.js";
 
 function types(effects) {
 	return effects.map((effect) => effect.type);
@@ -587,7 +588,7 @@ test("a greeting adds one final assistant turn under the given id and is not in 
 	const { state, effects } = reduce(listening(), { type: "greeting", text: "총괄비서입니다. 말씀하세요.", turnId: "conv-1-greet" });
 	assert.deepEqual(state.turns.map((turn) => [turn.role, turn.via, turn.final, turn.turnId]), [["assistant", "greet", true, "conv-1-greet"]]);
 	assert.equal(state.outbox.length, 0);
-	assert.deepEqual(types(effects), []);
+	assert.deepEqual(effects, [{ type: "say", text: "총괄비서입니다. 말씀하세요." }]);
 	assert.equal(reduce(listening(), { type: "greeting", text: "" }).state.turns.length, 0);
 });
 
@@ -716,18 +717,20 @@ function paidListening() {
 
 function paidTrace() {
 	const page = readFileSync(new URL("../web/live.js", import.meta.url), "utf8");
-	const noteTurns = new Function("state", "posted", "postTurn", `
-		const seen = new Set(), log = [], resumedUtterances = null;
+	const noteTurns = new Function("state", "posted", "postTurn", "seen", "log", `
+		const resumedUtterances = null;
 		${page.slice(page.indexOf("function noteTurns()"), page.indexOf("function runEffect("))}
 		noteTurns();
 	`);
 	const posted = new Set();
+	const seen = new Set();
+	const log = [];
 	const posts = [];
 	let state = paidListening();
 	function step(event) {
 		const out = reduce(state, event);
 		state = out.state;
-		noteTurns(state, posted, (turn) => posts.push(turn.text));
+		noteTurns(state, posted, (turn) => posts.push(turn.text), seen, log);
 		return out.effects;
 	}
 	function wire(serverContent) {
@@ -741,8 +744,115 @@ function paidTrace() {
 		const [effect] = only(step({ type: "typed", text }), "send_text");
 		step({ type: "send_result", turnId: effect.turnId, ok: true });
 	}
-	return { step, wire, reply, send, posts, get turns() { return state.turns; } };
+	return { step, wire, reply, send, posts, posted, log, get turns() { return state.turns; } };
 }
+
+test("a greeting is a turn of its own, stored by the server and never posted; a reply after it is the vendor's own", () => {
+	const trace = paidTrace();
+	trace.posted.add("conv-1-greet");
+	assert.deepEqual(only(trace.step({ type: "greeting", text: "단비입니다.", turnId: "conv-1-greet" }), "say"), [{ type: "say", text: "단비입니다." }]);
+	assert.deepEqual(trace.turns.map((turn) => [turn.via, turn.turnId]), [["greet", "conv-1-greet"]]);
+	trace.reply("네, 말씀하세요.");
+	assert.deepEqual(trace.posts, ["네, 말씀하세요."]);
+	assert.equal(trace.log.length, 2);
+});
+
+test("a greeting is only shown, never said, while the vendor can't speak or anything waits to be said or answered", () => {
+	const greeting = { type: "greeting", text: "말씀하세요.", turnId: "conv-1-greet" };
+	const owed = reduce(reduce(paidListening(), { type: "typed", text: "팀이 몇 개야?" }).state, { type: "send_result", turnId: "conv-1-t1", ok: true }).state;
+	const queued = reduce(paidListening(), { type: "chief_item", item: chief }).state;
+	const speaking = reduce(paidListening(), { type: "vendor", event: { type: "assistant_text", text: "네", final: false }, paid: true }).state;
+	const hearing = reduce(paidListening(), { type: "vendor", event: { type: "user_text", text: "저기", final: false }, paid: true }).state;
+	let echoing = paidListening();
+	for (const event of [arrival, grant, echo]) echoing = reduce(echoing, event).state;
+	assert.equal(echoing.echoOf, chief.turnId);
+	for (const [name, state, canAnnounce] of [["owed", owed, true], ["queued", queued, true], ["speaking", speaking, true], ["hearing", hearing, true], ["echoing", echoing, true], ["busy vendor", paidListening(), false]]) {
+		const out = reduce(state, greeting, canAnnounce);
+		assert.deepEqual([out.state.turns.at(-1).via, out.state.turns.at(-1).text], ["greet", "말씀하세요."], name);
+		assert.deepEqual(only(out.effects, "say"), [], name);
+		assert.equal(out.state.echoOf, state.echoOf, name);
+	}
+});
+
+test("an expected echo stays expected through a cut and ends with its own final", () => {
+	let state = paidListening();
+	for (const event of [arrival, grant, echo]) state = reduce(state, event).state;
+	state = reduce(state, { type: "vendor", event: { type: "interrupted" }, paid: true }).state;
+	state = reduce(state, { type: "vendor", event: { type: "assistant_text", text: "내일", final: false }, paid: true }).state;
+	state = reduce(state, { type: "vendor", event: { type: "interrupted" }, paid: true }).state;
+	// A cut reply can still send its tail; only its own final or the owner's words end what is expected.
+	assert.equal(state.echoOf, chief.turnId);
+	state = reduce(state, { type: "vendor", event: { type: "assistant_text", text: "", final: true }, paid: true }).state;
+	assert.equal(state.echoOf, null);
+});
+
+test("in every interleaving of up to four steps a greeting is shown, said only into a quiet talk, and an echo ends only with its own final or the owner", () => {
+	const owes = (state) => state.repliesOwed > 0 || state.outbox.some(({ handled, turn }) => !handled && state.sendTried.includes(turn.turnId));
+	const paid = (event) => ({ type: "vendor", paid: true, event });
+	let n = 0;
+	// Each step as the page makes it; null where the step can't happen in that state.
+	function make(state, kind) {
+		n += 1;
+		switch (kind) {
+			case "greet": return [{ type: "greeting", text: "말씀하세요.", turnId: `g${n}` }, true];
+			case "greet-busy-vendor": return [{ type: "greeting", text: "말씀하세요.", turnId: `g${n}` }, false];
+			case "typed": return [{ type: "typed", text: "질문" }, true];
+			case "owner-words": return [paid({ type: "user_text", text: "저기", final: false }), true];
+			case "owner-done": return [paid({ type: "user_text", text: "요", final: true }), true];
+			case "reply-part": return [paid({ type: "assistant_text", text: "네", final: false }), true];
+			case "reply-end": return [paid({ type: "assistant_text", text: "", final: true }), true];
+			case "tap": return [paid({ type: "interrupted" }), true];
+			case "chief-answer": return [{ type: "chief_item", item: { ...chief, id: `k${n}`, turnId: `chief-k${n}-answered`, say: "총괄의 답" } }, true];
+			case "claim-granted": return state.claiming ? [{ type: "claim_result", key: state.claiming, speak: true }, true] : null;
+			default: throw new Error(kind);
+		}
+	}
+	const KINDS = ["greet", "greet-busy-vendor", "typed", "owner-words", "owner-done", "reply-part", "reply-end", "tap", "chief-answer", "claim-granted"];
+	let checked = 0;
+	let echoTaps = 0;
+	function walk(state, depth, path) {
+		if (depth === 0) return;
+		for (const kind of KINDS) {
+			const made = make(state, kind);
+			if (!made) continue;
+			const [event, canAnnounce] = made;
+			const out = reduce(state, event, canAnnounce);
+			const where = [...path, kind].join(" > ");
+			const said = only(out.effects, "say");
+			if (event.type === "greeting") {
+				const quiet = canAnnounce && state.phase === "listening" && !state.interim && !state.echoOf && !state.claiming && !state.announcements.length && !owes(state);
+				assert.equal(said.length, quiet ? 1 : 0, `${where}: said only when quiet`);
+				assert.equal(out.state.turns.length, state.turns.length + 1, `${where}: always shown`);
+			} else assert.deepEqual(said, [], `${where}: only a greeting is said`);
+			if (state.echoOf && kind === "tap") echoTaps += 1;
+			if (state.echoOf && !out.state.echoOf && event.type === "vendor") {
+				const own = event.event.type === "user_text" || (event.event.type === "assistant_text" && event.event.final);
+				assert.ok(own, `${where}: an echo ends only with its own final or the owner`);
+			}
+			checked += 1;
+			// The page: a granted announcement is said and taken; a typed turn is sent.
+			let next = out.state;
+			for (const effect of out.effects) {
+				if (effect.type === "announce") next = reduce(next, { type: "announce_result", taken: true, echoes: true }).state;
+				if (effect.type === "send_text") next = reduce(next, { type: "send_result", turnId: effect.turnId, ok: true }).state;
+			}
+			walk(next, depth - 1, [...path, kind]);
+		}
+	}
+	let echoing = paidListening();
+	for (const event of [arrival, grant, echo]) echoing = reduce(echoing, event).state;
+	const owed = reduce(reduce(paidListening(), { type: "typed", text: "팀이 몇 개야?" }).state, { type: "send_result", turnId: "conv-1-t1", ok: true }).state;
+	for (const [name, start] of [["quiet", paidListening()], ["echoing", echoing], ["owed", owed]]) walk(start, 4, [name]);
+	assert.ok(checked > 20000 && echoTaps > 100, `checked ${checked} steps, ${echoTaps} taps while an echo was expected`);
+});
+
+test("the use line shows the reported parts only, voice time in minutes and seconds and tokens in thousands from 1000", () => {
+	assert.equal(core.usageLine({ seconds: 12 }), "음성 12초");
+	assert.equal(core.usageLine({ seconds: 192, tokens: 18240, contextRatio: 0.424 }), "음성 3분 12초 · 토큰 18.2k · 맥락 42%");
+	assert.equal(core.usageLine({ seconds: 60.9, tokens: 999, contextRatio: null }), "음성 1분 0초 · 토큰 999");
+	assert.equal(core.usageLine({ tokens: 1000 }), "토큰 1.0k");
+	assert.equal(core.usageLine({ seconds: null, tokens: null, contextRatio: 0.07 }), "맥락 7%");
+});
 
 test("a paid typed reply is posted before the chief echo is shown without reposting", () => {
 	const trace = paidTrace();

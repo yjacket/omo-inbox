@@ -4,6 +4,8 @@
  */
 
 export const CHIEF_ANSWER_PREFIX = "[총괄의 답] ";
+const WORK_OPEN = new Set(["response.created", "response.in_progress"]);
+const WORK_DONE = new Set(["response.completed", "response.failed", "response.incomplete"]);
 const PCM_RATE = 16000;
 const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -18,8 +20,47 @@ function parseArguments(value) {
 	}
 }
 
+const amount = (value) => (Number.isFinite(value) && value >= 0 ? value : null);
+
+/** GPT-Live's running use in a usage or close event, or null when it reports none. */
+function usageOf(event) {
+	const seconds = amount(event.usage?.seconds);
+	const contextRatio = amount(event.context_window?.usage_ratio);
+	if (seconds === null && contextRatio === null) return null;
+	return { type: "usage", ...(seconds === null ? {} : { seconds }), ...(contextRatio === null ? {} : { contextRatio }) };
+}
+
+/** The input and output tokens of one finished delegated response, or null without a usage. */
+function tokensOf(usage) {
+	const input = amount(usage?.input_tokens);
+	const output = amount(usage?.output_tokens);
+	return input === null && output === null ? null : (input ?? 0) + (output ?? 0);
+}
+
+/** A nested Responses lifecycle event as a change of the delegated work: opened, or done with its tokens or failure. */
+function workOf(inner, id) {
+	if (WORK_OPEN.has(inner.type)) return id === null ? [] : [{ type: "work", id, open: true }];
+	const response = inner.response && typeof inner.response === "object" ? inner.response : {};
+	const done = { type: "work", id, open: false };
+	if (inner.type === "response.completed") {
+		const tokens = tokensOf(response.usage);
+		if (tokens !== null) done.tokens = tokens;
+	}
+	if (inner.type === "response.failed") {
+		const code = response.error?.code;
+		done.failed = typeof code === "string" && code !== "" ? code : "failed";
+	}
+	return [done];
+}
+
 export function mapOpenAiEvent(event) {
 	if (!event || typeof event !== "object") return [];
+	if (event.type === "session.started") return [{ type: "ready" }];
+	if (event.type === "session.usage.updated") return [usageOf(event)].filter(Boolean);
+	if (event.type === "session.delegation.created") {
+		const id = event.delegation?.id;
+		return typeof id === "string" && id !== "" ? [{ type: "work", id, open: true }] : [];
+	}
 	if (event.type === "session.input_transcript.delta") {
 		return [{ type: "user_text", text: String(event.delta ?? ""), final: false }];
 	}
@@ -28,13 +69,18 @@ export function mapOpenAiEvent(event) {
 	}
 	if (event.type === "response.event") {
 		const inner = event.event;
-		if (!inner || inner.type !== "response.output_item.done") return [];
+		if (!inner || typeof inner !== "object") return [];
+		if (WORK_OPEN.has(inner.type) || WORK_DONE.has(inner.type)) {
+			return workOf(inner, typeof event.delegation_id === "string" && event.delegation_id !== "" ? event.delegation_id : null);
+		}
+		if (inner.type !== "response.output_item.done") return [];
 		const item = inner.item;
 		if (!item || item.type !== "function_call") return [];
 		return [{ type: "tool_call", id: item.call_id, name: item.name, args: parseArguments(item.arguments) }];
 	}
 	if (event.type === "session.closed") {
-		return [{ type: "state", state: "ended" }];
+		const ended = typeof event.reason === "string" && event.reason !== "" ? { type: "state", state: "ended", reason: event.reason } : { type: "state", state: "ended" };
+		return [usageOf(event), ended].filter(Boolean);
 	}
 	if (event.type === "error") {
 		const error = event.error || {};
@@ -62,6 +108,7 @@ export function openAiAnnouncement(text) {
 export function mapGeminiMessage(message) {
 	const events = [];
 	if (!message || typeof message !== "object") return events;
+	if (message.setupComplete) events.push({ type: "ready" });
 	const content = message.serverContent;
 	if (content && typeof content === "object") {
 		if (content.inputTranscription && typeof content.inputTranscription.text === "string") {
