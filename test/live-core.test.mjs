@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { mapGeminiMessage } from "../web/live-proto.js";
 import { initialState, reduce } from "../web/live-core.js";
+import * as core from "../web/live-core.js";
 
 function types(effects) {
 	return effects.map((effect) => effect.type);
@@ -716,18 +717,20 @@ function paidListening() {
 
 function paidTrace() {
 	const page = readFileSync(new URL("../web/live.js", import.meta.url), "utf8");
-	const noteTurns = new Function("state", "posted", "postTurn", `
-		const seen = new Set(), log = [], resumedUtterances = null;
+	const noteTurns = new Function("state", "posted", "postTurn", "seen", "log", `
+		const resumedUtterances = null;
 		${page.slice(page.indexOf("function noteTurns()"), page.indexOf("function runEffect("))}
 		noteTurns();
 	`);
 	const posted = new Set();
+	const seen = new Set();
+	const log = [];
 	const posts = [];
 	let state = paidListening();
 	function step(event) {
 		const out = reduce(state, event);
 		state = out.state;
-		noteTurns(state, posted, (turn) => posts.push(turn.text));
+		noteTurns(state, posted, (turn) => posts.push(turn.text), seen, log);
 		return out.effects;
 	}
 	function wire(serverContent) {
@@ -741,8 +744,39 @@ function paidTrace() {
 		const [effect] = only(step({ type: "typed", text }), "send_text");
 		step({ type: "send_result", turnId: effect.turnId, ok: true });
 	}
-	return { step, wire, reply, send, posts, get turns() { return state.turns; } };
+	return { step, wire, reply, send, posts, posted, log, get turns() { return state.turns; } };
 }
+
+test("a paid vendor's own transcript of the greeting is neither shown again nor posted; the next reply is both", () => {
+	const trace = paidTrace();
+	const { step, reply, posts } = trace;
+	// The page stores the greeting on the server and marks it posted before it is dispatched.
+	trace.posted.add("conv-1-greet");
+	step({ type: "greeting", text: "단비입니다.", turnId: "conv-1-greet", echoes: true });
+	reply("단비입니다.");
+	assert.deepEqual(trace.turns.map((turn) => [turn.via, turn.text, turn.echoOf ?? null]), [["greet", "단비입니다.", null], ["chief", "단비입니다.", "conv-1-greet"]]);
+	assert.deepEqual(posts, []);
+	assert.deepEqual(trace.log.map((entry) => entry.id), ["conv-1-greet"]);
+	reply("네, 말씀하세요.");
+	assert.deepEqual(posts, ["네, 말씀하세요."]);
+	assert.equal(trace.log.length, 2);
+});
+
+test("a greeting from a vendor that doesn't echo leaves the next reply its own", () => {
+	const trace = paidTrace();
+	trace.posted.add("conv-1-greet");
+	trace.step({ type: "greeting", text: "단비입니다.", turnId: "conv-1-greet", echoes: false });
+	trace.reply("단비입니다.");
+	assert.deepEqual(trace.posts, ["단비입니다."]);
+});
+
+test("the use line shows the reported parts only, voice time in minutes and seconds and tokens in thousands from 1000", () => {
+	assert.equal(core.usageLine({ seconds: 12 }), "음성 12초");
+	assert.equal(core.usageLine({ seconds: 192, tokens: 18240, contextRatio: 0.424 }), "음성 3분 12초 · 토큰 18.2k · 맥락 42%");
+	assert.equal(core.usageLine({ seconds: 60.9, tokens: 999, contextRatio: null }), "음성 1분 0초 · 토큰 999");
+	assert.equal(core.usageLine({ tokens: 1000 }), "토큰 1.0k");
+	assert.equal(core.usageLine({ seconds: null, tokens: null, contextRatio: 0.07 }), "맥락 7%");
+});
 
 test("a paid typed reply is posted before the chief echo is shown without reposting", () => {
 	const trace = paidTrace();

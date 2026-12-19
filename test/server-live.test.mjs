@@ -736,9 +736,9 @@ test("D9 POST /api/live/greet answers the chief's greeting once and a bad conver
 	const first = await postJson(ctx, "/api/live/greet", { convId: "gr1" });
 	assert.equal(first.status, 200);
 	assert.ok(first.body.say.includes("총괄"), first.body.say);
-	assert.deepEqual((await postJson(ctx, "/api/live/greet", { convId: "gr1" })).body, { say: "" });
+	assert.deepEqual((await postJson(ctx, "/api/live/greet", { convId: "gr1" })).body, { say: "말씀하세요." });
 	const conversation = await (await fetch(`${ctx.base}/api/live/conversation/gr1`)).json();
-	assert.deepEqual(conversation.turns.map((turn) => [turn.turnId, turn.role, turn.via]), [["gr1-g1", "assistant", "greet"]]);
+	assert.deepEqual(conversation.turns.map((turn) => [turn.turnId, turn.role, turn.via, turn.text]), [["gr1-g1", "assistant", "greet", first.body.say], ["gr1-g2", "assistant", "greet", "말씀하세요."]]);
 	const bad = await postJson(ctx, "/api/live/greet", { convId: "../x" });
 	assert.deepEqual([bad.status, bad.body.code], [400, "bad_conv"]);
 });

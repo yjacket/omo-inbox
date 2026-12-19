@@ -443,11 +443,26 @@ function handleSendResult(state, effects, event) {
 	emitPersist(state, effects);
 }
 
-// The server's greeting is already stored there, so it is a turn on the screen only, never in the outbox.
+// The server's greeting is already stored there, so it is a turn on the screen only, never in the outbox. A vendor that
+// transcribes what it is asked to say sends it back; that echo is shown and not stored again.
 function handleGreeting(state, event) {
 	const text = textOf(event.text);
 	if (!text) return;
-	state.turns.push({ seq: null, role: "assistant", via: "greet", text, final: true, interrupted: false, turnId: nextTurnId(state, event.turnId) });
+	const turnId = nextTurnId(state, event.turnId);
+	state.turns.push({ seq: null, role: "assistant", via: "greet", text, final: true, interrupted: false, turnId });
+	if (event.echoes && !awaitingReply(state)) state.echoOf = turnId;
+}
+
+/** The line under the chip for what a paid talk reported using (README "Live voice", Use); `null` parts are left out. */
+export function usageLine({ seconds = null, tokens = null, contextRatio = null }) {
+	const parts = [];
+	if (seconds !== null) {
+		const whole = Math.floor(seconds);
+		parts.push(`음성 ${whole < 60 ? `${whole}초` : `${Math.floor(whole / 60)}분 ${whole % 60}초`}`);
+	}
+	if (tokens !== null) parts.push(`토큰 ${tokens < 1000 ? tokens : `${(tokens / 1000).toFixed(1)}k`}`);
+	if (contextRatio !== null) parts.push(`맥락 ${Math.round(contextRatio * 100)}%`);
+	return parts.join(" · ");
 }
 
 export function inquiryKey({ id, state }) {

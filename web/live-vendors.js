@@ -7,10 +7,12 @@ import {
 	openAiToolResult,
 	openAiTypedText,
 	openAiAnnouncement,
+	openAiSay,
 	mapGeminiMessage,
 	geminiToolResponse,
 	geminiText,
 	geminiAnnouncement,
+	geminiSay,
 	geminiInterrupt,
 	geminiAudio,
 	floatTo16kPcm,
@@ -20,6 +22,9 @@ import {
 const MINUTE_MS = 60000;
 const REPLY_QUIET_MS = 1500;
 const SPEECH_PAUSE_MS = 1500;
+// How long a GPT-Live asked to close keeps its channel for session.closed and the final use.
+const CLOSE_WAIT_MS = 3000;
+const FAILED_LINE = "처리하지 못했습니다.";
 const GEMINI_OUTPUT_RATE = 24000;
 const SOCKET_OPEN = 1;
 const PCM_PROCESSOR = "live-pcm";
@@ -464,19 +469,35 @@ function openAiLive(deps, out) {
 	let anchorMs = null;
 	let replyTimer = null;
 	let replyStartMs = -Infinity;
+	let ready = false;
+	let closing = null;
+	// The delegations GPT-Live has handed to its tool model and not yet finished.
+	const working = new Set();
+	const use = { seconds: null, contextRatio: null, tokens: null };
 
 	function clearReply() {
 		if (replyTimer !== null) deps.clearTimer(replyTimer);
 		replyTimer = null;
 	}
 
+	function closePeer() {
+		if (closing !== null) deps.clearTimer(closing);
+		closing = null;
+		if (pc) pc.close();
+	}
+
+	// The microphone and the sound stop at once; a session asked to close keeps its channel for session.closed and its final use.
 	function release(closeSession) {
 		if (guard) guard.clear();
 		clearReply();
 		if (audio) audio.muted = true;
-		if (closeSession && channel && channel.readyState === "open") channel.send(JSON.stringify({ type: "session.close" }));
-		if (pc) pc.close();
 		stopTracks(stream);
+		if (closeSession && channel && channel.readyState === "open") {
+			channel.send(JSON.stringify({ type: "session.close" }));
+			closing = deps.setTimer(closePeer, CLOSE_WAIT_MS);
+			return;
+		}
+		closePeer();
 	}
 
 	function end(reason, code, closeSession = true) {
@@ -490,6 +511,30 @@ function openAiLive(deps, out) {
 	function openGate() {
 		gate = null;
 		audio.muted = false;
+	}
+
+	// GPT-Live hears from session.started; a transcript that comes first proves it too.
+	function becomeReady() {
+		if (ready) return;
+		ready = true;
+		out.emit(LISTENING);
+	}
+
+	function useChanged({ type, ...change }) {
+		Object.assign(use, change);
+		out.emit({ type: "usage", ...use });
+	}
+
+	function workChanged({ id, open, tokens, failed }) {
+		const busy = working.size > 0;
+		if (open) working.add(id);
+		else working.delete(id);
+		if (tokens !== undefined) useChanged({ tokens: (use.tokens ?? 0) + tokens });
+		if (failed !== undefined) {
+			out.emit({ type: "error", code: failed });
+			send(openAiSay(FAILED_LINE));
+		}
+		if (busy !== working.size > 0) out.emit({ type: "working", busy: working.size > 0 });
 	}
 
 	function replyEnded() {
@@ -507,12 +552,32 @@ function openAiLive(deps, out) {
 
 	function receive(message) {
 		const raw = JSON.parse(message.data);
-		for (const event of mapOpenAiEvent(raw)) {
+		const events = mapOpenAiEvent(raw);
+		// A session that is closing has only its final use left to give.
+		if (done) {
+			for (const event of events) if (event.type === "usage") useChanged(event);
+			if (raw.type === "session.closed") closePeer();
+			return;
+		}
+		for (const event of events) {
 			if (event.type === "state" && event.state === "ended") {
-				end(undefined, undefined, false);
+				end(event.reason, undefined, false);
+				continue;
+			}
+			if (event.type === "ready") {
+				becomeReady();
+				continue;
+			}
+			if (event.type === "usage") {
+				useChanged(event);
+				continue;
+			}
+			if (event.type === "work") {
+				workChanged(event);
 				continue;
 			}
 			if (dictation && event.type !== "user_text" && event.type !== "error") continue;
+			if (event.type === "user_text" || event.type === "assistant_text") becomeReady();
 			if (event.type === "user_text") {
 				guard?.heard();
 				// Words begun before the latest answer started are the late end of its question: they neither cut it nor move the gate.
@@ -573,7 +638,6 @@ function openAiLive(deps, out) {
 				channel.onmessage = receive;
 				channel.onopen = () => {
 					anchorMs = deps.now();
-					out.emit(LISTENING);
 				};
 				await pc.setLocalDescription(await pc.createOffer());
 				await iceGathered(pc);
@@ -603,6 +667,9 @@ function openAiLive(deps, out) {
 				openGate();
 			}
 			return send(openAiTypedText(text));
+		},
+		say(text) {
+			if (!done && !dictation) send(openAiSay(text));
 		},
 		announce(text) {
 			if (done || dictation || !send(openAiAnnouncement(text))) return false;
@@ -671,6 +738,7 @@ function geminiLive(deps, out) {
 		let away = false;
 		for (const event of mapGeminiMessage(message)) {
 			if (event.type === "resume_handle") handle = event.handle;
+			else if (event.type === "ready") out.emit(LISTENING);
 			else if (event.type === "state") away = true;
 			else if (event.type === "interrupted") {
 				flush();
@@ -707,9 +775,9 @@ function geminiLive(deps, out) {
 		const joiner = answer.wsUrl.includes("?") ? "&" : "?";
 		const ws = new deps.WebSocket(`${answer.wsUrl}${joiner}access_token=${encodeURIComponent(answer.token)}`);
 		ws.binaryType = "arraybuffer";
+		// Gemini hears from its setupComplete, not from the open socket.
 		ws.onopen = () => {
 			ws.send(JSON.stringify(frame));
-			out.emit(LISTENING);
 		};
 		ws.onmessage = (event) => {
 			if (ws === socket) receive(JSON.parse(typeof event.data === "string" ? event.data : new TextDecoder().decode(event.data)));
@@ -788,6 +856,9 @@ function geminiLive(deps, out) {
 		async sendText(text) {
 			gated = false;
 			return send(geminiText(text));
+		},
+		say(text) {
+			if (!done && !dictation && send(geminiSay(text))) gated = false;
 		},
 		announce(text) {
 			if (done || dictation || !send(geminiAnnouncement(text))) return false;

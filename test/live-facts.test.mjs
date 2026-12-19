@@ -359,6 +359,14 @@ test("the [총괄] block names the chief session's model, what it works on with 
 	assert.deepEqual(lines.slice(at, at + 1 + CHIEF_LINES.length), ["[총괄]", ...CHIEF_LINES]);
 });
 
+test("the [총괄] block ends with the talk's newest answer at its time in the policy zone", () => {
+	const last = { at: NOW - 40 * 60000, text: "금요일 출시를 권합니다." };
+	const lines = liveFacts({ state: makeChiefState(), runtime: makeRuntime(), timing: null, nowMs: NOW, tz: TZ, lastAnswer: last }).split("\n");
+	const at = lines.indexOf("[총괄]");
+	assert.deepEqual(lines.slice(at + 1, at + 2 + CHIEF_LINES.length), [...CHIEF_LINES, "마지막 답 (14:24): 금요일 출시를 권합니다."]);
+	assert.equal(chiefLines(makeChiefState(), NOW, { tz: "+00:00", last }).at(-1), "마지막 답 (05:24): 금요일 출시를 권합니다.");
+});
+
 test("with nothing open the [총괄] block says so", () => {
 	const state = makeChiefState();
 	state.chief = { open: [], recent: [] };

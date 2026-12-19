@@ -263,6 +263,8 @@ test("openai-live ends itself with reason idle after idleEndMin without owner sp
 	clock.advance(60000);
 	assert.deepEqual(events.filter((event) => event.state === "ended"), [{ type: "state", state: "ended", reason: "idle" }]);
 	assert.equal(channel.sent.at(-1).type, "session.close");
+	assert.equal(peer.closed, false);
+	clock.advance(3000);
 	assert.equal(peer.closed, true);
 });
 
@@ -456,12 +458,89 @@ test("openai-live stop during ICE gathering creates no session", async () => {
 	}
 });
 
-test("openai-live stop sends session.close and closes the peer", async () => {
+test("openai-live stop sends session.close, stops the microphone and sound at once and closes the peer at session.closed with its final use", async () => {
 	const { vendor, events, channel, peer } = await startOpenAi();
 	await vendor.stop();
 	assert.equal(channel.sent.at(-1).type, "session.close");
-	assert.equal(peer.closed, true);
+	assert.equal(peer.tracks[0].stopped, true);
+	assert.equal(FakeAudio.last.muted, true);
+	assert.equal(peer.closed, false);
 	assert.deepEqual(events.at(-1), { type: "state", state: "ended", reason: "user" });
+	channel.receive({ type: "session.input_transcript.delta", delta: "late" });
+	channel.receive({ type: "session.closed", reason: "close_requested", usage: { seconds: 75 } });
+	assert.equal(peer.closed, true);
+	assert.deepEqual(events.at(-1), { type: "usage", seconds: 75, contextRatio: null, tokens: null });
+	assert.equal(events.filter((event) => event.state === "ended").length, 1);
+	assert.equal(events.some((event) => event.type === "user_text"), false);
+});
+
+test("openai-live closes the peer 3 seconds after session.close when session.closed never comes", async () => {
+	const { vendor, peer, clock } = await startOpenAi();
+	await vendor.stop();
+	clock.advance(2999);
+	assert.equal(peer.closed, false);
+	clock.advance(1);
+	assert.equal(peer.closed, true);
+});
+
+test("openai-live listens only from session.started, or from a transcript that comes before it", async () => {
+	const first = await startOpenAi();
+	assert.equal(first.events.some((event) => event.state === "listening"), false);
+	first.channel.receive({ type: "session.started", session: { id: "live_1" } });
+	assert.deepEqual(first.events.map((event) => event.state), ["connecting", "listening"]);
+	const second = await startOpenAi();
+	second.channel.receive({ type: "session.input_transcript.delta", delta: "여보세요", start_ms: 0, end_ms: 400 });
+	assert.deepEqual(second.events.map((event) => event.type === "state" ? event.state : event.type), ["connecting", "listening", "user_text"]);
+});
+
+test("openai-live says a line through its instructions, never in card dictation or after it ended", async () => {
+	const { vendor, channel } = await startOpenAi();
+	vendor.say("단비입니다.");
+	assert.deepEqual(channel.sent, [proto.openAiSay("단비입니다.")]);
+	await vendor.stop();
+	vendor.say("다시");
+	assert.equal(channel.sent.at(-1).type, "session.close");
+	const card = createVendor("openai-live", openAiDeps(fakeFetch({ "/api/live/session": { status: 200, body: { vendor: "openai-live", sdp: "answer-sdp", limits: LIMITS } } })));
+	await card.start({ convId: "card-test", dictation: true });
+	const cardChannel = FakePeer.last.channels[0];
+	cardChannel.open();
+	card.say("단비입니다.");
+	assert.deepEqual(cardChannel.sent, []);
+});
+
+test("openai-live is working until every delegation it opened ends and sums the delegated tokens into its use", async () => {
+	const { events, channel } = await startOpenAi();
+	channel.receive({ type: "session.started" });
+	channel.receive({ type: "session.delegation.created", delegation: { id: "d1", type: "delegation", target: "responses" } });
+	channel.receive({ type: "response.event", delegation_id: "d2", event: { type: "response.created" } });
+	channel.receive({ type: "response.event", delegation_id: "d1", event: { type: "response.completed", response: { usage: { input_tokens: 1000, output_tokens: 200 } } } });
+	assert.deepEqual(events.filter((event) => event.type === "working"), [{ type: "working", busy: true }]);
+	channel.receive({ type: "session.usage.updated", usage: { seconds: 61 }, context_window: { usage_ratio: 0.1 } });
+	channel.receive({ type: "response.event", delegation_id: "d2", event: { type: "response.completed", response: { usage: { input_tokens: 50, output_tokens: 5 } } } });
+	assert.deepEqual(events.filter((event) => event.type === "working"), [{ type: "working", busy: true }, { type: "working", busy: false }]);
+	assert.deepEqual(events.filter((event) => event.type === "usage"), [
+		{ type: "usage", seconds: null, contextRatio: null, tokens: 1200 },
+		{ type: "usage", seconds: 61, contextRatio: 0.1, tokens: 1200 },
+		{ type: "usage", seconds: 61, contextRatio: 0.1, tokens: 1255 },
+	]);
+});
+
+test("openai-live turns a failed delegated response into an error and asks GPT-Live to say the failure line", async () => {
+	const { events, channel } = await startOpenAi();
+	channel.receive({ type: "session.started" });
+	channel.receive({ type: "session.delegation.created", delegation: { id: "d1" } });
+	channel.receive({ type: "response.event", delegation_id: "d1", event: { type: "response.failed", response: { error: { code: "server_error" } } } });
+	assert.deepEqual(events.filter((event) => event.type === "error"), [{ type: "error", code: "server_error" }]);
+	assert.deepEqual(channel.sent, [proto.openAiSay("처리하지 못했습니다.")]);
+	assert.deepEqual(events.filter((event) => event.type === "working").at(-1), { type: "working", busy: false });
+});
+
+test("openai-live ends with the reason GPT-Live closed the session for, after its final use", async () => {
+	const { events, channel, peer } = await startOpenAi();
+	channel.receive({ type: "session.closed", reason: "expired", usage: { seconds: 30 } });
+	assert.deepEqual(events.slice(-2), [{ type: "usage", seconds: 30, contextRatio: null, tokens: null }, { type: "state", state: "ended", reason: "expired" }]);
+	assert.equal(peer.closed, true);
+	assert.equal(channel.sent.some((message) => message.type === "session.close"), false);
 });
 
 class FakeSocket {
@@ -568,6 +647,19 @@ test("gemini-live posts convId and kind, opens the socket with the token and sen
 	const socket = FakeSocket.all[0];
 	assert.match(socket.url, /^wss:\/\/example\.invalid\/live\?access_token=tok1$/);
 	assert.deepEqual(Object.keys(socket.sent[0]), ["setup"]);
+});
+
+test("gemini-live listens only from setupComplete and says a line as a user turn", async () => {
+	const { vendor, events } = await startGemini();
+	const socket = FakeSocket.all[0];
+	assert.equal(events.some((event) => event.state === "listening"), false);
+	socket.receive({ setupComplete: {} });
+	assert.deepEqual(events.map((event) => event.state), ["connecting", "listening"]);
+	vendor.say("단비입니다.");
+	assert.deepEqual(socket.sent.slice(1), [proto.geminiSay("단비입니다.")]);
+	await vendor.stop();
+	vendor.say("다시");
+	assert.deepEqual(socket.sent.slice(1), [proto.geminiSay("단비입니다.")]);
 });
 
 test("gemini-live announces once only on an open socket in a running talk", async () => {
@@ -1206,5 +1298,6 @@ test("OpenAI card transport exposes user transcript only, mutes output and relea
 	assert.equal(FakeAudio.last.muted, true);
 	assert.equal(net.calls[0].body.dictation, true);
 	await vendor.stop();
+	channel.receive({ type: "session.closed" });
 	assert.equal(peer.closed, true);
 });

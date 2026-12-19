@@ -1582,17 +1582,17 @@ test("D8 the fallback reason follows the vendor's status", async (t) => {
 	}
 });
 
-test("D9 greet speaks the chief's greeting once and stays quiet after a recent turn", async (t) => {
+test("D9 greet speaks the chief's greeting and only that it listens after a recent turn", async (t) => {
 	const ctx = setup();
 	t.after(ctx.cleanup);
 	const first = await ctx.live.greet({ convId: "c1" });
 	assert.ok(first.say.includes("단비"));
-	assert.deepEqual(await ctx.live.greet({ convId: "c1" }), { say: "" });
+	assert.deepEqual(await ctx.live.greet({ convId: "c1" }), { say: "말씀하세요." });
 	ctx.clock.ms += 11 * MINUTE;
 	const again = await ctx.live.greet({ convId: "c1" });
 	assert.equal(again.say, first.say);
 	const turns = (await ctx.live.conversation("c1")).turns.map((turn) => [turn.turnId, turn.role, turn.via, turn.text]);
-	assert.deepEqual(turns, [["c1-g1", "assistant", "greet", first.say], ["c1-g2", "assistant", "greet", first.say]]);
+	assert.deepEqual(turns, [["c1-g1", "assistant", "greet", first.say], ["c1-g2", "assistant", "greet", "말씀하세요."], ["c1-g3", "assistant", "greet", first.say]]);
 	const off = setup({ on: false });
 	t.after(off.cleanup);
 	assert.ok((await off.live.greet({ convId: "c1" })).say.length > 0);
@@ -1609,6 +1609,19 @@ test("D10 paid vendor instructions hold the voice text, the facts and the resume
 	assert.ok(at.every((index, i) => index > 0 && (i === 0 || index > at[i - 1])), JSON.stringify(at));
 });
 
+test("paid vendor facts hold the talk's newest chief answer after the resume window", async (t) => {
+	const ctx = setup({ keys: { gemini: GEMINI_KEY } });
+	t.after(ctx.cleanup);
+	ctx.org.query.state = () => ({ ...ORG_STATE, chief: { open: [], recent: [] } });
+	// Answered 31 minutes before START (10:00 in +09:00): out of the resume window, still the talk's last answer.
+	const row = { id: "k-261208-aaaaaa", intent: "일정", state: "answered", createdAt: START - 35 * MINUTE, answeredAt: START - 31 * MINUTE, toldAt: START - 31 * MINUTE, text: "금요일 오후를 권합니다." };
+	ctx.org.query.inquiries = ({ convId }) => (convId === "c1" ? [row] : []);
+	const text = (await start(ctx, "c1", "gemini-live")).setup.setup.systemInstruction.parts[0].text;
+	assert.ok(text.includes("[총괄]\n하는 일: 없음\n마지막 답 (09:29): 금요일 오후를 권합니다."), text);
+	const other = (await start(ctx, "c2", "gemini-live")).setup.setup.systemInstruction.parts[0].text;
+	assert.equal(other.includes("마지막 답"), false);
+});
+
 test("greet warms once with the same system prompt, models and thinking as the next turn", async (t) => {
 	const warms = [];
 	const completes = [];
@@ -1621,13 +1634,13 @@ test("greet warms once with the same system prompt, models and thinking as the n
 	for (const field of ["systemPrompt", "models", "thinking"]) assert.deepEqual(warms[0][field], completes[0][field], field);
 });
 
-test("greet still warms when a recent turn makes it stay quiet", async (t) => {
+test("greet still warms when a recent turn makes it say only that it listens", async (t) => {
 	const warms = [];
 	const ctx = setup({ model: { warm: (request) => warms.push(request) } });
 	t.after(ctx.cleanup);
 	await say(ctx.live, "c1", "owner", "안녕");
 	ctx.clock.ms += 9 * MINUTE;
-	assert.deepEqual(await ctx.live.greet({ convId: "c1" }), { say: "" });
+	assert.deepEqual(await ctx.live.greet({ convId: "c1" }), { say: "말씀하세요." });
 	assert.equal(warms.length, 1);
 });
 

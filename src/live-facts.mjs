@@ -60,6 +60,11 @@ function organizationLines(state) {
 	];
 }
 
+/** "HH:MM" of an instant in the policy time zone. */
+function hhmm(ms, tz) {
+	return new Date(ms + tzOffsetMin(tz) * 60 * 1000).toISOString().slice(11, 16);
+}
+
 function dateLine(nowMs, tz) {
 	const at = new Date(nowMs + tzOffsetMin(tz) * 60 * 1000);
 	const pad = (n) => String(n).padStart(2, "0");
@@ -74,18 +79,16 @@ function ownerLines({ routine, now, day, profile, week }, nowMs, tz) {
 		for (const { text } of (profile[key] ?? []).slice(-5)) lines.push(`${label}: ${text.slice(0, 80)}`);
 	}
 
-	const offset = tzOffsetMin(tz) * 60 * 1000;
-	const hhmm = (ms) => new Date(ms + offset).toISOString().slice(11, 16);
 	const today = (week.placements ?? [])
 		.map(({ start, end, title }) => ({ start: Date.parse(start), end: Date.parse(end), title }))
 		.filter(({ start, end }) => start >= day.start && start < day.start + DAY_MS && end > nowMs)
 		.slice(0, 5);
-	if (today.length) lines.push(`오늘 내 시간: ${today.map(({ start, end, title }) => `${hhmm(start)}-${hhmm(end)} ${title}`).join(", ")}`);
+	if (today.length) lines.push(`오늘 내 시간: ${today.map(({ start, end, title }) => `${hhmm(start, tz)}-${hhmm(end, tz)} ${title}`).join(", ")}`);
 	if (week.unplaced?.length) lines.push(`못 놓은 내 시간: ${week.unplaced.map(({ title, minutes }) => `${title} ${minutes}분`).join(", ")}`);
 	return lines;
 }
 
-export function liveFacts({ state, runtime, timing, nowMs, tz }) {
+export function liveFacts({ state, runtime, timing, nowMs, tz, lastAnswer = null }) {
 	const lines = [FACT_LABELS.self];
 	if (state) {
 		const chief = chiefOf(state);
@@ -95,7 +98,7 @@ export function liveFacts({ state, runtime, timing, nowMs, tz }) {
 		lines.push("역할: 소유자의 음성비서");
 	}
 	lines.push(FACT_LABELS.organization, ...organizationLines(state));
-	if (state?.chief != null) lines.push(FACT_LABELS.chief, ...chiefLines(state, nowMs));
+	if (state?.chief != null) lines.push(FACT_LABELS.chief, ...chiefLines(state, nowMs, { tz, last: lastAnswer }));
 	// The owner's name is not stored anywhere: saying so keeps the brain from lending him its own.
 	if (state?.owner) lines.push(FACT_LABELS.owner, "이름: 모름", ...ownerLines(state.owner, nowMs, tz));
 	lines.push(FACT_LABELS.runtime, `음성: ${VENDOR_LABEL[runtime.vendor]}`);
@@ -117,7 +120,8 @@ export function liveFacts({ state, runtime, timing, nowMs, tz }) {
 	return lines.join("\n");
 }
 
-export function chiefLines(state, nowMs) {
+/** `last` is the newest answer the chief gave to a request of this talk, `{at, text}`, or null; `tz` places its time. */
+export function chiefLines(state, nowMs, { tz, last = null } = {}) {
 	if (state?.chief == null) return [];
 	const lines = [];
 	const chief = chiefOf(state);
@@ -138,6 +142,7 @@ export function chiefLines(state, nowMs) {
 		const result = entry.state === "answered" ? "답함" : `답하지 못함, ${REASON_LINES[entry.reason]}`;
 		lines.push(`끝난 요청: "${entry.intent}" ${result} (${minutesSince(entry.at)}분 전)`);
 	}
+	if (last) lines.push(`마지막 답 (${hhmm(last.at, tz)}): ${last.text}`);
 	return lines;
 }
 
