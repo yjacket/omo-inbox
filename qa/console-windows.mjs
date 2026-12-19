@@ -13,6 +13,12 @@ public static class QaConsoleWindows {
 	[DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
 	[DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
 	[DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+	[DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+	public static string Title(long h) {
+		var text = new StringBuilder(512);
+		GetWindowText(new IntPtr(h), text, 512);
+		return text.ToString();
+	}
 	public static List<string> Visible(string[] classes) {
 		var found = new List<string>();
 		EnumWindows((h, l) => {
@@ -39,7 +45,14 @@ while ($true) {
 		if ($seen.ContainsKey($w)) { continue }
 		$seen[$w] = $true
 		$owner = (Get-Process -Id ([int]($w.Split(' ')[2])) -ErrorAction SilentlyContinue).ProcessName
-		[Console]::Out.WriteLine("$w $owner")
+		# Who opened it: its title, and the processes started in the seconds before, with their parents.
+		$since = (Get-Date).AddSeconds(-6)
+		$recent = Get-CimInstance Win32_Process | Where-Object { $_.CreationDate -gt $since } | ForEach-Object {
+			$line = [string]$_.CommandLine
+			'{0}<{1} {2} {3}' -f $_.ProcessId, $_.ParentProcessId, $_.Name, $line.Substring(0, [Math]::Min(160, $line.Length))
+		}
+		$detail = @{ at = (Get-Date).ToString('o'); title = [QaConsoleWindows]::Title([long]($w.Split(' ')[0])); recent = @($recent) } | ConvertTo-Json -Compress -Depth 3
+		[Console]::Out.WriteLine("$w $owner $detail")
 		[Console]::Out.Flush()
 	}
 	Start-Sleep -Milliseconds 200
