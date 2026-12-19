@@ -7,7 +7,7 @@
 //            hc terminal is removed and the Orca tab closes by itself.
 // Launches run from Node with the isolated environment, as the inbox server does. No console window may open, and the
 // owner's real hc core, default herdr session, omo-inbox Run value and 4387/4388 listeners must be unchanged.
-// Usage: bun qa/launch-targets-qa.mjs [--worktree <Orca selector>]
+// Usage: bun qa/launch-targets-qa.mjs [--worktree <Orca selector>] [--evidence <dir>]
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -17,8 +17,9 @@ import { parseArgs } from "node:util";
 import { watchConsoleWindows } from "./console-windows.mjs";
 
 const repo = path.resolve(import.meta.dir, "..");
-const { values } = parseArgs({ options: { worktree: { type: "string" } } });
+const { values } = parseArgs({ options: { worktree: { type: "string" }, evidence: { type: "string" } } });
 const worktree = values.worktree ?? `path:${repo.replaceAll("\\", "/")}`;
+const evidence = path.resolve(values.evidence ?? path.join(repo, ".omo", "launch-target", "evidence"));
 const profile = process.env.USERPROFILE;
 const runKey = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const model = "fake/fake-1";
@@ -168,6 +169,8 @@ async function liveScenario(name, token, { start, screen, send, gone }) {
 		return text.includes(marker) ? text : null;
 	}, { timeoutMs: 30000 });
 	check(`${name}: its screen shows the session and a tool result without a keypress`, shown.includes(token) || shown.includes(marker));
+	fs.mkdirSync(evidence, { recursive: true });
+	fs.writeFileSync(path.join(evidence, `${name.replace("+", "-")}-screen.txt`), shown);
 	await send(result, ownerLine);
 	holds.get(token).release.resolve();
 	const exit = await until(`${name} exit record`, () => receiptOf(sessionId, "exit"), { timeoutMs: 120000 });
