@@ -320,7 +320,7 @@ export function planOrgLaunch(spec, { env, exists, isDir }, { interactive = fals
 export function createOrgLauncher({ env: given = process.env, home, orgHome, orgLaunch, closeTab = true, exists = pathExists, isDir = isDirectory, spawnImpl = spawn, appendFile = appendLine, kill = process.kill, pidAlive = (pid) => processAlive(pid, kill), pidCommandLine, setTimer = setTimeout, clearTimer = clearTimeout, log = () => {}, now = Date.now }) {
 	const env = withoutLiveSessionEnv(given);
 	// Only an omitted target is the default; any other value, null included, is named in the log.
-	let target = orgLaunch?.target === undefined ? "orca" : orgLaunch.target;
+	let target = orgLaunch?.target === undefined ? "orca+hc" : orgLaunch.target;
 	if (!TARGETS.has(target)) {
 		log(`org launch target ${JSON.stringify(target)} unknown; using orca`);
 		target = "orca";
@@ -588,13 +588,14 @@ export function createOrgLauncher({ env: given = process.env, home, orgHome, org
 		return outcome.via ? { ...outcome, ...opened.ticket } : { ...outcome, attempt };
 	}
 
-	// orca+hc: an Orca tab that only shows the hc terminal; it ends with it, and closing it leaves the session in hc.
+	// orca+hc: an Orca tab that only shows the hc terminal; it ends with it (unless closeTab is off), and closing it leaves
+	// the session in hc.
 	async function openView(address, title, sessionId) {
 		const where = await orcaTarget();
 		const hc = hcPathFor(env, exists);
 		const location = HC_LOCATION.filter((key) => env[key]).map((key) => `$env:${key}='${env[key].replaceAll("'", "''")}'; `).join("");
 		const result = where.reason ? where : await orca(where.cmd, ["terminal", "create", "--worktree", where.selector, "--title", title,
-			"--command", `${location}& "${hc}" attach ${address}; exit`]);
+			"--command", `${location}& "${hc}" attach ${address}${closeTab ? "; exit" : ""}`]);
 		const handle = result.value?.terminal?.handle ?? result.value?.handle ?? null;
 		if (!handle) log(`org launch ${sessionId} view failed: ${result.reason ?? "invalid_output"}`);
 		return handle;
@@ -714,11 +715,14 @@ export function createOrgLauncher({ env: given = process.env, home, orgHome, org
 				if (orgLaunch?.mode !== "headless") {
 					// The target shows the session's own screen; it quits by itself once its work settles and then its surface goes.
 					const live = { ...planOrgLaunch(spec, { env, exists, isDir }, { interactive: true }), env: { [SETTLED_EXIT]: "1" }, closeTab };
-					const runtime = target === "orca+hc" ? "hc" : target;
-					const result = await startLive(live, spec.sessionId, checked.name, runtime);
-					if (result.via) return target === "orca+hc" ? { ...result, view: await openView(result.address, checked.name, spec.sessionId) } : result;
-					if (result.error) return refuseOrca(spec, result.attempt, result.reason);
-					log(`org launch ${spec.sessionId} ${runtime} fallback: ${result.reason}`);
+					// orca+hc runs in hc with an Orca tab that shows it; without hc it runs in the Orca tab itself.
+					for (const runtime of target === "orca+hc" ? ["hc", "orca"] : [target]) {
+						const result = await startLive(live, spec.sessionId, checked.name, runtime);
+						if (result.via === "hc" && target === "orca+hc") return { ...result, view: await openView(result.address, checked.name, spec.sessionId) };
+						if (result.via) return result;
+						if (result.error) return refuseOrca(spec, result.attempt, result.reason);
+						log(`org launch ${spec.sessionId} ${runtime} fallback: ${result.reason}`);
+					}
 				}
 				return startHeadless(plan, spec.sessionId);
 			}

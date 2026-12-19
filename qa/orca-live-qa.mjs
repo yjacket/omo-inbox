@@ -185,7 +185,8 @@ try {
 	fs.mkdirSync(cwd, { recursive: true });
 	for (const dir of [org, path.join(org, "office"), cwd]) fs.writeFileSync(path.join(dir, "AGENTS.md"), "# QA charter\n");
 	const logs = [];
-	const launcher = createOrgLauncher({ env, home: inbox, orgHome: org, orgLaunch: { worktree }, closeTab: true, log: (line) => logs.push(line) });
+	// The Orca tab path itself, pinned: the default target would run in hc, which this QA does not isolate.
+	const launcher = createOrgLauncher({ env, home: inbox, orgHome: org, orgLaunch: { worktree, target: "orca" }, closeTab: true, log: (line) => logs.push(line) });
 	fs.mkdirSync(evidence, { recursive: true });
 
 	// live

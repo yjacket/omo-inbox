@@ -97,10 +97,44 @@ for (const [value, name] of [["tmux", "tmux"], [null, "null"]]) {
 	});
 }
 
-test("an omitted target is orca and logs nothing", async (t) => {
-	const { launcher, spec, logs } = orcaFixture(t, { mode: "orca" });
-	assert.equal((await launcher.launch(spec)).via, "orca");
-	assert.deepEqual(logs, []);
+test("with no target a live session runs in hc and an Orca tab shows it, with nothing logged", async (t) => {
+	for (const automatic of [false, true]) {
+		const { launcher, spec, calls, logs } = orcaFixture(t, { omitTarget: true, automatic });
+		assert.deepEqual(await launcher.launch(spec), { via: "hc", pid: 77, address: "t7", view: "term_view" }, `automatic ${automatic}`);
+		assert.equal(calls.filter(({ cmd }) => cmd === hcExe).length, 1);
+		assert.deepEqual(logs, []);
+	}
+});
+
+for (const [hcFault, options] of [["missing", { omitTarget: true }], ["refuse", { target: "orca+hc" }]]) {
+	test(`orca+hc whose hc is ${hcFault === "missing" ? "missing" : "refusing"} runs in the Orca tab itself and logs why once`, async (t) => {
+		const { launcher, spec, calls, logs, payload } = orcaFixture(t, { ...options, hcFault });
+		const result = await launcher.launch(spec);
+		assert.equal(result.via, "orca");
+		assert.equal(result.view, undefined, "no view tab: the Orca tab runs the session");
+		assert.equal(payload().plan.surface, "orca");
+		assert.equal(calls.filter(({ cmd, args }) => cmd === orca && args[1] === "create").length, 1);
+		assert.equal(calls.some(({ cmd }) => cmd === omo), false, "no headless session");
+		assert.equal(logs.length, 1);
+		assert.match(logs[0], /hc fallback/);
+		assert.equal(launcher.sessionEvidence(spec.sessionId).runtime, "orca");
+	});
+}
+
+test("orca+hc with neither hc nor Orca runs one headless session and logs both reasons", async (t) => {
+	const { launcher, spec, calls, logs } = orcaFixture(t, { omitTarget: true, hcFault: "missing", fault: "missing" });
+	assert.equal((await launcher.launch(spec)).via, "headless");
+	assert.equal(calls.filter(({ cmd }) => cmd === omo).length, 1);
+	assert.equal(logs.length, 2);
+	assert.match(logs[0], /hc fallback/);
+	assert.match(logs[1], /orca fallback/);
+});
+
+test("next.closeTab false keeps the orca+hc view tab once the session ends", async (t) => {
+	const { launcher, spec, calls } = orcaFixture(t, { target: "orca+hc", closeTab: false });
+	assert.equal((await launcher.launch(spec)).view, "term_view");
+	const view = calls.find(({ cmd, args }) => cmd === orca && args[0] === "terminal");
+	assert.equal(view.args[7], `& "${hcExe}" attach t7`);
 });
 
 test("a herdr session's supervisor closes its pane after the exit record; an hc session's closes nothing (hc removes it)", async (t) => {
