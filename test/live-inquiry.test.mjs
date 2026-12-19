@@ -433,6 +433,11 @@ test("an unanswered line is one sentence: a plain request with marks out and sen
 		["경로 /home/k-261208-aaaaaa/PRIVATE 확인", "기록 정리", `${silent}; 마지막 진행: 기록 정리.`],
 		["README.md 읽기", "대기...!", `${silent}; 마지막 진행: 대기.`],
 		["**자료**", null, `${silent}: 자료.`],
+		["급여명세서.pdf 확인", "확인했습니다.승인 대기입니다.", `${silent}; 마지막 진행: 확인했습니다, 승인 대기입니다.`],
+		["비밀번호: 1234 확인", "확인했습니다.👍 다음 단계입니다.", `${silent}; 마지막 진행: 확인했습니다, 👍 다음 단계입니다.`],
+		["【확인했습니다.】 승인 대기", "검토 （확인했습니다.） 승인", `${silent}: 【확인했습니다】, 승인 대기; 마지막 진행: 검토 （확인했습니다）, 승인.`],
+		["비용 2,000원 정산", "검토 (*) 「**」 승인 (?) 대기", `${silent}: 비용 2,000원 정산; 마지막 진행: 검토 승인 대기.`],
+		["\"a\" \"b\" 비교", "\"**\" 검토 \"c\"", `${silent}: "a" "b" 비교; 마지막 진행: 검토 "c".`],
 	].entries()) {
 		const ctx = setup(t);
 		ctx.rows.push({ id: `k${n}`, intent: request, state: "unanswered", toldAt: null, text: null, reason: "silent", progress: last ? [{ n: 1, text: last, at: ctx.ms }] : [] });
@@ -450,7 +455,7 @@ test("seeded requests and plain progress at limits from 40 to 280: the reason wh
 	};
 	const WORDS = ["자료", "일정", "검토", "견적", "기록", "확인", "승인", "출시", "3.5배", "v2", "𠮷田", "👍🏽", "가\u0301", "12/19", "e.g."];
 	const MARKS = [".", "?", "!", "…", "。", "！", "？", "**", "#", "|", ">", ",", ";", ":", "- ", "(", ")", "\"", "“", "”", "[", "]", "...?", ".?!", "~"];
-	const TECHNICAL = ["https://example.invalid/LEAK", "/srv/LEAK", "C:\\x\\LEAK", "`LEAK`", "k-261208-aaaaaa", "a=LEAK", "LEAK@example.invalid", "LEAK.md", "~/LEAK"];
+	const TECHNICAL = ["https://example.invalid/LEAK", "/srv/LEAK", "C:\\x\\LEAK", "`LEAK`", "k-261208-aaaaaa", "a=LEAK", "LEAK@example.invalid", "LEAK.md", "~/LEAK", "LEAK급여.pdf", "비밀번호: LEAK", "LEAK0xDEADBEEF"];
 	const REASONS = { silent: "총괄이 아직 답하지 못했습니다", overdue: "총괄이 30분 안에 답하지 못했습니다", ended: "총괄 세션이 답 없이 끝났습니다" };
 	const piece = (count, max, technical = false) => {
 		const tokens = [];
@@ -479,6 +484,7 @@ test("seeded requests and plain progress at limits from 40 to 280: the reason wh
 			const where = `${maxChars} ${rowId}: ${say}`;
 			assert.ok(say.isWellFormed() && say.length <= maxChars && say.startsWith(REASONS[reason]) && say.endsWith("."), where);
 			assert.ok(!/LEAK|k-261208|[?？]|화면에서 보세요/.test(say), where);
+			assert.ok(!/\(\s*\)|\[\s*\]|「\s*」|“\s*”/.test(say), where);
 			if (technical) assert.ok(!say.startsWith(`${REASONS[reason]}: `), where);
 			if (!last) continue;
 			const words = speakable(last, Infinity).split(/\s+/).filter((token) => WORDS.includes(token));
@@ -563,5 +569,22 @@ test("a failed shortening says the answer through the usual speech rules, never 
 		ctx.rows.push({ ...answered, text });
 		const { items: [item] } = await ctx.live.inquiries({ convId });
 		assert.ok(check(item.say) && !/LEAK|k-261208-/.test(item.say), item.say);
+	}
+});
+
+test("marks and the pairs they empty take no room, and commas inside numbers stay: the progress that fits is heard whole", async (t) => {
+	const silent = "총괄이 아직 답하지 못했습니다";
+	for (const [last, maxChars, said] of [
+		["검토 (*) 승인 대기 중입니다", 40, `${silent}; 마지막 진행: 검토 승인 대기 중입니다.`],
+		["검토 (**) 승인 대기 중입니다", 40, `${silent}; 마지막 진행: 검토 승인 대기 중입니다.`],
+		["검토 (#) 승인 대기 중입니다", 40, `${silent}; 마지막 진행: 검토 승인 대기 중입니다.`],
+		["검토 「**」 승인 대기 중입니다", 40, `${silent}; 마지막 진행: 검토 승인 대기 중입니다.`],
+		["비용 2,000,000원 정산 완료", 46, `${silent}; 마지막 진행: 비용 2,000,000원 정산 완료.`],
+	]) {
+		assert.equal(said.length, maxChars);
+		const ctx = setup(t, { ...DEFAULT_POLICY, voice: { ...DEFAULT_POLICY.voice, maxChars } });
+		ctx.rows.push({ id: "k", intent: "일정", state: "unanswered", toldAt: null, text: null, reason: "silent", progress: [{ n: 1, text: last, at: ctx.ms }] });
+		const { items: [item] } = await ctx.live.inquiries({ convId });
+		assert.equal(item.say, said, last);
 	}
 });

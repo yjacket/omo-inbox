@@ -379,11 +379,15 @@ test("a line said as written is plain: dates, ratios, ranges and marks pass; lin
 	for (const text of [
 		"12/19(토) 확정", "평점 4.8/5점", "3~5일", "e.g. U.S. v2.0 3.5배", "**자료 확인.** 일정 검토?", "👍🏽 𠮷田 가\u0301", "검토...? 다음",
 		"출시 일정과 QA 기록을 확인하는 중", "단계: 검토 & 정리 100%", "「확인했습니다。」 정리합니다。", "가격 10?20",
+		"3.5ms 걸림", "확인했습니다.승인 대기입니다.", "U.S.는", "비밀번호 변경 확인", "2026.12.19", "No.1", "10x2배", "deadbeef", "a.m. 회의",
+		"비용 2,000,000원 정산 완료", "검토 (*) 승인", "확인했습니다.👍 다음 단계입니다.", "【확인했습니다.】 승인 대기", "e.g.자료",
 	]) assert.equal(inquiry.plainText(text), true, text);
 	for (const text of [
 		"확인 /tmp/a.csv", "https://h.invalid", "www.example 확인", "C:\\x", "`code`", "a=b", "me@x", "README.md 확인", "Node.js 확인",
 		"k-261208-aaaaaa 확인", "261219-5sx2", "deadbeef12", "password: hunter2", "A/B 테스트", "12 /19", "h.invalid/?q=기밀LEAK",
 		"승인(/tmp/a.csv)", "~/LEAK", "../LEAK", "\\\\server\\share", "sk-abcdefghijklmnop1234", "report_k-261208-aaaaaa_v2", "a".repeat(40),
+		"급여명세서.pdf 확인", "사내.한국 확인", "확인 main.c 완료", "확인 .env 완료", "백업 backup.7z 확인", "확인 파일.xlsx 완료", "급여명세서.pdf를 확인",
+		"비밀번호: 1234 확인", "확인 API key: TESTONLY 완료", "API key: TESTONLY", "암호：abc", "확인 abcdefgh+ijklmn 완료", "확인 0xDEADBEEF 완료", "PIN: 0000", "e.g.QA",
 	]) assert.equal(inquiry.plainText(text), false, text);
 });
 
@@ -403,7 +407,8 @@ test("seeded lines: any link, path, code, id or secret anywhere in otherwise pla
 	const at = Date.UTC(2026, 11, 8);
 	for (let run = 0; run < 500; run++) {
 		const words = Array.from({ length: 1 + draw(8) }, () => WORDS[draw(WORDS.length)]);
-		const plain = words.join(draw(2) ? " " : "");
+		// Glued plain words can form a dotted name (e.g.v2.0), so the plain side is spaced.
+		const plain = words.join(" ");
 		const marked = [...words];
 		marked.splice(draw(words.length + 1), 0, TECHNICAL[draw(TECHNICAL.length)]);
 		const text = marked.join(draw(2) ? " " : "").slice(0, 120);

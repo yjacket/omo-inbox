@@ -21,11 +21,19 @@ const EVIDENCE = /^\s*근거\s*:/;
 const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
 const POINTER = "총괄의 답이 카드에 있습니다.";
 const LETTERS = new Intl.Segmenter("ko", { granularity: "grapheme" });
-const CLOSERS = "\"'”’)\\]」』";
+const CLOSERS = "\"'”’)\\]」』】）》〉";
 // A run holding any of these ends a sentence, spaced or not, and goes as one: between two values it leaves a comma.
 const TERMINAL = new RegExp(`[.?!…。？！]*[?!…。？！][.?!…。？！]*([${CLOSERS}]*)`, "gu");
-// A period ends one only before a space or the end: 3.5, v2.0 and the inner dot of U.S stay.
-const PERIOD = new RegExp(`\\.+([${CLOSERS}]*)(?=\\s|$)`, "gu");
+// A period ends one before a space or the end, or after a Korean word or a mark even with no space, unless a number
+// follows: 3.5, v2.0 and the inner dot of U.S stay.
+const PERIOD = new RegExp(`\\.+([${CLOSERS}]*)(?=\\s|$)|(?<=[^\\x00-\\x7F])\\.+([${CLOSERS}]*)(?!\\d)`, "gu");
+// A pair holding nothing to hear once marks are out: (*), 「**」, (?). Quotes that open and close alike only around
+// marks with no space, so the gap between two quoted words stays.
+const HOLLOW_PAIR = new RegExp([
+	"\\([^()\\p{L}\\p{N}\\p{Extended_Pictographic}]*\\)", "\\[[^[\\]\\p{L}\\p{N}\\p{Extended_Pictographic}]*\\]",
+	"[“‘「『【（《〈][^“”‘’「」『』【】（）《》〈〉\\p{L}\\p{N}\\p{Extended_Pictographic}]*[”’」』】）》〉]",
+	"([\"'])[^\\s,\"'\\p{L}\\p{N}\\p{Extended_Pictographic}]+\\1",
+].join("|"), "gu");
 const speaks = (text) => /[\p{L}\p{N}]/u.test(text);
 
 /** The page's key for a request in one state; an open request's key also moves with each progress line. */
@@ -48,9 +56,22 @@ function withoutEvidence(text) {
 
 /** Plain text as one clause: marks out, its sentence ends turned into commas, no question left; "" with nothing to hear. */
 function clause(text, speakable) {
-	const said = speakable(text, Infinity).replace(TERMINAL, "$1, ").replace(PERIOD, "$1, ")
-		.replace(/\s*,[\s,]*/gu, ", ").replace(/^[,;:\s]+|[,;:\s]+$/gu, "");
-	return speaks(said) ? said : "";
+	const said = withoutHollowPairs(withoutHollowPairs(text).replace(/[*#|>]+/g, " "))
+		.replace(TERMINAL, "$1, ").replace(PERIOD, "$1$2, ");
+	// Only the commas made here or spaced as separators are tidied: 2,000,000 keeps its own.
+	const tidy = withoutHollowPairs(speakable(said, Infinity)).replace(/\s+(?=,)/gu, "").replace(/,(?:\s*,)+/gu, ",")
+		.replace(/\s{2,}/gu, " ").replace(/^[,;:\s]+|[,;:\s]+$/gu, "");
+	return speaks(tidy) ? tidy : "";
+}
+
+function withoutHollowPairs(text) {
+	let out = text;
+	// Nested pairs empty one level at a time: "[ (*) ]".
+	for (let before = ""; before !== out;) {
+		before = out;
+		out = out.replace(HOLLOW_PAIR, " ");
+	}
+	return out;
 }
 
 /** The clause cut between whole letters to fit with its ellipsis, or "" when what fits holds nothing to hear. */

@@ -10,23 +10,43 @@ export const INQUIRY_MAX_MS = 1800000;
 export const INQUIRY_NOTICE_MS = 60000;
 export const PROGRESS_MAX = 120;
 export const PROGRESS_KEEP = 5;
-// What speech never reads, so a line said as written holds none of it: links, a slash not between two numbers (paths),
-// backslashes, code marks, assignments and addresses, dotted names (files, domains), ids and long hex runs.
+// What speech never reads, so a line said as written holds none of it (README "Chief"): links, a slash not between two
+// numbers (paths), backslashes, code marks, assignments and addresses, ids, hex runs, secret labels and long ASCII runs.
 const TECHNICAL = [
 	/:\/\/|\bwww\./i,
 	/[\\`=@]/,
 	/(?<!\d)\/|\/(?!\d)/,
-	/[A-Za-z0-9_-]\.[A-Za-z]{2,}/,
-	// Ids and hex runs count wherever they stand, even glued to a word or a number.
+	// Ids count wherever they stand, even glued to a word or a number.
 	/[a-z]-\d{6}-[a-z0-9]{6}|\d{6}-[a-z0-9]{4}/i,
-	/(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,}/i,
-	// Secret labels and long ASCII runs (keys, tokens) too, where redaction would need a word boundary.
-	/(?:pass(?:word|wd)?|pwd|token|secret|api[_-]?key)\s*:|bearer\s+\S/i,
+	// After a number, 0x is read as times (10x2) unless four or more hex digits follow.
+	/(?<!\d)0x[0-9a-f]+|0x[0-9a-f]{4,}|(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,}/i,
+	/(?:pass(?:word|wd|code)?|pwd|pin|token|secret|credential|(?:api|access|private|secret)[\s_-]*key|비밀\s*번호|비번|암호|패스워드|토큰|(?:인증|비밀|api|액세스)\s*키)\s*[:：]|bearer\s+\S/iu,
 	/(?:sk-|ghp_|github_pat_|xox[abp]-|AKIA)[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{6,}/,
-	/[A-Za-z0-9_-]{15,}/,
+	/[!-~]{15,}/,
 ];
+// A word, then a dot and what follows it; the lookbehind starts the stem at a word's start.
+const DOTTED = /(?=(?<![\p{L}\p{N}_-])([\p{L}\p{N}_-]*)\.([\p{L}\p{N}_-]+))/gu;
+const EXTENSION = /^(?:[A-Za-z][A-Za-z0-9]*|(\d+[A-Za-z][A-Za-z0-9]*))(?![A-Za-z0-9])/;
+
+/**
+ * A file or a domain: main.c, .env, backup.7z, 급여명세서.pdf, 사내.한국. Not an abbreviation (one letter, a dot, one
+ * letter: e.g., U.S., a.m.), a number (3.5, 2026.12.19, v2.0) or a Korean sentence end before a word (했습니다.승인).
+ */
+function dottedName(text) {
+	for (const [, stem, after] of text.matchAll(DOTTED)) {
+		if (after.startsWith("한국")) return true;
+		const ext = EXTENSION.exec(after);
+		if (!ext) continue;
+		if (stem === "") return true;
+		if (ext[1] && !/\p{L}/u.test(stem)) continue;
+		if (stem.length === 1 && ext[0].length === 1) continue;
+		return true;
+	}
+	return false;
+}
+
 /** Text speech can say as written: nothing technical and nothing redaction would hide. */
-export const plainText = (text) => redact(text) === text && !TECHNICAL.some((pattern) => pattern.test(text));
+export const plainText = (text) => redact(text) === text && !dottedName(text) && !TECHNICAL.some((pattern) => pattern.test(text));
 export const EARLIER_MAX = 3;
 /** How far back the chief's ended requests and a follow-up's earlier answers reach. */
 export const RECENT_MS = 1800000;
