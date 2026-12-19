@@ -6,6 +6,7 @@ import path from "node:path";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 import { createServer } from "../src/server.mjs";
 import { marker } from "../src/org/charter.mjs";
+import { localIso } from "../src/org/ownerweek.mjs";
 import { openProposal } from "../src/org/proposals.mjs";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import { createPusher } from "../src/push.mjs";
@@ -277,7 +278,7 @@ async function heldInquiries(ctx, known = []) {
 test("inquiry.answer wakes the held request with the full card before timeout", async (t) => {
 	const launch = await launchedInquiry(t);
 	const { ctx, id } = launch;
-	const { pending } = await heldInquiries(ctx);
+	const { pending } = await heldInquiries(ctx, [`${id}:launched:0`]);
 	assert.equal((await answerInquiry(launch)).status, 200);
 	assert.equal(watchArmed(ctx), false);
 	const { status, body: { items } } = await pending;
@@ -286,14 +287,47 @@ test("inquiry.answer wakes the held request with the full card before timeout", 
 	const { say, ...item } = items[0];
 	assert.match(say, /^총괄의 답: .+/);
 	assert.deepEqual(item, {
-		id, state: "answered", intent, turnId: `chief-${id}-answered`,
-		card: { title: "총괄의 답", lines: [intent, "금요일 출시를 권합니다.", "목요일에 검증하세요."], href: null },
+		id, key: `${id}:answered`, state: "answered", intent, turnId: `chief-${id}-answered`,
+		card: { title: "총괄의 답", lines: [intent, "금요일 출시를 권합니다.", "목요일에 검증하세요."], href: null, inquiry: id },
 	});
 	const history = async () => (await (await fetch(`${ctx.base}/api/live/conversation/live-card`)).json()).inquiries;
 	assert.deepEqual(await history(), [{ ...items[0], told: false }]);
 	const ack = await postJson(ctx, "/api/org/cmd", { commandId: "heard", verb: "inquiry.heard", args: { docketId: id, state: item.state } });
 	assert.equal(ack.body.ok, true);
 	assert.deepEqual(await history(), [{ ...items[0], told: true }]);
+});
+
+test("a hand-over wakes a held request at once with the request's open card", async (t) => {
+	const ctx = await withServer(t);
+	await initOrg(ctx);
+	const { pending } = await heldInquiries(ctx);
+	const { id } = (await handover(ctx)).body.inquiry;
+	assert.equal(watchArmed(ctx), false);
+	const { status, body: { items } } = await pending;
+	assert.equal(status, 200);
+	assert.deepEqual(items.map(({ id: itemId, key, state, card }) => [itemId, key, state, card]),
+		[[id, `${id}:queued:0`, "queued", { title: "총괄에게 넘김", lines: [intent], href: null, inquiry: id }]]);
+});
+
+test("a progress line of the launched session wakes a held request with the changed card, kept for resume", async (t) => {
+	const { ctx, id, sessionId } = await launchedInquiry(t);
+	const { pending } = await heldInquiries(ctx, [`${id}:launched:0`]);
+	const line = "일정표를 읽는 중";
+	for (const [n, bad] of ["일정\u2028표", "일정\u2029표", "일정\n표"].entries()) {
+		const refused = await postJson(ctx, "/api/org/cmd", { commandId: `progress-bad-${n}`, verb: "inquiry.progress", sessionId, args: { docketId: id, text: bad } });
+		assert.deepEqual([refused.body.ok, refused.body.code], [false, "bad_progress"]);
+	}
+	assert.deepEqual([docket(ctx, id).progress, watchArmed(ctx)], [[], true]);
+	const sent = await postJson(ctx, "/api/org/cmd", { commandId: "progress-1", verb: "inquiry.progress", sessionId, args: { docketId: id, text: line } });
+	assert.deepEqual(sent.body, { ok: true, result: { docketId: id, n: 1 } });
+	assert.equal(watchArmed(ctx), false);
+	const { body: { items } } = await pending;
+	const [{ at }] = docket(ctx, id).progress;
+	const { policy } = await (await fetch(`${ctx.base}/api/org/state`)).json();
+	const card = { title: "총괄이 하는 중", lines: [intent, `${localIso(at, policy.tz).slice(11, 16)} ${line}`], href: null, inquiry: id };
+	assert.deepEqual(items.map(({ key, card: shown }) => [key, shown]), [[`${id}:launched:1`, card]]);
+	const history = (await (await fetch(`${ctx.base}/api/live/conversation/live-card`)).json()).inquiries;
+	assert.deepEqual(history.map(({ key, card: shown }) => [key, shown]), [[`${id}:launched:1`, card]]);
 });
 
 test("a known untold inquiry waits until the hold timer", async (t) => {

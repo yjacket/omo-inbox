@@ -21,6 +21,7 @@ const firstId = "qa-first";
 const secondId = "qa-second";
 const chiefId = "qa-chief";
 const inquiryAnswer = "금요일에 출시하세요.\n목요일에 QA를 마치세요.\n";
+const inquiryProgress = "출시 일정과 QA 기록을 확인하는 중";
 const criteria = ["Prepare the fixture", "Record the result"];
 const reviseText = "Name the week goal after the release check.";
 const surveyReport = {
@@ -743,8 +744,9 @@ async function runQa({ root, paths, env }) {
 								action = "inquiry";
 								tool = evalCall([
 									[node, "-e", "require('node:fs').writeFileSync(process.argv[1], process.argv[2])", file, inquiryAnswer],
+									[node, cli, "org", "inquiry", "progress", record.id, "--text", inquiryProgress],
 									[node, cli, "org", "inquiry", "answer", record.id, "--file", file],
-								], "Write the chief's answer and file it from this docket's session");
+								], "Report progress, write the chief's answer and file it from this docket's session");
 							} else if (record.kind === "weekplan") {
 								const { week, proposal } = record.facts;
 								const placements = proposal.placements.map(({ org: team, goalId, start, end }) => ({ org: team, goalId, start, end }));
@@ -1561,10 +1563,14 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 		const inquiry = answerTurn.record;
 		assert.deepEqual([inquiry.id, inquiry.personaId, inquiry.state, inquiry.facts.intent], [inquiryId, chiefId, "launched", intent]);
 		assert(scopedRead(inquiryId, inquiry.sessionId));
-		assert(serverRecords.some((r) => r.kind === "command" && r.verb === "inquiry.answer" && r.sessionId === inquiry.sessionId && r.ok));
-		assert(textOf(answerTurn.latest).split(/\r?\n/).includes(`ok ${inquiryId}`));
+		assert.deepEqual([inquiry.facts.limits, inquiry.facts.earlier], [{ silentMin: 10, closesAt: inquiry.createdAt + 30 * MINUTE }, []]);
+		for (const verb of ["inquiry.progress", "inquiry.answer"]) {
+			assert(serverRecords.some((r) => r.kind === "command" && r.verb === verb && r.sessionId === inquiry.sessionId && r.ok), `no ${verb} from the session`);
+		}
+		const printed = textOf(answerTurn.latest).split(/\r?\n/);
+		assert(printed.includes(`ok ${inquiryId} 1`) && printed.includes(`ok ${inquiryId}`), printed.join(" | "));
 		const answered = await docketRecord(inquiryId);
-		assert.deepEqual([answered.state, answered.result], ["done", inquiryAnswer]);
+		assert.deepEqual([answered.state, answered.result, answered.progress.map(({ n, text }) => [n, text])], ["done", inquiryAnswer, [[1, inquiryProgress]]]);
 		const hold = () => api("/api/live/inquiries", { convId, known: [] }, 35_000);
 		const { items } = await hold();
 		assert.equal(items.length, 1);
@@ -1572,7 +1578,7 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 		assert.deepEqual(items[0].card.lines, [intent, ...inquiryAnswer.trimEnd().split("\n")]);
 		await cmd("inquiry.heard", { docketId: inquiryId, state: "answered" });
 		assert.deepEqual(await hold(), { items: [] });
-		pass("I1", `chief read ${inquiryId}, filed its full answer through the CLI and the next hold after inquiry.heard returned no items`);
+		pass("I1", `chief read ${inquiryId} with its limits, reported one progress line and filed its full answer through the CLI, and the next hold after inquiry.heard returned no items`);
 
 		await cmd("budget.set", { id: chiefId, usd: 0 });
 		const beforeRefusal = dockets().map(({ id }) => id).sort();

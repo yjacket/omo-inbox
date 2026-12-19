@@ -120,7 +120,7 @@ test("VERBS_BY_ACTOR lists the actor kinds of the Contracts for every verb", () 
 		"chief head owner system": "work.hold work.resume",
 		"head role system": "proposal.open",
 		"owner system": "proposal.shown improve.run improve.rollback kernel.pause telemetry.record",
-		chief: "proposal.escalate survey.report owner.learn inquiry.answer",
+		chief: "proposal.escalate survey.report owner.learn inquiry.answer inquiry.progress",
 		"chief consultant head owner role": "persona.skills",
 	};
 	const expected = Object.fromEntries(

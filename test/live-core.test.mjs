@@ -932,6 +932,129 @@ test("restored chief items show cards and lines without replaying speech or dupl
 	assert.deepEqual(only(reduce(state, pause).effects, "announce"), []);
 });
 
+function openItem(id, state, n, extra = {}) {
+	const launched = state === "launched";
+	return {
+		id,
+		key: `${id}:${state}:${n}`,
+		state,
+		intent: `요청 ${id}`,
+		createdAt: T0 + n,
+		...(launched ? { launchedAt: T0 + n + 1 } : {}),
+		progress: [{ n, text: `진행 ${n}`, at: T0 + n }],
+		card: { title: launched ? "총괄이 하는 중" : "총괄에게 넘김", lines: [`요청 ${id}`, `진행 ${n}`], href: null, inquiry: id },
+		...extra,
+	};
+}
+
+test("an open item shows one card and makes no turn, receipt or announcement", () => {
+	const item = openItem("o1", "queued", 0);
+	const { state, effects } = reduce(listening(), { type: "chief_item", item });
+	assert.deepEqual(only(effects, "show_card").map(({ card }) => card), [item.card]);
+	assert.deepEqual(types(effects), ["show_card"]);
+	assert.deepEqual(state.cards, [item.card]);
+	assert.deepEqual(state.turns, []);
+	assert.deepEqual(state.announcements, []);
+	assert.deepEqual(state.known, [item.key]);
+});
+
+test("a launched:2 update after launched:1 replaces the card and keeps one card for the id", () => {
+	const first = openItem("o2", "launched", 1);
+	const second = openItem("o2", "launched", 2);
+	const startedWithFirst = reduce(listening(), { type: "chief_item", item: first });
+	const { state, effects } = reduce(startedWithFirst.state, { type: "chief_item", item: second });
+	assert.deepEqual(only(effects, "show_card").map(({ card }) => card), [second.card]);
+	assert.deepEqual(types(effects), ["show_card"]);
+	assert.deepEqual(state.cards, [second.card]);
+	assert.deepEqual(state.known, [first.key, second.key]);
+});
+
+test("stale open items (launched:1 after launched:2, queued:0 after launched:2) are ignored with no effects", () => {
+	const launched2 = openItem("o3", "launched", 2);
+	const launched1 = openItem("o3", "launched", 1);
+	const pending = openItem("o3", "queued", 0);
+	const first = reduce(listening(), { type: "chief_item", item: launched2 });
+	assert.deepEqual(only(first.effects, "show_card").map(({ card }) => card), [launched2.card]);
+	assert.deepEqual(first.state.cards, [launched2.card]);
+	assert.deepEqual(first.state.known, [launched2.key]);
+	for (const stale of [launched1, pending]) {
+		assert.equal(first.state.known.includes(stale.key), false);
+		const result = reduce(first.state, { type: "chief_item", item: stale });
+		assert.deepEqual(result.effects, []);
+		assert.deepEqual(result.state, first.state);
+	}
+});
+
+test("a stale unanswered item after the answered item is ignored and keeps the answer card", () => {
+	const timeout = {
+		...chief, state: "unanswered", turnId: "chief-k1-unanswered", told: false,
+		say: "아직 답하지 못했습니다.",
+		card: { title: "총괄의 답 없음", lines: ["일정"], href: null, inquiry: "k1" },
+	};
+	const answered = reduce(listening(), arrival).state;
+	assert.deepEqual(answered.cards, [chief.card]);
+	assert.deepEqual(answered.announcements.map(({ key }) => key), ["k1:answered"]);
+	const stale = reduce(answered, { type: "chief_item", item: timeout });
+	assert.deepEqual(stale, { state: answered, effects: [] });
+	assert.deepEqual(stale.state.cards, [chief.card]);
+	assert.deepEqual(stale.state.announcements.map(({ key }) => key), ["k1:answered"]);
+});
+
+test("a stale unanswered item after an answered item restored from history is ignored without a receipt", () => {
+	const restored = reduce(listening(), { type: "chief_item", item: { ...chief, told: false }, restore: true });
+	assert.deepEqual(restored.state.cards, [chief.card]);
+	assert.deepEqual(restored.state.known, ["k1:answered"]);
+	const timeout = {
+		...chief, state: "unanswered", turnId: "chief-k1-unanswered", told: false,
+		say: "아직 답하지 못했습니다.",
+		card: { title: "총괄의 답 없음", lines: ["일정"], href: null, inquiry: "k1" },
+	};
+	const stale = reduce(restored.state, { type: "chief_item", item: timeout });
+	assert.deepEqual(stale, { state: restored.state, effects: [] });
+	assert.deepEqual(restored.state.cards, [chief.card]);
+	assert.deepEqual(restored.state.announcements, []);
+});
+
+test("an open item after the closed item of the same id is ignored", () => {
+	const closed = { ...chief, id: "o4", key: "o4:answered", card: { ...chief.card, inquiry: "o4" } };
+	const state = reduce(listening(), { type: "chief_item", item: closed }).state;
+	for (const late of [openItem("o4", "queued", 0), openItem("o4", "launched", 2)]) {
+		const result = reduce(state, { type: "chief_item", item: late });
+		assert.deepEqual(result.effects, []);
+		assert.deepEqual(result.state, state);
+	}
+});
+
+test("a closed item replaces its open card and still produces the turn, receipt and announcement", () => {
+	const open = openItem("o5", "launched", 1);
+	const closed = { ...chief, id: "o5", key: "o5:answered", turnId: "chief-o5-answered", say: "끝났습니다.", card: { ...chief.card, inquiry: "o5" } };
+	const afterOpen = reduce(listening(), { type: "chief_item", item: open });
+	const { state, effects } = reduce(afterOpen.state, { type: "chief_item", item: closed });
+	assert.deepEqual(only(effects, "show_card").map(({ card }) => card), [closed.card]);
+	assert.deepEqual(state.cards, [closed.card]);
+	assert.deepEqual(state.turns.map(({ role, via, turnId, text }) => [role, via, turnId, text]), [["assistant", "chief", closed.turnId, closed.say]]);
+	assert.deepEqual(only(effects, "receipt"), [{ type: "receipt", key: "o5:answered", docketId: "o5", state: "answered" }]);
+	assert.deepEqual(state.announcements.map(({ key, text }) => [key, text]), [["o5:answered", closed.say]]);
+});
+
+test("a restored open item shows its card without a receipt or announcement", () => {
+	const item = openItem("o6", "launched", 1);
+	const { state, effects } = reduce(initialState("resume-open"), { type: "chief_item", item, restore: true });
+	assert.deepEqual(only(effects, "show_card").map(({ card }) => card), [item.card]);
+	assert.deepEqual(types(effects), ["show_card"]);
+	assert.deepEqual(state.cards, [item.card]);
+	assert.deepEqual(state.turns, []);
+	assert.deepEqual(state.announcements, []);
+});
+
+test("two different open requests keep two cards", () => {
+	const first = openItem("o7", "queued", 0);
+	const second = openItem("o8", "launched", 1);
+	let state = reduce(listening(), { type: "chief_item", item: first }).state;
+	state = reduce(state, { type: "chief_item", item: second }).state;
+	assert.deepEqual(state.cards, [first.card, second.card]);
+});
+
 test("a vendor never sends tool_result, so the vendor handler ignores one", () => {
 	const { state, effects } = reduce(started(), {
 		type: "vendor",

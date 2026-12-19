@@ -1,5 +1,6 @@
 import { chiefLines } from "./live-facts.mjs";
-import { TALK_MAX, TALK_TEXT_MAX } from "./org/inquiry.mjs";
+import { INQUIRY_MAX_MS, REASON_LINES, TALK_MAX, TALK_TEXT_MAX } from "./org/inquiry.mjs";
+import { localIso } from "./org/ownerweek.mjs";
 
 export const INQUIRY_TOOLS = [
 	["ask_chief", "Hand a question needing judgement, planning or research to the chief's own session. Returns at once; the answer comes later.", { intent: { type: "string" } }, ["intent"]],
@@ -14,7 +15,48 @@ const REFUSALS = {
 };
 
 const chiefTurnId = (id, state) => `chief-${id}-${state}`;
-const item = (id, stored) => ({ id, turnId: chiefTurnId(id, stored.state), ...stored });
+const isOpen = (state) => state === "queued" || state === "launched";
+const EVIDENCE = /^\s*근거\s*:/;
+// Every mandatory line break an answer can carry: CRLF, then LF, VT, FF, CR, NEL and the Unicode line and paragraph separators.
+const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
+const POINTER = "총괄의 답이 카드에 있습니다.";
+/** The page's key for a request in one state; an open request's key also moves with each progress line. */
+function inquiryKey(row) {
+	if (!isOpen(row.state)) return `${row.id}:${row.state}`;
+	return `${row.id}:${row.state}:${row.progress.at(-1)?.n ?? 0}`;
+}
+
+const item = (id, stored) => ({
+	id, turnId: chiefTurnId(id, stored.state), ...stored, key: inquiryKey({ id, state: stored.state }),
+	card: { ...stored.card, inquiry: id },
+});
+
+const answerLines = (text) => text.split(LINE_BREAK);
+
+/** The chief's evidence lines are for the card; the spoken answer leaves them out. */
+function withoutEvidence(text) {
+	return answerLines(text).filter((line) => !EVIDENCE.test(line)).join("\n");
+}
+
+/** "15시 12분", or "15시" on the hour, in the owner's time zone. */
+function spokenTime(ms, tz) {
+	const [hour, minute] = localIso(ms, tz).slice(11, 16).split(":").map(Number);
+	return minute ? `${hour}시 ${minute}분` : `${hour}시`;
+}
+
+/**
+ * The unanswered line names no request or progress text, only when the request was handed over, why it ended and how
+ * far it got (README "Live voice"): free text stays on the card.
+ */
+function unansweredLine({ why, createdAt, last, nowMs, tz }) {
+	const handed = `${spokenTime(createdAt, tz)}에 넘긴 요청`;
+	const head = why === "overdue" ? `${handed}에 총괄이 ${INQUIRY_MAX_MS / 60000}분 안에 답하지 못했고`
+		: why === "ended" ? `${handed}은 총괄 세션이 답 없이 끝났고`
+		: `${handed}에 총괄이 아직 답하지 못했고`;
+	if (!last) return `${head}, 진행 보고는 없었습니다.`;
+	const minutes = Math.floor(Math.max(0, nowMs - last.at) / 60000);
+	return `${head}, 진행 보고는 ${last.n}번, 마지막은 ${minutes < 1 ? "방금" : `${minutes}분 전`}입니다.`;
+}
 
 export function createLiveInquiry({
 	org, command, now, resumeMs, watchMs, setTimer, clearTimer, model, policy, speak, refused, replyText,
@@ -27,19 +69,35 @@ export function createLiveInquiry({
 	/** What a statement about a hand-over can refer to: a request of this talk that is still open, one that ended inside the resume window ("recent"), or nothing. */
 	async function backing(convId) {
 		const rows = await rowsFor(convId);
-		if (rows.some(({ state }) => state === "queued" || state === "launched")) return "open";
+		if (rows.some(({ state }) => isOpen(state))) return "open";
 		const from = now() - resumeMs;
 		return rows.some(({ closedAt, createdAt }) => (closedAt ?? createdAt) >= from) ? "recent" : "none";
 	}
 
+	function openItem(row) {
+		const { progress } = row;
+		const { tz } = policy();
+		return {
+			id: row.id, key: inquiryKey(row), state: row.state, intent: row.intent,
+			createdAt: row.createdAt, launchedAt: row.launchedAt, progress,
+			card: {
+				title: row.state === "queued" ? "총괄에게 넘김" : "총괄이 하는 중",
+				lines: [row.intent, ...progress.map(({ at, text }) => `${localIso(at, tz).slice(11, 16)} ${text}`)],
+				href: null, inquiry: row.id,
+			},
+		};
+	}
+
 	async function history(convId, state) {
-		if (!state.inquiries) return [];
-		const rows = new Map((await rowsFor(convId)).map((row) => [row.id, row]));
-		return Object.entries(state.inquiries).map(([id, stored]) => {
-			const row = rows.get(id);
+		const rows = await rowsFor(convId);
+		const byId = new Map(rows.map((row) => [row.id, row]));
+		const closed = Object.entries(state.inquiries ?? {}).map(([id, stored]) => {
+			const row = byId.get(id);
 			const told = !row || (row.state === stored.state && row.toldAt != null);
 			return { ...item(id, stored), told };
 		});
+		const open = rows.filter((row) => isOpen(row.state)).sort((a, b) => a.createdAt - b.createdAt).map(openItem);
+		return [...closed, ...open];
 	}
 
 	async function ask(convId, id, intent) {
@@ -73,12 +131,26 @@ export function createLiveInquiry({
 		return (typeof short === "string" && speak(short)) || speak(text);
 	}
 
-	async function make({ state, intent, text }, recorded) {
-		const answered = state === "answered";
-		const say = recorded?.text ?? speak(answered ? `총괄의 답: ${await shorten(text)}` : `총괄이 아직 답하지 못했습니다: ${intent}`);
-		const title = answered ? "총괄의 답" : "총괄의 답 없음";
-		const lines = answered ? [intent, ...text.split(/\r?\n/).filter((line) => line.trim())] : [intent];
-		return { state, intent, say, card: { title, lines, href: null } };
+	/** An unanswered row's speech and card, built from the row as it is now: no stored or logged sentence is reused. */
+	function unanswered({ id, intent, progress, reason, createdAt }) {
+		const why = REASON_LINES[reason] ? reason : "silent";
+		const last = progress?.at(-1);
+		return {
+			state: "unanswered", intent,
+			say: unansweredLine({ why, createdAt, last, nowMs: now(), tz: policy().tz }),
+			card: { title: "총괄의 답 없음", lines: [intent, REASON_LINES[why], ...(last ? [`마지막 진행: ${last.text}`] : [])], href: null, inquiry: id },
+		};
+	}
+
+	async function make(row, recorded) {
+		if (row.state !== "answered") return unanswered(row);
+		const { id, intent, text } = row;
+		let say = recorded?.text;
+		if (say == null) {
+			const body = withoutEvidence(text);
+			say = body.trim() ? speak(`총괄의 답: ${await shorten(body)}`) : speak(POINTER);
+		}
+		return { state: "answered", intent, say, card: { title: "총괄의 답", lines: [intent, ...answerLines(text).filter((line) => line.trim())], href: null, inquiry: id } };
 	}
 
 	function prepare(convId, row) {
@@ -109,20 +181,26 @@ export function createLiveInquiry({
 
 	async function deliver(convId, known) {
 		const rows = await rowsFor(convId);
-		const closed = rows.filter(({ id, state, toldAt }) => toldAt === null
-			&& (state === "answered" || state === "unanswered") && !known.has(`${id}:${state}`));
-		const items = [];
-		for (const row of closed.reverse()) {
+		const ready = [];
+		// Rows arrive newest first; the page reads requests oldest first.
+		for (const row of [...rows].reverse()) {
+			if (isOpen(row.state)) {
+				if (!known.has(inquiryKey(row))) ready.push(() => openItem(row));
+				continue;
+			}
+			if (row.toldAt !== null || known.has(inquiryKey(row))) continue;
 			const result = await prepare(convId, row);
-			if (result) items.push(result);
+			if (result) ready.push(result.state === "unanswered" ? () => item(row.id, unanswered(row)) : () => result);
 		}
-		return items;
+		// Built after every awaited write: a shared or queued preparation may have finished well before this delivery,
+		// and an unheard timeout is said as its row stands now.
+		return ready.map((build) => build());
 	}
 
 	// Register before querying so a concurrent answer cannot fall between the read and the wait.
 	function inquiries({ convId, known }) {
 		const keys = new Set(Array.isArray(known) && known.every((key) =>
-			typeof key === "string" && /^[A-Za-z0-9_-]+:(answered|unanswered)$/.test(key)) ? known : []);
+			typeof key === "string" && /^[A-Za-z0-9_-]+:(answered|unanswered|(queued|launched):\d{1,6})$/.test(key)) ? known : []);
 		return new Promise((resolve, reject) => {
 			// loadState goes through live's convDir validator before any hold is registered.
 			loadState(convId);

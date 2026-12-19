@@ -30,6 +30,8 @@ import { OrgError, readJson, readJsonl, writeJsonIfChanged } from "./org/store.m
 export const QA_HOOKS = ["INBOX_ORG_LAUNCH_SINK", "INBOX_ORG_TAB_SINK", "INBOX_ORG_MODEL_SINK", "INBOX_LIVE_FAKE"];
 
 const TICK_MS = 60 * 1000;
+// A page holding /api/live/inquiries hears of these at once; expiry, launch and failure come with the tick.
+const INQUIRY_CHANGES = new Set(["inquiry.open", "inquiry.progress", "inquiry.answer"]);
 const OBSERVE_MS = 24 * 60 * 60 * 1000;
 const INBOX_BIN = fileURLToPath(new URL("../bin/inbox.mjs", import.meta.url));
 const TOKEN_MS = 2 * 60 * 1000;
@@ -839,7 +841,7 @@ export function createOrgRuntime({
 			if (!result.ok) return result;
 			poke();
 			if (command.verb === "policy.set") live.policyChanged();
-			if (command.verb === "inquiry.answer") live.inquiriesChanged();
+			if (INQUIRY_CHANGES.has(command.verb)) live.inquiriesChanged();
 			const message = command.verb === "work.confirm" ? result.result?.message : undefined;
 			if (!message) return result;
 			return { ...result, result: { ...result.result, delivered: await deliver(result.result.draftId, message) } };

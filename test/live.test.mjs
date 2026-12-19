@@ -115,6 +115,7 @@ function fakeOrg({ on = true, deliver = () => true } = {}) {
 			digest: () => digest.slice(0, 1),
 			actorForSession: (sessionId) => (personaSessions.has(sessionId) ? { kind: "head", personaId: "lead" } : null),
 			whereAreWe: () => ({ current: { title: "출시" }, open: [], parked: [] }),
+			inquiries: () => [],
 		},
 	};
 }

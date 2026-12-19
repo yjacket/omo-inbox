@@ -629,6 +629,22 @@ test("org inquiry answer sends the entire UTF-8 file and distinguishes refusal f
 	assert.deepEqual(await runMapped(argv, { call: refuse, readFile }), { code: 1, lines: [], errors: ["bad_state"] });
 });
 
+test("org inquiry progress sends one line and prints the docket and the line's number", async () => {
+	const docketId = "k-261207-aaaaaa";
+	const text = "로그 (3개) 확인 중";
+	const sent = [];
+	const call = async (...request) => {
+		sent.push(request);
+		return { status: 200, json: { ok: true, result: { docketId, n: 3 } } };
+	};
+	const result = await runMapped(["inquiry", "progress", docketId, "--text", text], { call });
+	assert.deepEqual(sent, [["POST", "/api/org/cmd", { commandId: "u", verb: "inquiry.progress", args: { docketId, text } }]]);
+	assert.deepEqual(result, { code: 0, lines: [`ok ${docketId} 3`], errors: [] });
+	const missing = await runMapped(["inquiry", "progress", docketId], { call });
+	assert.equal(missing.code, 2);
+	assert.match(missing.errors[0], /^usage: --text is required/);
+});
+
 test("a refused org week place prints the code and the index, and with --json the answer", async () => {
 	const json = { ok: false, code: "overlap", message: "placement 2", index: 2 };
 	const call = async () => ({ status: 409, json });

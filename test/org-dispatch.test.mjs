@@ -413,6 +413,22 @@ test("rule 17: a launched docket whose session ended is relaunched once, failed,
 	assert.equal(created(plan({ items, dockets: [{ ...second, state: "failed" }] }), "check").length, 1);
 });
 
+test("rule 17: an inquiry acts only on a proven end of its session, never on its age, and fails on its second end", () => {
+	const fresh = docket({
+		id: "k-261207-bbbbbb", kind: "inquiry", org: "office", personaId: "chief", subject: { type: "owner", id: "inquiry" }, workId: null,
+		state: "launched", attempt: 1, launchedAt: NOW, sessionId: "q-1",
+	});
+	const ended = new Set(["q-1"]);
+	const old = { ...fresh, launchedAt: OLD - ACK };
+	assert.equal(launches(plan({ dockets: [old] })).length, 0);
+	assert.equal(commands(plan({ dockets: [{ ...old, attempt: 2 }] }), "docket.fail").length, 0);
+	const [relaunch] = launches(plan({ dockets: [fresh], ended }));
+	assert.deepEqual([relaunch.spec.resume, relaunch.spec.sessionId, relaunch.docketId], [true, "q-1", fresh.id]);
+	assert.equal(commands(plan({ dockets: [{ ...fresh, attempt: 2 }], ended }), "docket.fail")[0].command.args.docketId, fresh.id);
+	// A session that still runs is never taken for ended.
+	assert.equal(launches(plan({ dockets: [fresh], ended, running: new Set(["q-1"]) })).length, 0);
+});
+
 const fruitless = (extra = {}) => [1, 2, 3].map((n) => docket({ id: `k-261207-00000${n}`, state: n === 3 ? "done" : "failed", facts: { since: 1 }, ...extra }));
 
 test("rule 18: three fruitless dockets give one stuck proposal and no fourth docket", () => {

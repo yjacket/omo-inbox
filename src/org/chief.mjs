@@ -1,4 +1,5 @@
 import { level } from "./budget.mjs";
+import { earlierInquiries, inquiryLimits } from "./inquiry.mjs";
 import { localIso } from "./ownerweek.mjs";
 import { classify } from "./policy.mjs";
 import { PROFILE_LIMITS } from "./proactive.mjs";
@@ -102,6 +103,7 @@ export const VERBS_BY_ACTOR = {
 	"kernel.resume": OWNER,
 	"inquiry.open": OWNER,
 	"inquiry.answer": { chief: always },
+	"inquiry.progress": { chief: always },
 	"inquiry.expire": SYSTEM,
 	"inquiry.heard": OWNER,
 	"inquiry.noticed": SYSTEM,
@@ -206,9 +208,12 @@ function consultFacts({ survey, registry, policy, modelOptions, limits, previous
 }
 
 const FACTS = {
-	inquiry({ docket, owner }) {
+	inquiry({ docket, owner, dockets }) {
 		const { intent, talk } = docket.facts;
-		return { intent, talk, askedAt: docket.createdAt, routine: routineFacts(owner), profile: profileTexts(owner) };
+		return {
+			intent, talk, askedAt: docket.createdAt, limits: inquiryLimits(docket), earlier: earlierInquiries(docket, dockets),
+			routine: routineFacts(owner), profile: profileTexts(owner),
+		};
 	},
 	profile({ docket, summary, owner }) {
 		return {

@@ -2,8 +2,22 @@ import { MAX_BODY } from "../notices.mjs";
 import { budgetAsked, budgetCard } from "./dispatch.mjs";
 import { OrgError } from "./store.mjs";
 
+/** An open request with no sign of life (made, session start, progress) for this long ends as unanswered. */
 export const INQUIRY_WAIT_MS = 600000;
+/** However much progress comes, an open request ends this long after it was made. */
+export const INQUIRY_MAX_MS = 1800000;
 export const INQUIRY_NOTICE_MS = 60000;
+export const PROGRESS_MAX = 120;
+export const PROGRESS_KEEP = 5;
+export const EARLIER_MAX = 3;
+/** How far back the chief's ended requests and a follow-up's earlier answers reach. */
+export const RECENT_MS = 1800000;
+/** Why an unanswered request ended, as the owner reads and hears it. */
+export const REASON_LINES = {
+	silent: `${INQUIRY_WAIT_MS / 60000}분 동안 소식 없음`,
+	overdue: `${INQUIRY_MAX_MS / 60000}분 넘김`,
+	ended: "세션이 답 없이 끝남",
+};
 export const INQUIRY_OPEN_MAX = 3;
 export const INTENT_MAX = 200;
 export const TALK_MAX = 12;
@@ -14,6 +28,10 @@ const isOpen = (d) => d.state === "queued" || d.state === "launched";
 const closedAt = (d) => d.answeredAt ?? d.endedAt ?? d.failedAt ?? 0;
 const publicState = (d) => isOpen(d) ? d.state : d.state === "done" ? "answered" : "unanswered";
 const fits = (text, max) => typeof text === "string" && [...text].length <= max;
+/** Records from before reasons existed: a timeout was silence, a dispatch failure its session ending. */
+const reasonOf = (d) => d.state !== "failed" ? null : d.reason ?? (d.endedAt != null ? "silent" : "ended");
+const lastSign = (d) => Math.max(d.createdAt, d.launchedAt ?? 0, d.progress?.at(-1)?.at ?? 0);
+const progressOf = (d) => (d.progress ?? []).map(({ n, text, at }) => ({ n, text, at }));
 
 /** The only fields of a voice handover that can enter a docket. */
 export function inquiryFacts({ convId, intent, talk }) {
@@ -40,8 +58,30 @@ export function openInquiry(args, { id, at, chief, paused, dockets, refusal, pro
 		id, kind: "inquiry", org: "office", personaId: chief.id, subject: { type: "owner", id: "inquiry" },
 		workId: null, proposalId: null, facts, attempt: 0, launchedAt: null, state: "queued", sessionId: null,
 		createdAt: at, result: null, answeredAt: null, endedAt: null, failedAt: null, toldAt: null, noticedAt: null, spokenAt: null,
+		progress: [], reason: null,
 	};
 	return { existing: false, docket };
+}
+
+export const inquiryLimits = (docket) => ({ silentMin: INQUIRY_WAIT_MS / 60000, closesAt: docket.createdAt + INQUIRY_MAX_MS });
+
+/** How a request stood just before `t`: answered or unanswered and since when, or null while it was still open. */
+function endedBefore(d, t) {
+	if (d.answeredAt != null && d.answeredAt < t) return { state: "answered", answer: d.result, closedAt: d.answeredAt };
+	const ended = d.endedAt ?? d.failedAt;
+	return ended != null && ended < t ? { state: "unanswered", answer: null, closedAt: ended } : null;
+}
+
+/**
+ * What a follow-up builds on: the requests of the same talk as they stood when it was made, ended at most RECENT_MS
+ * before, newest first. Read at any later time the list stays the same.
+ */
+export function earlierInquiries(docket, dockets) {
+	const from = docket.createdAt - RECENT_MS;
+	return dockets.filter((d) => d.kind === "inquiry" && d.facts.convId === docket.facts.convId)
+		.map((d) => ({ intent: d.facts.intent, ...endedBefore(d, docket.createdAt) }))
+		.filter(({ closedAt: at }) => at >= from)
+		.sort((a, b) => b.closedAt - a.closedAt).slice(0, EARLIER_MAX);
 }
 
 /** Only expiry sets endedAt. Dispatch failure does not grant permission to file late. */
@@ -57,9 +97,20 @@ export function changeInquiry(verb, docket, { at, sessionId, actor, args }) {
 			const next = { ...docket, state: "done", result: args.text, answeredAt: at, toldAt: null, noticedAt: null, spokenAt: null };
 			return { next, result: { docketId, state: next.state } };
 		}
+		case "inquiry.progress": {
+			if (!sessionId || docket.sessionId !== sessionId || actor.personaId !== docket.personaId || docket.state !== "launched") {
+				throw new OrgError("bad_state");
+			}
+			const text = typeof args.text === "string" ? args.text.trim() : "";
+			if (!text || !fits(text, PROGRESS_MAX) || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(text)) throw new OrgError("bad_progress");
+			const n = (docket.progress?.at(-1)?.n ?? 0) + 1;
+			const progress = [...(docket.progress ?? []), { n, text, at }].slice(-PROGRESS_KEEP);
+			return { next: { ...docket, progress }, result: { docketId, n } };
+		}
 		case "inquiry.expire": {
 			if (!isOpen(docket)) throw new OrgError("bad_state");
-			const next = { ...docket, state: "failed", endedAt: at };
+			if (args.reason !== "silent" && args.reason !== "overdue") throw new OrgError("bad_inquiry");
+			const next = { ...docket, state: "failed", endedAt: at, reason: args.reason };
 			return { next, result: { docketId, state: next.state } };
 		}
 		case "inquiry.heard": {
@@ -88,14 +139,17 @@ export function planInquiries({ nowMs, dockets }) {
 	for (const d of dockets) {
 		if (d.kind !== "inquiry") continue;
 		if (isOpen(d)) {
-			if (nowMs - d.createdAt >= INQUIRY_WAIT_MS) commands.push({ verb: "inquiry.expire", args: { docketId: d.id } });
+			const reason = nowMs - d.createdAt >= INQUIRY_MAX_MS ? "overdue" : nowMs - lastSign(d) >= INQUIRY_WAIT_MS ? "silent" : null;
+			if (reason) commands.push({ verb: "inquiry.expire", args: { docketId: d.id, reason } });
 			continue;
 		}
 		if (d.toldAt !== null || d.noticedAt !== null || nowMs - closedAt(d) < INQUIRY_NOTICE_MS) continue;
 		const { intent, convId } = d.facts;
 		const answered = d.state === "done";
-		// Reserve the answer preview first. Notices count UTF-16 units, not code points.
-		const preview = answered ? `\n${[...d.result].slice(0, 120).join("")}` : "";
+		// Reserve the preview first. Notices count UTF-16 units, not code points.
+		const last = d.progress?.at(-1)?.text;
+		const preview = answered ? `\n${[...d.result].slice(0, 120).join("")}`
+			: `\n${REASON_LINES[reasonOf(d)]}${last ? `\n마지막 진행: ${last}` : ""}`;
 		const request = intent.slice(0, MAX_BODY - preview.length).replace(/[\uD800-\uDBFF]$/, "");
 		const notice = {
 			key: `inquiry:${d.id}:${publicState(d)}`, urgency: "now",
@@ -114,6 +168,7 @@ export function conversationInquiries({ convId, nowMs, dockets }) {
 		.map((d) => ({
 			id: d.id, intent: d.facts.intent, state: publicState(d), createdAt: d.createdAt, launchedAt: d.launchedAt,
 			answeredAt: d.answeredAt, endedAt: d.endedAt, closedAt: isOpen(d) ? null : closedAt(d), toldAt: d.toldAt, text: d.result,
+			progress: progressOf(d), reason: reasonOf(d),
 		}));
 }
 
@@ -121,10 +176,10 @@ export function chiefView({ chief, nowMs, dockets }) {
 	if (!chief) return null;
 	const mine = dockets.filter((d) => d.personaId === chief.id);
 	const open = mine.filter(isOpen).sort((a, b) => a.createdAt - b.createdAt)
-		.map(({ id, kind, state, createdAt, launchedAt, facts }) =>
-			({ id, kind, state, createdAt, launchedAt, intent: kind === "inquiry" ? facts.intent : null }));
-	const recent = mine.filter((d) => d.kind === "inquiry" && !isOpen(d) && nowMs - closedAt(d) <= 30 * 60000)
+		.map(({ id, kind, state, createdAt, launchedAt, facts, progress }) =>
+			({ id, kind, state, createdAt, launchedAt, intent: kind === "inquiry" ? facts.intent : null, progress: progress?.at(-1) ?? null }));
+	const recent = mine.filter((d) => d.kind === "inquiry" && !isOpen(d) && nowMs - closedAt(d) <= RECENT_MS)
 		.sort((a, b) => closedAt(b) - closedAt(a)).slice(0, 5)
-		.map((d) => ({ id: d.id, intent: d.facts.intent, state: publicState(d), at: closedAt(d) }));
+		.map((d) => ({ id: d.id, intent: d.facts.intent, state: publicState(d), reason: reasonOf(d), at: closedAt(d) }));
 	return { open, recent };
 }

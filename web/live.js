@@ -283,6 +283,7 @@ function runEffect(effect) {
 			return;
 		case "show_card":
 			if (effect.card.decision) removeCard((entry) => entry.card?.decision?.id === effect.card.decision.id);
+			if (effect.card.inquiry) removeCard((entry) => entry.card?.inquiry === effect.card.inquiry);
 			log.push({ kind: "card", card: effect.card });
 			return;
 		case "close_decision":

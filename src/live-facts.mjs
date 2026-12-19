@@ -1,3 +1,4 @@
+import { REASON_LINES } from "./org/inquiry.mjs";
 import { tzOffsetMin } from "./org/policy.mjs";
 
 /**
@@ -128,11 +129,13 @@ export function chiefLines(state, nowMs) {
 	const minutesSince = (time) => Math.max(0, Math.floor((nowMs - time) / 60000));
 	if (state.chief.open.length === 0) lines.push("하는 일: 없음");
 	for (const entry of state.chief.open) {
-		if (entry.state === "launched") lines.push(`하는 일: ${labelOf(entry.kind, entry.intent)} (${minutesSince(entry.launchedAt)}분째)`);
-		else if (entry.state === "queued") lines.push(`기다리는 일: ${labelOf(entry.kind, entry.intent)} (${minutesSince(entry.createdAt)}분째)`);
+		if (entry.state === "launched") {
+			const said = entry.progress ? `, 진행 ${entry.progress.n}번, 마지막 "${entry.progress.text}" (${minutesSince(entry.progress.at)}분 전)` : "";
+			lines.push(`하는 일: ${labelOf(entry.kind, entry.intent)} (${minutesSince(entry.launchedAt)}분째)${said}`);
+		} else if (entry.state === "queued") lines.push(`기다리는 일: ${labelOf(entry.kind, entry.intent)} (${minutesSince(entry.createdAt)}분째)`);
 	}
 	for (const entry of state.chief.recent) {
-		const result = entry.state === "answered" ? "답함" : "답하지 못함";
+		const result = entry.state === "answered" ? "답함" : `답하지 못함, ${REASON_LINES[entry.reason]}`;
 		lines.push(`끝난 요청: "${entry.intent}" ${result} (${minutesSince(entry.at)}분 전)`);
 	}
 	return lines;
