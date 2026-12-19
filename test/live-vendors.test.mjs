@@ -474,6 +474,30 @@ test("openai-live stop sends session.close, stops the microphone and sound at on
 	assert.equal(events.some((event) => event.type === "user_text"), false);
 });
 
+test("openai-live adds the tokens of delegated work that ends while it closes", async () => {
+	const { vendor, events, channel } = await startOpenAi();
+	channel.receive({ type: "session.started" });
+	channel.receive({ type: "response.event", delegation_id: "a", event: { type: "response.completed", response: { usage: { input_tokens: 12, output_tokens: 2 } } } });
+	channel.receive({ type: "session.delegation.created", delegation: { id: "b" } });
+	await vendor.stop();
+	channel.receive({ type: "response.event", delegation_id: "b", event: { type: "response.completed", response: { usage: { input_tokens: 100, output_tokens: 3 } } } });
+	channel.receive({ type: "session.closed", reason: "close_requested", usage: { seconds: 80 } });
+	assert.deepEqual(events.at(-1), { type: "usage", seconds: 80, contextRatio: null, tokens: 117 });
+	assert.equal(events.filter((event) => event.type === "working").length, 1);
+});
+
+test("openai-live closes the peer at once when the channel can't take session.close", async () => {
+	const { vendor, events, channel, peer, clock } = await startOpenAi();
+	channel.send = () => {
+		throw Object.assign(new Error("send queue is full"), { name: "OperationError" });
+	};
+	await vendor.stop();
+	assert.equal(peer.closed, true);
+	assert.deepEqual(events.at(-1), { type: "state", state: "ended", reason: "user" });
+	clock.advance(3000);
+	assert.equal(peer.closed, true);
+});
+
 test("openai-live closes the peer 3 seconds after session.close when session.closed never comes", async () => {
 	const { vendor, peer, clock } = await startOpenAi();
 	await vendor.stop();

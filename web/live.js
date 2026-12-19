@@ -47,7 +47,9 @@ const RUNNING = new Set(["listening", "speaking", "thinking"]);
 const COUNTED = new Set(["connecting", "thinking"]);
 const COUNT_FROM_MS = 3000;
 const SECOND_MS = 1000;
-const ERROR_CODE = /^[a-z0-9_.-]{1,64}$/;
+// Telemetry keeps ids and enums only: a vendor's reason or code outside this shape is recorded as "other".
+const TELEMETRY_VALUE = /^[a-z0-9_.-]{1,64}$/;
+const telemetryValue = (value) => (TELEMETRY_VALUE.test(String(value)) ? String(value) : "other");
 const MIC_REFUSED = new Set(["not-allowed", "service-not-allowed", "audio-capture", "NotAllowedError", "NotFoundError", "NotReadableError", "SecurityError"]);
 const EFFECT_LABEL = { spend: "돈을 씀", irreversible: "되돌릴 수 없음", public: "외부로 나감" };
 const MISSING_LABEL = { to: "받는 이 없음", title: "제목 없음", body: "내용 없음" };
@@ -293,6 +295,9 @@ function runEffect(effect) {
 		case "speak_stop":
 			if (vendor) vendor.interrupt();
 			return;
+		case "say":
+			if (vendor) vendor.say(effect.text);
+			return;
 		case "reconnect":
 			restart();
 			return;
@@ -395,8 +400,9 @@ async function sendText({ turnId, text }) {
 	dispatch({ type: "send_result", turnId, ok });
 }
 
-/** The chief's first words of a talk: stored by the server, shown here and said by the vendor. */
+/** The chief's first words of a talk: stored by the server, shown here and said by the vendor run that asked for them. */
 async function greet() {
+	const target = vendor;
 	let say = "";
 	try {
 		const res = await inOrder(() => postJson("/api/live/greet", { convId }, AbortSignal.timeout(POST_TIMEOUT_MS)));
@@ -406,11 +412,11 @@ async function greet() {
 		console.error("live: greeting failed", error);
 		return;
 	}
-	if (!say || !vendor) return;
+	// A greeting that comes back after its run ended or was replaced is for no one.
+	if (!say || vendor === null || vendor !== target) return;
 	const turnId = `${convId}-greet-${randomId()}`;
 	posted.add(turnId);
-	dispatch({ type: "greeting", text: say, turnId, echoes: vendor.echoesAnnouncements });
-	vendor.say(say);
+	dispatch({ type: "greeting", text: say, turnId, echoes: target.echoesAnnouncements });
 }
 
 // Store earlier turns before running a tool.
@@ -563,7 +569,7 @@ async function chooseVendor() {
 function vendorEnded(why) {
 	// The server's metering of the session ends here, with or without an organization.
 	void leave("/api/live/end", { convId });
-	telemetry("live.session_ended", { to: vendorKind, why, measures: { minutes: Math.round(((Date.now() - vendorSince) / MINUTE_MS) * 100) / 100 } });
+	telemetry("live.session_ended", { to: vendorKind, reason: telemetryValue(why), measures: { minutes: Math.round(((Date.now() - vendorSince) / MINUTE_MS) * 100) / 100 } });
 }
 
 function releaseVendor(why) {
@@ -885,9 +891,8 @@ function onVendorEvent(event) {
 			console.error("live: vendor error", event.code);
 			// A start that fails is told by the notice and the fallback line; an error of a running talk gets its own line.
 			if (listened) {
-				const code = ERROR_CODE.test(String(event.code)) ? String(event.code) : "other";
-				log.push({ kind: "sys", text: `${VENDOR_LABEL[vendorKind]} 오류: ${code}` });
-				telemetry("live.vendor_error", { to: vendorKind, code });
+				log.push({ kind: "sys", text: `${VENDOR_LABEL[vendorKind]} 오류: ${event.code}` });
+				telemetry("live.vendor_error", { to: vendorKind, reason: telemetryValue(event.code) });
 			}
 		}
 		render();

@@ -588,7 +588,7 @@ test("a greeting adds one final assistant turn under the given id and is not in 
 	const { state, effects } = reduce(listening(), { type: "greeting", text: "총괄비서입니다. 말씀하세요.", turnId: "conv-1-greet" });
 	assert.deepEqual(state.turns.map((turn) => [turn.role, turn.via, turn.final, turn.turnId]), [["assistant", "greet", true, "conv-1-greet"]]);
 	assert.equal(state.outbox.length, 0);
-	assert.deepEqual(types(effects), []);
+	assert.deepEqual(effects, [{ type: "say", text: "총괄비서입니다. 말씀하세요." }]);
 	assert.equal(reduce(listening(), { type: "greeting", text: "" }).state.turns.length, 0);
 });
 
@@ -760,6 +760,31 @@ test("a paid vendor's own transcript of the greeting is neither shown again nor 
 	reply("네, 말씀하세요.");
 	assert.deepEqual(posts, ["네, 말씀하세요."]);
 	assert.equal(trace.log.length, 2);
+});
+
+test("a greeting is only shown, never said, while anything else waits to be said or answered", () => {
+	const greeting = { type: "greeting", text: "말씀하세요.", turnId: "conv-1-greet", echoes: true };
+	const owed = reduce(reduce(paidListening(), { type: "typed", text: "팀이 몇 개야?" }).state, { type: "send_result", turnId: "conv-1-t1", ok: true }).state;
+	const queued = reduce(paidListening(), { type: "chief_item", item: chief }).state;
+	const speaking = reduce(paidListening(), { type: "vendor", event: { type: "assistant_text", text: "네", final: false }, paid: true }).state;
+	const hearing = reduce(paidListening(), { type: "vendor", event: { type: "user_text", text: "저기", final: false }, paid: true }).state;
+	for (const [name, state] of Object.entries({ owed, queued, speaking, hearing })) {
+		const out = reduce(state, greeting);
+		assert.equal(out.state.turns.at(-1).via, "greet", name);
+		assert.deepEqual(only(out.effects, "say"), [], name);
+		assert.equal(out.state.echoOf, state.echoOf, name);
+	}
+	const quiet = reduce(paidListening(), greeting);
+	assert.deepEqual(only(quiet.effects, "say"), [{ type: "say", text: "말씀하세요." }]);
+	assert.equal(quiet.state.echoOf, "conv-1-greet");
+});
+
+test("a greeting cut by the owner no longer holds back the next chief answer", () => {
+	let state = reduce(paidListening(), { type: "greeting", text: "말씀하세요.", turnId: "conv-1-greet", echoes: true }).state;
+	state = reduce(state, { type: "vendor", event: { type: "assistant_text", text: "말씀", final: false }, paid: true }).state;
+	state = reduce(state, { type: "vendor", event: { type: "interrupted" }, paid: true }).state;
+	assert.equal(state.echoOf, null);
+	assert.deepEqual(only(reduce(state, arrival).effects, "claim"), [{ type: "claim", key: grant.key }]);
 });
 
 test("a greeting from a vendor that doesn't echo leaves the next reply its own", () => {

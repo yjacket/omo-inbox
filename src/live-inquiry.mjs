@@ -21,7 +21,6 @@ const EVIDENCE = /^\s*근거\s*:/;
 const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
 const POINTER = "총괄의 답이 카드에 있습니다.";
 const ANSWER_PREFIX = "총괄의 답: ";
-const LAST_ANSWER_MS = 24 * 60 * 60 * 1000;
 /** The page's key for a request in one state; an open request's key also moves with each progress line. */
 function inquiryKey(row) {
 	if (!isOpen(row.state)) return `${row.id}:${row.state}`;
@@ -113,13 +112,13 @@ export function createLiveInquiry({
 	}
 
 	/**
-	 * The newest answer the chief gave to a request of this talk in the last day, `{at, text}` or null: the short answer
-	 * already said for it, else the answer without its evidence lines, so a talk begun after the resume window still has it.
+	 * The newest answer the chief gave to a request of this talk (the rows hold the requests of the last day), `{at, text}` or
+	 * null: the short answer already said for it, else the answer without its evidence lines, so a talk begun after the
+	 * resume window still has it.
 	 */
 	async function lastAnswer(convId) {
-		const nowMs = now();
 		const row = (await rowsFor(convId))
-			.filter(({ state, answeredAt }) => state === "answered" && nowMs - answeredAt <= LAST_ANSWER_MS)
+			.filter(({ state }) => state === "answered")
 			.sort((a, b) => b.answeredAt - a.answeredAt)[0];
 		if (!row) return null;
 		const said = loadState(convId).inquiries?.[row.id];

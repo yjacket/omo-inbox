@@ -1092,7 +1092,11 @@ for (const [say, open, missing] of [
 
 test("a repeated hand-over statement stands only when a request of this talk ended in the last 30 minutes", async (t) => {
 	const say = "네, 총괄에게 넘겼습니다. 답도 왔습니다.";
-	const row = (askedMinAgo, closedMinAgo, state = "answered") => ({ id: "k1", state, createdAt: START - askedMinAgo * 60000, closedAt: START - closedMinAgo * 60000 });
+	// As the org gives them: an answered request carries when it was answered and the answer.
+	const row = (askedMinAgo, closedMinAgo, state = "answered") => ({
+		id: "k1", state, createdAt: START - askedMinAgo * 60000, closedAt: START - closedMinAgo * 60000,
+		...(state === "answered" ? { answeredAt: START - closedMinAgo * 60000, text: "금요일입니다." } : {}),
+	});
 	// The third row was failed by dispatch 27 minutes ago, 31 minutes after it was asked: its close time decides, not its age.
 	for (const [rows, expected] of [[[row(5, 1)], say], [[row(90, 40)], "처리하지 못했습니다."], [[row(31, 27, "unanswered")], say], [[], "처리하지 못했습니다."]]) {
 		const requests = [];

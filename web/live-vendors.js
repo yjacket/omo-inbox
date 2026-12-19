@@ -493,8 +493,13 @@ function openAiLive(deps, out) {
 		if (audio) audio.muted = true;
 		stopTracks(stream);
 		if (closeSession && channel && channel.readyState === "open") {
-			channel.send(JSON.stringify({ type: "session.close" }));
 			closing = deps.setTimer(closePeer, CLOSE_WAIT_MS);
+			try {
+				channel.send(JSON.stringify({ type: "session.close" }));
+			} catch {
+				// A channel that can't take the close has no session.closed to wait for.
+				closePeer();
+			}
 			return;
 		}
 		closePeer();
@@ -525,11 +530,13 @@ function openAiLive(deps, out) {
 		out.emit({ type: "usage", ...use });
 	}
 
+	const addTokens = (tokens) => useChanged({ tokens: (use.tokens ?? 0) + tokens });
+
 	function workChanged({ id, open, tokens, failed }) {
 		const busy = working.size > 0;
 		if (open) working.add(id);
 		else working.delete(id);
-		if (tokens !== undefined) useChanged({ tokens: (use.tokens ?? 0) + tokens });
+		if (tokens !== undefined) addTokens(tokens);
 		if (failed !== undefined) {
 			out.emit({ type: "error", code: failed });
 			send(openAiSay(FAILED_LINE));
@@ -553,9 +560,12 @@ function openAiLive(deps, out) {
 	function receive(message) {
 		const raw = JSON.parse(message.data);
 		const events = mapOpenAiEvent(raw);
-		// A session that is closing has only its final use left to give.
+		// A session that is closing has only its use left to give: its final seconds and the tokens of work that still ends.
 		if (done) {
-			for (const event of events) if (event.type === "usage") useChanged(event);
+			for (const event of events) {
+				if (event.type === "usage") useChanged(event);
+				else if (event.type === "work" && event.tokens !== undefined) addTokens(event.tokens);
+			}
 			if (raw.type === "session.closed") closePeer();
 			return;
 		}
