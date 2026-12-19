@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { RUNTIMES, THINKING_LEVELS } from "./org/registry.mjs";
 import { readJson, writeJsonIfChanged } from "./org/store.mjs";
-import { SID_RE, omoPathFor, orcaPathFor, pathExists, runAttempts, safePath, safeTitle, wtPathFor } from "./reopen.mjs";
+import { SID_RE, findExecutable, hcPathFor, herdrPathFor, omoPathFor, orcaPathFor, pathExists, runAttempts, safePath, safeTitle, wtPathFor } from "./reopen.mjs";
 
 const MESSAGE_RE = /^org-(order|docket) [a-z0-9-]{3,40}$/;
 const MODEL_RE = /^[A-Za-z0-9._\/:-]{1,80}$/;
@@ -21,6 +21,13 @@ const CLOSE_TAB = fileURLToPath(new URL("../bin/close-tab.mjs", import.meta.url)
 // The inbox extension reads this to quit where `omo -p` would: once the session's work has settled.
 export const SETTLED_EXIT = "INBOX_ORG_EXIT_WHEN_SETTLED";
 const OUTCOME = "INBOX_ORG_OUTCOME";
+// Where a live session runs (README "Launch"): `orca+hc` runs in hc and adds an Orca tab that attaches to it.
+const TARGETS = new Set(["orca", "hc", "herdr", "orca+hc"]);
+// Live attempts go through the supervisor ticket (go -> claimed -> spawning); the runtime names the surface.
+const LIVE_RUNTIMES = new Set(["orca", "hc", "herdr"]);
+// The hc location an attach must reach when the server uses its own core (QA); a real server has none of these.
+const HC_LOCATION = ["HC_SESSION", "HC_SOCKET", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"];
+const ORG_SPACE = "omo-org";
 
 /** A live session's own variables belong to its engine alone; anything else it starts gets an env without them. */
 export function withoutLiveSessionEnv(env) {
@@ -32,7 +39,7 @@ export function withoutLiveSessionEnv(env) {
 	return rest;
 }
 
-function supervise(prefix, { cmd, args, cwd, verbatim, env: extra, closeTab }, { env, spawnImpl = spawn } = {}) {
+function supervise(prefix, { cmd, args, cwd, verbatim, env: extra, closeTab, surface = "orca" }, { env, spawnImpl = spawn, log } = {}) {
 	let child;
 	const start = (pid) => writeJsonIfChanged(`${prefix}.start.json`, { pid });
 	const closed = (result) => writeJsonIfChanged(`${prefix}.close.json`, { result });
@@ -48,19 +55,28 @@ function supervise(prefix, { cmd, args, cwd, verbatim, env: extra, closeTab }, {
 		try {
 			writeJsonIfChanged(`${prefix}.exit.json`, { pid, code: recorded, signal, error });
 		} catch (writeError) {
-			// Without a receipt the tab stays open, showing this error.
+			// Without a receipt the tab or pane stays open, showing this error; the organization log keeps it too.
 			console.error(`org tab exit receipt not written: ${writeError.message}`);
+			if (log) {
+				try {
+					appendLine(log, `${JSON.stringify({ at: Date.now(), prefix, receipt: writeError.message })}\n`);
+				} catch (logError) {
+					console.error(`org session log not written: ${logError.message}`);
+				}
+			}
 			return recorded;
 		}
-		// After the receipt: close-tab waits for this supervisor to exit, closes the whole Orca tab and records the result.
-		const handle = env?.ORCA_TERMINAL_HANDLE;
-		if (!closeTab || !handle) return recorded;
+		// After the receipt: close-tab waits for this supervisor to exit, then closes its own Orca tab or herdr pane and
+		// records a close that did not happen. hc removes its terminal by itself (`--rm`).
+		const own = surface === "herdr" ? env?.HERDR_PANE_ID && ["--herdr", env.HERDR_PANE_ID]
+			: surface === "orca" ? env?.ORCA_TERMINAL_HANDLE && ["--terminal", env.ORCA_TERMINAL_HANDLE] : null;
+		if (!closeTab || !own) return recorded;
 		const helperFailed = (closeError) => {
 			console.error(`org tab not closed: ${closeError.message}`);
 			closed("helper_failed");
 		};
 		try {
-			const helper = spawnImpl(process.execPath, [CLOSE_TAB, "--pid", String(process.pid), "--terminal", handle, "--receipt", `${prefix}.close.json`],
+			const helper = spawnImpl(process.execPath, [CLOSE_TAB, "--pid", String(process.pid), ...own, "--receipt", `${prefix}.close.json`],
 				{ detached: true, stdio: "ignore", windowsHide: true, env });
 			helper?.once?.("error", helperFailed);
 			helper?.unref?.();
@@ -176,7 +192,8 @@ function moveTicket(prefix, from, to) {
 
 // Only a successful CLI reply releases a ticket. Revocation competes with
 // each rename; once spawning, the launcher must check the supervisor.
-export async function superviseOrca({ prefix, plan, paths }, { spawnImpl, setTimer, clearTimer, env = process.env } = {}) {
+/** The live session supervisor for every surface: an Orca tab, an hc terminal or a herdr pane. */
+export async function superviseOrca({ prefix, plan, paths, log }, { spawnImpl, setTimer, clearTimer, env = process.env } = {}) {
 	const ready = () => fs.existsSync(`${prefix}.go`) || fs.existsSync(`${prefix}.cancelled`);
 	if (!await waitForFile(path.dirname(prefix), ready, { timeout: 20000, setTimer, clearTimer })) return;
 	if (!fs.existsSync(`${prefix}.go`)) return;
@@ -188,7 +205,7 @@ export async function superviseOrca({ prefix, plan, paths }, { spawnImpl, setTim
 	}
 	if (!moveTicket(prefix, "go", "claimed")) return;
 	if (!moveTicket(prefix, "claimed", "spawning")) return;
-	supervise(prefix, plan, { env: { ...env, ...paths }, spawnImpl });
+	supervise(prefix, plan, { env: { ...env, ...paths }, spawnImpl, log });
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
@@ -300,6 +317,11 @@ export function planOrgLaunch(spec, { env, exists, isDir }, { interactive = fals
 
 export function createOrgLauncher({ env: given = process.env, home, orgHome, orgLaunch, closeTab = true, exists = pathExists, isDir = isDirectory, spawnImpl = spawn, appendFile = appendLine, kill = process.kill, pidAlive = (pid) => processAlive(pid, kill), pidCommandLine, setTimer = setTimeout, clearTimer = clearTimeout, log = () => {}, now = Date.now }) {
 	const env = withoutLiveSessionEnv(given);
+	let target = orgLaunch?.target ?? "orca";
+	if (!TARGETS.has(target)) {
+		log(`org launch target ${JSON.stringify(target)} unknown; using orca`);
+		target = "orca";
+	}
 	const worktree = typeof orgLaunch?.worktree === "string" ? orgLaunch.worktree.trim() : "";
 	const commandLineOf = pidCommandLine ?? ((pid) => readCommandLine(pid, { spawnImpl, setTimer, clearTimer, log }));
 	const handles = new Map();
@@ -359,7 +381,7 @@ export function createOrgLauncher({ env: given = process.env, home, orgHome, org
 		return line.includes(sessionId) ? { pid, verified: true } : null;
 	}
 
-	function reconcileOrca(prefix) {
+	function reconcileOrca(prefix, runtime = "orca") {
 		let start = receiptOf(prefix, "start");
 		if (!start) {
 			const revoked = moveTicket(prefix, "go", "cancelled") || moveTicket(prefix, "claimed", "cancelled");
@@ -379,7 +401,7 @@ export function createOrgLauncher({ env: given = process.env, home, orgHome, org
 		}
 		if (start.pid === null) return { reason: "supervisor_spawn" };
 		if (!Number.isInteger(start.pid) || start.pid <= 0) return { error: "launch_failed", reason: "invalid_start" };
-		return { via: "orca", pid: start.pid };
+		return { via: runtime, pid: start.pid };
 	}
 
 	// A refused first dispatch stays queued. Its next tick can pick a new
@@ -401,9 +423,9 @@ export function createOrgLauncher({ env: given = process.env, home, orgHome, org
 		for (const attempt of attempts) {
 			if (terminal(attempt)) continue;
 			const { prefix, runtime, start } = attempt;
-			if (runtime === "orca") {
+			if (LIVE_RUNTIMES.has(runtime)) {
 				const id = attempt === other ? pending.sessionId : sessionId;
-				const outcome = reconcileOrca(prefix);
+				const outcome = reconcileOrca(prefix, runtime);
 				if (outcome.error) {
 					existing = refuseOrca({ sessionId: id, message }, attempt.attempt, outcome.reason);
 					continue;
@@ -466,41 +488,103 @@ export function createOrgLauncher({ env: given = process.env, home, orgHome, org
 
 	// One launcher per organization. Share discovery even across simultaneous first launches.
 	let folder;
-	async function startOrca(plan, sessionId, title) {
+	async function orcaTarget() {
 		const cmd = orcaPathFor(env, exists);
 		if (!cmd) return { reason: "missing_binary" };
+		const pending = worktree ? null : (folder ??= resolveFolder(cmd));
+		const found = pending ? await pending : { selector: worktree };
+		if (found.reason && folder === pending) folder = null;
+		return found.reason ? found : { cmd, selector: found.selector, pending };
+	}
+
+	async function cli(via, cmd, args) {
+		const result = await runAttempts([{ via, cmd, args }], { spawnImpl, setTimer, clearTimer });
+		if (!result.ok) {
+			const [failure] = result.tried;
+			return { reason: failure.error ?? `exit_${failure.code}` };
+		}
+		try {
+			return { value: result.output ? JSON.parse(result.output) : {} };
+		} catch {
+			return { reason: "invalid_output" };
+		}
+	}
+
+	// Each surface starts the same supervisor command and answers with the ticket it is known by.
+	const surfaces = {
+		async orca({ command, title }) {
+			const where = await orcaTarget();
+			if (where.reason) return where;
+			const result = await orca(where.cmd, ["terminal", "create", "--worktree", where.selector, "--title", title, "--command", `node "${command.script}" --org-orca-supervisor ${command.payload}`]);
+			if (result.reason) {
+				if (folder === where.pending) folder = null;
+				return result;
+			}
+			const created = result.value;
+			const handle = created.terminal?.handle ?? created.handle ?? created.terminalHandle;
+			return typeof handle === "string" && /^term_[\w-]+$/.test(handle) ? { ticket: { handle } } : { reason: "invalid_output" };
+		},
+		async hc({ command, title, cwd }) {
+			const hc = hcPathFor(env, exists);
+			if (!hc) return { reason: "missing_binary" };
+			const result = await cli("hc", hc, ["--json", "run", "--bg", "--no-parent", "--no-notify", "--outlive-parent", "--rm", "--cwd", cwd,
+				"--label", `herdr.name=${title}`, "--label", `space=${ORG_SPACE}`, "--", command.node, command.script, "--org-orca-supervisor", command.payload]);
+			if (result.reason) return result;
+			const address = result.value.address;
+			return typeof address === "string" && /^[a-z0-9][a-z0-9_.-]{0,31}$/.test(address) ? { ticket: { address } } : { reason: "invalid_output" };
+		},
+		async herdr({ command, title, cwd }) {
+			const herdr = herdrPathFor(env, exists);
+			if (!herdr) return { reason: "missing_binary" };
+			// The pane runs PowerShell; the paths are quoted, and a path PowerShell would read as code is refused.
+			if ([command.node, command.script].some((part) => /["$`]/.test(part))) return { reason: "unsafe_supervisor_path" };
+			const listed = await cli("herdr", herdr, ["workspace", "list"]);
+			if (listed.reason) return listed;
+			const home = listed.value.result?.workspaces?.find((workspace) => workspace.label === ORG_SPACE)?.workspace_id;
+			const opened = await cli("herdr", herdr, home
+				? ["tab", "create", "--workspace", home, "--label", title, "--cwd", cwd, "--no-focus"]
+				: ["workspace", "create", "--label", ORG_SPACE, "--cwd", cwd, "--no-focus"]);
+			if (opened.reason) return opened;
+			const pane = opened.value.result?.root_pane?.pane_id;
+			if (typeof pane !== "string" || !/^w\d{1,6}:p\d{1,6}$/.test(pane)) return { reason: "invalid_output" };
+			const ran = await cli("herdr", herdr, ["pane", "run", pane, `& "${command.node}" "${command.script}" --org-orca-supervisor ${command.payload}`]);
+			return ran.reason ? ran : { ticket: { pane } };
+		},
+	};
+
+	async function startLive(plan, sessionId, title, runtime) {
 		const script = safePath(SUPERVISOR);
 		if (!script || script.includes("!")) return { reason: "unsafe_supervisor_path" };
-		const pending = worktree ? null : (folder ??= resolveFolder(cmd));
-		const target = pending ? await pending : { selector: worktree };
-		if (target.reason) {
-			if (folder === pending) folder = null;
-			return target;
-		}
 		const attempt = randomUUID();
 		const prefix = prefixOf(sessionId, attempt);
 		fs.mkdirSync(root, { recursive: true });
-		// Orca starts its own shell. Carry only home overrides and the telemetry opt-out a headless run would inherit, never
-		// credentials or shell arguments.
+		// The surface starts its own shell or program. Carry only home overrides and the telemetry opt-out a headless run
+		// would inherit, never credentials or shell arguments.
 		const paths = Object.fromEntries(["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR",
 			"OMO_INBOX_HOME", "OMO_ORG_HOME", "OMO_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR", "SENPI_CODING_AGENT_DIR",
 			"INBOX_AGENT_DIR", "INBOX_USER_HOME", "INBOX_ORG_MEMORY_ROOT", "DO_NOT_TRACK"].filter((key) => env[key]).map((key) => [key, env[key]]));
-		const payload = Buffer.from(JSON.stringify({ prefix, plan, paths })).toString("base64url");
-		const command = `node "${script}" --org-orca-supervisor ${payload}`;
-		const result = await orca(cmd, ["terminal", "create", "--worktree", target.selector, "--title", title, "--command", command]);
-		if (result.reason) {
-			if (folder === pending) folder = null;
-			return result;
-		}
-		const created = result.value;
-		const handle = created.terminal?.handle ?? created.handle ?? created.terminalHandle;
-		if (typeof handle !== "string" || !/^term_[\w-]+$/.test(handle)) return { reason: "invalid_output" };
-		newAttempt(sessionId, "orca", attempt);
-		writeJsonIfChanged(`${prefix}.go`, { handle });
+		const payload = Buffer.from(JSON.stringify({ prefix, plan: { ...plan, surface: runtime }, paths, log: logFile })).toString("base64url");
+		const node = findExecutable(["node.exe", "node"], env, exists) ?? process.execPath;
+		const opened = await surfaces[runtime]({ command: { node, script, payload }, title, cwd: plan.cwd });
+		if (opened.reason) return opened;
+		newAttempt(sessionId, runtime, attempt);
+		writeJsonIfChanged(`${prefix}.go`, opened.ticket);
 		await waitForFile(root, () => fs.existsSync(`${prefix}.start.json`), { setTimer, clearTimer });
 		if (fs.existsSync(`${prefix}.cancelled`)) return { error: "launch_failed", reason: "revoked", attempt };
-		const outcome = reconcileOrca(prefix);
-		return outcome.via ? { ...outcome, handle } : { ...outcome, attempt };
+		const outcome = reconcileOrca(prefix, runtime);
+		return outcome.via ? { ...outcome, ...opened.ticket } : { ...outcome, attempt };
+	}
+
+	// orca+hc: an Orca tab that only shows the hc terminal; it ends with it, and closing it leaves the session in hc.
+	async function openView(address, title, sessionId) {
+		const where = await orcaTarget();
+		const hc = hcPathFor(env, exists);
+		const location = HC_LOCATION.filter((key) => env[key]).map((key) => `$env:${key}='${env[key].replaceAll("'", "''")}'; `).join("");
+		const result = where.reason ? where : await orca(where.cmd, ["terminal", "create", "--worktree", where.selector, "--title", title,
+			"--command", `${location}& "${hc}" attach ${address}; exit`]);
+		const handle = result.value?.terminal?.handle ?? result.value?.handle ?? null;
+		if (!handle) log(`org launch ${sessionId} view failed: ${result.reason ?? "invalid_output"}`);
+		return handle;
 	}
 
 	async function startHeadless(plan, sessionId) {
@@ -577,10 +661,10 @@ export function createOrgLauncher({ env: given = process.env, home, orgHome, org
 		const held = heldRun(sessionId);
 		if (held) return { pid: held.pid, verified: true };
 		const attempt = readAttempt(sessionId);
-		if (attempt?.runtime === "tab" || attempt?.runtime === "orca") {
+		if (attempt?.runtime === "tab" || LIVE_RUNTIMES.has(attempt?.runtime)) {
 			if (terminal(attempt)) return null;
 			const run = await identify(sessionId, attempt.start?.pid);
-			if (!run || (attempt.runtime === "orca" && !run.verified)) return null;
+			if (!run || (LIVE_RUNTIMES.has(attempt.runtime) && !run.verified)) return null;
 			const current = readAttempt(sessionId);
 			return current?.attempt === attempt.attempt && !terminal(current) ? run : null;
 		}
@@ -615,12 +699,13 @@ export function createOrgLauncher({ env: given = process.env, home, orgHome, org
 			if (plan.error) return plan;
 			if (plan.runtime === "headless") {
 				if (orgLaunch?.mode !== "headless") {
-					// Orca shows the session's own screen; it quits by itself once its work settles and then closes its tab.
+					// The target shows the session's own screen; it quits by itself once its work settles and then its surface goes.
 					const live = { ...planOrgLaunch(spec, { env, exists, isDir }, { interactive: true }), env: { [SETTLED_EXIT]: "1" }, closeTab };
-					const result = await startOrca(live, spec.sessionId, checked.name);
-					if (result.via) return result;
+					const runtime = target === "orca+hc" ? "hc" : target;
+					const result = await startLive(live, spec.sessionId, checked.name, runtime);
+					if (result.via) return target === "orca+hc" ? { ...result, view: await openView(result.address, checked.name, spec.sessionId) } : result;
 					if (result.error) return refuseOrca(spec, result.attempt, result.reason);
-					log(`org launch ${spec.sessionId} orca fallback: ${result.reason}`);
+					log(`org launch ${spec.sessionId} ${runtime} fallback: ${result.reason}`);
 				}
 				return startHeadless(plan, spec.sessionId);
 			}
@@ -653,14 +738,14 @@ export function createOrgLauncher({ env: given = process.env, home, orgHome, org
 					alreadyEnded.add(attempt.attempt);
 					continue;
 				}
-				const pid = attempt.runtime === "orca" && !attempt.start
-					? reconcileOrca(attempt.prefix).pid : attempt.start?.pid;
+				const pid = LIVE_RUNTIMES.has(attempt.runtime) && !attempt.start
+					? reconcileOrca(attempt.prefix, attempt.runtime).pid : attempt.start?.pid;
 				const held = attemptHandles.get(attempt.prefix);
 				if (held && held.pid === pid) {
 					if (!pidAlive(pid)) continue;
 				} else {
 					// A restarted headless launcher cannot create the missing exit receipt.
-					if (!["tab", "orca"].includes(attempt.runtime) || !(await identify(sessionId, pid))?.verified) continue;
+					if (!(attempt.runtime === "tab" || LIVE_RUNTIMES.has(attempt.runtime)) || !(await identify(sessionId, pid))?.verified) continue;
 				}
 				if (terminal(readAttemptAt(sessionId, attempt.attempt))) continue;
 				const stopped = await runAttempts([{ via: "taskkill", cmd: "taskkill", args: ["/pid", String(pid), "/t", "/f"] }], { spawnImpl, setTimer, clearTimer });
@@ -678,8 +763,8 @@ export function createOrgLauncher({ env: given = process.env, home, orgHome, org
 		},
 		async stop(sessionId) {
 			const attempt = readAttempt(sessionId);
-			if (attempt?.runtime === "orca" && !attempt.start) {
-				const outcome = reconcileOrca(attempt.prefix);
+			if (LIVE_RUNTIMES.has(attempt?.runtime) && !attempt.start) {
+				const outcome = reconcileOrca(attempt.prefix, attempt.runtime);
 				if (!outcome.via) return !outcome.error && terminal(readAttemptAt(sessionId, attempt.attempt));
 			}
 			const run = await findRun(sessionId);

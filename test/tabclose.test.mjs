@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { closeTabAfterExit } from "../src/tabclose.mjs";
+import { closePaneAfterExit, closeTabAfterExit } from "../src/tabclose.mjs";
 
 function fakeSpawn({ code = 0, error = null } = {}) {
 	const calls = [];
@@ -124,3 +124,19 @@ for (const [name, args, result] of [
 		assert.deepEqual(JSON.parse(fs.readFileSync(receipt, "utf8")), { result });
 	});
 }
+
+test("closes a herdr pane once the process exits with the exact argv, and refuses anything that is not a pane id", async () => {
+	const fake = fakeSpawn({ code: 0 });
+	const result = await closePaneAfterExit({ pid: 1234, pane: "w1:p2", herdrPath: "C:\\bin\\herdr.exe", isAlive: aliveSequence([true, false]), wait: immediate, spawnImpl: fake.impl });
+	assert.equal(result, "closed");
+	assert.deepEqual(fake.calls.map(({ cmd, args, options }) => [cmd, args, options]), [["C:\\bin\\herdr.exe", ["pane", "close", "w1:p2"], { windowsHide: true, stdio: "ignore" }]]);
+	assert.equal(await closePaneAfterExit({ pid: 1234, pane: "w1:p2; rm", herdrPath: "x", spawnImpl: fake.impl }), "bad_pane");
+});
+
+test("close-tab records why it did not close a herdr pane when herdr is missing", async (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "close-tab-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const receipt = path.join(dir, "attempt.close.json");
+	assert.equal(await runCloseTab(["--pid", "2147483646", "--herdr", "w1:p2", "--receipt", receipt], { SystemRoot: process.env.SystemRoot, PATH: "", LOCALAPPDATA: dir }), 1);
+	assert.deepEqual(JSON.parse(fs.readFileSync(receipt, "utf8")), { result: "no_herdr" });
+});

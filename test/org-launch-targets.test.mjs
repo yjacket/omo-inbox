@@ -1,0 +1,119 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { superviseOrca } from "../src/org-launch.mjs";
+import { hcExe, herdrExe, makeLaunchHome, nodeExe, omo, orca, orcaFixture, worktree } from "./helpers/org-launch-home.mjs";
+
+test("hc runs a live session as an hc terminal titled for it, in the omo-org space, removed when it ends", async (t) => {
+	const { launcher, spec, calls, payload } = orcaFixture(t, { target: "hc" });
+	const result = await launcher.launch(spec);
+	assert.deepEqual(result, { via: "hc", pid: 77, address: "t7" });
+	const run = calls.find(({ cmd }) => cmd === hcExe);
+	const tail = run.args.slice(run.args.indexOf("--"));
+	assert.deepEqual(run.args.slice(0, run.args.indexOf("--")), ["--json", "run", "--bg", "--no-parent", "--no-notify", "--outlive-parent", "--rm",
+		"--cwd", spec.cwd.replaceAll("\\", "/"), "--label", `herdr.name=${spec.name}`, "--label", "space=omo-org"]);
+	assert.deepEqual([tail[1], path.basename(tail[2]), tail[3]], [nodeExe, "org-launch.mjs", "--org-orca-supervisor"]);
+	assert.equal(calls.some(({ cmd }) => cmd === orca), false, "no Orca tab");
+	const { plan } = payload();
+	assert.equal(plan.surface, "hc");
+	assert.deepEqual(plan.env, { INBOX_ORG_EXIT_WHEN_SETTLED: "1" });
+	assert.equal(plan.args.includes("-p"), false);
+	assert.equal(launcher.sessionEvidence(spec.sessionId).runtime, "hc");
+});
+
+test("herdr runs a live session in a new tab of the omo-org workspace, through the pane's PowerShell", async (t) => {
+	const { launcher, spec, calls, payload } = orcaFixture(t, { target: "herdr", herdrKnown: true });
+	const result = await launcher.launch(spec);
+	assert.deepEqual(result, { via: "herdr", pid: 77, pane: "w1:p2" });
+	const herdr = calls.filter(({ cmd }) => cmd === herdrExe).map(({ args }) => args);
+	assert.deepEqual(herdr[0], ["workspace", "list"]);
+	assert.deepEqual(herdr[1], ["tab", "create", "--workspace", "w1", "--label", spec.name, "--cwd", spec.cwd.replaceAll("\\", "/"), "--no-focus"]);
+	assert.deepEqual(herdr[2].slice(0, 3), ["pane", "run", "w1:p2"]);
+	assert.match(herdr[2][3], /^& "C:\\bin\\node\.exe" "[^"]+org-launch\.mjs" --org-orca-supervisor [A-Za-z0-9_-]+$/);
+	assert.equal(payload().plan.surface, "herdr");
+	assert.equal(launcher.sessionEvidence(spec.sessionId).runtime, "herdr");
+});
+
+test("herdr creates the omo-org workspace once when it is missing and runs the first session in its pane", async (t) => {
+	const { launcher, spec, calls } = orcaFixture(t, { target: "herdr" });
+	assert.deepEqual(await launcher.launch(spec), { via: "herdr", pid: 77, pane: "w1:p1" });
+	const herdr = calls.filter(({ cmd }) => cmd === herdrExe).map(({ args }) => args);
+	assert.deepEqual(herdr[1], ["workspace", "create", "--label", "omo-org", "--cwd", spec.cwd.replaceAll("\\", "/"), "--no-focus"]);
+	assert.deepEqual(herdr[2].slice(0, 3), ["pane", "run", "w1:p1"]);
+});
+
+test("orca+hc runs the session in hc and opens an Orca tab that only attaches to it and closes with it", async (t) => {
+	const { launcher, spec, calls } = orcaFixture(t, { target: "orca+hc", env: { HC_SESSION: "qa-core", XDG_STATE_HOME: "C:\\qa\\it's" } });
+	assert.deepEqual(await launcher.launch(spec), { via: "hc", pid: 77, address: "t7", view: "term_view" });
+	const view = calls.find(({ cmd, args }) => cmd === orca && args[0] === "terminal");
+	assert.deepEqual(view.args.slice(0, 7), ["terminal", "create", "--worktree", worktree, "--title", spec.name, "--command"]);
+	assert.equal(view.args[7], `$env:HC_SESSION='qa-core'; $env:XDG_STATE_HOME='C:\\qa\\it''s'; & "${hcExe}" attach t7; exit`);
+});
+
+test("a view tab that fails to open is logged and the hc session still runs", async (t) => {
+	const { launcher, spec, logs } = orcaFixture(t, { target: "orca+hc", viewFault: true });
+	assert.deepEqual(await launcher.launch(spec), { via: "hc", pid: 77, address: "t7", view: null });
+	assert.equal(logs.length, 1);
+	assert.match(logs[0], /view/);
+});
+
+for (const [target, fault] of [["hc", "missing"], ["hc", "refuse"], ["herdr", "missing"], ["herdr", "refuse"]]) {
+	test(`${target} ${fault === "missing" ? "missing" : "refusing"} falls back to one headless session with one logged reason`, async (t) => {
+		const { launcher, spec, calls, logs } = orcaFixture(t, { target, [target === "hc" ? "hcFault" : "herdrFault"]: fault });
+		assert.equal((await launcher.launch(spec)).via, "headless");
+		assert.equal(calls.at(-1).cmd, omo);
+		assert.equal(calls.at(-1).args[0], "-p");
+		assert.equal(logs.length, 1);
+		assert.match(logs[0], new RegExp(`${target} fallback`));
+	});
+}
+
+test("an unknown target is logged once and treated as orca", async (t) => {
+	const { launcher, spec, calls, logs } = orcaFixture(t, { mode: "orca", target: "tmux" });
+	assert.equal((await launcher.launch(spec)).via, "orca");
+	assert.equal(calls.some(({ cmd }) => cmd === orca), true);
+	assert.equal(logs.filter((line) => /tmux/.test(line)).length, 1);
+});
+
+test("a herdr session's supervisor closes its pane after the exit record; an hc session's closes nothing (hc removes it)", async (t) => {
+	for (const [surface, env, closes] of [["herdr", { HERDR_PANE_ID: "w1:p2" }, ["--herdr", "w1:p2"]], ["hc", { HC_TERMINAL_ID: "t7" }, null]]) {
+		const { home, cleanup } = makeLaunchHome();
+		t.after(cleanup);
+		const prefix = path.join(home, "attempt");
+		fs.writeFileSync(`${prefix}.go`, "{}");
+		const spawned = [];
+		const spawnImpl = (cmd, args, opts) => {
+			const child = Object.assign(new EventEmitter(), { pid: spawned.length ? 88 : 77, unref() {} });
+			spawned.push({ cmd, args, opts, child, receipt: fs.existsSync(`${prefix}.exit.json`) });
+			return child;
+		};
+		const plan = { cmd: omo, args: ["--session-id", "12345678-abcd", "go"], cwd: home, env: { INBOX_ORG_EXIT_WHEN_SETTLED: "1" }, closeTab: true, surface };
+		await superviseOrca({ prefix, plan, paths: {} }, { spawnImpl, env });
+		spawned[0].child.emit("exit", 0, null);
+		if (!closes) {
+			assert.equal(spawned.length, 1, surface);
+			continue;
+		}
+		assert.equal(spawned.length, 2);
+		assert.equal(spawned[1].receipt, true, "the exit record comes first");
+		assert.deepEqual(spawned[1].args.slice(1), ["--pid", String(process.pid), ...closes, "--receipt", `${prefix}.close.json`]);
+	}
+});
+
+test("an exit record that cannot be written is also logged for the organization", async (t) => {
+	const { home, cleanup } = makeLaunchHome();
+	t.after(cleanup);
+	const prefix = path.join(home, "attempt");
+	const log = path.join(home, "logs", "org-sessions.log");
+	fs.writeFileSync(`${prefix}.go`, "{}");
+	const engine = Object.assign(new EventEmitter(), { pid: 77 });
+	t.mock.method(console, "error", () => {});
+	await superviseOrca({ prefix, plan: { cmd: omo, args: [], cwd: home, closeTab: true, surface: "hc" }, paths: {}, log }, { spawnImpl: () => engine, env: {} });
+	fs.mkdirSync(`${prefix}.exit.json`);
+	engine.emit("exit", 0, null);
+	const line = JSON.parse(fs.readFileSync(log, "utf8"));
+	assert.equal(line.prefix, prefix);
+	assert.match(line.receipt, /EISDIR|EPERM|illegal operation/i);
+});
