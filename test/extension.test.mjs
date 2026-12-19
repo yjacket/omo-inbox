@@ -1306,11 +1306,13 @@ test("the outcome file holds whether the latest finished run's last reply failed
 	await end([{ role: "user", content: "no reply" }]);
 	assert.deepEqual(read(), { failed: true }, "a run without a reply leaves the last outcome");
 	s.cleanup();
-	const plain = setup({ env: {} });
+	// Without the flag the same path is never written, even when it is given.
 	const other = path.join(dir, "other.outcome.json");
+	writeFileSync(other, "sentinel");
+	const plain = setup({ env: { INBOX_ORG_OUTCOME: other } });
 	await plain.pi.emit("session_start", plain.ctx);
 	await plain.pi.emit("agent_end", plain.ctx, { messages: [reply("error")] });
-	assert.equal(existsSync(other), false);
+	assert.equal(readFileSync(other, "utf8"), "sentinel");
 	plain.cleanup();
 });
 
@@ -1787,6 +1789,24 @@ test("a close control with ORCA_TERMINAL_HANDLE spawns close-tab before shutdown
 	assert.deepEqual(close.args.slice(1), ["--pid", String(process.pid), "--terminal", "term-7"]);
 	assert.deepEqual(close.opts, { detached: true, stdio: "ignore", windowsHide: true, env: { OMO_INBOX_HOME: s.home, ORCA_TERMINAL_HANDLE: "term-7" } });
 	assert.deepEqual(order, ["spawn", "shutdown"], "the tab closes before the session shutdown");
+	s.cleanup();
+});
+
+test("a supervised live session's close control leaves the tab to its supervisor and shuts down once", async () => {
+	const s = setup({
+		env: { ORCA_TERMINAL_HANDLE: "term-7", INBOX_ORG_EXIT_WHEN_SETTLED: "1" },
+		spawn: (cmd, args, opts) => {
+			s.spawned.push({ cmd, args, opts });
+			return { unref() {} };
+		},
+	});
+	let shutdowns = 0;
+	s.ctx.shutdown = () => { shutdowns += 1; };
+	writeControl(s.home, { v: 1, type: "session-control", action: "close", itemId: "i-close", deliveryId: "d-close", issuedAt: CONTROL_AT });
+	await s.pi.emit("session_start", s.ctx);
+	await s.tick(3000);
+	assert.equal(s.spawned.some((entry) => entry.args?.[0]?.endsWith("close-tab.mjs")), false, "the supervisor closes the tab after the exit record");
+	assert.equal(shutdowns, 1);
 	s.cleanup();
 });
 

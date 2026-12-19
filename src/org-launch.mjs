@@ -13,6 +13,9 @@ const CMD_UNSAFE_RE = /[<>()&|^%!"]/;
 const STDERR_TAIL = 2000;
 const COMMAND_LINE_TIMEOUT_MS = 5000;
 const EXIT_RECEIPT_TIMEOUT_MS = 5000;
+// How long a headless supervisor waits for the rest of stderr after the engine exits; a process the engine started can
+// hold the pipe open for much longer.
+const STDERR_GRACE_MS = 5000;
 const SUPERVISOR = fileURLToPath(import.meta.url);
 const CLOSE_TAB = fileURLToPath(new URL("../bin/close-tab.mjs", import.meta.url));
 // The inbox extension reads this to quit where `omo -p` would: once the session's work has settled.
@@ -78,7 +81,7 @@ function supervise(prefix, { cmd, args, cwd, verbatim, env: extra, closeTab }, {
  * everything the engine starts shares that console, so no window opens. A detached engine would have no console, and
  * each console program it started would open a visible one. Resolves with the engine's exit code.
  */
-export function superviseHeadless({ prefix, plan, log: logFile, sessionId }, { spawnImpl = spawn, env = process.env, now = Date.now, appendFile = appendLine } = {}) {
+export function superviseHeadless({ prefix, plan, log: logFile, sessionId }, { spawnImpl = spawn, env = process.env, now = Date.now, appendFile = appendLine, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
 	return new Promise((resolve) => {
 		const notStarted = (error) => {
 			writeJsonIfChanged(`${prefix}.start.json`, { pid: null });
@@ -101,18 +104,26 @@ export function superviseHeadless({ prefix, plan, log: logFile, sessionId }, { s
 		child.stderr.setEncoding?.("utf8");
 		child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-STDERR_TAIL); });
 		let receipt = null;
+		let timer;
+		let finished = false;
+		const finish = (code) => {
+			if (finished) return;
+			finished = true;
+			clearTimer(timer);
+			child.stderr.destroy?.();
+			appendFile(logFile, `${JSON.stringify({ at: now(), sessionId, code, stderr, ...receipt ? { receipt } : {} })}\n`);
+			resolve(code ?? 1);
+		};
+		// "exit" ends the run and writes its record; "close" can come later and is when all of stderr has arrived.
 		child.once("exit", (code, signal) => {
 			try {
 				writeJsonIfChanged(`${prefix}.exit.json`, { pid: child.pid, code, signal: signal ?? null, error: null });
 			} catch (error) {
 				receipt = error.message;
 			}
+			timer = setTimer(() => finish(code), STDERR_GRACE_MS);
 		});
-		// "exit" ends the run; "close" can come later and is when all of stderr has arrived.
-		child.once("close", (code) => {
-			appendFile(logFile, `${JSON.stringify({ at: now(), sessionId, code, stderr, ...receipt ? { receipt } : {} })}\n`);
-			resolve(code ?? 1);
-		});
+		child.once("close", (code) => finish(code));
 	});
 }
 
@@ -520,23 +531,34 @@ export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch,
 		}
 		if (!Number.isInteger(start.pid) || start.pid <= 0) return { error: "launch_failed" };
 		// The engine's pid is the session's, as before: stop ends its tree, and a new server finds it by command line.
-		const held = { pid: start.pid };
+		const held = { pid: start.pid, prefix, attempt: path.basename(prefix).slice(sessionId.length + 1) };
 		handles.set(sessionId, held);
 		attemptHandles.set(prefix, held);
 		writeJsonIfChanged(runFile(sessionId), { pid: start.pid, startedAt: now() });
-		void ended.then(() => {
-			attemptHandles.delete(prefix);
-			if (handles.get(sessionId) !== held) return;
-			handles.delete(sessionId);
-			forget(sessionId);
-		});
+		void ended.then(() => retire(sessionId, held));
 		return { via: "headless", pid: start.pid };
+	}
+
+	function retire(sessionId, held) {
+		attemptHandles.delete(held.prefix);
+		if (handles.get(sessionId) !== held) return;
+		handles.delete(sessionId);
+		forget(sessionId);
+	}
+
+	// A held engine runs until its exit record: the supervisor writes it when the engine exits, which can be long before
+	// the supervisor itself ends (it still drains stderr).
+	function heldRun(sessionId) {
+		const held = handles.get(sessionId);
+		if (!held || !terminal(readAttemptAt(sessionId, held.attempt))) return held ?? null;
+		retire(sessionId, held);
+		return null;
 	}
 
 	// null: not running. `verified` says the pid is known to be this session, so it may be killed.
 	async function findRun(sessionId) {
 		if (typeof sessionId !== "string" || !SID_RE.test(sessionId)) return null;
-		const held = handles.get(sessionId);
+		const held = heldRun(sessionId);
 		if (held) return { pid: held.pid, verified: true };
 		const attempt = readAttempt(sessionId);
 		if (attempt?.runtime === "tab" || attempt?.runtime === "orca") {
@@ -550,7 +572,7 @@ export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch,
 		if (run === null) return null;
 		const identified = await identify(sessionId, run.pid);
 		// A launch during the wait replaced the run file that was read above.
-		const started = handles.get(sessionId);
+		const started = heldRun(sessionId);
 		if (started) return { pid: started.pid, verified: true };
 		if (identified) return identified;
 		// The process is gone or its pid now belongs to another program.

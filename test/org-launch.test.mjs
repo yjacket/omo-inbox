@@ -172,6 +172,17 @@ test("a headless run goes through its own supervisor and is recorded until it ex
 	assert.equal(entry.stderr, "a".repeat(500) + "b".repeat(1500));
 });
 
+test("an engine that has exited is not running even while its stderr stays open, and stop sends nothing", async (t) => {
+	const { launcher, spawned, spec, runFile } = setup(t, { pidAlive: () => true });
+	await launcher.launch(spec({ runtime: "headless" }));
+	// A process the engine started can keep its stderr open long after the engine itself ends.
+	spawned[0].child.emit("exit", 0, null);
+	assert.equal(await launcher.isRunning(SID), false);
+	assert.equal(await launcher.stop(SID), false);
+	assert.equal(spawned.some(({ cmd }) => cmd === "taskkill"), false);
+	assert.equal(fs.existsSync(runFile), false);
+});
+
 test("a spawn that yields no process is an error and leaves no run", async (t) => {
 	const { deps, spec, runFile } = setup(t);
 	const failing = orgLaunch.createOrgLauncher({ ...deps, spawnImpl: () => fakeChild(undefined) });
@@ -396,4 +407,25 @@ test("a supervisor that dies before the engine starts fails the launch with a re
 	const exitFile = fs.readdirSync(attempts).find((name) => name.endsWith(".exit.json"));
 	assert.deepEqual(JSON.parse(fs.readFileSync(path.join(attempts, exitFile), "utf8")), { pid: null, code: null, signal: null, error: "supervisor_died" });
 	assert.equal(fs.existsSync(runFile), false);
+});
+
+test("the headless supervisor ends a bounded time after the engine exits even when its stderr stays open", async (t) => {
+	const tmp = makeTmpHome("org-headless-");
+	t.after(tmp.cleanup);
+	const prefix = path.join(tmp.home, `${SID}.a1`);
+	const log = path.join(tmp.home, "org.log");
+	const engine = fakeChild(5252);
+	let destroyed = false;
+	engine.stderr.destroy = () => { destroyed = true; };
+	const timers = [];
+	const done = orgLaunch.superviseHeadless({ prefix, plan: { cmd: OMO, args: ["-p"], cwd: tmp.home }, log, sessionId: SID },
+		{ spawnImpl: () => engine, now: () => 9, setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimer: () => {} });
+	engine.stderr.emit("data", "late");
+	engine.emit("exit", 0, null);
+	assert.deepEqual(JSON.parse(fs.readFileSync(`${prefix}.exit.json`, "utf8")), { pid: 5252, code: 0, signal: null, error: null });
+	assert.equal(timers.length, 1);
+	timers[0].fn();
+	assert.equal(await done, 0);
+	assert.equal(destroyed, true);
+	assert.deepEqual(JSON.parse(fs.readFileSync(log, "utf8")), { at: 9, sessionId: SID, code: 0, stderr: "late" });
 });

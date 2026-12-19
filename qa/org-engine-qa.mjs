@@ -117,7 +117,11 @@ function isolation() {
 		["PATH", "SystemRoot", "SystemDrive", "WINDIR", "ComSpec", "PATHEXT", "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS"]
 			.flatMap((key) => inherited(key) === undefined ? [] : [[key, inherited(key)]]),
 	);
-	return { root, paths, env: { ...system, ...paths, TMP: paths.TEMP, TMPDIR: paths.TEMP }, inquiryOrca: values["inquiry-orca"] ?? null };
+	const inquiryOrca = values["inquiry-orca"] ?? null;
+	// The Orca CLI finds the running app through its runtime file under the real APPDATA. Only Orca CLI calls get that
+	// location (ORCA_USER_DATA_PATH, Orca's own variable); sessions keep the isolated environment.
+	const orcaData = inquiryOrca ? inherited("ORCA_USER_DATA_PATH") ?? path.join(inherited("APPDATA"), "orca") : null;
+	return { root, paths, env: { ...system, ...paths, TMP: paths.TEMP, TMPDIR: paths.TEMP }, inquiryOrca, orcaData };
 }
 
 function json(file, value) {
@@ -156,7 +160,7 @@ function list(dir) {
 	}
 }
 
-async function serverMain({ url, home, webDir, port, config, engine, model }) {
+async function serverMain({ url, home, webDir, port, config, engine, model, orcaData }) {
 	const { default: cp } = await import("node:child_process");
 	const { default: fs } = await import("node:fs");
 	const { default: http } = await import("node:http");
@@ -172,7 +176,8 @@ async function serverMain({ url, home, webDir, port, config, engine, model }) {
 		if (run.cmd === engine) {
 			if (run.args[0] !== "-p" || run.args[run.args.indexOf("--model") + 1] !== model) throw new Error("Refusing unsafe headless engine arguments");
 		}
-		const child = spawn.call(this, exe, args, opts);
+		const orcaCli = orcaData && /^orca(\.exe)?$/i.test(path.basename(exe));
+		const child = spawn.call(this, exe, args, orcaCli ? { ...opts, env: { ...opts?.env ?? process.env, ORCA_USER_DATA_PATH: orcaData } } : opts);
 		if (child.pid) {
 			send("spawn", { pid: child.pid, exe: run.cmd, args: run.args, cwd: run.cwd });
 			child.once("exit", (code) => send("exit", { pid: child.pid, code }));
@@ -426,7 +431,7 @@ function assertInboxHasNoRunMarkers(home, startedAt, { sessionIds, docketIds, wo
 	visit(home);
 }
 
-async function runQa({ root, paths, env, inquiryOrca }) {
+async function runQa({ root, paths, env, inquiryOrca, orcaData }) {
 	const startedAt = Date.now();
 	const realInbox = path.join(profile, ".omo-inbox");
 	const inbox = paths.OMO_INBOX_HOME;
@@ -491,26 +496,33 @@ async function runQa({ root, paths, env, inquiryOrca }) {
 	let launchMode = null;
 	const orcaCli = Bun.which("orca", { PATH: env.PATH });
 	async function orcaTerminals() {
-		const result = await output([orcaCli, "terminal", "list", "--worktree", inquiryOrca, "--json"]);
-		assert.equal(result.code, 0, result.stderr);
+		const result = await output([orcaCli, "terminal", "list", "--worktree", inquiryOrca, "--json"], { ORCA_USER_DATA_PATH: orcaData });
+		assert.equal(result.code, 0, result.stderr || result.stdout || `orca terminal list exited ${result.code}`);
 		return JSON.parse(result.stdout).result.terminals;
 	}
-	// Follows the next new Orca tab from its first screen until it closes, keeping each screen read.
+	// Follows the tab the launcher opened for the next Orca launch, named by that launch's own receipt, until it closes,
+	// keeping each screen read. No other tab is read or closed.
+	const attemptsDir = () => path.join(inbox, "data", "org-attempts");
+	const spawningReceipts = () => list(attemptsDir()).filter((name) => name.endsWith(".spawning"));
 	async function watchOrcaTab(known) {
 		const deadline = Date.now() + 240_000;
 		let handle = null;
 		const screens = [];
+		const cli = { ORCA_USER_DATA_PATH: orcaData };
 		while (Date.now() < deadline) {
-			const terminals = await orcaTerminals();
-			handle ??= terminals.find((terminal) => !known.has(terminal.handle))?.handle ?? null;
-			if (handle && !terminals.some((terminal) => terminal.handle === handle)) return { handle, screens, gone: true };
+			if (!handle) {
+				const receipt = spawningReceipts().find((name) => !known.has(name));
+				handle = receipt ? readJson(path.join(attemptsDir(), receipt))?.handle ?? null : null;
+			}
 			if (handle) {
-				const read = await output([orcaCli, "terminal", "read", "--terminal", handle, "--screen", "--limit", "200", "--json"]);
+				const terminals = await orcaTerminals();
+				if (!terminals.some((terminal) => terminal.handle === handle)) return { handle, screens, gone: true };
+				const read = await output([orcaCli, "terminal", "read", "--terminal", handle, "--screen", "--limit", "200", "--json"], cli);
 				if (read.code === 0) screens.push((JSON.parse(read.stdout).result.terminal?.tail ?? []).join("\n"));
 			}
 			await Bun.sleep(300);
 		}
-		if (handle) await output([orcaCli, "terminal", "close", "--terminal", handle, "--tab", "--json"]);
+		if (handle) await output([orcaCli, "terminal", "close", "--terminal", handle, "--tab", "--json"], cli);
 		return { handle, screens, gone: false };
 	}
 	function verifyRealInbox(stage) {
@@ -597,8 +609,8 @@ async function runQa({ root, paths, env, inquiryOrca }) {
 		});
 		return child;
 	};
-	async function output(args) {
-		const child = spawn(args, { cwd: root, timeout: 10_000 });
+	async function output(args, extraEnv = {}) {
+		const child = spawn(args, { cwd: root, timeout: 10_000, env: { ...env, ...extraEnv } });
 		const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
 		return { code, stdout: stdout.trim(), stderr: stderr.trim() };
 	}
@@ -997,7 +1009,7 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 			compat: { supportsDeveloperRole: false, supportsReasoningEffort: false },
 			models: [{ id: model.split("/")[1], contextWindow: 200000, maxTokens: 4096 }],
 		} } });
-		const opts = { url: pathToFileURL(path.join(repo, "src", "server.mjs")).href, home: inbox, webDir: path.join(repo, "web"), port, config, engine, model };
+		const opts = { url: pathToFileURL(path.join(repo, "src", "server.mjs")).href, home: inbox, webDir: path.join(repo, "web"), port, config, engine, model, orcaData };
 		const server = spawn([node, "--input-type=module", "-e", `await (${serverMain})(${JSON.stringify(opts)})`], { cwd: root, stdin: inquiryOrca ? "pipe" : "ignore" });
 		launchMode = async (mode) => {
 			server.stdin.write(`${mode}\n`);
@@ -1611,7 +1623,7 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 			const settingsFile = path.join(agent, "settings.json");
 			json(settingsFile, { ...readJson(settingsFile) ?? {}, extensions: [path.join(repo, "extension", "omo-inbox.ts")] });
 			await launchMode("orca");
-			orcaTab = watchOrcaTab(new Set((await orcaTerminals()).map(({ handle }) => handle)));
+			orcaTab = watchOrcaTab(new Set(spawningReceipts()));
 		}
 		const handover = await askChief("launch");
 		assert.deepEqual([handover.ok, handover.speech], [true, `총괄에게 넘겼습니다: ${intent}`]);
