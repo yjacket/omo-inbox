@@ -14,6 +14,7 @@ import {
 	floatTo16kPcm,
 	bytesToBase64,
 } from "../web/live-proto.js";
+import * as proto from "../web/live-proto.js";
 
 test("GPT-Live input transcript delta is a non-final user text", () => {
 	const event = mapOpenAiEvent({ type: "session.input_transcript.delta", delta: "What is", start_ms: 1000, end_ms: 1200 });
@@ -65,8 +66,50 @@ test("a GPT-Live error event carries its code", () => {
 });
 
 test("unmapped GPT-Live events map to an empty array", () => {
-	assert.deepEqual(mapOpenAiEvent({ type: "session.started", session: { id: "live_123" } }), []);
+	assert.deepEqual(mapOpenAiEvent({ type: "session.commentary.appended", start_ms: 1200, end_ms: 1600 }), []);
+	assert.deepEqual(mapOpenAiEvent({ type: "response.event", delegation_id: "d1", event: { type: "response.output_text.delta", delta: "x" } }), []);
 	assert.deepEqual(mapOpenAiEvent(null), []);
+});
+
+test("GPT-Live session.started is the moment it can hear", () => {
+	assert.deepEqual(mapOpenAiEvent({ type: "session.started", session: { id: "live_123" } }), [{ type: "ready" }]);
+});
+
+test("GPT-Live usage keeps only the reported seconds and context ratio", () => {
+	assert.deepEqual(mapOpenAiEvent({ type: "session.usage.updated", usage: { seconds: 12 }, context_window: { usage_ratio: 0.42 } }), [{ type: "usage", seconds: 12, contextRatio: 0.42 }]);
+	assert.deepEqual(mapOpenAiEvent({ type: "session.usage.updated", usage: { seconds: 75 } }), [{ type: "usage", seconds: 75 }]);
+	assert.deepEqual(mapOpenAiEvent({ type: "session.usage.updated", usage: { seconds: "12" }, context_window: { usage_ratio: -1 } }), []);
+});
+
+test("GPT-Live session.closed gives its final usage before the end and keeps its reason", () => {
+	assert.deepEqual(mapOpenAiEvent({ type: "session.closed", reason: "expired", usage: { seconds: 128 } }), [
+		{ type: "usage", seconds: 128 },
+		{ type: "state", state: "ended", reason: "expired" },
+	]);
+	assert.deepEqual(mapOpenAiEvent({ type: "session.closed" }), [{ type: "state", state: "ended" }]);
+});
+
+test("GPT-Live delegated work opens at its delegation or response and ends with its tokens or failure", () => {
+	assert.deepEqual(mapOpenAiEvent({ type: "session.delegation.created", delegation: { id: "d1", type: "delegation", target: "responses" } }), [{ type: "work", id: "d1", open: true }]);
+	for (const type of ["response.created", "response.in_progress"]) {
+		assert.deepEqual(mapOpenAiEvent({ type: "response.event", delegation_id: "d1", event: { type } }), [{ type: "work", id: "d1", open: true }]);
+		assert.deepEqual(mapOpenAiEvent({ type: "response.event", event: { type } }), []);
+	}
+	const completed = { type: "response.completed", response: { usage: { input_tokens: 1200, output_tokens: 34, input_tokens_details: { cached_tokens: 1000 } } } };
+	assert.deepEqual(mapOpenAiEvent({ type: "response.event", delegation_id: "d1", event: completed }), [{ type: "work", id: "d1", open: false, tokens: 1234 }]);
+	assert.deepEqual(mapOpenAiEvent({ type: "response.event", event: { type: "response.completed", response: {} } }), [{ type: "work", id: null, open: false }]);
+	const failed = { type: "response.failed", response: { error: { code: "server_error", message: "x" } } };
+	assert.deepEqual(mapOpenAiEvent({ type: "response.event", delegation_id: "d1", event: failed }), [{ type: "work", id: "d1", open: false, failed: "server_error" }]);
+	assert.deepEqual(mapOpenAiEvent({ type: "response.event", delegation_id: "d1", event: { type: "response.failed" } }), [{ type: "work", id: "d1", open: false, failed: "failed" }]);
+	assert.deepEqual(mapOpenAiEvent({ type: "response.event", delegation_id: "d1", event: { type: "response.incomplete", response: { usage: { input_tokens: 5 } } } }), [{ type: "work", id: "d1", open: false }]);
+});
+
+test("a line said as it is asks GPT-Live through its instructions", () => {
+	assert.deepEqual(proto.openAiSay("처리하지 못했습니다."), { type: "session.instructions.append", delegation_id: null, content: "지금 바로 아래 문장을 그대로 말하고 소유자의 말을 기다리세요.\n처리하지 못했습니다." });
+});
+
+test("Gemini setupComplete is the moment it can hear", () => {
+	assert.deepEqual(mapGeminiMessage({ setupComplete: {} }), [{ type: "ready" }]);
 });
 
 test("openAiToolResult returns exactly two messages in order", () => {

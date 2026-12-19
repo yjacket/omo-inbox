@@ -443,11 +443,27 @@ function handleSendResult(state, effects, event) {
 	emitPersist(state, effects);
 }
 
-// The server's greeting is already stored there, so it is a turn on the screen only, never in the outbox.
-function handleGreeting(state, event) {
+// The server's greeting is already stored there, so it is a turn on the screen only, never in the outbox. It is said
+// only into a quiet talk: the vendor free to speak (`canAnnounce`), nothing owed, claimed, queued or echoing, the owner
+// not speaking. Only a vendor that speaks locally says it (GPT-Live and Gemini have no `say`).
+function handleGreeting(state, effects, event, canAnnounce) {
 	const text = textOf(event.text);
 	if (!text) return;
 	state.turns.push({ seq: null, role: "assistant", via: "greet", text, final: true, interrupted: false, turnId: nextTurnId(state, event.turnId) });
+	const quiet = canAnnounce && state.phase === "listening" && !state.interim && !state.echoOf && !state.claiming && !state.announcements.length && !awaitingReply(state);
+	if (quiet) effects.push({ type: "say", text });
+}
+
+/** The line under the chip for what a paid talk reported using (README "Live voice", Use); `null` parts are left out. */
+export function usageLine({ seconds = null, tokens = null, contextRatio = null }) {
+	const parts = [];
+	if (seconds !== null) {
+		const whole = Math.floor(seconds);
+		parts.push(`음성 ${whole < 60 ? `${whole}초` : `${Math.floor(whole / 60)}분 ${whole % 60}초`}`);
+	}
+	if (tokens !== null) parts.push(`토큰 ${tokens < 1000 ? tokens : `${(tokens / 1000).toFixed(1)}k`}`);
+	if (contextRatio !== null) parts.push(`맥락 ${Math.round(contextRatio * 100)}%`);
+	return parts.join(" · ");
 }
 
 export function inquiryKey({ id, state }) {
@@ -589,7 +605,7 @@ export function reduce(state, event, canAnnounce = true) {
 			handleSendResult(next, effects, event);
 			break;
 		case "greeting":
-			handleGreeting(next, event);
+			handleGreeting(next, effects, event, canAnnounce);
 			break;
 		case "chief_item":
 			offer = chiefItem(next, effects, event);

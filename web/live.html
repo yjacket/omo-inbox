@@ -146,6 +146,8 @@
 		.back:hover { color: var(--ink); }
 		h1 { font-size: var(--fs-row); font-weight: 700; line-height: 1.35; letter-spacing: -0.01em; }
 		.band { grid-column: 1 / -1; display: flex; align-items: center; gap: var(--s2); min-width: 0; }
+		/* what a paid talk reported using, one quiet line under the state */
+		.usage { grid-column: 1 / -1; font-size: var(--fs-cap); line-height: 1.4; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 		/* the state: one box in every state; its mark is a dot, and a square while a tap cuts the reply */
 		.phase {
 			display: inline-flex;
@@ -465,6 +467,7 @@
 			}
 			.top { grid-template-columns: auto minmax(0, 1fr) auto; padding: var(--s2) var(--gutter); }
 			.band { grid-column: 3; }
+			.usage { grid-column: 3; justify-self: end; }
 			.vendor { margin-left: 0; }
 			h1 { font-size: var(--fs-title); line-height: 1.2; }
 			.side { max-block-size: none; border-bottom: 0; border-left: 1px solid var(--line); }
@@ -489,6 +492,7 @@
 				<button type="button" class="phase" id="phase" data-phase="idle" disabled><span class="mark" aria-hidden="true"></span><span id="phaseText">대기 중</span></button>
 				<span class="chip chip-ended vendor" id="vendor" hidden></span>
 			</div>
+			<p class="usage" id="usage" hidden></p>
 		</header>
 		<aside class="side" aria-label="주제와 받는 이">
 			<section class="fold" id="topic" hidden>

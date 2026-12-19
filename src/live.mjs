@@ -47,6 +47,7 @@ const SPEECH = {
 	done: "처리했습니다.",
 	nothing: "새로 전할 것이 없습니다.",
 	failed: "처리하지 못했습니다.",
+	listening: "말씀하세요.",
 };
 
 const REPLY_FORMAT = "[출력 지시] 위 대화에 직접 답하지 말고 반드시 JSON 객체 하나를 작성하세요. 첫 글자부터 {\"say\":\" 로 시작하세요.";
@@ -393,11 +394,12 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return org.exists() ? org.query.state() : null;
 	}
 
-	async function factsFor(state, vendor, liveModel) {
+	async function factsFor(convId, state, vendor, liveModel) {
 		const { voice, tz } = policy();
 		const runtime = { vendor, liveModel, paid: paidOf(state) };
 		if (!liveModel) runtime.brain = { model: voice.brain.models[0], thinking: voice.brain.thinking };
-		return liveFacts({ state: await orgState(), runtime, timing: state.timing ?? null, nowMs: now(), tz });
+		const lastAnswer = org.exists() ? await relay.lastAnswer(convId) : null;
+		return liveFacts({ state: await orgState(), runtime, timing: state.timing ?? null, nowMs: now(), tz, lastAnswer });
 	}
 
 	function newEntry(convId, vendor, maxSessionMin) {
@@ -586,7 +588,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			case "ask_chief":
 				return relay.ask(convId, id, args.intent);
 			case "chief_status":
-				return relay.status();
+				return relay.status(convId);
 			case "org_status": {
 				const status = await org.query.state();
 				const open = Object.entries(status.counts ?? {}).filter(([key]) => key !== "done" && key !== "cancelled").reduce((sum, [, count]) => sum + count, 0);
@@ -808,7 +810,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			const { limits } = current;
 			if (!PAID.includes(vendor)) return { vendor, limits };
 			const liveModel = models()[vendor];
-			const instructions = dictation === true ? "Listen and transcribe only. Do not answer or call any tools." : [voiceText(), await factsFor(state, vendor, liveModel), await resumeBlock(convId, state)].filter(Boolean).join("\n\n");
+			const instructions = dictation === true ? "Listen and transcribe only. Do not answer or call any tools." : [voiceText(), await factsFor(convId, state, vendor, liveModel), await resumeBlock(convId, state)].filter(Boolean).join("\n\n");
 			const key = keys()[KEY_OF[vendor]];
 			let answer;
 			try {
@@ -911,7 +913,7 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 			const timing = { waitMs: now() - calledAt, modelMs: 0, calls: 0 };
 			const block = await resumeBlock(convId, state, new Set([turnId, ...carry.map((entry) => entry.turnId)]));
 			// A talk that never chose a vendor came in as typed text.
-			const facts = await factsFor(state, state.vendor ?? "text");
+			const facts = await factsFor(convId, state, state.vendor ?? "text");
 			record(convId, { turnId, role: "owner", via: "text", text, final: true });
 			const said = [...carry.map((entry) => entry.text), text].join(" ");
 			const answer = { ...await brain(convId, state, turnId, said, [facts, block], timing), draft: state.draft };
@@ -926,14 +928,14 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return work;
 	}
 
-	/** What the chief says first: nothing when the talk had a turn in the last GREET_QUIET_MS. */
+	/** What the chief says first: only that it listens when the talk had a turn in the last GREET_QUIET_MS. */
 	function greet({ convId }) {
 		return serial(convId, async () => {
 			// Enqueue startup even for a silent greeting, without making the greeting wait on it.
 			Promise.resolve().then(() => model.warm?.(brainRequest())).catch(() => {});
 			const turns = readTurns(convId);
-			if (turns.some((line) => now() - line.at < GREET_QUIET_MS)) return { say: "" };
-			const say = speak(greetingText({ state: await orgState() }));
+			const recent = turns.some((line) => now() - line.at < GREET_QUIET_MS);
+			const say = recent ? SPEECH.listening : speak(greetingText({ state: await orgState() }));
 			const n = turns.filter((line) => line.via === "greet").length + 1;
 			record(convId, { turnId: `${convId}-g${n}`, role: "assistant", via: "greet", text: say, final: true });
 			return { say };

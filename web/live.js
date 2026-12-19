@@ -4,7 +4,7 @@
  * HTML. A button locks before its first await, so a double tap acts once. The conversation outlives the
  * page: its id and its outbox are kept in the browser, its turns on the server.
  */
-import { initialState, reduce } from "./live-core.js";
+import { initialState, reduce, usageLine } from "./live-core.js";
 import { cardDictation, cardVendorInput, createVendor, stopCardDictation } from "./live-vendors.js";
 
 const POST_HEADERS = { "content-type": "application/json", "x-inbox": "1" };
@@ -43,6 +43,13 @@ const PHASE_LABEL = {
 	offline: "오프라인",
 };
 const RUNNING = new Set(["listening", "speaking", "thinking"]);
+// These states add their seconds once they last COUNT_FROM_MS: a wait the owner can see the length of.
+const COUNTED = new Set(["connecting", "thinking"]);
+const COUNT_FROM_MS = 3000;
+const SECOND_MS = 1000;
+// Telemetry keeps ids and enums only: a vendor's reason or code outside this shape is recorded as "other".
+const TELEMETRY_VALUE = /^[a-z0-9_.-]{1,64}$/;
+const telemetryValue = (value) => (TELEMETRY_VALUE.test(String(value)) ? String(value) : "other");
 const MIC_REFUSED = new Set(["not-allowed", "service-not-allowed", "audio-capture", "NotAllowedError", "NotFoundError", "NotReadableError", "SecurityError"]);
 const EFFECT_LABEL = { spend: "돈을 씀", irreversible: "되돌릴 수 없음", public: "외부로 나감" };
 const MISSING_LABEL = { to: "받는 이 없음", title: "제목 없음", body: "내용 없음" };
@@ -54,7 +61,7 @@ const SENDING_TEXT = "보내는 중";
 
 const els = Object.fromEntries(
 	[
-		"phase", "phaseText", "vendor", "fallbackNote", "topic", "topicHead", "topicRoot", "topicSum", "topicBody", "rosterHead", "rosterSum", "rosterBody",
+		"phase", "phaseText", "vendor", "usage", "fallbackNote", "topic", "topicHead", "topicRoot", "topicSum", "topicBody", "rosterHead", "rosterSum", "rosterBody",
 		"room", "log", "empty", "notice", "retry", "draft", "draftSay", "draftFlags", "draftBody", "draftFacts", "draftStatus", "draftSend",
 		"draftEdit", "draftCancel", "talk", "compose", "text", "send", "sheet", "sheetForm", "sheetTitle", "sheetLines", "sheetFields",
 		"sheetStatus", "sheetOk", "sheetClose",
@@ -93,6 +100,14 @@ let pocketLocked = false;
 let voiceOffered = localStorage.getItem(VOICE_KEY) !== "0";
 let holdTimer = null;
 let vendorKind = null;
+// The vendor has delegated work open (GPT-Live's tool model): the chip shows 생각 중 while it listens.
+let vendorBusy = false;
+// What the latest vendor run reported using, and that run: its final use may come after it ended.
+let use = null;
+let useFrom = null;
+let shownName = null;
+let shownSince = 0;
+let phaseTicker = null;
 let unsubscribe = null;
 let run = 0;
 let starting = false;
@@ -278,6 +293,9 @@ function runEffect(effect) {
 		case "speak_stop":
 			if (vendor) vendor.interrupt();
 			return;
+		case "say":
+			if (vendor) vendor.say(effect.text);
+			return;
 		case "reconnect":
 			restart();
 			return;
@@ -380,8 +398,9 @@ async function sendText({ turnId, text }) {
 	dispatch({ type: "send_result", turnId, ok });
 }
 
-/** The chief's first words of a talk: stored by the server, shown here and said by the vendor. */
+/** The chief's first words of a talk: stored by the server, shown here and, into a quiet talk, said by the vendor run that asked for them. */
 async function greet() {
+	const target = vendor;
 	let say = "";
 	try {
 		const res = await inOrder(() => postJson("/api/live/greet", { convId }, AbortSignal.timeout(POST_TIMEOUT_MS)));
@@ -391,11 +410,11 @@ async function greet() {
 		console.error("live: greeting failed", error);
 		return;
 	}
-	if (!say || !vendor) return;
+	// A greeting that comes back after its run ended or was replaced is for no one.
+	if (!say || vendor === null || vendor !== target) return;
 	const turnId = `${convId}-greet-${randomId()}`;
 	posted.add(turnId);
 	dispatch({ type: "greeting", text: say, turnId });
-	vendor.say(say);
 }
 
 // Store earlier turns before running a tool.
@@ -544,24 +563,25 @@ async function chooseVendor() {
 	return { ...choice, vendor: kind };
 }
 
-/** Every vendor run ends here, a failed start too, so each is reported exactly once. */
-function vendorEnded() {
+/** Every vendor run ends here, a failed start too, so each is reported exactly once, with why it ended. */
+function vendorEnded(why) {
 	// The server's metering of the session ends here, with or without an organization.
 	void leave("/api/live/end", { convId });
-	telemetry("live.session_ended", { to: vendorKind, measures: { minutes: Math.round(((Date.now() - vendorSince) / MINUTE_MS) * 100) / 100 } });
+	telemetry("live.session_ended", { to: vendorKind, reason: telemetryValue(why), measures: { minutes: Math.round(((Date.now() - vendorSince) / MINUTE_MS) * 100) / 100 } });
 }
 
-function releaseVendor() {
-	if (vendor) vendorEnded();
+function releaseVendor(why) {
+	if (vendor) vendorEnded(why);
 	stopWatch();
 	vendor = null;
+	vendorBusy = false;
 	if (unsubscribe) unsubscribe();
 	unsubscribe = null;
 }
 
 function dropVendor() {
 	const old = vendor;
-	releaseVendor();
+	releaseVendor("stop");
 	if (old) old.stop().catch((error) => console.error("live: vendor stop failed", error));
 }
 
@@ -590,6 +610,14 @@ async function startVendor(kind) {
 	const created = createVendor(choice.vendor, vendorDeps());
 	vendor = created;
 	vendorSince = Date.now();
+	use = null;
+	useFrom = created;
+	// Kept past the run's end: a closing GPT-Live still brings its final use.
+	created.on((event) => {
+		if (event.type !== "usage" || useFrom !== created) return;
+		use = event;
+		renderBand();
+	});
 	// Before the start: the server refuses a paid session that nobody watches.
 	if (choice.vendor !== "text") void watchVendor(choice.vendor);
 	unsubscribe = created.on((event) => {
@@ -849,15 +877,28 @@ pocket.addEventListener("close", () => {
 });
 
 function onVendorEvent(event) {
+	if (event.type === "usage") return;
+	if (event.type === "working") {
+		vendorBusy = event.busy;
+		render();
+		return;
+	}
 	if (event.type === "error") {
 		if (MIC_REFUSED.has(event.code)) micRefused = true;
-		else console.error("live: vendor error", event.code);
+		else {
+			console.error("live: vendor error", event.code);
+			// A start that fails is told by the notice and the fallback line; an error of a running talk gets its own line.
+			if (listened) {
+				log.push({ kind: "sys", text: `${VENDOR_LABEL[vendorKind]} 오류: ${event.code}` });
+				telemetry("live.vendor_error", { to: vendorKind, reason: telemetryValue(event.code) });
+			}
+		}
 		render();
 		return;
 	}
 	if (event.type === "state") {
 		if (RUNNING.has(event.state)) listened = true;
-		if (event.state === "ended") releaseVendor();
+		if (event.state === "ended") releaseVendor(event.reason ?? "lost");
 	}
 	dispatch({ type: "tick", nowMs: Date.now() });
 	dispatch({ type: "vendor", event, paid: PAID.has(vendorKind) });
@@ -1233,7 +1274,7 @@ function rosterNodes(own) {
 function shownPhase() {
 	if (offline) return "offline";
 	if (micRefused) return "blocked";
-	if (conversationOn() && state.pendingTools.length > 0) return "thinking";
+	if (conversationOn() && (state.pendingTools.length > 0 || (vendorBusy && state.phase === "listening"))) return "thinking";
 	if (state.phase === "ended" && startFailed) return "idle";
 	if (state.phase === "listening" && vendorKind === "text") return "typing";
 	return state.phase;
@@ -1243,7 +1284,20 @@ function renderBand() {
 	const shown = shownPhase();
 	const on = conversationOn();
 	els.phase.dataset.phase = shown;
-	els.phaseText.textContent = PHASE_LABEL[shown];
+	if (shown !== shownName) {
+		shownName = shown;
+		shownSince = Date.now();
+	}
+	const waited = Date.now() - shownSince;
+	const counted = COUNTED.has(shown);
+	els.phaseText.textContent = counted && waited >= COUNT_FROM_MS ? `${PHASE_LABEL[shown]} ${Math.floor(waited / SECOND_MS)}초` : PHASE_LABEL[shown];
+	if (counted && phaseTicker === null) phaseTicker = setInterval(renderBand, SECOND_MS);
+	else if (!counted && phaseTicker !== null) {
+		clearInterval(phaseTicker);
+		phaseTicker = null;
+	}
+	els.usage.hidden = use === null;
+	els.usage.textContent = use === null ? "" : usageLine(use);
 	els.phase.disabled = !(vendor && RUNNING.has(state.phase));
 	if (shown === "speaking") els.phase.setAttribute("aria-label", "말하는 중, 답 끊기");
 	else els.phase.removeAttribute("aria-label");
