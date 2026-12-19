@@ -788,7 +788,7 @@ pi.events.on("inbox:action", (event) => {
 - The `org_overview` tool puts a `팀` card with the roster on screen.
 - GPT-Live and Gemini are ready, and the chip turns from `연결 중` to `듣는 중`, only when they can hear: GPT-Live at its `session.started` event or its first transcript, whichever comes first, Gemini at its `setupComplete` message. Browser speech turns to `듣는 중` as soon as it asks the browser to start recognition.
 - When the vendor of a talk the owner started first gets ready, the chief greets: its name, plus a paused organization or the number of waiting decisions; when the conversation had a turn in the last 10 minutes the greeting is only `말씀하세요.`. The server stores it as the greeting turn and the page shows it. Browser speech also says it, but only into a quiet talk: nothing playing, no words of the owner being recognized, no chief answer being claimed or waiting to be said, and no transcript of earlier speech expected. GPT-Live and Gemini only show it. A vendor started again by itself (a reconnect, or a talk woken after an idle end) doesn't greet, and a greeting that comes back from the server after its vendor run ended or was replaced is neither shown nor said.
-- While GPT-Live hands work to its tool model (from `session.delegation.created`, or a nested `response.created` or `response.in_progress`, until that delegation's nested `response.completed`, `response.failed` or `response.incomplete`), the chip shows `생각 중` whenever it isn't speaking. A nested `response.failed` adds the line `GPT-Live 오류: <code>` (its `error.code`, else `failed`) and GPT-Live gets `session.instructions.append` asking it to say `처리하지 못했습니다.`.
+- While GPT-Live hands work to its tool model (from `session.delegation.created`, or a nested `response.created` or `response.in_progress`, until that delegation's nested `response.completed`, `response.failed` or `response.incomplete`), the chip shows `생각 중` whenever it isn't speaking. A nested `response.failed` adds the line `GPT-Live 오류: <code>` (its `error.code`, else `failed`).
 - Turns that queue up while one is being answered are merged: the earlier ones get no reply (`merged: true`), and the last one is answered once with all their text.
 - A spoken turn the page couldn't send within 60 seconds is never sent.
 - The resume block given to the brain holds only turns from the last 30 minutes.
@@ -1097,7 +1097,6 @@ Browser QA for live voice and the organization: `bun qa/live-qa.mjs` (port 4406)
 - The web can't keep the microphone after the screen is really off.
 - Chrome on Android has no continuous keyless recognition.
 - With GPT-Live or Gemini the chief's greeting is shown but not spoken.
-- GPT-Live says the failure line as it is asked, but the model may word it its own way.
 - Browser speech keeps one copy when a sentence begins with the whole sentence said just before it without a pause. When the recognizer reports a corrected sentence as a second result, both are kept.
 - A real voice vendor needs the owner's key.
 - Keyless recognition sends audio to the browser vendor's speech service, and the Gemini free tier may use content to improve products.

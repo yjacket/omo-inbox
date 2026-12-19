@@ -788,7 +788,7 @@ pi.events.on("inbox:action", (event) => {
 - `org_overview` 도구는 명단이 담긴 `팀` 카드를 화면에 띄웁니다.
 - GPT-Live와 Gemini는 들을 수 있을 때에만 준비된 것으로 치고, 그때 칩이 `연결 중`에서 `듣는 중`으로 바뀝니다: GPT-Live는 `session.started` 이벤트와 첫 받아 적기 중 먼저 오는 것, Gemini는 `setupComplete` 메시지입니다. 브라우저 음성은 브라우저에 인식 시작을 요청하자마자 `듣는 중`이 됩니다.
 - 주인이 시작한 대화의 업체가 처음 준비되면 총괄이 인사합니다: 이름과 함께, 조직이 멈췄거나 결정이 기다리면 그것을 말합니다. 최근 10분 안에 턴이 있던 대화의 인사는 `말씀하세요.`뿐입니다. 서버가 인사 턴으로 저장하고 페이지가 보입니다. 브라우저 음성은 소리로도 말하되 조용한 대화에만 말합니다: 나오는 소리가 없고, 알아듣는 중인 주인의 말이 없고, 예약 중이거나 말할 차례를 기다리는 총괄의 답이 없고, 앞서 말한 것의 받아 적기를 기다리지 않을 때입니다. GPT-Live와 Gemini는 보이기만 합니다. 스스로 다시 시작한 업체(다시 연결, 유휴 종료 뒤 깨운 대화)는 인사하지 않고, 그 업체 실행이 끝나거나 바뀐 뒤에 서버에서 돌아온 인사는 보이지도 말하지도 않습니다.
-- GPT-Live가 도구 처리 모델에 일을 넘긴 동안(`session.delegation.created`, 또는 안에 담긴 `response.created`나 `response.in_progress`부터 그 위임의 안에 담긴 `response.completed`, `response.failed`, `response.incomplete`까지) 말하고 있지 않으면 칩은 `생각 중`입니다. 안에 담긴 `response.failed`가 오면 `GPT-Live 오류: <코드>`(그 `error.code`, 없으면 `failed`) 줄이 더해지고, GPT-Live에는 `처리하지 못했습니다.`를 말하라는 `session.instructions.append`가 갑니다.
+- GPT-Live가 도구 처리 모델에 일을 넘긴 동안(`session.delegation.created`, 또는 안에 담긴 `response.created`나 `response.in_progress`부터 그 위임의 안에 담긴 `response.completed`, `response.failed`, `response.incomplete`까지) 말하고 있지 않으면 칩은 `생각 중`입니다. 안에 담긴 `response.failed`가 오면 `GPT-Live 오류: <코드>`(그 `error.code`, 없으면 `failed`) 줄이 더해집니다.
 - 답하는 동안 쌓인 턴은 합칩니다: 앞의 턴은 답을 받지 않고(`merged: true`), 마지막 턴이 모든 글을 모아 한 번 답을 받습니다.
 - 60초 안에 보내지 못한 말 턴은 보내지 않습니다.
 - 두뇌에 주는 이어 가기 블록에는 최근 30분의 턴만 들어갑니다.
@@ -1097,7 +1097,6 @@ Inbox 페이지 브라우저 QA: `bun qa/inbox-qa.mjs`(포트 4394)도 같은 �
 - 화면이 정말 꺼지면 웹은 마이크를 유지할 수 없습니다.
 - Android Chrome에는 키 없는 연속 인식이 없습니다.
 - GPT-Live나 Gemini에서는 총괄의 인사가 글자로만 보이고 소리로 나오지 않습니다.
-- GPT-Live는 실패 문장을 시킨 대로 말하지만, 모델이 단어를 바꿀 수 있습니다.
 - 브라우저 음성은 쉬지 않고 이어 말한 문장이 바로 앞 문장 전체로 시작하면 앞 문장을 한 번만 남깁니다. 인식기가 고친 문장을 두 번째 결과로 보내면 둘 다 남습니다.
 - 실제 음성 업체는 주인의 키가 필요합니다.
 - 키 없는 인식은 소리를 브라우저 업체의 음성 서비스로 보내고, Gemini 무료 등급은 내용을 제품 개선에 쓸 수 있습니다.

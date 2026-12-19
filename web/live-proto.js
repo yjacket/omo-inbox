@@ -4,8 +4,6 @@
  */
 
 export const CHIEF_ANSWER_PREFIX = "[총괄의 답] ";
-// What GPT-Live is asked to say as it is (the failure line) starts with this request.
-export const SAY_AS_IS = "지금 바로 아래 문장을 그대로 말하고 소유자의 말을 기다리세요.\n";
 const WORK_OPEN = new Set(["response.created", "response.in_progress"]);
 const WORK_DONE = new Set(["response.completed", "response.failed", "response.incomplete"]);
 const PCM_RATE = 16000;
@@ -101,10 +99,6 @@ export function openAiToolResult(callId, result) {
 
 export function openAiTypedText(text) {
 	return { type: "session.thinking.append", delegation_id: null, content: text };
-}
-
-export function openAiSay(text) {
-	return { type: "session.instructions.append", delegation_id: null, content: SAY_AS_IS + text };
 }
 
 export function openAiAnnouncement(text) {

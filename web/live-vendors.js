@@ -7,7 +7,6 @@ import {
 	openAiToolResult,
 	openAiTypedText,
 	openAiAnnouncement,
-	openAiSay,
 	mapGeminiMessage,
 	geminiToolResponse,
 	geminiText,
@@ -23,7 +22,6 @@ const REPLY_QUIET_MS = 1500;
 const SPEECH_PAUSE_MS = 1500;
 // How long a GPT-Live asked to close keeps its channel for session.closed and the final use.
 const CLOSE_WAIT_MS = 3000;
-const FAILED_LINE = "처리하지 못했습니다.";
 const GEMINI_OUTPUT_RATE = 24000;
 const SOCKET_OPEN = 1;
 const PCM_PROCESSOR = "live-pcm";
@@ -536,10 +534,7 @@ function openAiLive(deps, out) {
 		if (open) working.add(id);
 		else working.delete(id);
 		if (tokens !== undefined) addTokens(tokens);
-		if (failed !== undefined) {
-			out.emit({ type: "error", code: failed });
-			send(openAiSay(FAILED_LINE));
-		}
+		if (failed !== undefined) out.emit({ type: "error", code: failed });
 		if (busy !== working.size > 0) out.emit({ type: "working", busy: working.size > 0 });
 	}
 

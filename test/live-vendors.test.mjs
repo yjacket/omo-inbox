@@ -543,13 +543,13 @@ test("openai-live is working until every delegation it opened ends and sums the 
 	]);
 });
 
-test("openai-live turns a failed delegated response into an error and asks GPT-Live to say the failure line", async () => {
+test("openai-live turns a failed delegated response into an error and sends GPT-Live nothing", async () => {
 	const { events, channel } = await startOpenAi();
 	channel.receive({ type: "session.started" });
 	channel.receive({ type: "session.delegation.created", delegation: { id: "d1" } });
 	channel.receive({ type: "response.event", delegation_id: "d1", event: { type: "response.failed", response: { error: { code: "server_error" } } } });
 	assert.deepEqual(events.filter((event) => event.type === "error"), [{ type: "error", code: "server_error" }]);
-	assert.deepEqual(channel.sent, [proto.openAiSay("처리하지 못했습니다.")]);
+	assert.deepEqual(channel.sent, []);
 	assert.deepEqual(events.filter((event) => event.type === "working").at(-1), { type: "working", busy: false });
 });
 
