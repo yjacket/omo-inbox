@@ -102,8 +102,6 @@ let holdTimer = null;
 let vendorKind = null;
 // The vendor has delegated work open (GPT-Live's tool model): the chip shows 생각 중 while it listens.
 let vendorBusy = false;
-// How often the running vendor connected anew by itself (Gemini after goAway or a dropped socket).
-let reconnects = 0;
 // What the latest vendor run reported using, and that run: its final use may come after it ended.
 let use = null;
 let useFrom = null;
@@ -400,28 +398,23 @@ async function sendText({ turnId, text }) {
 	dispatch({ type: "send_result", turnId, ok });
 }
 
-/**
- * The chief's first words of a talk, said by the vendor run that asked for them. A vendor that transcribes its own speech
- * stores the greeting it says as its reply, so the server keeps it only for the others.
- */
+/** The chief's first words of a talk: stored by the server, shown here and, into a quiet talk, said by the vendor run that asked for them. */
 async function greet() {
 	const target = vendor;
-	const connection = reconnects;
-	const transcribed = target?.echoesAnnouncements === true;
 	let say = "";
 	try {
-		const res = await inOrder(() => postJson("/api/live/greet", transcribed ? { convId, store: false } : { convId }, AbortSignal.timeout(POST_TIMEOUT_MS)));
+		const res = await inOrder(() => postJson("/api/live/greet", { convId }, AbortSignal.timeout(POST_TIMEOUT_MS)));
 		if (!res.ok) throw new Error(`HTTP ${res.status}`);
 		say = (await res.json()).say;
 	} catch (error) {
 		console.error("live: greeting failed", error);
 		return;
 	}
-	// A greeting that comes back after its run ended, was replaced or connected anew is for no one.
-	if (!say || vendor === null || vendor !== target || reconnects !== connection) return;
+	// A greeting that comes back after its run ended or was replaced is for no one.
+	if (!say || vendor === null || vendor !== target) return;
 	const turnId = `${convId}-greet-${randomId()}`;
 	posted.add(turnId);
-	dispatch({ type: "greeting", text: say, turnId, transcribed });
+	dispatch({ type: "greeting", text: say, turnId });
 }
 
 // Store earlier turns before running a tool.
@@ -905,7 +898,6 @@ function onVendorEvent(event) {
 	}
 	if (event.type === "state") {
 		if (RUNNING.has(event.state)) listened = true;
-		if (event.state === "reconnecting") reconnects += 1;
 		if (event.state === "ended") releaseVendor(event.reason ?? "lost");
 	}
 	dispatch({ type: "tick", nowMs: Date.now() });

@@ -447,17 +447,14 @@ function handleSendResult(state, effects, event) {
 	emitPersist(state, effects);
 }
 
-// The greeting is said only into a quiet talk: the vendor free to speak (`canAnnounce`), nothing owed, claimed, queued or
-// echoing, the owner not speaking. A vendor that transcribes its own speech shows a greeting it says through that
-// transcript, which is then its reply like any other; any other greeting is a turn on the screen only, never in the
-// outbox, since the server stored it.
+// The server's greeting is already stored there, so it is a turn on the screen only, never in the outbox. It is said
+// only into a quiet talk: the vendor free to speak (`canAnnounce`), nothing owed, claimed, queued or echoing, the owner
+// not speaking. Only a vendor that speaks locally says it (GPT-Live and Gemini have no `say`).
 function handleGreeting(state, effects, event, canAnnounce) {
 	const text = textOf(event.text);
 	if (!text) return;
+	state.turns.push({ seq: null, role: "assistant", via: "greet", text, final: true, interrupted: false, turnId: nextTurnId(state, event.turnId) });
 	const quiet = canAnnounce && state.phase === "listening" && !state.interim && !state.echoOf && !state.claiming && !state.announcements.length && !awaitingReply(state);
-	if (!quiet || !event.transcribed) {
-		state.turns.push({ seq: null, role: "assistant", via: "greet", text, final: true, interrupted: false, turnId: nextTurnId(state, event.turnId) });
-	}
 	if (quiet) effects.push({ type: "say", text });
 }
 

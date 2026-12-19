@@ -517,19 +517,13 @@ test("openai-live listens only from session.started, or from a transcript that c
 	assert.deepEqual(second.events.map((event) => event.type === "state" ? event.state : event.type), ["connecting", "listening", "user_text"]);
 });
 
-test("openai-live says a line through its instructions, never in card dictation or after it ended", async () => {
+test("openai-live and gemini-live never say a greeting themselves", async () => {
 	const { vendor, channel } = await startOpenAi();
 	vendor.say("단비입니다.");
-	assert.deepEqual(channel.sent, [proto.openAiSay("단비입니다.")]);
-	await vendor.stop();
-	vendor.say("다시");
-	assert.equal(channel.sent.at(-1).type, "session.close");
-	const card = createVendor("openai-live", openAiDeps(fakeFetch({ "/api/live/session": { status: 200, body: { vendor: "openai-live", sdp: "answer-sdp", limits: LIMITS } } })));
-	await card.start({ convId: "card-test", dictation: true });
-	const cardChannel = FakePeer.last.channels[0];
-	cardChannel.open();
-	card.say("단비입니다.");
-	assert.deepEqual(cardChannel.sent, []);
+	assert.deepEqual(channel.sent, []);
+	const gemini = await startGemini();
+	gemini.vendor.say("단비입니다.");
+	assert.deepEqual(FakeSocket.all[0].sent.slice(1), []);
 });
 
 test("openai-live is working until every delegation it opened ends and sums the delegated tokens into its use", async () => {
@@ -673,17 +667,12 @@ test("gemini-live posts convId and kind, opens the socket with the token and sen
 	assert.deepEqual(Object.keys(socket.sent[0]), ["setup"]);
 });
 
-test("gemini-live listens only from setupComplete and says a line as a user turn", async () => {
-	const { vendor, events } = await startGemini();
+test("gemini-live listens only from setupComplete", async () => {
+	const { events } = await startGemini();
 	const socket = FakeSocket.all[0];
 	assert.equal(events.some((event) => event.state === "listening"), false);
 	socket.receive({ setupComplete: {} });
 	assert.deepEqual(events.map((event) => event.state), ["connecting", "listening"]);
-	vendor.say("단비입니다.");
-	assert.deepEqual(socket.sent.slice(1), [proto.geminiSay("단비입니다.")]);
-	await vendor.stop();
-	vendor.say("다시");
-	assert.deepEqual(socket.sent.slice(1), [proto.geminiSay("단비입니다.")]);
 });
 
 test("gemini-live announces once only on an open socket in a running talk", async () => {

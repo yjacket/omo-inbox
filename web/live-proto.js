@@ -4,7 +4,7 @@
  */
 
 export const CHIEF_ANSWER_PREFIX = "[총괄의 답] ";
-// What a paid vendor is asked to say as it is (the greeting, the failure line) starts with this request.
+// What GPT-Live is asked to say as it is (the failure line) starts with this request.
 export const SAY_AS_IS = "지금 바로 아래 문장을 그대로 말하고 소유자의 말을 기다리세요.\n";
 const WORK_OPEN = new Set(["response.created", "response.in_progress"]);
 const WORK_DONE = new Set(["response.completed", "response.failed", "response.incomplete"]);
@@ -156,10 +156,6 @@ export function geminiText(text) {
 export function geminiAnnouncement(text) {
 	const turns = [{ role: "user", parts: [{ text: CHIEF_ANSWER_PREFIX + text }] }];
 	return { clientContent: { turns, turnComplete: true } };
-}
-
-export function geminiSay(text) {
-	return { clientContent: { turns: [{ role: "user", parts: [{ text: SAY_AS_IS + text }] }], turnComplete: true } };
 }
 
 export function geminiInterrupt() {

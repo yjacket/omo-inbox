@@ -928,21 +928,16 @@ export function createLive({ home, now, fetchImpl, keys, config, env, policy, or
 		return work;
 	}
 
-	/**
-	 * What the chief says first: only that it listens when the talk had a turn in the last GREET_QUIET_MS. `store: false`
-	 * leaves it unrecorded, for a vendor that stores its own transcript of it.
-	 */
-	function greet({ convId, store }) {
+	/** What the chief says first: only that it listens when the talk had a turn in the last GREET_QUIET_MS. */
+	function greet({ convId }) {
 		return serial(convId, async () => {
 			// Enqueue startup even for a silent greeting, without making the greeting wait on it.
 			Promise.resolve().then(() => model.warm?.(brainRequest())).catch(() => {});
 			const turns = readTurns(convId);
 			const recent = turns.some((line) => now() - line.at < GREET_QUIET_MS);
 			const say = recent ? SPEECH.listening : speak(greetingText({ state: await orgState() }));
-			if (store !== false) {
-				const n = turns.filter((line) => line.via === "greet").length + 1;
-				record(convId, { turnId: `${convId}-g${n}`, role: "assistant", via: "greet", text: say, final: true });
-			}
+			const n = turns.filter((line) => line.via === "greet").length + 1;
+			record(convId, { turnId: `${convId}-g${n}`, role: "assistant", via: "greet", text: say, final: true });
 			return { say };
 		});
 	}

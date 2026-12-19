@@ -104,10 +104,8 @@ test("GPT-Live delegated work opens at its delegation or response and ends with 
 	assert.deepEqual(mapOpenAiEvent({ type: "response.event", delegation_id: "d1", event: { type: "response.incomplete", response: { usage: { input_tokens: 5 } } } }), [{ type: "work", id: "d1", open: false }]);
 });
 
-test("a line said as it is asks GPT-Live through its instructions and Gemini through a user turn", () => {
-	const ask = "지금 바로 아래 문장을 그대로 말하고 소유자의 말을 기다리세요.\n단비입니다.";
-	assert.deepEqual(proto.openAiSay("단비입니다."), { type: "session.instructions.append", delegation_id: null, content: ask });
-	assert.deepEqual(proto.geminiSay("단비입니다."), { clientContent: { turns: [{ role: "user", parts: [{ text: ask }] }], turnComplete: true } });
+test("a line said as it is asks GPT-Live through its instructions", () => {
+	assert.deepEqual(proto.openAiSay("처리하지 못했습니다."), { type: "session.instructions.append", delegation_id: null, content: "지금 바로 아래 문장을 그대로 말하고 소유자의 말을 기다리세요.\n처리하지 못했습니다." });
 });
 
 test("Gemini setupComplete is the moment it can hear", () => {

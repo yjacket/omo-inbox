@@ -12,7 +12,6 @@ import {
 	geminiToolResponse,
 	geminiText,
 	geminiAnnouncement,
-	geminiSay,
 	geminiInterrupt,
 	geminiAudio,
 	floatTo16kPcm,
@@ -678,9 +677,6 @@ function openAiLive(deps, out) {
 			}
 			return send(openAiTypedText(text));
 		},
-		say(text) {
-			if (!done && !dictation) send(openAiSay(text));
-		},
 		announce(text) {
 			if (done || dictation || !send(openAiAnnouncement(text))) return false;
 			if (gate) {
@@ -866,9 +862,6 @@ function geminiLive(deps, out) {
 		async sendText(text) {
 			gated = false;
 			return send(geminiText(text));
-		},
-		say(text) {
-			if (!done && !dictation && send(geminiSay(text))) gated = false;
 		},
 		announce(text) {
 			if (done || dictation || !send(geminiAnnouncement(text))) return false;

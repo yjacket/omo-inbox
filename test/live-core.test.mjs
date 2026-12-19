@@ -747,28 +747,18 @@ function paidTrace() {
 	return { step, wire, reply, send, posts, posted, log, get turns() { return state.turns; } };
 }
 
-test("a greeting said by a vendor that transcribes its speech is shown and posted once, through that transcript", () => {
-	const trace = paidTrace();
-	const { step, reply, posts } = trace;
-	trace.posted.add("conv-1-greet");
-	assert.deepEqual(only(step({ type: "greeting", text: "단비입니다.", turnId: "conv-1-greet", transcribed: true }), "say"), [{ type: "say", text: "단비입니다." }]);
-	assert.deepEqual(trace.turns, []);
-	reply("단비입니다.");
-	assert.deepEqual(trace.turns.map((turn) => [turn.via, turn.text]), [["vendor", "단비입니다."]]);
-	assert.deepEqual(posts, ["단비입니다."]);
-	assert.equal(trace.log.length, 1);
-});
-
-test("a greeting from a vendor that doesn't transcribe is a turn of its own, stored by the server and said", () => {
+test("a greeting is a turn of its own, stored by the server and never posted; a reply after it is the vendor's own", () => {
 	const trace = paidTrace();
 	trace.posted.add("conv-1-greet");
-	assert.deepEqual(only(trace.step({ type: "greeting", text: "단비입니다.", turnId: "conv-1-greet", transcribed: false }), "say"), [{ type: "say", text: "단비입니다." }]);
+	assert.deepEqual(only(trace.step({ type: "greeting", text: "단비입니다.", turnId: "conv-1-greet" }), "say"), [{ type: "say", text: "단비입니다." }]);
 	assert.deepEqual(trace.turns.map((turn) => [turn.via, turn.turnId]), [["greet", "conv-1-greet"]]);
-	assert.deepEqual(trace.posts, []);
+	trace.reply("네, 말씀하세요.");
+	assert.deepEqual(trace.posts, ["네, 말씀하세요."]);
+	assert.equal(trace.log.length, 2);
 });
 
 test("a greeting is only shown, never said, while the vendor can't speak or anything waits to be said or answered", () => {
-	const greeting = { type: "greeting", text: "말씀하세요.", turnId: "conv-1-greet", transcribed: true };
+	const greeting = { type: "greeting", text: "말씀하세요.", turnId: "conv-1-greet" };
 	const owed = reduce(reduce(paidListening(), { type: "typed", text: "팀이 몇 개야?" }).state, { type: "send_result", turnId: "conv-1-t1", ok: true }).state;
 	const queued = reduce(paidListening(), { type: "chief_item", item: chief }).state;
 	const speaking = reduce(paidListening(), { type: "vendor", event: { type: "assistant_text", text: "네", final: false }, paid: true }).state;
@@ -795,7 +785,7 @@ test("an expected echo stays expected through a tap that cut nothing and ends wh
 	assert.deepEqual(only(reduce(state, second).effects, "claim"), [{ type: "claim", key: "k2:answered" }]);
 });
 
-test("in every interleaving of up to four steps a greeting is said only into a quiet talk, shown or said, and an echo ends only with its own speech or the owner", () => {
+test("in every interleaving of up to four steps a greeting is shown, said only into a quiet talk, and an echo ends only with its own speech or the owner", () => {
 	const owes = (state) => state.repliesOwed > 0 || state.outbox.some(({ handled, turn }) => !handled && state.sendTried.includes(turn.turnId));
 	const paid = (event) => ({ type: "vendor", paid: true, event });
 	const openTurn = (state) => state.turns.findLast((turn) => turn.role === "assistant" && !turn.final && !turn.interrupted);
@@ -804,9 +794,8 @@ test("in every interleaving of up to four steps a greeting is said only into a q
 	function make(state, kind) {
 		n += 1;
 		switch (kind) {
-			case "greet-transcribed": return [{ type: "greeting", text: "말씀하세요.", turnId: `g${n}`, transcribed: true }, true];
-			case "greet-local": return [{ type: "greeting", text: "말씀하세요.", turnId: `g${n}`, transcribed: false }, true];
-			case "greet-busy-vendor": return [{ type: "greeting", text: "말씀하세요.", turnId: `g${n}`, transcribed: true }, false];
+			case "greet": return [{ type: "greeting", text: "말씀하세요.", turnId: `g${n}` }, true];
+			case "greet-busy-vendor": return [{ type: "greeting", text: "말씀하세요.", turnId: `g${n}` }, false];
 			case "typed": return [{ type: "typed", text: "질문" }, true];
 			case "owner-words": return [paid({ type: "user_text", text: "저기", final: false }), true];
 			case "owner-done": return [paid({ type: "user_text", text: "요", final: true }), true];
@@ -818,7 +807,7 @@ test("in every interleaving of up to four steps a greeting is said only into a q
 			default: throw new Error(kind);
 		}
 	}
-	const KINDS = ["greet-transcribed", "greet-local", "greet-busy-vendor", "typed", "owner-words", "owner-done", "reply-part", "reply-end", "tap", "chief-answer", "claim-granted"];
+	const KINDS = ["greet", "greet-busy-vendor", "typed", "owner-words", "owner-done", "reply-part", "reply-end", "tap", "chief-answer", "claim-granted"];
 	let checked = 0;
 	let echoTaps = 0;
 	function walk(state, depth, path) {
@@ -833,7 +822,7 @@ test("in every interleaving of up to four steps a greeting is said only into a q
 			if (event.type === "greeting") {
 				const quiet = canAnnounce && state.phase === "listening" && !state.interim && !state.echoOf && !state.claiming && !state.announcements.length && !owes(state);
 				assert.equal(said.length, quiet ? 1 : 0, `${where}: said only when quiet`);
-				assert.equal(out.state.turns.length > state.turns.length, !quiet || !event.transcribed, `${where}: shown unless its transcript will show it`);
+				assert.equal(out.state.turns.length, state.turns.length + 1, `${where}: always shown`);
 			} else assert.deepEqual(said, [], `${where}: only a greeting is said`);
 			if (state.echoOf && kind === "tap") echoTaps += 1;
 			if (state.echoOf && !out.state.echoOf && event.type === "vendor") {
@@ -854,7 +843,7 @@ test("in every interleaving of up to four steps a greeting is said only into a q
 	for (const event of [arrival, grant, echo]) echoing = reduce(echoing, event).state;
 	const owed = reduce(reduce(paidListening(), { type: "typed", text: "팀이 몇 개야?" }).state, { type: "send_result", turnId: "conv-1-t1", ok: true }).state;
 	for (const [name, start] of [["quiet", paidListening()], ["echoing", echoing], ["owed", owed]]) walk(start, 4, [name]);
-	assert.ok(checked > 30000 && echoTaps > 200, `checked ${checked} steps, ${echoTaps} taps while an echo was expected`);
+	assert.ok(checked > 20000 && echoTaps > 100, `checked ${checked} steps, ${echoTaps} taps while an echo was expected`);
 });
 
 test("the use line shows the reported parts only, voice time in minutes and seconds and tokens in thousands from 1000", () => {
