@@ -61,6 +61,14 @@ export function orcaPathFor(env, exists) {
 	return findExecutable(["orca.exe"], env, exists) ?? fallback(env, exists, ["Programs", "orca", "resources", "bin", "orca.exe"]);
 }
 
+export function hcPathFor(env, exists) {
+	return findExecutable(["hc.exe"], env, exists);
+}
+
+export function herdrPathFor(env, exists) {
+	return findExecutable(["herdr.exe"], env, exists);
+}
+
 export function wtPathFor(env, exists) {
 	return findExecutable(["wt.exe"], env, exists) ?? fallback(env, exists, ["Microsoft", "WindowsApps", "wt.exe"]);
 }
