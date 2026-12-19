@@ -10,7 +10,8 @@ const LIST_ITEMS_SPOKEN = 3;
 const LIST_MARK = /^\s*(?:[-*+•]|\d+[.)])\s+/;
 // Bounded by anything but a letter or digit, so `_k-…_` and `k-…_결과` count as ids too.
 const ORG_ID = /(?<![A-Za-z0-9])[wtpdk]-\d{6}-[a-z0-9]{6}(?![A-Za-z0-9])/g;
-const ORG_ID_WITH_UNDERSCORES = new RegExp(`_*${ORG_ID.source}_*`, "g");
+// An id goes with what underscores join to it in ASCII (`report_k-…_v2`); a word in another script after `_` stays.
+const ORG_ID_WITH_UNDERSCORES = new RegExp(`(?:[A-Za-z0-9-]*_)*${ORG_ID.source}(?:_[A-Za-z0-9-]*)*`, "g");
 // Ids go after speakable, which drops links, paths and code whole: cutting an id out first would split them and leave the rest heard.
 // A pair holding no letter, number or emoji, as a removed id or moved punctuation can leave: "( )", "(“, ”)".
 const HOLLOW_PAIR = /\([^()\p{L}\p{N}\p{Extended_Pictographic}]*\)|\[[^[\]\p{L}\p{N}\p{Extended_Pictographic}]*\]|"[^"\p{L}\p{N}\p{Extended_Pictographic}]*"|“[^“”\p{L}\p{N}\p{Extended_Pictographic}]*”|'[^'\p{L}\p{N}\p{Extended_Pictographic}]*'|「[^「」\p{L}\p{N}\p{Extended_Pictographic}]*」|『[^『』\p{L}\p{N}\p{Extended_Pictographic}]*』/gu;

@@ -1,5 +1,5 @@
 import { redact, redactSecrets } from "./redact.mjs";
-import { stripCode, stripPaths } from "./summary.mjs";
+import { stripCode } from "./summary.mjs";
 
 // The brief: three short parts written to be read on the phone or heard (README "Brief").
 const PART_LIMIT = 5;
@@ -12,10 +12,24 @@ const DETAIL_LIMIT = 60;
 const DEFER_LIMIT = 80;
 const NO_TITLE = "이름 없는 세션";
 
-// URLs go before paths: stripPaths would take their path and leave `https:/` behind.
-const URL_PATTERN = /\bhttps?:\/\/\S+/gi;
-// A whole token that starts as a path (/, \, ~/, ./, ../ or a drive), whatever it holds after: year=2026, //, ids.
-const PATH_TOKEN = /(?<!\S)(?:[A-Za-z]:|~|\.{1,2})?[\\/]\S+/g;
+// A CJK sentence mark ends what came before it even with no space after, so no value or path runs on into the words.
+const CJK_MARK = /([。！？、，])(?=[^\s)\]}”’」』>])/g;
+// Speech reads text piece by piece, a piece being what lies between spaces or CJK sentence marks: its openers, its
+// core, then its closers and sentence marks.
+const PIECE = /(?<=^|[\s。！？、，])([(\[{"'“‘「『<]*)([^\s。！？、，]*?)([)\]}"'”’」』>.,;:!?…]*)(?=[\s。！？、，]|$)/gu;
+// Words joined by slashes are read: A/B, 1/2, 2026/12/19, TCP/IP.
+const WORDS_BY_SLASHES = /^[\p{L}\p{N}\p{M}]+(?:\/[\p{L}\p{N}\p{M}]+)*$/u;
+// A word glued after a technical core is still read, "/tmp/a.csv를" keeps 를; never a part after a slash.
+const GLUED_WORD = /(?<=[!-~])(?<![\\/])(?=[^\x00-\x7F])[\p{L}\p{N}\p{M}]+$/u;
+
+/** Each piece whose core is a link, a path or anything else holding a slash or a backslash goes whole, with its pairs. */
+function withoutTechnicalPieces(text) {
+	return text.replace(PIECE, (piece, open, core, close) => {
+		if (!/[\\/]/.test(core) || /^[\\/]+$/.test(core) || WORDS_BY_SLASHES.test(core)) return piece;
+		const glued = GLUED_WORD.exec(core)?.[0] ?? "";
+		return ` ${glued}${close.replace(/[)\]}"'”’」』>]/g, "")}`;
+	});
+}
 const UNSPEAKABLE = [
 	/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
 	/\b[id]-\d{6}-[a-z0-9]{6}\b/gi,
@@ -46,10 +60,10 @@ export function clipLetters(text, limit) {
 export const speaks = (text) => /[\p{L}\p{N}]/u.test(text);
 
 export function speakable(text, limit) {
-	// Each thing goes whole before anything can cut it: credentials with their whole value, then code, links and path
-	// tokens, and the long-token mask last.
-	const whole = stripCode(redactSecrets(typeof text === "string" ? text : "")).replace(URL_PATTERN, " ").replace(PATH_TOKEN, " ");
-	let value = redact(stripPaths(whole));
+	// Each thing goes whole before anything can cut it: credentials with their whole value, then code, then every piece
+	// holding a link or a path, and the long-token mask last.
+	const raw = (typeof text === "string" ? text : "").replace(CJK_MARK, "$1 ");
+	let value = redact(withoutTechnicalPieces(stripCode(redactSecrets(raw))));
 	for (const pattern of UNSPEAKABLE) value = value.replace(pattern, " ");
 	value = value.replace(/\uFFFD+/gu, " ")
 		.replace(/\s+/g, " ").trim()

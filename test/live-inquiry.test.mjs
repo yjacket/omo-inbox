@@ -625,6 +625,11 @@ test("review six: credentials, code holding links, partitioned paths and mixed s
 		["대기...!", "대기"],
 		// An id with only marks around it goes with its brackets.
 		["검토 (k-261208-aaaaaa?) 완료", "검토 완료"],
+		// Review seven: a path inside brackets goes with them; a CJK sentence mark ends a path and the words after it stay.
+		["확인 (/data/xxxxx/year=2026/month=LEAK) 완료", "확인 완료"],
+		["/tmp/a.csv。승인", "승인"],
+		["pwd=`LEAK`의！자료, 확인", "자료, 확인"],
+		["보고 k-261208-aaaaaa_LEAK 정리", "보고 정리"],
 		// An emoji is something to hear, so its quotes stay.
 		["검토 \" ？ . 👍🏽 \" 완료", "검토 \", 👍🏽 \" 완료"],
 	]) assert.equal(await said(last), `${silent}: 일정; 마지막 진행: ${heard}.`, last);
