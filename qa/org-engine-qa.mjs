@@ -49,6 +49,7 @@ const planFor = (weekTitle) => ({
 });
 const planTitles = (plan) => plan.teams.flatMap((team) => [team.name, team.head.name, ...team.roles.map(({ name }) => name), ...team.goals.map(({ title }) => title)]);
 const reflectionReply = "QA reflection complete.";
+const FACTS_PROMPT = "Extract durable facts from this payload";
 // The owner's sources (contract 3.2-3.5): a fake Screenpipe on this PC and a fake remote command, each planting marker
 // strings the organization must never store or show.
 const screenKey = "qa-screen-key";
@@ -444,6 +445,7 @@ async function runQa({ root, paths, env, inquiryOrca, orcaData }) {
 	const serverRecords = [];
 	const requests = [];
 	const reflections = [];
+	const factsRequests = [];
 	const calls = new Map();
 	const refused = new Map();
 	const spawned = new Map();
@@ -736,6 +738,12 @@ async function runQa({ root, paths, env, inquiryOrca, orcaData }) {
 						reflections.push({ ...attachment, system });
 						wake();
 						return streamingReply(null, `reflection_${reflections.length}`, true);
+					}
+					// An interactive session (I1 in Orca) also runs the engine's facts extraction, which print mode only queues.
+					if (users.some((message) => textOf(message).includes(FACTS_PROMPT))) {
+						factsRequests.push({ cwd: textOf(users[0]).match(/<cwd>([^<]+)<\/cwd>/)?.[1] ?? null });
+						wake();
+						return streamingReply(null, `facts_${factsRequests.length}`);
 					}
 					const messages = body.messages.filter((message) => !isEngineNotice(message));
 					const prompts = messages.filter((message) => message.role === "user");
@@ -1723,7 +1731,7 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 			const engineLog = readLines(path.join(inbox, "logs", "org-sessions.log"));
 			console.error(`Headless session diagnostics: ${JSON.stringify(engineLog.slice(-4))}`);
 		}
-		console.log(`Egress receipt ${JSON.stringify({ personaRequests: requests.length, reflectionRequests: reflections.length, refused: refusals() })}`);
+		console.log(`Egress receipt ${JSON.stringify({ personaRequests: requests.length, reflectionRequests: reflections.length, factsRequests: factsRequests.length, refused: refusals() })}`);
 		consoleWindows = await consoleWatch?.stop() ?? null;
 		console.log(`Window receipt ${JSON.stringify({ watched: consoleWindows !== null, opened: consoleWindows ?? [] })}`);
 		try {
