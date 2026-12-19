@@ -1,7 +1,9 @@
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
-import { createOrgLauncher, superviseOrca } from "../../src/org-launch.mjs";
+import * as orgLaunch from "../../src/org-launch.mjs";
+
+const { createOrgLauncher, superviseOrca } = orgLaunch;
 import { makeTmpHome } from "./tmp-home.mjs";
 
 // Other fixtures need an empty directory, including tests of missing config.
@@ -40,7 +42,7 @@ export const omo = "C:\\bin\\omo.exe";
 export const orca = "C:\\bin\\orca.exe";
 const reply = JSON.stringify({ ok: true, result: { terminal: { handle: "term_qa" } } });
 
-export function orcaFixture(t, { mode, fault, orgHome, automatic, known, deadline } = {}) {
+export function orcaFixture(t, { mode, fault, orgHome, automatic, known, deadline, closeTab, env: extraEnv = {} } = {}) {
 	const tmp = makeLaunchHome("org-orca-");
 	t.after(tmp.cleanup);
 	const folder = { id: "project", kind: "folder", path: orgHome ?? path.dirname(tmp.home) };
@@ -52,6 +54,12 @@ export function orcaFixture(t, { mode, fault, orgHome, automatic, known, deadlin
 		const child = Object.assign(new EventEmitter(), {
 			pid: 42, stdout: new EventEmitter(), stderr: new EventEmitter(), kill: () => queueMicrotask(() => child.emit("close", 1)),
 		});
+		if (args?.[1] === "--org-headless-supervisor") {
+			// The real headless supervisor runs in this process; the engine it starts is the call recorded.
+			const supervisor = Object.assign(new EventEmitter(), { pid: 43, unref() {} });
+			orgLaunch.superviseHeadless(JSON.parse(Buffer.from(args[2], "base64url")), { spawnImpl, now: () => 1 }).then((code) => supervisor.emit("exit", code, null));
+			return supervisor;
+		}
 		calls.push({ cmd, args });
 		if (cmd === omo) return child;
 		queueMicrotask(() => {
@@ -90,8 +98,9 @@ export function orcaFixture(t, { mode, fault, orgHome, automatic, known, deadlin
 		model: "fake/test", thinking: "high", name: "Head Report", message: "org-order w-abc123",
 	};
 	const restart = ({ pidAlive = (pid) => pid === 77, pidCommandLine = async () => payload.plan.args.join(" ") } = {}) => createOrgLauncher({
-		home: tmp.home, orgHome: folder.path, env: { PATH: "C:\\bin;" },
+		home: tmp.home, orgHome: folder.path, env: { PATH: "C:\\bin;", ...extraEnv },
 		...automatic ? {} : { orgLaunch: { mode, worktree } },
+		...closeTab === undefined ? {} : { closeTab },
 		exists: (file) => file === omo || (file === orca && fault !== "missing"),
 		spawnImpl, log: (line) => logs.push(line), pidAlive, pidCommandLine,
 		setTimer: (fn, ms) => {

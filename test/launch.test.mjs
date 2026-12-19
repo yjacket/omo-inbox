@@ -143,3 +143,18 @@ test("a non-win32 platform uses the plain spawn without powershell", async () =>
 		tmp.cleanup();
 	}
 });
+
+test("a live organization session's own variables never reach a server it starts, and alone keep the WMI launch", async () => {
+	const tmp = makeTmpHome();
+	try {
+		const fake = fakeSpawn(() => ({ out: "0 1234\n", close: 0 }));
+		const env = { inbox_org_exit_when_settled: "1", INBOX_ORG_OUTCOME: "C:/x/s.a1.outcome.json", PATH: "C:/bin" };
+		assert.deepEqual(await launchServer({ env, platform: "win32", home: tmp.home, spawnImpl: fake.impl }), { via: "wmi", pid: 1234 });
+		assert.deepEqual(Object.keys(fake.calls[0].options.env).filter((key) => /^INBOX_ORG_/i.test(key)), []);
+		const plain = fakeSpawn(() => ({ pid: 4321 }));
+		await launchServer({ env: { ...env, OMO_INBOX_HOME: tmp.home }, platform: "win32", spawnImpl: plain.impl });
+		assert.deepEqual(Object.keys(plain.calls[0].options.env).filter((key) => /^INBOX_ORG_/i.test(key)), []);
+	} finally {
+		tmp.cleanup();
+	}
+});

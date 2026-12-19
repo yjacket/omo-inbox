@@ -51,6 +51,9 @@ const ANSWER_WINDOW_DEFAULT_MIN = 30;
 
 export function createInbox(pi, deps = {}) {
 	const env = deps.env ?? process.env;
+	// An organization session opened in Orca quits where `omo -p` would (see askToQuit) and reports its outcome.
+	const orgLive = env.INBOX_ORG_EXIT_WHEN_SETTLED === "1";
+	let quitAsked = false;
 	if (CHILD_ENV.some((key) => String(env[key] ?? "").length > 0)) return null;
 	const home = resolveHome(env, deps.home);
 	const deskHome = deps.deskHome ?? env.INBOX_DESK_HOME ?? path.join(env.INBOX_USER_HOME || os.homedir(), ".omo-desk");
@@ -450,7 +453,8 @@ export function createInbox(pi, deps = {}) {
 			if (action === "close") {
 				closingByOwner = true;
 				const handle = env.ORCA_TERMINAL_HANDLE;
-				if (handle) {
+				// A supervised live session's supervisor closes its tab, and only after the exit record is written.
+				if (handle && !orgLive) {
 					let closeTab = true;
 					try {
 						const config = JSON.parse(String(await fsImpl.readFile(path.join(home, "config.json"), "utf8")).replace(/^\uFEFF/, ""));
@@ -463,7 +467,9 @@ export function createInbox(pi, deps = {}) {
 						child?.unref?.();
 					}
 				}
-				ctx?.shutdown?.();
+				// A live session asks once, whoever asks first; its supervisor then closes the tab.
+				if (orgLive) askToQuit(ctx);
+				else ctx?.shutdown?.();
 				return;
 			}
 			if (action === "run") pi?.events?.emit?.("inbox:action", { v: 1, producer, key, itemId, session: sessionId });
@@ -793,6 +799,25 @@ export function createInbox(pi, deps = {}) {
 		if (owner && globalThis[activeKey] === source) delete globalThis[activeKey];
 	}
 
+	// Asked while a run is active, the engine quits at its own idle point: after queued turns, background work and
+	// tool-call work, where `omo -p` would exit. A session that settles without ever starting a run asks then.
+	const askToQuit = (c) => {
+		if (!orgLive || quitAsked) return;
+		quitAsked = true;
+		(c ?? ctx)?.shutdown?.();
+	};
+
+	// Print mode exits 1 when the last reply failed or was cancelled; the supervisor reads this file after the live
+	// session exits, since an interactive session always exits 0.
+	const recordOutcome = async (event) => {
+		const file = orgLive ? env.INBOX_ORG_OUTCOME : undefined;
+		const last = file ? event?.messages?.findLast?.((message) => message?.role === "assistant") : undefined;
+		if (!last) return;
+		const tmp = `${file}.tmp`;
+		await fsImpl.writeFile(tmp, `${JSON.stringify({ failed: last.stopReason === "error" || last.stopReason === "aborted" })}\n`);
+		await fsImpl.rename(tmp, file);
+	};
+
 	const onSessionStart = safe("session_start", async (event, nextCtx) => {
 		ctx = nextCtx;
 		await packageTick();
@@ -806,6 +831,8 @@ export function createInbox(pi, deps = {}) {
 		}
 		bridge.install(nextCtx);
 		capture.onSessionStart(nextCtx);
+		// The owner watches this tab instead of a transcript, so tool results show without a keypress.
+		if (orgLive) nextCtx?.ui?.setToolsExpanded?.(true);
 		delivery = makeDelivery();
 		await delivery.reload(sessionId);
 		// A hook may wait on the network for at most 1.5 s (IS-12): both reads get that
@@ -875,15 +902,18 @@ export function createInbox(pi, deps = {}) {
 		pi?.on?.("message_end", capturing("message_end", (event, c) => capture.onMessageEnd(event, c)));
 		pi?.on?.("agent_start", capturing("agent_start", (_event, c) => {
 			bridge.setRunInFlight(true);
+			askToQuit(c);
 			return capture.onAgentStart(c);
 		}));
-		pi?.on?.("agent_end", capturing("agent_end", (event, c) => {
+		pi?.on?.("agent_end", capturing("agent_end", async (event, c) => {
 			bridge.setRunInFlight(false);
 			capture.onAgentEnd(event, c);
+			await recordOutcome(event);
 		}));
 		pi?.on?.("agent_settled", capturing("agent_settled", (_event, c) => {
 			capture.onAgentSettled(c);
 			void status(false, TOOL_REFRESH_TIMEOUT_MS);
+			askToQuit(c);
 		}));
 		pi?.on?.("input", capturing("input", (event, c) => capture.onInput(event, c)));
 		// pi.events listeners are synchronous: ask-user:asked installs the bridge before ask-user re-reads ctx.ui.question (C8).

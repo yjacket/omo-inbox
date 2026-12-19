@@ -4,7 +4,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fsp from "node:fs/promises";
 import net from "node:net";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createInbox } from "../extension/inbox/core.ts";
 import { safeSegment } from "../extension/inbox/util.ts";
@@ -1242,6 +1243,79 @@ test("agent_settled posts a turn item after the injected settle delay", async ()
 	h.cleanup();
 });
 
+test("an organization session with the settled-exit flag asks to quit while its run is active, so the engine quits at its own idle point; any other session never does", async () => {
+	for (const [env, expected] of [[{ INBOX_ORG_EXIT_WHEN_SETTLED: "1" }, 1], [{}, 0], [{ INBOX_ORG_EXIT_WHEN_SETTLED: "0" }, 0]]) {
+		const s = setup({ env });
+		let shutdowns = 0;
+		s.ctx.shutdown = () => {
+			shutdowns += 1;
+		};
+		await s.pi.emit("session_start", s.ctx);
+		assert.equal(shutdowns, 0, "an idle session at start would quit at once");
+		await s.pi.emit("agent_start", s.ctx);
+		assert.equal(shutdowns, expected, JSON.stringify(env));
+		await s.pi.emit("agent_end", s.ctx, { messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "끝났습니다." }] }] });
+		await s.pi.emit("agent_settled", s.ctx);
+		await s.pi.emit("agent_start", s.ctx);
+		await s.pi.emit("agent_settled", s.ctx);
+		assert.equal(shutdowns, expected, "asked once");
+		s.cleanup();
+	}
+});
+
+test("a flagged session that settles without ever starting a run asks to quit then", async () => {
+	const s = setup({ env: { INBOX_ORG_EXIT_WHEN_SETTLED: "1" } });
+	let shutdowns = 0;
+	s.ctx.shutdown = () => {
+		shutdowns += 1;
+	};
+	await s.pi.emit("session_start", s.ctx);
+	await s.pi.emit("agent_settled", s.ctx);
+	await s.pi.emit("agent_settled", s.ctx);
+	assert.equal(shutdowns, 1);
+	s.cleanup();
+});
+
+test("a flagged session starts with tool output expanded; any other session leaves it alone", async () => {
+	for (const [env, expected] of [[{ INBOX_ORG_EXIT_WHEN_SETTLED: "1" }, [[true]]], [{}, []]]) {
+		const s = setup({ env });
+		const calls = [];
+		s.ctx.ui = { ...s.ctx.ui, setToolsExpanded: (...args) => calls.push(args) };
+		await s.pi.emit("session_start", s.ctx);
+		assert.deepEqual(calls, expected, JSON.stringify(env));
+		s.cleanup();
+	}
+});
+
+test("the outcome file holds whether the latest finished run's last reply failed, as print mode judges it", async (t) => {
+	const dir = mkdtempSync(path.join(os.tmpdir(), "inbox-outcome-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const file = path.join(dir, "attempt.outcome.json");
+	const s = setup({ env: { INBOX_ORG_EXIT_WHEN_SETTLED: "1", INBOX_ORG_OUTCOME: file } });
+	s.ctx.shutdown = () => {};
+	const read = () => JSON.parse(readFileSync(file, "utf8"));
+	const end = (messages) => s.pi.emit("agent_end", s.ctx, { messages });
+	const reply = (stopReason) => ({ role: "assistant", stopReason, content: [{ type: "text", text: "답" }] });
+	await s.pi.emit("session_start", s.ctx);
+	await end([{ role: "user", content: "go" }, reply("error")]);
+	assert.deepEqual(read(), { failed: true });
+	await end([reply("toolUse"), { role: "toolResult", content: [] }, reply("stop")]);
+	assert.deepEqual(read(), { failed: false });
+	await end([reply("aborted")]);
+	assert.deepEqual(read(), { failed: true });
+	await end([{ role: "user", content: "no reply" }]);
+	assert.deepEqual(read(), { failed: true }, "a run without a reply leaves the last outcome");
+	s.cleanup();
+	// Without the flag the same path is never written, even when it is given.
+	const other = path.join(dir, "other.outcome.json");
+	writeFileSync(other, "sentinel");
+	const plain = setup({ env: { INBOX_ORG_OUTCOME: other } });
+	await plain.pi.emit("session_start", plain.ctx);
+	await plain.pi.emit("agent_end", plain.ctx, { messages: [reply("error")] });
+	assert.equal(readFileSync(other, "utf8"), "sentinel");
+	plain.cleanup();
+});
+
 test("the turn item's dedupe key is the send time of the last assistant reply", async () => {
 	const h = tuiHarness();
 	await h.fire("session_start");
@@ -1715,6 +1789,29 @@ test("a close control with ORCA_TERMINAL_HANDLE spawns close-tab before shutdown
 	assert.deepEqual(close.args.slice(1), ["--pid", String(process.pid), "--terminal", "term-7"]);
 	assert.deepEqual(close.opts, { detached: true, stdio: "ignore", windowsHide: true, env: { OMO_INBOX_HOME: s.home, ORCA_TERMINAL_HANDLE: "term-7" } });
 	assert.deepEqual(order, ["spawn", "shutdown"], "the tab closes before the session shutdown");
+	s.cleanup();
+});
+
+test("a supervised live session's close control leaves the tab to its supervisor and shuts down once", async () => {
+	const s = setup({
+		env: { ORCA_TERMINAL_HANDLE: "term-7", INBOX_ORG_EXIT_WHEN_SETTLED: "1" },
+		spawn: (cmd, args, opts) => {
+			s.spawned.push({ cmd, args, opts });
+			return { unref() {} };
+		},
+	});
+	let shutdowns = 0;
+	s.ctx.shutdown = () => { shutdowns += 1; };
+	writeControl(s.home, { v: 1, type: "session-control", action: "close", itemId: "i-close", deliveryId: "d-close", issuedAt: CONTROL_AT });
+	await s.pi.emit("session_start", s.ctx);
+	await s.pi.emit("agent_start", s.ctx);
+	await s.tick(3000);
+	await s.pi.emit("agent_end", s.ctx, { messages: [{ role: "assistant", stopReason: "stop", content: [] }] });
+	await s.pi.emit("agent_settled", s.ctx);
+	assert.equal(s.spawned.some((entry) => entry.args?.[0]?.endsWith("close-tab.mjs")), false, "the supervisor closes the tab after the exit record");
+	assert.equal(shutdowns, 1, "one request to quit, whoever asked first");
+	const ack = s.fetchCalls.find((call) => call.url.endsWith("/api/items/i-close/delivered"));
+	assert.ok(ack, "the control is acked");
 	s.cleanup();
 });
 

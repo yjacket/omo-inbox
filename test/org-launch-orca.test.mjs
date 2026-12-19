@@ -171,7 +171,7 @@ for (const known of [false, true]) {
 	});
 }
 
-test("Orca starts one print session in the persona home with the dispatch arguments", async (t) => {
+test("Orca starts one live session in the persona home with the dispatch arguments, told to quit when settled and to close its tab", async (t) => {
 	const { launcher, spec, calls, payload } = fixture(t, { mode: "orca" });
 	const result = await launcher.launch(spec);
 	assert.equal(result.via, "orca");
@@ -181,8 +181,121 @@ test("Orca starts one print session in the persona home with the dispatch argume
 	const { plan } = payload();
 	assert.equal(path.resolve(plan.cwd), spec.cwd);
 	assert.equal(plan.cmd, omo);
-	assert.deepEqual(plan.args, ["-p", "--session-id", spec.sessionId, "--model", spec.model, "--thinking", spec.thinking, "--name", spec.name, spec.message]);
+	assert.deepEqual(plan.args, ["--session-id", spec.sessionId, "--model", spec.model, "--thinking", spec.thinking, "--name", spec.name, spec.message]);
+	assert.deepEqual(plan.env, { INBOX_ORG_EXIT_WHEN_SETTLED: "1" });
+	assert.equal(plan.closeTab, true);
 });
+
+test("a live session gets the telemetry opt-out a headless run would inherit, and no other variable beyond the home overrides", async (t) => {
+	const { launcher, spec, payload } = fixture(t, { mode: "orca", env: { DO_NOT_TRACK: "1", GITHUB_TOKEN: "secret" } });
+	assert.equal((await launcher.launch(spec)).via, "orca");
+	assert.equal(payload().paths.DO_NOT_TRACK, "1");
+	assert.equal("GITHUB_TOKEN" in payload().paths, false);
+});
+
+test("next.closeTab false keeps the Orca tab of a live session", async (t) => {
+	const { launcher, spec, payload } = fixture(t, { mode: "orca", closeTab: false });
+	assert.equal((await launcher.launch(spec)).via, "orca");
+	assert.equal(payload().plan.closeTab, false);
+});
+
+for (const [name, plan, env, closes] of [
+	["closes its own tab after the exit receipt", { closeTab: true }, { ORCA_TERMINAL_HANDLE: "term_abc" }, true],
+	["keeps the tab when the launcher says so", { closeTab: false }, { ORCA_TERMINAL_HANDLE: "term_abc" }, false],
+	["closes nothing outside an Orca terminal", { closeTab: true }, {}, false],
+]) {
+	test(`the supervisor passes the plan's flag to the engine and ${name}`, async (t) => {
+		const { home, cleanup } = makeLaunchHome();
+		t.after(cleanup);
+		const prefix = path.join(home, "attempt");
+		fs.writeFileSync(`${prefix}.go`, "{}");
+		const spawned = [];
+		const spawnImpl = (cmd, args, opts) => {
+			const child = Object.assign(new EventEmitter(), { pid: spawned.length ? 88 : 77, unref() {} });
+			spawned.push({ cmd, args, opts, child, receipt: fs.existsSync(`${prefix}.exit.json`) });
+			return child;
+		};
+		const session = { prefix, plan: { cmd: omo, args: ["--session-id", "12345678-abcd", "go"], cwd: home, env: { INBOX_ORG_EXIT_WHEN_SETTLED: "1" }, ...plan }, paths: {} };
+		await superviseOrca(session, { spawnImpl, env });
+		assert.equal(spawned.length, 1);
+		assert.equal(spawned[0].opts.env.INBOX_ORG_EXIT_WHEN_SETTLED, "1");
+		assert.equal(spawned[0].opts.env.INBOX_ORG_OUTCOME, `${prefix}.outcome.json`);
+		spawned[0].child.emit("exit", 0, null);
+		assert.deepEqual(JSON.parse(fs.readFileSync(`${prefix}.exit.json`, "utf8")), { pid: 77, code: 0, signal: null, error: null });
+		if (!closes) {
+			assert.equal(spawned.length, 1);
+			return;
+		}
+		// The receipt comes first; the close waits for the supervisor itself to exit, then closes the whole tab.
+		assert.equal(spawned.length, 2);
+		const close = spawned[1];
+		assert.deepEqual([close.cmd, path.basename(close.args[0]), ...close.args.slice(1)],
+			[process.execPath, "close-tab.mjs", "--pid", String(process.pid), "--terminal", "term_abc", "--receipt", `${prefix}.close.json`]);
+		assert.equal(close.receipt, true);
+		assert.equal(close.opts.detached, true);
+	});
+}
+
+
+function supervised(t, { env = { ORCA_TERMINAL_HANDLE: "term_abc" }, helper } = {}) {
+	const { home, cleanup } = makeLaunchHome();
+	t.after(cleanup);
+	const prefix = path.join(home, "attempt");
+	fs.writeFileSync(`${prefix}.go`, "{}");
+	const spawned = [];
+	const spawnImpl = (cmd, args, opts) => {
+		if (spawned.length && helper === "throws") throw new Error("helper unavailable");
+		const child = Object.assign(new EventEmitter(), { pid: spawned.length ? 88 : 77, unref() {} });
+		spawned.push({ cmd, args, opts, child });
+		return child;
+	};
+	const session = { prefix, plan: { cmd: omo, args: ["--session-id", "12345678-abcd", "go"], cwd: home, env: { INBOX_ORG_EXIT_WHEN_SETTLED: "1" }, closeTab: true }, paths: {} };
+	const read = (kind) => fs.existsSync(`${prefix}.${kind}.json`) ? JSON.parse(fs.readFileSync(`${prefix}.${kind}.json`, "utf8")) : null;
+	return { prefix, spawned, read, run: () => superviseOrca(session, { spawnImpl, env }) };
+}
+
+// Print mode returns 1 when the last reply failed or was cancelled; the live session always exits 0 itself.
+for (const [name, outcome, exit, expected] of [
+	["a failed last reply is recorded as code 1", { failed: true }, [0, null], { code: 1, signal: null }],
+	["a finished last reply stays code 0", { failed: false }, [0, null], { code: 0, signal: null }],
+	["no outcome keeps the engine's code", null, [0, null], { code: 0, signal: null }],
+	["a nonzero exit keeps its own code", { failed: true }, [3, null], { code: 3, signal: null }],
+	["a signal keeps its own record", { failed: true }, [null, "SIGTERM"], { code: null, signal: "SIGTERM" }],
+]) {
+	test(`the supervisor's exit record matches print mode: ${name}`, async (t) => {
+		const { prefix, spawned, read, run } = supervised(t);
+		await run();
+		if (outcome) fs.writeFileSync(`${prefix}.outcome.json`, JSON.stringify(outcome));
+		spawned[0].child.emit("exit", ...exit);
+		assert.deepEqual(read("exit"), { pid: 77, ...expected, error: null });
+	});
+}
+
+test("an exit record that cannot be written keeps the tab open with the error", async (t) => {
+	const { prefix, spawned, read, run } = supervised(t);
+	const errors = t.mock.method(console, "error", () => {});
+	await run();
+	fs.mkdirSync(`${prefix}.exit.json`);
+	spawned[0].child.emit("exit", 0, null);
+	assert.equal(spawned.length, 1, "no close after a failed receipt");
+	assert.equal(read("close"), null);
+	assert.equal(errors.mock.callCount(), 1);
+	assert.match(errors.mock.calls[0].arguments[0], /exit receipt not written/);
+});
+
+for (const helper of ["throws", "errors"]) {
+	test(`a close helper that ${helper === "throws" ? "cannot start" : "fails after starting"} is logged and recorded without touching the exit record`, async (t) => {
+		const { spawned, read, run } = supervised(t, { helper });
+		const errors = t.mock.method(console, "error", () => {});
+		await run();
+		spawned[0].child.emit("exit", 0, null);
+		if (helper === "errors") spawned[1].child.emit("error", Object.assign(new Error("spawn EACCES"), { code: "EACCES" }));
+		assert.deepEqual(read("exit"), { pid: 77, code: 0, signal: null, error: null });
+		assert.deepEqual(read("close"), { result: "helper_failed" });
+		assert.equal(errors.mock.callCount(), 1);
+		assert.match(errors.mock.calls[0].arguments[0], /org tab not closed/);
+	});
+}
 
 for (const [fault, reason] of Object.entries({
 	missing: "missing_binary", offline: "offline", nonzero: "exit_2",
@@ -194,6 +307,8 @@ for (const [fault, reason] of Object.entries({
 		assert.deepEqual(calls.map(({ cmd }) => cmd), fault === "missing" ? [omo] : [orca, omo]);
 		assert.equal(logs.length, 1);
 		assert.ok(logs[0].includes(reason), logs[0]);
+		// The fallback has no screen, so it stays a print session.
+		assert.equal(calls.at(-1).args[0], "-p");
 		if (payload()) assert.equal(fs.existsSync(`${payload().prefix}.go`), false);
 		assert.equal(launcher.sessionEvidence(spec.sessionId).attempts.length, 1);
 	});

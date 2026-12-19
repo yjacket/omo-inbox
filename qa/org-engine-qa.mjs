@@ -2,6 +2,7 @@
 import { marker } from "../src/org/charter.mjs";
 import { orgPaths } from "../src/org/paths.mjs";
 import { loadCatalog, skillOf } from "../src/org/skills.mjs";
+import { watchConsoleWindows } from "./console-windows.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -48,6 +49,7 @@ const planFor = (weekTitle) => ({
 });
 const planTitles = (plan) => plan.teams.flatMap((team) => [team.name, team.head.name, ...team.roles.map(({ name }) => name), ...team.goals.map(({ title }) => title)]);
 const reflectionReply = "QA reflection complete.";
+const FACTS_PROMPT = "Extract durable facts from this payload";
 // The owner's sources (contract 3.2-3.5): a fake Screenpipe on this PC and a fake remote command, each planting marker
 // strings the organization must never store or show.
 const screenKey = "qa-screen-key";
@@ -89,7 +91,7 @@ function realTarget(target) {
 }
 
 function isolation() {
-	const { values } = parseArgs({ options: { "run-root": { type: "string" } } });
+	const { values } = parseArgs({ options: { "run-root": { type: "string" }, "inquiry-orca": { type: "string" } } });
 	const base = windows ? path.join(inherited("SystemRoot"), "Temp") : os.tmpdir();
 	const requestedRoot = path.resolve(values["run-root"] ?? path.join(base, `org-engine-qa-${randomUUID()}`));
 	assert(!within(profile, requestedRoot), "Refusing run root under the real user profile");
@@ -116,7 +118,11 @@ function isolation() {
 		["PATH", "SystemRoot", "SystemDrive", "WINDIR", "ComSpec", "PATHEXT", "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS"]
 			.flatMap((key) => inherited(key) === undefined ? [] : [[key, inherited(key)]]),
 	);
-	return { root, paths, env: { ...system, ...paths, TMP: paths.TEMP, TMPDIR: paths.TEMP } };
+	const inquiryOrca = values["inquiry-orca"] ?? null;
+	// The Orca CLI finds the running app through its runtime file under the real APPDATA. Only Orca CLI calls get that
+	// location (ORCA_USER_DATA_PATH, Orca's own variable); sessions keep the isolated environment.
+	const orcaData = inquiryOrca ? inherited("ORCA_USER_DATA_PATH") ?? path.join(inherited("APPDATA"), "orca") : null;
+	return { root, paths, env: { ...system, ...paths, TMP: paths.TEMP, TMPDIR: paths.TEMP }, inquiryOrca, orcaData };
 }
 
 function json(file, value) {
@@ -155,7 +161,7 @@ function list(dir) {
 	}
 }
 
-async function serverMain({ url, home, webDir, port, config, engine, model }) {
+async function serverMain({ url, home, webDir, port, config, engine, model, orcaData }) {
 	const { default: cp } = await import("node:child_process");
 	const { default: fs } = await import("node:fs");
 	const { default: http } = await import("node:http");
@@ -164,12 +170,17 @@ async function serverMain({ url, home, webDir, port, config, engine, model }) {
 	const send = (kind, data) => console.log(JSON.stringify({ kind, ...data }));
 	const spawn = cp.spawn;
 	cp.spawn = function (exe, args, opts) {
-		if (exe === engine) {
-			if (args[0] !== "-p" || args[args.indexOf("--model") + 1] !== model) throw new Error("Refusing unsafe headless engine arguments");
+		// A headless session starts through its supervisor; the record names the engine run it will start, and its
+		// pid is the supervisor's, whose tree holds the engine.
+		const supervised = args?.[1] === "--org-headless-supervisor" ? JSON.parse(Buffer.from(args[2], "base64url")).plan : null;
+		const run = supervised ?? { cmd: exe, args, cwd: opts?.cwd };
+		if (run.cmd === engine) {
+			if (run.args[0] !== "-p" || run.args[run.args.indexOf("--model") + 1] !== model) throw new Error("Refusing unsafe headless engine arguments");
 		}
-		const child = spawn.call(this, exe, args, opts);
+		const orcaCli = orcaData && /^orca(\.exe)?$/i.test(path.basename(exe));
+		const child = spawn.call(this, exe, args, orcaCli ? { ...opts, env: { ...opts?.env ?? process.env, ORCA_USER_DATA_PATH: orcaData } } : opts);
 		if (child.pid) {
-			send("spawn", { pid: child.pid, exe, args, cwd: opts?.cwd });
+			send("spawn", { pid: child.pid, exe: run.cmd, args: run.args, cwd: run.cwd });
 			child.once("exit", (code) => send("exit", { pid: child.pid, code }));
 		}
 		return child;
@@ -218,6 +229,15 @@ async function serverMain({ url, home, webDir, port, config, engine, model }) {
 	const server = createServer({ home, webDir, port, config });
 	const address = await server.listen();
 	send("listening", address);
+	// `--inquiry-orca`: the QA switches launches between Orca and headless with one line each; the launcher reads the mode
+	// at each launch from this same object.
+	process.stdin.setEncoding("utf8");
+	process.stdin.on("data", (text) => {
+		for (const mode of text.split(/\r?\n/).filter((line) => line === "orca" || line === "headless")) {
+			config.orgLaunch.mode = mode;
+			send("mode", { mode });
+		}
+	});
 	await new Promise((resolve) => process.once("SIGTERM", resolve));
 	await server.close();
 }
@@ -412,7 +432,7 @@ function assertInboxHasNoRunMarkers(home, startedAt, { sessionIds, docketIds, wo
 	visit(home);
 }
 
-async function runQa({ root, paths, env }) {
+async function runQa({ root, paths, env, inquiryOrca, orcaData }) {
 	const startedAt = Date.now();
 	const realInbox = path.join(profile, ".omo-inbox");
 	const inbox = paths.OMO_INBOX_HOME;
@@ -425,6 +445,7 @@ async function runQa({ root, paths, env }) {
 	const serverRecords = [];
 	const requests = [];
 	const reflections = [];
+	const factsRequests = [];
 	const calls = new Map();
 	const refused = new Map();
 	const spawned = new Map();
@@ -452,6 +473,8 @@ async function runQa({ root, paths, env }) {
 	let engineServer;
 	let watcher;
 	let before;
+	let consoleWatch = null;
+	let consoleWindows = null;
 	let serverTail = "";
 	let tabTail = "";
 	const refusals = () => [...refused.values()];
@@ -472,6 +495,38 @@ async function runQa({ root, paths, env }) {
 	const workEvents = (id) => list(path.join(org, "ledger")).filter((name) => /^events-.*\.jsonl$/.test(name))
 		.flatMap((name) => readLines(path.join(org, "ledger", name))).filter((event) => event.workId === id);
 	const sessionLog = () => readLines(path.join(org, "sessions.jsonl"));
+	let launchMode = null;
+	const orcaCli = Bun.which("orca", { PATH: env.PATH });
+	async function orcaTerminals() {
+		const result = await output([orcaCli, "terminal", "list", "--worktree", inquiryOrca, "--json"], { ORCA_USER_DATA_PATH: orcaData });
+		assert.equal(result.code, 0, result.stderr || result.stdout || `orca terminal list exited ${result.code}`);
+		return JSON.parse(result.stdout).result.terminals;
+	}
+	// Follows the tab the launcher opened for the next Orca launch, named by that launch's own receipt, until it closes,
+	// keeping each screen read. No other tab is read or closed.
+	const attemptsDir = () => path.join(inbox, "data", "org-attempts");
+	const spawningReceipts = () => list(attemptsDir()).filter((name) => name.endsWith(".spawning"));
+	async function watchOrcaTab(known) {
+		const deadline = Date.now() + 240_000;
+		let handle = null;
+		const screens = [];
+		const cli = { ORCA_USER_DATA_PATH: orcaData };
+		while (Date.now() < deadline) {
+			if (!handle) {
+				const receipt = spawningReceipts().find((name) => !known.has(name));
+				handle = receipt ? readJson(path.join(attemptsDir(), receipt))?.handle ?? null : null;
+			}
+			if (handle) {
+				const terminals = await orcaTerminals();
+				if (!terminals.some((terminal) => terminal.handle === handle)) return { handle, screens, gone: true };
+				const read = await output([orcaCli, "terminal", "read", "--terminal", handle, "--screen", "--limit", "200", "--json"], cli);
+				if (read.code === 0) screens.push((JSON.parse(read.stdout).result.terminal?.tail ?? []).join("\n"));
+			}
+			await Bun.sleep(300);
+		}
+		if (handle) await output([orcaCli, "terminal", "close", "--terminal", handle, "--tab", "--json"], cli);
+		return { handle, screens, gone: false };
+	}
 	function verifyRealInbox(stage) {
 		const sessions = new Set(sessionLog().map(({ sessionId }) => sessionId));
 		for (const { sessionId } of readLines(tabsFile)) sessions.add(sessionId);
@@ -547,7 +602,7 @@ async function runQa({ root, paths, env }) {
 		tryRead();
 	});
 	const spawn = (args, options) => {
-		const child = Bun.spawn(args, { env, stdin: "ignore", stderr: "pipe", stdout: "pipe", ...options });
+		const child = Bun.spawn(args, { env, stdin: "ignore", stderr: "pipe", stdout: "pipe", windowsHide: true, ...options });
 		const receipt = recordSpawn({ pid: child.pid, exe: path.basename(args[0]) });
 		children.set(child.pid, child);
 		child.exited.then((code) => {
@@ -556,8 +611,8 @@ async function runQa({ root, paths, env }) {
 		});
 		return child;
 	};
-	async function output(args) {
-		const child = spawn(args, { cwd: root, timeout: 10_000 });
+	async function output(args, extraEnv = {}) {
+		const child = spawn(args, { cwd: root, timeout: 10_000, env: { ...env, ...extraEnv } });
 		const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
 		return { code, stdout: stdout.trim(), stderr: stderr.trim() };
 	}
@@ -657,6 +712,8 @@ async function runQa({ root, paths, env }) {
 	try {
 		for (const dir of new Set(Object.values(paths))) fs.mkdirSync(dir, { recursive: true });
 		before = { run: await registry(), listeners: await listeners() };
+		// Nothing this run starts may open a console window (the owner's screen stays quiet).
+		consoleWatch = await watchConsoleWindows();
 		watcher = fs.watch(root, { recursive: true }, wake);
 		watcher.on("error", fail);
 		engineServer = Bun.serve({
@@ -681,6 +738,12 @@ async function runQa({ root, paths, env }) {
 						reflections.push({ ...attachment, system });
 						wake();
 						return streamingReply(null, `reflection_${reflections.length}`, true);
+					}
+					// An interactive session (I1 in Orca) also runs the engine's facts extraction, which print mode only queues.
+					if (users.some((message) => textOf(message).includes(FACTS_PROMPT))) {
+						factsRequests.push({ cwd: textOf(users[0]).match(/<cwd>([^<]+)<\/cwd>/)?.[1] ?? null });
+						wake();
+						return streamingReply(null, `facts_${factsRequests.length}`);
 					}
 					const messages = body.messages.filter((message) => !isEngineNotice(message));
 					const prompts = messages.filter((message) => message.role === "user");
@@ -944,7 +1007,7 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 			NO_PROXY: `127.0.0.1:${port},127.0.0.1:${engineServer.port},127.0.0.1:${screenServer.port}`,
 			SCREENPIPE_API_KEY: screenKey,
 		});
-		const config = { v: 1, port, orgLaunch: { mode: "headless" }, summary: { enabled: false } };
+		const config = { v: 1, port, orgLaunch: { mode: "headless", ...inquiryOrca ? { worktree: inquiryOrca } : {} }, summary: { enabled: false } };
 		json(path.join(inbox, "config.json"), config);
 		json(path.join(inbox, "app", "source.json"), { channel: "checkout", source: repo });
 		const engineConfig = { telemetry: { enabled: false } };
@@ -954,8 +1017,14 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 			compat: { supportsDeveloperRole: false, supportsReasoningEffort: false },
 			models: [{ id: model.split("/")[1], contextWindow: 200000, maxTokens: 4096 }],
 		} } });
-		const opts = { url: pathToFileURL(path.join(repo, "src", "server.mjs")).href, home: inbox, webDir: path.join(repo, "web"), port, config, engine, model };
-		const server = spawn([node, "--input-type=module", "-e", `await (${serverMain})(${JSON.stringify(opts)})`], { cwd: root });
+		const opts = { url: pathToFileURL(path.join(repo, "src", "server.mjs")).href, home: inbox, webDir: path.join(repo, "web"), port, config, engine, model, orcaData };
+		const server = spawn([node, "--input-type=module", "-e", `await (${serverMain})(${JSON.stringify(opts)})`], { cwd: root, stdin: inquiryOrca ? "pipe" : "ignore" });
+		launchMode = async (mode) => {
+			server.stdin.write(`${mode}\n`);
+			server.stdin.flush();
+			const seen = serverRecords.filter((record) => record.kind === "mode").length;
+			await check(`launch mode ${mode}`, () => serverRecords.filter((record) => record.kind === "mode").length > seen);
+		};
 		void (async () => {
 			let pending = "";
 			for await (const chunk of server.stdout.pipeThrough(new TextDecoderStream())) {
@@ -1556,11 +1625,39 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 		const convId = "qa-inquiry";
 		const intent = "QA 앱 출시 날짜를 추천해 주세요";
 		const askChief = (id) => api("/api/live/tool", { convId, id, name: "ask_chief", args: { intent } });
+		let orcaTab = null;
+		if (inquiryOrca) {
+			// A real home loads the inbox extension as an installed package; here it is loaded from the checkout.
+			const settingsFile = path.join(agent, "settings.json");
+			json(settingsFile, { ...readJson(settingsFile) ?? {}, extensions: [path.join(repo, "extension", "omo-inbox.ts")] });
+			await launchMode("orca");
+			orcaTab = watchOrcaTab(new Set(spawningReceipts()));
+		}
 		const handover = await askChief("launch");
 		assert.deepEqual([handover.ok, handover.speech], [true, `총괄에게 넘겼습니다: ${intent}`]);
 		const { id: inquiryId } = handover.inquiry;
+		const tab = orcaTab && await orcaTab;
 		const answerTurn = await check("chief files the inquiry answer", () => followUp("inquiry"));
 		const inquiry = answerTurn.record;
+		let viaOrca = "";
+		if (tab) {
+			await launchMode("headless");
+			const latest = readJson(path.join(inbox, "data", "org-attempts", `${inquiry.sessionId}.json`));
+			const receipt = (kind) => readJson(path.join(inbox, "data", "org-attempts", `${inquiry.sessionId}.${latest.attempt}.${kind}.json`));
+			assert.equal(latest.runtime, "orca");
+			assert.equal(readJson(path.join(inbox, "data", "org-attempts", `${inquiry.sessionId}.${latest.attempt}.spawning`))?.handle, tab.handle);
+			// The tab is bound to this launch by its receipt; its screen scrolls, so the prompt and the CLI result can be on
+			// different reads of it.
+			const prompted = tab.screens.find((screen) => screen.includes(`org-docket ${inquiryId}`));
+			const answered = tab.screens.find((screen) => screen.includes(`ok ${inquiryId}`));
+			assert(prompted && answered, `I1: the Orca tab never showed ${prompted ? "the CLI result" : "the inquiry"} in ${tab.screens.length} reads: ${tab.screens.at(-1)?.slice(-1200)}`);
+			fs.mkdirSync(path.join(repo, ".omo", "orca-live", "evidence"), { recursive: true });
+			fs.writeFileSync(path.join(repo, ".omo", "orca-live", "evidence", "inquiry-screen-prompt.txt"), prompted);
+			fs.writeFileSync(path.join(repo, ".omo", "orca-live", "evidence", "inquiry-screen-result.txt"), answered);
+			assert.deepEqual(receipt("exit"), { pid: receipt("start").pid, code: 0, signal: null, error: null });
+			assert.deepEqual([tab.gone, receipt("close")], [true, null]);
+			viaOrca = ` in Orca tab ${tab.handle} (its screen showed the inquiry and the CLI result, exit code 0, tab closed)`;
+		}
 		assert.deepEqual([inquiry.id, inquiry.personaId, inquiry.state, inquiry.facts.intent], [inquiryId, chiefId, "launched", intent]);
 		assert(scopedRead(inquiryId, inquiry.sessionId));
 		assert.deepEqual([inquiry.facts.limits, inquiry.facts.earlier], [{ silentMin: 10, closesAt: inquiry.createdAt + 30 * MINUTE }, []]);
@@ -1578,7 +1675,7 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 		assert.deepEqual(items[0].card.lines, [intent, ...inquiryAnswer.trimEnd().split("\n")]);
 		await cmd("inquiry.heard", { docketId: inquiryId, state: "answered" });
 		assert.deepEqual(await hold(), { items: [] });
-		pass("I1", `chief read ${inquiryId} with its limits, reported one progress line and filed its full answer through the CLI, and the next hold after inquiry.heard returned no items`);
+		pass("I1", `chief read ${inquiryId} with its limits, reported one progress line and filed its full answer through the CLI${viaOrca}, and the next hold after inquiry.heard returned no items`);
 
 		await cmd("budget.set", { id: chiefId, usd: 0 });
 		const beforeRefusal = dockets().map(({ id }) => id).sort();
@@ -1638,7 +1735,9 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 			const engineLog = readLines(path.join(inbox, "logs", "org-sessions.log"));
 			console.error(`Headless session diagnostics: ${JSON.stringify(engineLog.slice(-4))}`);
 		}
-		console.log(`Egress receipt ${JSON.stringify({ personaRequests: requests.length, reflectionRequests: reflections.length, refused: refusals() })}`);
+		console.log(`Egress receipt ${JSON.stringify({ personaRequests: requests.length, reflectionRequests: reflections.length, factsRequests: factsRequests.length, refused: refusals() })}`);
+		consoleWindows = await consoleWatch?.stop() ?? null;
+		console.log(`Window receipt ${JSON.stringify({ watched: consoleWindows !== null, opened: consoleWindows ?? [] })}`);
 		try {
 			if (before) {
 				const after = { run: await registry(), listeners: await listeners() };
@@ -1660,7 +1759,8 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 			console.log(`Process receipt ${JSON.stringify(processReceipt.map(({ pid, exe, stopped, code }) => ({ pid, exe: path.basename(exe), stopped, code })))}; run folder removed=${!fs.existsSync(root)}`);
 		}
 	}
-	console.log(`${expectedReceipt.size}/38 checks passed`);
+	assert.deepEqual(consoleWindows, [], `W1: console windows opened during the run: ${JSON.stringify(consoleWindows)}`);
+	console.log(`${expectedReceipt.size}/38 checks passed; no console window opened`);
 }
 
 try {
