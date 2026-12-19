@@ -136,7 +136,7 @@ test("the tab sink takes tab specs only", async (t) => {
 });
 
 test("a headless run goes through its own supervisor and is recorded until it exits, then logged with the end of stderr", async (t) => {
-	const { launcher, spawned, supervisors, spec, runFile, home } = setup(t);
+	const { launcher, spawned, supervisors, spec, runFile, home } = setup(t, { pidAlive: () => true });
 	assert.deepEqual(await launcher.launch(spec({ runtime: "headless" })), { via: "headless", pid: 4242 });
 	// The supervisor has no console (detached); the engine it starts gets a console with no window, which everything
 	// the engine starts shares, so no window opens.
@@ -173,7 +173,7 @@ test("a headless run goes through its own supervisor and is recorded until it ex
 });
 
 test("an engine that has exited is not running even while its stderr stays open, and stop sends nothing", async (t) => {
-	const { launcher, spawned, spec, runFile } = setup(t, { pidAlive: () => true });
+	const { launcher, spawned, supervisors, spec, runFile } = setup(t, { pidAlive: () => true });
 	await launcher.launch(spec({ runtime: "headless" }));
 	// A process the engine started can keep its stderr open long after the engine itself ends.
 	spawned[0].child.emit("exit", 0, null);
@@ -181,6 +181,38 @@ test("an engine that has exited is not running even while its stderr stays open,
 	assert.equal(await launcher.stop(SID), false);
 	assert.equal(spawned.some(({ cmd }) => cmd === "taskkill"), false);
 	assert.equal(fs.existsSync(runFile), false);
+	const ended = once(supervisors[0].child, "exit");
+	spawned[0].child.emit("close", 0);
+	await ended;
+});
+
+test("an engine whose exit record could not be written is not running either, and stop sends nothing", async (t) => {
+	const { launcher, spawned, supervisors, spec, runFile } = setup(t, { pidAlive: () => false });
+	await launcher.launch(spec({ runtime: "headless" }));
+	const rename = fs.renameSync;
+	t.mock.method(fs, "renameSync", (from, to) => {
+		if (String(to).endsWith(".exit.json")) throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+		return rename(from, to);
+	});
+	const ended = once(supervisors[0].child, "exit");
+	spawned[0].child.emit("exit", 0, null);
+	assert.equal(await launcher.isRunning(SID), false);
+	assert.equal(await launcher.stop(SID), false);
+	assert.equal(spawned.some(({ cmd }) => cmd === "taskkill"), false);
+	assert.equal(fs.existsSync(runFile), false);
+	// The supervisor ends at once, without waiting for stderr, and logs why there is no record.
+	await ended;
+});
+
+test("a live session's own variables never reach the sessions a launcher starts", async (t) => {
+	const live = { INBOX_ORG_EXIT_WHEN_SETTLED: "1", inbox_org_outcome: "C:/x/s.a1.outcome.json" };
+	const { launcher, spawned, supervisors, spec } = setup(t, { env: live });
+	await launcher.launch(spec({ runtime: "headless" }));
+	await launcher.launch(spec({ runtime: "tab", sessionId: "01a251cf-27c2-7026-ba08-666d36ea5b74" }));
+	const leaked = (env) => Object.keys(env ?? {}).filter((key) => /^INBOX_ORG_/i.test(key));
+	assert.deepEqual(leaked(supervisors[0].options.env), []);
+	assert.deepEqual(leaked(spawned[0].options.env), []);
+	assert.deepEqual(leaked(spawned.find(({ cmd }) => cmd === WT).options.env), []);
 });
 
 test("a spawn that yields no process is an error and leaves no run", async (t) => {
@@ -218,7 +250,7 @@ test("stop ends the tree of a recorded pid only", async (t) => {
 
 test("a held child is its own process without reading a command line", async (t) => {
 	const asked = [];
-	const { launcher, spawned, spec } = setup(t, { pidCommandLine: async (pid) => { asked.push(pid); return "other.exe"; } });
+	const { launcher, spawned, spec } = setup(t, { pidAlive: () => true, pidCommandLine: async (pid) => { asked.push(pid); return "other.exe"; } });
 	await launcher.launch(spec({ runtime: "headless" }));
 	assert.equal(await launcher.isRunning(SID), true);
 	assert.equal(await launcher.stop(SID), true);
@@ -423,7 +455,7 @@ test("the headless supervisor ends a bounded time after the engine exits even wh
 	engine.stderr.emit("data", "late");
 	engine.emit("exit", 0, null);
 	assert.deepEqual(JSON.parse(fs.readFileSync(`${prefix}.exit.json`, "utf8")), { pid: 5252, code: 0, signal: null, error: null });
-	assert.equal(timers.length, 1);
+	assert.deepEqual(timers.map(({ ms }) => ms), [5000]);
 	timers[0].fn();
 	assert.equal(await done, 0);
 	assert.equal(destroyed, true);

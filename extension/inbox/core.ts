@@ -467,7 +467,9 @@ export function createInbox(pi, deps = {}) {
 						child?.unref?.();
 					}
 				}
-				ctx?.shutdown?.();
+				// A live session asks once, whoever asks first; its supervisor then closes the tab.
+				if (orgLive) askToQuit(ctx);
+				else ctx?.shutdown?.();
 				return;
 			}
 			if (action === "run") pi?.events?.emit?.("inbox:action", { v: 1, producer, key, itemId, session: sessionId });

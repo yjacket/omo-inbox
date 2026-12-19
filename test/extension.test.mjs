@@ -1804,9 +1804,14 @@ test("a supervised live session's close control leaves the tab to its supervisor
 	s.ctx.shutdown = () => { shutdowns += 1; };
 	writeControl(s.home, { v: 1, type: "session-control", action: "close", itemId: "i-close", deliveryId: "d-close", issuedAt: CONTROL_AT });
 	await s.pi.emit("session_start", s.ctx);
+	await s.pi.emit("agent_start", s.ctx);
 	await s.tick(3000);
+	await s.pi.emit("agent_end", s.ctx, { messages: [{ role: "assistant", stopReason: "stop", content: [] }] });
+	await s.pi.emit("agent_settled", s.ctx);
 	assert.equal(s.spawned.some((entry) => entry.args?.[0]?.endsWith("close-tab.mjs")), false, "the supervisor closes the tab after the exit record");
-	assert.equal(shutdowns, 1);
+	assert.equal(shutdowns, 1, "one request to quit, whoever asked first");
+	const ack = s.fetchCalls.find((call) => call.url.endsWith("/api/items/i-close/delivered"));
+	assert.ok(ack, "the control is acked");
 	s.cleanup();
 });
 

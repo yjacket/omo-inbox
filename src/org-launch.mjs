@@ -20,6 +20,17 @@ const SUPERVISOR = fileURLToPath(import.meta.url);
 const CLOSE_TAB = fileURLToPath(new URL("../bin/close-tab.mjs", import.meta.url));
 // The inbox extension reads this to quit where `omo -p` would: once the session's work has settled.
 export const SETTLED_EXIT = "INBOX_ORG_EXIT_WHEN_SETTLED";
+const OUTCOME = "INBOX_ORG_OUTCOME";
+
+/** A live session's own variables belong to its engine alone; anything else it starts gets an env without them. */
+export function withoutLiveSessionEnv(env) {
+	const own = new Set([SETTLED_EXIT, OUTCOME]);
+	const keys = Object.keys(env).filter((key) => own.has(key.toUpperCase()));
+	if (!keys.length) return env;
+	const rest = { ...env };
+	for (const key of keys) delete rest[key];
+	return rest;
+}
 
 function supervise(prefix, { cmd, args, cwd, verbatim, env: extra, closeTab }, { env, spawnImpl = spawn } = {}) {
 	let child;
@@ -58,7 +69,7 @@ function supervise(prefix, { cmd, args, cwd, verbatim, env: extra, closeTab }, {
 		}
 		return recorded;
 	};
-	const engineEnv = extra ? { ...env, ...extra, INBOX_ORG_OUTCOME: `${prefix}.outcome.json` } : env;
+	const engineEnv = extra ? { ...env, ...extra, [OUTCOME]: `${prefix}.outcome.json` } : env;
 	try {
 		child = spawnImpl(cmd, args, { cwd, env: engineEnv, stdio: "inherit", windowsVerbatimArguments: verbatim === true });
 	} catch (error) {
@@ -119,7 +130,10 @@ export function superviseHeadless({ prefix, plan, log: logFile, sessionId }, { s
 			try {
 				writeJsonIfChanged(`${prefix}.exit.json`, { pid: child.pid, code, signal: signal ?? null, error: null });
 			} catch (error) {
+				// No record to wait behind: end now, so the launcher stops holding the engine at once.
 				receipt = error.message;
+				finish(code);
+				return;
 			}
 			timer = setTimer(() => finish(code), STDERR_GRACE_MS);
 		});
@@ -284,7 +298,8 @@ export function planOrgLaunch(spec, { env, exists, isDir }, { interactive = fals
 	return { runtime, cwd, cmd: env.ComSpec ?? "cmd.exe", args: ["/d", "/s", "/c", `"${line}"`], verbatim: true };
 }
 
-export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch, closeTab = true, exists = pathExists, isDir = isDirectory, spawnImpl = spawn, appendFile = appendLine, kill = process.kill, pidAlive = (pid) => processAlive(pid, kill), pidCommandLine, setTimer = setTimeout, clearTimer = clearTimeout, log = () => {}, now = Date.now }) {
+export function createOrgLauncher({ env: given = process.env, home, orgHome, orgLaunch, closeTab = true, exists = pathExists, isDir = isDirectory, spawnImpl = spawn, appendFile = appendLine, kill = process.kill, pidAlive = (pid) => processAlive(pid, kill), pidCommandLine, setTimer = setTimeout, clearTimer = clearTimeout, log = () => {}, now = Date.now }) {
+	const env = withoutLiveSessionEnv(given);
 	const worktree = typeof orgLaunch?.worktree === "string" ? orgLaunch.worktree.trim() : "";
 	const commandLineOf = pidCommandLine ?? ((pid) => readCommandLine(pid, { spawnImpl, setTimer, clearTimer, log }));
 	const handles = new Map();
@@ -546,11 +561,12 @@ export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch,
 		forget(sessionId);
 	}
 
-	// A held engine runs until its exit record: the supervisor writes it when the engine exits, which can be long before
-	// the supervisor itself ends (it still drains stderr).
+	// A held engine runs until its exit record or until its process is gone: the supervisor writes the record when the
+	// engine exits, which can be long before the supervisor itself ends (it still drains stderr), and a failed write
+	// leaves no record at all.
 	function heldRun(sessionId) {
 		const held = handles.get(sessionId);
-		if (!held || !terminal(readAttemptAt(sessionId, held.attempt))) return held ?? null;
+		if (!held || (!terminal(readAttemptAt(sessionId, held.attempt)) && pidAlive(held.pid))) return held ?? null;
 		retire(sessionId, held);
 		return null;
 	}

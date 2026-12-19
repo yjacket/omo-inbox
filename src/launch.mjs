@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { withoutLiveSessionEnv } from "./org-launch.mjs";
 import { homeDir } from "./paths.mjs";
 
 export const SERVER_NODE_ARGS = ["--max-semi-space-size=1", "--max-old-space-size=128"];
@@ -41,7 +42,9 @@ function findNode(env, platform) {
 	throw new Error("Node executable not found on PATH for the omo-inbox server");
 }
 
-export function launchServer({ env = process.env, script = path.join(homeDir(env), "app", "src", "server.mjs"), execPath = process.execPath, platform = process.platform, spawnImpl = spawn, home = homeDir(env) } = {}) {
+export function launchServer({ env: given = process.env, script = path.join(homeDir(given), "app", "src", "server.mjs"), execPath = process.execPath, platform = process.platform, spawnImpl = spawn, home = homeDir(given) } = {}) {
+	// A server started from inside a live organization session must not inherit that session's own variables.
+	const env = withoutLiveSessionEnv(given);
 	const args = [...SERVER_NODE_ARGS, script];
 	const resolveNode = () => (isNodeExe(execPath) ? execPath : findNode(env, platform));
 	const spawnChild = (node, wmiError) => {
