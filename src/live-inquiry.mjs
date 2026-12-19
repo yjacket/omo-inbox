@@ -24,16 +24,17 @@ const LETTERS = new Intl.Segmenter("ko", { granularity: "grapheme" });
 const CLOSERS = "\"'”’)\\]」』】）》〉";
 // A run holding any of these ends a sentence, spaced or not, and goes as one: between two values it leaves a comma.
 const TERMINAL = new RegExp(`[.?!…。？！]*[?!…。？！][.?!…。？！]*([${CLOSERS}]*)`, "gu");
-// A period ends one before a space or the end, or after a Korean word or a mark even with no space, unless a number
-// follows: 3.5, v2.0 and the inner dot of U.S stay.
-const PERIOD = new RegExp(`\\.+([${CLOSERS}]*)(?=\\s|$)|(?<=[^\\x00-\\x7F])\\.+([${CLOSERS}]*)(?!\\d)`, "gu");
-// A pair holding nothing to hear once marks are out: (*), 「**」, (?). Quotes that open and close alike only around
-// marks with no space, so the gap between two quoted words stays.
+// A period ends one before a space or the end, or after a Korean word or a mark even with no space (했습니다.3건): a
+// decimal has a number before its dot, so 3.5, v2.0 and the inner dot of U.S stay.
+const PERIOD = new RegExp(`\\.+([${CLOSERS}]*)(?=\\s|$)|(?<=[^\\x00-\\x7F])\\.+([${CLOSERS}]*)`, "gu");
+// A pair holding nothing to hear once marks are out: (*), 「**」, (?).
 const HOLLOW_PAIR = new RegExp([
 	"\\([^()\\p{L}\\p{N}\\p{Extended_Pictographic}]*\\)", "\\[[^[\\]\\p{L}\\p{N}\\p{Extended_Pictographic}]*\\]",
 	"[“‘「『【（《〈][^“”‘’「」『』【】（）《》〈〉\\p{L}\\p{N}\\p{Extended_Pictographic}]*[”’」』】）》〉]",
-	"([\"'])[^\\s,\"'\\p{L}\\p{N}\\p{Extended_Pictographic}]+\\1",
 ].join("|"), "gu");
+// Quotes that open and close alike pair in order, so the gap between two quoted words is never taken for a pair.
+const SAME_QUOTES = /"([^"]*)"|'([^']*)'/g;
+const HEARD = /[\p{L}\p{N}\p{Extended_Pictographic}]/u;
 const speaks = (text) => /[\p{L}\p{N}]/u.test(text);
 
 /** The page's key for a request in one state; an open request's key also moves with each progress line. */
@@ -69,7 +70,7 @@ function withoutHollowPairs(text) {
 	// Nested pairs empty one level at a time: "[ (*) ]".
 	for (let before = ""; before !== out;) {
 		before = out;
-		out = out.replace(HOLLOW_PAIR, " ");
+		out = out.replace(HOLLOW_PAIR, " ").replace(SAME_QUOTES, (pair, double, single) => (HEARD.test(double ?? single) ? pair : " "));
 	}
 	return out;
 }

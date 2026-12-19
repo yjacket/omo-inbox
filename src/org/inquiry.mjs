@@ -20,26 +20,31 @@ const TECHNICAL = [
 	/[a-z]-\d{6}-[a-z0-9]{6}|\d{6}-[a-z0-9]{4}/i,
 	// After a number, 0x is read as times (10x2) unless four or more hex digits follow.
 	/(?<!\d)0x[0-9a-f]+|0x[0-9a-f]{4,}|(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,}/i,
-	/(?:pass(?:word|wd|code)?|pwd|pin|token|secret|credential|(?:api|access|private|secret)[\s_-]*key|비밀\s*번호|비번|암호|패스워드|토큰|(?:인증|비밀|api|액세스)\s*키)\s*[:：]|bearer\s+\S/iu,
+	/(?:pass(?:word|wd|code)|pwd|pin|token|secret|credential|(?:api|access|private|secret)[\s_-]*key|비밀\s*번호|비번|암호|패스워드|토큰|(?:인증|비밀|api|액세스)\s*키)[\s*_#|>]*[:：]|bearer\s+\S/iu,
 	/(?:sk-|ghp_|github_pat_|xox[abp]-|AKIA)[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{6,}/,
 	/[!-~]{15,}/,
 ];
 // A word, then a dot and what follows it; the lookbehind starts the stem at a word's start.
 const DOTTED = /(?=(?<![\p{L}\p{N}_-])([\p{L}\p{N}_-]*)\.([\p{L}\p{N}_-]+))/gu;
 const EXTENSION = /^(?:[A-Za-z][A-Za-z0-9]*|(\d+[A-Za-z][A-Za-z0-9]*))(?![A-Za-z0-9])/;
+// Extensions that start with a number, so a number before them is a file name and not a value with a unit (3.5ms).
+const NUMBER_LED_EXTENSION = /^(?:7z|3gp|3g2|3ds|3mf)/i;
+// A Korean sentence ends on one of these, so a dot after it and 한국 starts a sentence, not the 한국 domain.
+const SENTENCE_END = /[다요죠음함됨임까니네군오]$/u;
 
 /**
- * A file or a domain: main.c, .env, backup.7z, 급여명세서.pdf, 사내.한국. Not an abbreviation (one letter, a dot, one
- * letter: e.g., U.S., a.m.), a number (3.5, 2026.12.19, v2.0) or a Korean sentence end before a word (했습니다.승인).
+ * A file or a domain: main.c, 1.c, .env, backup.7z, 2026.7z, 급여명세서.pdf, 사내.한국. Not an abbreviation (one letter, a
+ * dot, one letter: e.g., U.S., a.m.), a number (3.5, 2026.12.19, v2.0), a value with a unit (3.5ms) or a Korean sentence
+ * end before a word (했습니다.승인, 했습니다.한국어).
  */
 function dottedName(text) {
 	for (const [, stem, after] of text.matchAll(DOTTED)) {
-		if (after.startsWith("한국")) return true;
+		if ((after.startsWith("한국") && !SENTENCE_END.test(stem)) || NUMBER_LED_EXTENSION.test(after)) return true;
 		const ext = EXTENSION.exec(after);
 		if (!ext) continue;
 		if (stem === "") return true;
 		if (ext[1] && !/\p{L}/u.test(stem)) continue;
-		if (stem.length === 1 && ext[0].length === 1) continue;
+		if (/^\p{L}$/u.test(stem) && ext[0].length === 1) continue;
 		return true;
 	}
 	return false;

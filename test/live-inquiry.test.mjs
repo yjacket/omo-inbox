@@ -438,6 +438,8 @@ test("an unanswered line is one sentence: a plain request with marks out and sen
 		["【확인했습니다.】 승인 대기", "검토 （확인했습니다.） 승인", `${silent}: 【확인했습니다】, 승인 대기; 마지막 진행: 검토 （확인했습니다）, 승인.`],
 		["비용 2,000원 정산", "검토 (*) 「**」 승인 (?) 대기", `${silent}: 비용 2,000원 정산; 마지막 진행: 검토 승인 대기.`],
 		["\"a\" \"b\" 비교", "\"**\" 검토 \"c\"", `${silent}: "a" "b" 비교; 마지막 진행: 검토 "c".`],
+		["검토했습니다.한국어 번역을 시작합니다.", "확인했습니다.3건 남았습니다.", `${silent}: 검토했습니다, 한국어 번역을 시작합니다; 마지막 진행: 확인했습니다, 3건 남았습니다.`],
+		["1차 검토 PASS: 다음 단계", "1.5GB 받음", `${silent}: 1차 검토 PASS: 다음 단계; 마지막 진행: 1.5GB 받음.`],
 	].entries()) {
 		const ctx = setup(t);
 		ctx.rows.push({ id: `k${n}`, intent: request, state: "unanswered", toldAt: null, text: null, reason: "silent", progress: last ? [{ n: 1, text: last, at: ctx.ms }] : [] });
@@ -579,6 +581,7 @@ test("marks and the pairs they empty take no room, and commas inside numbers sta
 		["검토 (**) 승인 대기 중입니다", 40, `${silent}; 마지막 진행: 검토 승인 대기 중입니다.`],
 		["검토 (#) 승인 대기 중입니다", 40, `${silent}; 마지막 진행: 검토 승인 대기 중입니다.`],
 		["검토 「**」 승인 대기 중입니다", 40, `${silent}; 마지막 진행: 검토 승인 대기 중입니다.`],
+		["검토 \" * \" 승인 대기 중입니다", 40, `${silent}; 마지막 진행: 검토 승인 대기 중입니다.`],
 		["비용 2,000,000원 정산 완료", 46, `${silent}; 마지막 진행: 비용 2,000,000원 정산 완료.`],
 	]) {
 		assert.equal(said.length, maxChars);
