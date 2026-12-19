@@ -219,8 +219,9 @@ try {
 		return listed.code === 0 && Array.isArray(terminals) && !terminals.some((terminal) => terminal.address === address);
 	};
 	const orcaGone = async ({ view }) => {
-		const terminals = (await orca("terminal", "list", "--worktree", worktree))?.terminals;
-		return Array.isArray(terminals) && !terminals.some((terminal) => terminal.handle === view);
+		const listed = await output([orcaExe, "terminal", "list", "--worktree", worktree, "--json"]);
+		const terminals = json(listed.stdout)?.result?.terminals;
+		return listed.code === 0 && Array.isArray(terminals) && !terminals.some((terminal) => terminal.handle === view);
 	};
 	const herdrGone = async ({ pane }) => {
 		const listed = await herdr(["pane", "list"]);
