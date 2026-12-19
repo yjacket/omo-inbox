@@ -418,79 +418,79 @@ test("stored cards without inquiry regain it in history and inquiries", async (t
 });
 
 // setup() speaks through createLive, so these go through the real shaper and speakable.
-test("an unanswered line is one sentence the shaper keeps whole: questions, marks and ids drop nothing", async (t) => {
+// setup() speaks through createLive, so these go through the real speakable.
+test("an unanswered line is one sentence: a plain request with marks out and sentence ends as commas, any other request left out with its colon", async (t) => {
+	const silent = "총괄이 아직 답하지 못했습니다";
 	for (const [n, [request, last, said]] of [
-		["출시 일정은?", "승인 여부 확인?", "총괄이 아직 답하지 못했습니다: 출시 일정은; 마지막 진행: 승인 여부 확인."],
-		["**자료 확인.** 일정 검토", "기록 확인", "총괄이 아직 답하지 못했습니다: 자료 확인, 일정 검토; 마지막 진행: 기록 확인."],
-		["일정 k-261208-aaaaaa 확인", "기록 확인", "총괄이 아직 답하지 못했습니다: 일정 확인; 마지막 진행: 기록 확인."],
-		["자료 확인. 일정 검토", "A | B | C 비교 중", "총괄이 아직 답하지 못했습니다: 자료 확인, 일정 검토; 마지막 진행: A B C 비교 중."],
-		["링크 https://example.invalid/k-261208-aaaaaa?token=ABCD 확인", "결과 k-261208-bbbbbb 정리", "총괄이 아직 답하지 못했습니다: 링크 확인; 마지막 진행: 결과 정리."],
-		["경로 /home/k-261208-aaaaaa/PRIVATE 확인", "기록 /srv/k-261208-bbbbbb/PRIVATE 정리", "총괄이 아직 답하지 못했습니다: 경로 확인; 마지막 진행: 기록 정리."],
+		["출시 일정은?", "승인 여부 확인?", `${silent}: 출시 일정은; 마지막 진행: 승인 여부 확인.`],
+		["**자료 확인.** 일정 검토", "기록 확인", `${silent}: 자료 확인, 일정 검토; 마지막 진행: 기록 확인.`],
+		["자료 확인. 일정 검토", "A | B | C 비교 중", `${silent}: 자료 확인, 일정 검토; 마지막 진행: A B C 비교 중.`],
+		["검토。정리！다음？대기", "「확인했습니다。」 정리합니다。", `${silent}: 검토, 정리, 다음, 대기; 마지막 진행: 「확인했습니다」, 정리합니다.`],
+		["가격 10?20", "검토...? 다음", `${silent}: 가격 10, 20; 마지막 진행: 검토, 다음.`],
+		["12/19(토) 확정, 평점 4.8/5점", "3~5일 걸림 e.g. v2.0 3.5배", `${silent}: 12/19(토) 확정, 평점 4.8/5점; 마지막 진행: 3~5일 걸림 e.g, v2.0 3.5배.`],
+		["일정 k-261208-aaaaaa 확인", "기록 확인", `${silent}; 마지막 진행: 기록 확인.`],
+		["링크 https://example.invalid/x?token=ABCD 확인", "결과 정리", `${silent}; 마지막 진행: 결과 정리.`],
+		["경로 /home/k-261208-aaaaaa/PRIVATE 확인", "기록 정리", `${silent}; 마지막 진행: 기록 정리.`],
+		["README.md 읽기", "대기...!", `${silent}; 마지막 진행: 대기.`],
+		["**자료**", null, `${silent}: 자료.`],
 	].entries()) {
 		const ctx = setup(t);
-		ctx.rows.push({ id: `k${n}`, intent: request, state: "unanswered", toldAt: null, text: null, reason: "silent", progress: [{ n: 1, text: last, at: ctx.ms }] });
+		ctx.rows.push({ id: `k${n}`, intent: request, state: "unanswered", toldAt: null, text: null, reason: "silent", progress: last ? [{ n: 1, text: last, at: ctx.ms }] : [] });
 		const { items } = await ctx.live.inquiries({ convId });
 		assert.equal(items[0].say, said);
-		assert.deepEqual(items[0].card.lines, [request, "10분 동안 소식 없음", `마지막 진행: ${last}`]);
+		assert.deepEqual(items[0].card.lines, [request, "10분 동안 소식 없음", ...(last ? [`마지막 진행: ${last}`] : [])]);
 	}
 });
 
-test("seeded requests and progress lines at limits from 40 to 280: the reason is heard whole, the last progress from its start, nothing unspeakable", async (t) => {
+test("seeded requests and plain progress at limits from 40 to 280: the reason whole, a technical request never said, the progress from its start", async (t) => {
 	let seed = 3301;
 	const draw = (n) => {
 		seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
 		return Math.floor(seed / 4294967296 * n);
 	};
-	const WORDS = ["자료", "일정", "검토", "견적", "기록", "확인", "승인", "출시", "3.5배", "v2", "𠮷田", "👍🏽", "가\u0301", "U.S.", "e.g."];
-	const MARKS = [".", "?", "!", "…", "。", "！", "？", "**", "#", "|", ">", ",", ";", ":", "- ", "(", ")", "\"", "“", "”", "[", "]", "...?", ".?!", "...!"];
-	// Every unsafe form carries LEAK or an org id, and neither may ever be heard.
-	const UNSAFE = [
-		"https://example.invalid/k-261208-aaaaaa?q=LEAK", "http://example.invalid/LEAK", "/home/k-261208-aaaaaa/LEAK", "/srv/LEAK.txt",
-		"C:\\x\\k-261208-aaaaaa\\LEAK", "C:/x/k-261208-aaaaaa/LEAK", "`k-261208-aaaaaa LEAK`", "```LEAK```",
-		"k-261208-aaaaaa", "w-261208-bbbbbb", "(k-261208-aaaaaa)", "\"w-261208-bbbbbb\"",
-		"password=/srv/config/LEAK", "pwd=`LEAK`", "password=ab!/srv/path?LEAK", "`LEAK https://intranet/abcdefghijklmnopqrstuvwxyz`",
-		"/data/warehouse/transactions/year=2026/month=LEAK", "/home/users/archive//LEAK", "(k-261208-aaaaaa?)", "(“k-261208-aaaaaa?”)",
-	];
+	const WORDS = ["자료", "일정", "검토", "견적", "기록", "확인", "승인", "출시", "3.5배", "v2", "𠮷田", "👍🏽", "가\u0301", "12/19", "e.g."];
+	const MARKS = [".", "?", "!", "…", "。", "！", "？", "**", "#", "|", ">", ",", ";", ":", "- ", "(", ")", "\"", "“", "”", "[", "]", "...?", ".?!", "~"];
+	const TECHNICAL = ["https://example.invalid/LEAK", "/srv/LEAK", "C:\\x\\LEAK", "`LEAK`", "k-261208-aaaaaa", "a=LEAK", "LEAK@example.invalid", "LEAK.md", "~/LEAK"];
 	const REASONS = { silent: "총괄이 아직 답하지 못했습니다", overdue: "총괄이 30분 안에 답하지 못했습니다", ended: "총괄 세션이 답 없이 끝났습니다" };
-	const piece = (count, max) => {
+	const piece = (count, max, technical = false) => {
 		const tokens = [];
 		for (let i = 0; i < count; i++) {
-			const roll = draw(10);
-			tokens.push(roll < 5 ? WORDS[draw(WORDS.length)] : roll < 8 ? MARKS[draw(MARKS.length)] : UNSAFE[draw(UNSAFE.length)]);
+			tokens.push(draw(10) < 6 ? WORDS[draw(WORDS.length)] : MARKS[draw(MARKS.length)]);
 			if ([...tokens.join(" ")].length > max) tokens.pop();
 		}
+		if (technical) tokens.splice(draw(tokens.length + 1), 0, TECHNICAL[draw(TECHNICAL.length)]);
 		return tokens.length ? tokens.join(" ") : WORDS[0];
 	};
 	for (const maxChars of [40, 48, 52, 60, 80, 120, 200, 280]) {
 		const ctx = setup(t, { ...DEFAULT_POLICY, voice: { ...DEFAULT_POLICY.voice, maxChars } });
 		const runs = [];
 		for (let run = 0; run < 40; run++) {
-			const request = piece(1 + draw(30), 200);
+			const technical = draw(4) === 0;
+			const request = piece(1 + draw(30), 160, technical);
 			const last = draw(5) === 0 ? null : piece(1 + draw(15), 120);
 			const reason = Object.keys(REASONS)[draw(3)];
-			runs.push({ id: `k${run}`, last, reason });
+			runs.push({ id: `k${run}`, last, reason, technical });
 			ctx.rows.push({ id: `k${run}`, intent: request, state: "unanswered", toldAt: null, text: null, reason, progress: last ? [{ n: 1, text: last, at: ctx.ms }] : [] });
 		}
 		const { items } = await ctx.live.inquiries({ convId });
 		const byId = new Map(items.map((entry) => [entry.id, entry]));
-		for (const { id: rowId, last, reason } of runs) {
+		for (const { id: rowId, last, reason, technical } of runs) {
 			const { say } = byId.get(rowId);
 			const where = `${maxChars} ${rowId}: ${say}`;
-			assert.ok(say.isWellFormed() && say.length <= maxChars && say.startsWith(REASONS[reason]), where);
-			assert.ok(!/LEAK|[wtpdk]-\d{6}-[a-z0-9]{6}|[?？]|화면에서 보세요/.test(say), where);
-			assert.ok(!/\(\s*\)|"\s*"|“\s*”|\[\s*\]/.test(say), where);
+			assert.ok(say.isWellFormed() && say.length <= maxChars && say.startsWith(REASONS[reason]) && say.endsWith("."), where);
+			assert.ok(!/LEAK|k-261208|[?？]|화면에서 보세요/.test(say), where);
+			if (technical) assert.ok(!say.startsWith(`${REASONS[reason]}: `), where);
 			if (!last) continue;
-			// Every word the speech rules keep is heard in order, up to where the progress had to be cut.
-			const heard = say.slice(say.indexOf("마지막 진행: "));
-			const cut = heard.includes("…");
-			let from = 0;
-			const kept = speakable(last, Infinity).replace(/[wtpdk]-\d{6}-[a-z0-9]{6}/g, " ");
-			const words = /[\p{L}\p{N}]/u.test(kept) ? kept.split(/\s+/).filter((token) => WORDS.includes(token)) : [];
+			const words = speakable(last, Infinity).split(/\s+/).filter((token) => WORDS.includes(token));
 			// From 160 the reason and any progress fit whole, so leaving the progress out is a failure there.
 			if (!say.includes("마지막 진행: ")) {
 				assert.ok(maxChars < 160 || words.length === 0, where);
 				continue;
 			}
+			// Every word is heard in order, up to where the progress had to be cut.
+			const heard = say.slice(say.indexOf("마지막 진행: "));
+			const cut = heard.includes("…");
+			let from = 0;
 			for (const word of words) {
 				const at = heard.indexOf(word.replace(/\.$/, ""), from);
 				if (at < 0) {
@@ -550,40 +550,7 @@ test("a request of astral letters is cut only between whole letters, or left out
 	}
 });
 
-test("review five: links and paths around ids, sentence ends, empty shells and tiny limits, said exactly", async (t) => {
-	const said = async (request, last, voice = {}, reason = "silent") => {
-		const ctx = setup(t, { ...DEFAULT_POLICY, voice: { ...DEFAULT_POLICY.voice, ...voice } });
-		ctx.rows.push({ id: "k", intent: request, state: "unanswered", toldAt: null, text: null, reason, progress: last ? [{ n: 1, text: last, at: ctx.ms }] : [] });
-		const { items: [item] } = await ctx.live.inquiries({ convId });
-		assert.deepEqual(item.card.lines.slice(0, 1), [request]);
-		return item.say;
-	};
-	const silent = "총괄이 아직 답하지 못했습니다";
-	assert.equal(await said("일정", "확인 https://intranet/k-261208-aaaaaa/record?token=LEAK 완료"), `${silent}: 일정; 마지막 진행: 확인 완료.`);
-	assert.equal(await said("확인 /src/k-261208-aaaaaa/ABC012/file.PRIVATE 완료", "기록 확인"), `${silent}: 확인 완료; 마지막 진행: 기록 확인.`);
-	assert.equal(await said("검토。정리！다음？대기", "「확인했습니다。」 정리합니다。"), `${silent}: 검토, 정리, 다음, 대기; 마지막 진행: 「확인했습니다」, 정리합니다.`);
-	assert.equal(await said("가격 10?20", "가격 10？20"), `${silent}: 가격 10, 20; 마지막 진행: 가격 10, 20.`);
-	assert.equal(await said("기록 1234?abcd 확인", "3.5배 v2.0 U.S. 확인"), `${silent}: 기록 1234, abcd 확인; 마지막 진행: 3.5배 v2.0 U.S, 확인.`);
-	assert.equal(await said("“k-261208-aaaaaa”", "(k-261208-aaaaaa)"), `${silent}.`);
-	assert.equal(await said("확인 k-261208-aaaaaa_결과 검토", "기록 확인"), `${silent}: 확인 결과 검토; 마지막 진행: 기록 확인.`);
-	for (const voice of [{ maxChars: 53 }, { maxChars: 53, maxSentences: 1 }, { maxSentences: 1 }]) {
-		assert.ok((await said("확인 k-261208-aaaaaa_결과 검토", "기록 확인", voice)).endsWith("; 마지막 진행: 기록 확인."));
-		assert.ok((await said("암호 password=", "기록 확인", voice)).endsWith("; 마지막 진행: 기록 확인."));
-	}
-	assert.ok((await said("검토", "검토 password=", { maxSentences: 1 })).startsWith(`${silent}: 검토`));
-	const long = await said(`${"가".repeat(114)} k-261208-aaaaaa_결과 검토`, "나".repeat(120));
-	assert.ok(long.endsWith(`; 마지막 진행: ${"나".repeat(120)}.`) && long.length <= DEFAULT_POLICY.voice.maxChars, long);
-	// Whatever part of a quoted request fits holds a letter, or the request goes with its colon.
-	const bare = `${silent}; 마지막 진행: 𠮷田 검토.`;
-	for (let maxChars = bare.length; maxChars <= bare.length + 14; maxChars++) {
-		const line = await said("“𠮷田 검토”", "𠮷田 검토", { maxChars });
-		assert.ok(line.isWellFormed() && line.endsWith("; 마지막 진행: 𠮷田 검토."), `${maxChars}: ${line}`);
-		const request = line.startsWith(`${silent}: `) ? line.slice(silent.length + 2, line.indexOf("; 마지막 진행")) : "";
-		assert.ok(request === "" || /[\p{L}\p{N}]/u.test(request), `${maxChars}: ${line}`);
-	}
-});
-
-test("review five: a failed shortening says the answer scrubbed whole, never a cut id or a link tail", async (t) => {
+test("a failed shortening says the answer through the usual speech rules, never a cut id or a link tail", async (t) => {
 	for (const [text, check] of [
 		[`${"k-261208-aaaaaa ".repeat(19)}완료`, (say) => say.startsWith("총괄의 답: 완료")],
 		[`${"가".repeat(254)} k-261208-aaaaaa 완료`, (say) => !say.includes("k-261208")],
@@ -596,47 +563,5 @@ test("review five: a failed shortening says the answer scrubbed whole, never a c
 		ctx.rows.push({ ...answered, text });
 		const { items: [item] } = await ctx.live.inquiries({ convId });
 		assert.ok(check(item.say) && !/LEAK|k-261208-/.test(item.say), item.say);
-	}
-});
-
-test("review six: credentials, code holding links, partitioned paths and mixed sentence ends go whole and leave the rest", async (t) => {
-	const silent = "총괄이 아직 답하지 못했습니다";
-	const said = async (last, voice = {}) => {
-		const ctx = setup(t, { ...DEFAULT_POLICY, voice: { ...DEFAULT_POLICY.voice, ...voice } });
-		ctx.rows.push({ id: "k", intent: "일정", state: "unanswered", toldAt: null, text: null, reason: "silent", progress: [{ n: 1, text: last, at: ctx.ms }] });
-		const { items: [item] } = await ctx.live.inquiries({ convId });
-		assert.deepEqual(item.card.lines.at(-1), `마지막 진행: ${last}`);
-		return item.say;
-	};
-	for (const [last, heard] of [
-		["password=/srv/config/key 승인", "승인"],
-		["password=https://host/file 승인", "승인"],
-		["pwd=`pin` 승인", "승인"],
-		["pwd=`pin` 실패, 재시도 필요", "실패, 재시도 필요"],
-		["password=ab!/srv/path?LEAK 승인", "승인"],
-		["password=ab`cd`LEAK 승인", "승인"],
-		["확인 `LEAK https://intranet/abcdefghijklmnopqrstuvwxyz` 완료", "확인 완료"],
-		["확인 `https://intranet/abcdefghijklmnopqrstuvwxyz` 승인 거절 `LEAK` 완료", "확인 승인 거절 완료"],
-		["확인 /data/warehouse/transactions/year=2026/month=LEAK 완료", "확인 완료"],
-		["확인 /var/lib/archives/tenant/k-261208-aaaaaa/vendor=LEAK 완료", "확인 완료"],
-		["확인 /home/users/reports/project/archive//LEAK 완료", "확인 완료"],
-		["검토...? 다음", "검토, 다음"],
-		["일정 확인.?! 승인 대기", "일정 확인, 승인 대기"],
-		["대기...!", "대기"],
-		// An id with only marks around it goes with its brackets.
-		["검토 (k-261208-aaaaaa?) 완료", "검토 완료"],
-		// Review seven: a path inside brackets goes with them; a CJK sentence mark ends a path and the words after it stay.
-		["확인 (/data/xxxxx/year=2026/month=LEAK) 완료", "확인 완료"],
-		["/tmp/a.csv。승인", "승인"],
-		["pwd=`LEAK`의！자료, 확인", "자료, 확인"],
-		["보고 k-261208-aaaaaa_LEAK 정리", "보고 정리"],
-		// An emoji is something to hear, so its quotes stay.
-		["검토 \" ？ . 👍🏽 \" 완료", "검토 \", 👍🏽 \" 완료"],
-	]) assert.equal(await said(last), `${silent}: 일정; 마지막 진행: ${heard}.`, last);
-	const fits = `${silent}; 마지막 진행: 검토, 승인 대기 중입니다.`;
-	assert.equal(fits.length, 41);
-	assert.equal(await said("검토...? 승인 대기 중입니다", { maxChars: 41 }), fits);
-	for (const last of ["검토 (“k-261208-aaaaaa?”) 승인 대기 중입니다", "검토 (k-261208-aaaaaa?) 승인 대기 중입니다"]) {
-		assert.equal(await said(last, { maxChars: 41 }), `${silent}; 마지막 진행: 검토 승인 대기 중입니다.`, last);
 	}
 });

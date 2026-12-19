@@ -1,7 +1,5 @@
-import { clipLetters, speaks } from "./brief.mjs";
 import { chiefLines } from "./live-facts.mjs";
-import { INQUIRY_MAX_MS, REASON_LINES, TALK_MAX, TALK_TEXT_MAX } from "./org/inquiry.mjs";
-import { spokenClause } from "./org/digest.mjs";
+import { INQUIRY_MAX_MS, plainText, REASON_LINES, TALK_MAX, TALK_TEXT_MAX } from "./org/inquiry.mjs";
 import { localIso } from "./org/ownerweek.mjs";
 
 export const INQUIRY_TOOLS = [
@@ -22,6 +20,13 @@ const EVIDENCE = /^\s*근거\s*:/;
 // Every mandatory line break an answer can carry: CRLF, then LF, VT, FF, CR, NEL and the Unicode line and paragraph separators.
 const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
 const POINTER = "총괄의 답이 카드에 있습니다.";
+const LETTERS = new Intl.Segmenter("ko", { granularity: "grapheme" });
+const CLOSERS = "\"'”’)\\]」』";
+// A run holding any of these ends a sentence, spaced or not, and goes as one: between two values it leaves a comma.
+const TERMINAL = new RegExp(`[.?!…。？！]*[?!…。？！][.?!…。？！]*([${CLOSERS}]*)`, "gu");
+// A period ends one only before a space or the end: 3.5, v2.0 and the inner dot of U.S stay.
+const PERIOD = new RegExp(`\\.+([${CLOSERS}]*)(?=\\s|$)`, "gu");
+const speaks = (text) => /[\p{L}\p{N}]/u.test(text);
 
 /** The page's key for a request in one state; an open request's key also moves with each progress line. */
 function inquiryKey(row) {
@@ -41,15 +46,26 @@ function withoutEvidence(text) {
 	return answerLines(text).filter((line) => !EVIDENCE.test(line)).join("\n");
 }
 
-/**
- * One sentence the speech shaper keeps whole: the reason, the request clause shortened to fit, and the whole last
- * progress clause. Both clauses come from spokenClause, so the shaper finds nothing to drop.
- */
-/** The clause cut between whole letters to fit, or "" when what fits holds nothing to hear. */
-const fit = (clause, room) => {
-	const cut = clipLetters(clause, room);
-	return speaks(cut) ? cut : "";
-};
+/** Plain text as one clause: marks out, its sentence ends turned into commas, no question left; "" with nothing to hear. */
+function clause(text, speakable) {
+	const said = speakable(text, Infinity).replace(TERMINAL, "$1, ").replace(PERIOD, "$1, ")
+		.replace(/\s*,[\s,]*/gu, ", ").replace(/^[,;:\s]+|[,;:\s]+$/gu, "");
+	return speaks(said) ? said : "";
+}
+
+/** The clause cut between whole letters to fit with its ellipsis, or "" when what fits holds nothing to hear. */
+function fit(said, room) {
+	if (said.length <= room) return said;
+	let kept = "";
+	for (const { segment } of LETTERS.segment(said)) {
+		if (kept.length + segment.length + 1 > room) break;
+		kept += segment;
+	}
+	kept = kept.replace(/[,;:\s]+$/u, "");
+	return speaks(kept) ? `${kept}…` : "";
+}
+
+/** One sentence: the reason, the request fitted to the room left, and the last progress, cut only when nothing else gives. */
 
 function unansweredLine(prefix, request, last, maxChars) {
 	// Only when the reason and the progress alone pass the limit is the progress cut, between whole letters.
@@ -146,9 +162,10 @@ export function createLiveInquiry({
 				const prefix = why === "overdue" ? `총괄이 ${INQUIRY_MAX_MS / 60000}분 안에 답하지 못했습니다`
 					: why === "ended" ? `총괄 세션이 답 없이 끝났습니다`
 					: `총괄이 아직 답하지 못했습니다`;
-				const clause = (line) => spokenClause(line, speakable);
-				// Built from scrubbed clauses and fitted already: another shaping pass could only reclassify it.
-				say = unansweredLine(prefix, clause(intent), last ? clause(last) : "", policy().voice.maxChars);
+				// A progress line is plain by its own rule; the request is said only when it is plain too. The line is built
+				// to fit, so no shaping pass runs over it.
+				const request = plainText(intent) ? clause(intent, speakable) : "";
+				say = unansweredLine(prefix, request, last ? clause(last, speakable) : "", policy().voice.maxChars);
 			}
 		}
 		const title = answered ? "총괄의 답" : "총괄의 답 없음";

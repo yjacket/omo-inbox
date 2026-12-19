@@ -313,7 +313,7 @@ test("a progress line of the launched session wakes a held request with the chan
 	const { ctx, id, sessionId } = await launchedInquiry(t);
 	const { pending } = await heldInquiries(ctx, [`${id}:launched:0`]);
 	const line = "일정표를 읽는 중";
-	for (const [n, bad] of ["일정\u2028표", "일정\u2029표", "일정\n표"].entries()) {
+	for (const [n, bad] of ["일정\u2028표", "일정\u2029표", "일정\n표", "일정 /tmp/a.csv 확인", "일정 k-261208-aaaaaa"].entries()) {
 		const refused = await postJson(ctx, "/api/org/cmd", { commandId: `progress-bad-${n}`, verb: "inquiry.progress", sessionId, args: { docketId: id, text: bad } });
 		assert.deepEqual([refused.body.ok, refused.body.code], [false, "bad_progress"]);
 	}

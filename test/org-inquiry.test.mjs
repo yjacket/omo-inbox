@@ -172,7 +172,10 @@ test("only the launched session reports progress: one trimmed line of at most 12
 		[{ ...working, state: "done" }, {}],
 		[{ ...working, state: "failed", endedAt: nowMs - 1 }, {}],
 	]) assert.throws(() => report(docket, "a", patch), { code: "bad_state" });
-	for (const text of ["", "   ", "가".repeat(121), "a\nb", "a\tb", "a\u0000", "a\u2028b", "a\u2029b", 7, null]) {
+	for (const text of [
+		"", "   ", "가".repeat(121), "a\nb", "a\tb", "a\u0000", "a\u2028b", "a\u2029b", 7, null,
+		"확인 /tmp/a.csv", "https://h.invalid 확인", "C:\\x 확인", "`code` 확인", "a=b", "me@example.invalid", "README.md 읽기", "k-261208-aaaaaa 확인",
+	]) {
 		assert.throws(() => report(working, text), { code: "bad_progress" });
 	}
 	const longest = "💡".repeat(120);
@@ -370,4 +373,44 @@ test("seeded lifecycles: every open request ends exactly at ten silent minutes, 
 	assert.ok(reasonCounts.overdue > 0, "overdue reason occurred");
 	assert.ok(reasonCounts.ended > 0, "ended reason occurred");
 	assert.ok(relaunchedRuns >= 100, `at least 100 runs relaunched, got ${relaunchedRuns}`);
+});
+
+test("a line said as written is plain: dates, ratios, ranges and marks pass; links, paths, code, ids and secrets never do", () => {
+	for (const text of [
+		"12/19(토) 확정", "평점 4.8/5점", "3~5일", "e.g. U.S. v2.0 3.5배", "**자료 확인.** 일정 검토?", "👍🏽 𠮷田 가\u0301", "검토...? 다음",
+		"출시 일정과 QA 기록을 확인하는 중", "단계: 검토 & 정리 100%", "「확인했습니다。」 정리합니다。", "가격 10?20",
+	]) assert.equal(inquiry.plainText(text), true, text);
+	for (const text of [
+		"확인 /tmp/a.csv", "https://h.invalid", "www.example 확인", "C:\\x", "`code`", "a=b", "me@x", "README.md 확인", "Node.js 확인",
+		"k-261208-aaaaaa 확인", "261219-5sx2", "deadbeef12", "password: hunter2", "A/B 테스트", "12 /19", "h.invalid/?q=기밀LEAK",
+		"승인(/tmp/a.csv)", "~/LEAK", "../LEAK", "\\\\server\\share", "sk-abcdefghijklmnop1234", "report_k-261208-aaaaaa_v2", "a".repeat(40),
+	]) assert.equal(inquiry.plainText(text), false, text);
+});
+
+test("seeded lines: any link, path, code, id or secret anywhere in otherwise plain words is refused as progress", () => {
+	let seed = 909;
+	const draw = (n) => {
+		seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+		return Math.floor(seed / 4294967296 * n);
+	};
+	const WORDS = ["자료", "일정", "검토", "12/19", "4.8/5점", "3~5일", "e.g.", "v2.0", "U.S.", "𠮷田", "👍🏽", "(토)", "「확인」", "?", "。", "**"];
+	const TECHNICAL = [
+		"https://h.invalid/a?q=LEAK", "http://localhost/LEAK", "www.h.invalid", "/srv/LEAK", "/tmp/a.csv。", "(/data/x/year=2026/month=LEAK)",
+		"C:\\x\\LEAK", "C:/x/LEAK", "~/LEAK", "../LEAK", "./LEAK", "\\\\server\\share\\LEAK", "`LEAK`", "```LEAK```", "pwd=`LEAK`",
+		"password=LEAK", "passwd: LEAK", "LEAK@h.invalid", "LEAK.md", "h.invalid?q=LEAK", "k-261208-aaaaaa", "w-261208-bbbbbb_결과",
+		"261219-5sx2", "deadbeefcafe12", "sk-abcdefghijklmnopqrst", "x".repeat(32), "A/B", "q=LEAK",
+	];
+	const at = Date.UTC(2026, 11, 8);
+	for (let run = 0; run < 500; run++) {
+		const words = Array.from({ length: 1 + draw(8) }, () => WORDS[draw(WORDS.length)]);
+		const plain = words.join(draw(2) ? " " : "");
+		const marked = [...words];
+		marked.splice(draw(words.length + 1), 0, TECHNICAL[draw(TECHNICAL.length)]);
+		const text = marked.join(draw(2) ? " " : "").slice(0, 120);
+		assert.equal(inquiry.plainText(plain), true, plain);
+		if (!TECHNICAL.some((token) => text.includes(token))) continue;
+		const docket = { ...queued, state: "launched", sessionId: "s", progress: [] };
+		assert.throws(() => changeInquiry("inquiry.progress", docket, { at, sessionId: "s", actor: CHIEF_ACTOR, args: { docketId: docket.id, text } }),
+			{ code: "bad_progress" }, text);
+	}
 });
