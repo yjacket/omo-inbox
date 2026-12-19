@@ -444,7 +444,7 @@ export function createOrgLauncher({ env: given = process.env, home, orgHome, org
 				if (!run.verified) {
 					// The pending start's engine is alive but its command line cannot be read: keep the order waiting rather
 					// than start a second session; it launches again once that engine is gone or identified.
-					if (pending?.attempt === attempt.attempt) existing = refuseLive({ sessionId: id, message }, attempt.attempt, "unidentified", runtime);
+					if (pending?.attempt === attempt.attempt) existing = refuseLive({ sessionId: id, message }, attempt.attempt, `unidentified pid ${outcome.pid}`, runtime);
 					continue;
 				}
 				if (attempt === other) existing = refuseLive({ sessionId: id, message }, attempt.attempt, "prior_session", runtime);

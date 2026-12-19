@@ -151,7 +151,7 @@ test("a late hc start whose engine cannot be identified keeps the order pending:
 	}
 	assert.equal(calls.length, before, "no CLI call: no second engine");
 	assert.equal(fs.existsSync(pending), true);
-	assert.match(logs.at(-1), /hc failed: unidentified/);
+	assert.match(logs.at(-1), /hc failed: unidentified pid 77 /);
 	// Once that engine's exit is recorded, the order launches again.
 	fs.writeFileSync(`${prefix}.exit.json`, JSON.stringify({ pid: 77, code: 0 }));
 	await restart({ pidCommandLine: async () => null }).launch({ ...spec, sessionId: "12345678-cccc" });
