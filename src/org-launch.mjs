@@ -411,9 +411,9 @@ export function createOrgLauncher({ env: given = process.env, home, orgHome, org
 	// session ID, so remember an unresolved spawn by the validated order too.
 	const pendingFile = (message) => path.join(root, `${message}.pending.json`);
 
-	function refuseOrca(spec, attempt, reason) {
+	function refuseLive(spec, attempt, reason, runtime) {
 		if (reason !== "revoked") writeJsonIfChanged(pendingFile(spec.message), { sessionId: spec.sessionId, attempt });
-		log(`org launch ${spec.sessionId} orca failed: ${reason} ${attempt}`);
+		log(`org launch ${spec.sessionId} ${runtime} failed: ${reason} ${attempt}`);
 		return { error: "launch_failed", attempt };
 	}
 
@@ -430,7 +430,7 @@ export function createOrgLauncher({ env: given = process.env, home, orgHome, org
 				const id = attempt === other ? pending.sessionId : sessionId;
 				const outcome = reconcileOrca(prefix, runtime);
 				if (outcome.error) {
-					existing = refuseOrca({ sessionId: id, message }, attempt.attempt, outcome.reason);
+					existing = refuseLive({ sessionId: id, message }, attempt.attempt, outcome.reason, runtime);
 					continue;
 				}
 				if (!outcome.via) continue;
@@ -441,8 +441,13 @@ export function createOrgLauncher({ env: given = process.env, home, orgHome, org
 					writeJsonIfChanged(`${prefix}.attempt.json`, { attempt: attempt.attempt, runtime, endedPid: outcome.pid });
 					continue;
 				}
-				if (!run.verified) continue;
-				if (attempt === other) existing = refuseOrca({ sessionId: id, message }, attempt.attempt, "prior_session");
+				if (!run.verified) {
+					// The pending start's engine is alive but its command line cannot be read: keep the order waiting rather
+					// than start a second session; it launches again once that engine is gone or identified.
+					if (pending?.attempt === attempt.attempt) existing = refuseLive({ sessionId: id, message }, attempt.attempt, "unidentified", runtime);
+					continue;
+				}
+				if (attempt === other) existing = refuseLive({ sessionId: id, message }, attempt.attempt, "prior_session", runtime);
 				else existing ??= { ...outcome, attempt: attempt.attempt };
 			} else if (Number.isInteger(start?.pid) && start.pid > 0) {
 				if (!attemptHandles.has(prefix) && !await identify(sessionId, start.pid)) continue;
@@ -720,7 +725,7 @@ export function createOrgLauncher({ env: given = process.env, home, orgHome, org
 						const result = await startLive(live, spec.sessionId, checked.name, runtime);
 						if (result.via === "hc" && target === "orca+hc") return { ...result, view: await openView(result.address, checked.name, spec.sessionId) };
 						if (result.via) return result;
-						if (result.error) return refuseOrca(spec, result.attempt, result.reason);
+						if (result.error) return refuseLive(spec, result.attempt, result.reason, runtime);
 						log(`org launch ${spec.sessionId} ${runtime} fallback: ${result.reason}`);
 					}
 				}

@@ -82,7 +82,10 @@ export function orcaFixture(t, { mode, fault, orgHome, automatic, known, deadlin
 				}
 				child.stdout.emit("data", JSON.stringify({ address: "t7", name: null, state: "live", pid: 50 }));
 				child.emit("close", 0);
-				supervised(JSON.parse(Buffer.from(args.at(-1), "base64url")));
+				// With a deadline the test drives the supervisor, as it does for an Orca tab.
+				const session = JSON.parse(Buffer.from(args.at(-1), "base64url"));
+				if (deadline) payload = session;
+				else supervised(session);
 			});
 			return child;
 		}

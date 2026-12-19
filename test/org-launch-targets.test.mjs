@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { superviseOrca } from "../src/org-launch.mjs";
-import { hcExe, herdrExe, makeLaunchHome, nodeExe, omo, orca, orcaFixture, worktree } from "./helpers/org-launch-home.mjs";
+import { hcExe, herdrExe, makeLaunchHome, nodeExe, omo, orca, orcaFixture, stall, worktree } from "./helpers/org-launch-home.mjs";
 
 test("hc runs a live session as an hc terminal titled for it, in the omo-org space, removed when it ends", async (t) => {
 	const { launcher, spec, calls, payload } = orcaFixture(t, { target: "hc" });
@@ -128,6 +128,34 @@ test("orca+hc with neither hc nor Orca runs one headless session and logs both r
 	assert.equal(logs.length, 2);
 	assert.match(logs[0], /hc fallback/);
 	assert.match(logs[1], /orca fallback/);
+});
+
+test("orca+hc with hc but no Orca keeps the session in hc and logs only the view", async (t) => {
+	const { launcher, spec, calls, logs } = orcaFixture(t, { omitTarget: true, automatic: true, fault: "missing" });
+	assert.deepEqual(await launcher.launch(spec), { via: "hc", pid: 77, address: "t7", view: null });
+	assert.equal(calls.some(({ cmd }) => cmd === omo), false, "no headless session");
+	assert.equal(logs.length, 1);
+	assert.match(logs[0], /view failed: missing_binary/);
+});
+
+test("a late hc start whose engine cannot be identified keeps the order pending: no second session under either id", async (t) => {
+	// The supervisor is spawning when the deadline passes; its engine starts afterwards and stays alive, unreadable.
+	const { launcher, restart, spec, calls, logs, payload } = orcaFixture(t, { omitTarget: true, deadline: stall("spawning", 77) });
+	assert.equal((await launcher.launch(spec)).error, "launch_failed");
+	const { prefix } = payload();
+	const pending = path.join(path.dirname(prefix), `${spec.message}.pending.json`);
+	fs.writeFileSync(`${prefix}.start.json`, JSON.stringify({ pid: 77 }));
+	const before = calls.length;
+	for (const sessionId of [spec.sessionId, "12345678-bbbb"]) {
+		assert.equal((await restart({ pidCommandLine: async () => null }).launch({ ...spec, sessionId })).error, "launch_failed", sessionId);
+	}
+	assert.equal(calls.length, before, "no CLI call: no second engine");
+	assert.equal(fs.existsSync(pending), true);
+	assert.match(logs.at(-1), /hc failed: unidentified/);
+	// Once that engine's exit is recorded, the order launches again.
+	fs.writeFileSync(`${prefix}.exit.json`, JSON.stringify({ pid: 77, code: 0 }));
+	await restart({ pidCommandLine: async () => null }).launch({ ...spec, sessionId: "12345678-cccc" });
+	assert.equal(calls.filter(({ cmd }) => cmd === hcExe).length, 2);
 });
 
 test("next.closeTab false keeps the orca+hc view tab once the session ends", async (t) => {
