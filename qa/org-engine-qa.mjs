@@ -1646,10 +1646,14 @@ console.log(${JSON.stringify(remoteLines.join("\n"))});
 			const receipt = (kind) => readJson(path.join(inbox, "data", "org-attempts", `${inquiry.sessionId}.${latest.attempt}.${kind}.json`));
 			assert.equal(latest.runtime, "orca");
 			assert.equal(readJson(path.join(inbox, "data", "org-attempts", `${inquiry.sessionId}.${latest.attempt}.spawning`))?.handle, tab.handle);
-			const shown = tab.screens.find((screen) => screen.includes(`org-docket ${inquiryId}`) && screen.includes(`ok ${inquiryId}`));
-			assert(shown, `I1: the Orca tab never showed the inquiry and its CLI result: ${tab.screens.at(-1)?.slice(-1200)}`);
+			// The tab is bound to this launch by its receipt; its screen scrolls, so the prompt and the CLI result can be on
+			// different reads of it.
+			const prompted = tab.screens.find((screen) => screen.includes(`org-docket ${inquiryId}`));
+			const answered = tab.screens.find((screen) => screen.includes(`ok ${inquiryId}`));
+			assert(prompted && answered, `I1: the Orca tab never showed ${prompted ? "the CLI result" : "the inquiry"} in ${tab.screens.length} reads: ${tab.screens.at(-1)?.slice(-1200)}`);
 			fs.mkdirSync(path.join(repo, ".omo", "orca-live", "evidence"), { recursive: true });
-			fs.writeFileSync(path.join(repo, ".omo", "orca-live", "evidence", "inquiry-screen.txt"), shown);
+			fs.writeFileSync(path.join(repo, ".omo", "orca-live", "evidence", "inquiry-screen-prompt.txt"), prompted);
+			fs.writeFileSync(path.join(repo, ".omo", "orca-live", "evidence", "inquiry-screen-result.txt"), answered);
 			assert.deepEqual(receipt("exit"), { pid: receipt("start").pid, code: 0, signal: null, error: null });
 			assert.deepEqual([tab.gone, receipt("close")], [true, null]);
 			viaOrca = ` in Orca tab ${tab.handle} (its screen showed the inquiry and the CLI result, exit code 0, tab closed)`;
