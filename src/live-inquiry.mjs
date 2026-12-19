@@ -158,9 +158,7 @@ export function createLiveInquiry({
 		const key = `${id}:${row.state}`;
 		if (inFlight.has(key)) return inFlight.get(key);
 		const saved = loadState(convId).inquiries?.[id];
-		// An unheard timeout is said as the row stands at this delivery: its age moves, and an older build's sentence
-		// may hold free text. The turn is still appended once.
-		if (saved?.state === row.state) return item(id, row.state === "unanswered" ? unanswered(row) : saved);
+		if (saved?.state === row.state) return item(id, saved);
 		if (saved?.state === "answered") return null;
 
 		// A crash after the append but before saveState leaves the canonical speech in the log.
@@ -183,18 +181,20 @@ export function createLiveInquiry({
 
 	async function deliver(convId, known) {
 		const rows = await rowsFor(convId);
-		const items = [];
+		const ready = [];
 		// Rows arrive newest first; the page reads requests oldest first.
 		for (const row of [...rows].reverse()) {
 			if (isOpen(row.state)) {
-				if (!known.has(inquiryKey(row))) items.push(openItem(row));
+				if (!known.has(inquiryKey(row))) ready.push(() => openItem(row));
 				continue;
 			}
 			if (row.toldAt !== null || known.has(inquiryKey(row))) continue;
 			const result = await prepare(convId, row);
-			if (result) items.push(result);
+			if (result) ready.push(result.state === "unanswered" ? () => item(row.id, unanswered(row)) : () => result);
 		}
-		return items;
+		// Built after every awaited write: a shared or queued preparation may have finished well before this delivery,
+		// and an unheard timeout is said as its row stands now.
+		return ready.map((build) => build());
 	}
 
 	// Register before querying so a concurrent answer cannot fall between the read and the wait.

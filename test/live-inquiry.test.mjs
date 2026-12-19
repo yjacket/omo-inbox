@@ -514,3 +514,29 @@ test("a failed shortening says the answer through the usual speech rules, never 
 		assert.ok(check(item.say) && !/LEAK|k-261208-/.test(item.say), item.say);
 	}
 });
+
+test("a renewed watch that shares a preparation still waiting behind the owner's turn says the age at its own delivery", async (t) => {
+	const ctx = setup(t);
+	ctx.rows.push({ ...unanswered, reason: "overdue", progress: [{ n: 7, text: "자료 확인", at: ctx.ms - 55000 }] });
+	// A hand-over still waiting on the organization holds this conversation's queue, as an owner turn would.
+	const started = Promise.withResolvers();
+	const handed = Promise.withResolvers();
+	ctx.open = { then(resolve, reject) {
+		started.resolve();
+		handed.promise.then(resolve, reject);
+	} };
+	const tool = ctx.live.tool(ask);
+	await started.promise;
+	const first = ctx.live.inquiries({ convId });
+	await ctx.queried;
+	ctx.ms += 6100;
+	const renewed = ctx.live.inquiries({ convId });
+	handed.resolve({ ok: true, result: { docketId: "k-261208-bbbbbb", existing: false, state: "queued" } });
+	await tool;
+	const [a, b] = await Promise.all([first, renewed]);
+	for (const { items } of [a, b]) {
+		assert.equal(items[0].say, "8시 45분에 넘긴 요청에 총괄이 30분 안에 답하지 못했고, 진행 보고는 7번, 마지막은 1분 전입니다.");
+	}
+	const view = await ctx.live.conversation(convId);
+	assert.equal(view.turns.filter(({ turnId }) => turnId === `chief-${id}-unanswered`).length, 1);
+});
