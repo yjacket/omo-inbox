@@ -1,5 +1,5 @@
 import { chiefLines } from "./live-facts.mjs";
-import { INQUIRY_MAX_MS, plainText, REASON_LINES, TALK_MAX, TALK_TEXT_MAX } from "./org/inquiry.mjs";
+import { INQUIRY_MAX_MS, REASON_LINES, TALK_MAX, TALK_TEXT_MAX } from "./org/inquiry.mjs";
 import { localIso } from "./org/ownerweek.mjs";
 
 export const INQUIRY_TOOLS = [
@@ -20,23 +20,6 @@ const EVIDENCE = /^\s*근거\s*:/;
 // Every mandatory line break an answer can carry: CRLF, then LF, VT, FF, CR, NEL and the Unicode line and paragraph separators.
 const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
 const POINTER = "총괄의 답이 카드에 있습니다.";
-const LETTERS = new Intl.Segmenter("ko", { granularity: "grapheme" });
-const CLOSERS = "\"'”’)\\]」』】）》〉";
-// A run holding any of these ends a sentence, spaced or not, and goes as one: between two values it leaves a comma.
-const TERMINAL = new RegExp(`[.?!…。？！]*[?!…。？！][.?!…。？！]*([${CLOSERS}]*)`, "gu");
-// A period ends one before a space or the end, or after a Korean word or a mark even with no space (했습니다.3건): a
-// decimal has a number before its dot, so 3.5, v2.0 and the inner dot of U.S stay.
-const PERIOD = new RegExp(`\\.+([${CLOSERS}]*)(?=\\s|$)|(?<=[^\\x00-\\x7F])\\.+([${CLOSERS}]*)`, "gu");
-// A pair holding nothing to hear once marks are out: (*), 「**」, (?).
-const HOLLOW_PAIR = new RegExp([
-	"\\([^()\\p{L}\\p{N}\\p{Extended_Pictographic}]*\\)", "\\[[^[\\]\\p{L}\\p{N}\\p{Extended_Pictographic}]*\\]",
-	"[“‘「『【（《〈][^“”‘’「」『』【】（）《》〈〉\\p{L}\\p{N}\\p{Extended_Pictographic}]*[”’」』】）》〉]",
-].join("|"), "gu");
-// Quotes that open and close alike pair in order, so the gap between two quoted words is never taken for a pair.
-const SAME_QUOTES = /"([^"]*)"|'([^']*)'/g;
-const HEARD = /[\p{L}\p{N}\p{Extended_Pictographic}]/u;
-const speaks = (text) => /[\p{L}\p{N}]/u.test(text);
-
 /** The page's key for a request in one state; an open request's key also moves with each progress line. */
 function inquiryKey(row) {
 	if (!isOpen(row.state)) return `${row.id}:${row.state}`;
@@ -55,51 +38,28 @@ function withoutEvidence(text) {
 	return answerLines(text).filter((line) => !EVIDENCE.test(line)).join("\n");
 }
 
-/** Plain text as one clause: marks out, its sentence ends turned into commas, no question left; "" with nothing to hear. */
-function clause(text, speakable) {
-	const said = withoutHollowPairs(withoutHollowPairs(text).replace(/[*#|>]+/g, " "))
-		.replace(TERMINAL, "$1, ").replace(PERIOD, "$1$2, ");
-	// Only the commas made here or spaced as separators are tidied: 2,000,000 keeps its own.
-	const tidy = withoutHollowPairs(speakable(said, Infinity)).replace(/\s+(?=,)/gu, "").replace(/,(?:\s*,)+/gu, ",")
-		.replace(/\s{2,}/gu, " ").replace(/^[,;:\s]+|[,;:\s]+$/gu, "");
-	return speaks(tidy) ? tidy : "";
+/** "15시 12분", or "15시" on the hour, in the owner's time zone. */
+function spokenTime(ms, tz) {
+	const [hour, minute] = localIso(ms, tz).slice(11, 16).split(":").map(Number);
+	return minute ? `${hour}시 ${minute}분` : `${hour}시`;
 }
 
-function withoutHollowPairs(text) {
-	let out = text;
-	// Nested pairs empty one level at a time: "[ (*) ]".
-	for (let before = ""; before !== out;) {
-		before = out;
-		out = out.replace(HOLLOW_PAIR, " ").replace(SAME_QUOTES, (pair, double, single) => (HEARD.test(double ?? single) ? pair : " "));
-	}
-	return out;
-}
-
-/** The clause cut between whole letters to fit with its ellipsis, or "" when what fits holds nothing to hear. */
-function fit(said, room) {
-	if (said.length <= room) return said;
-	let kept = "";
-	for (const { segment } of LETTERS.segment(said)) {
-		if (kept.length + segment.length + 1 > room) break;
-		kept += segment;
-	}
-	kept = kept.replace(/[,;:\s]+$/u, "");
-	return speaks(kept) ? `${kept}…` : "";
-}
-
-/** One sentence: the reason, the request fitted to the room left, and the last progress, cut only when nothing else gives. */
-
-function unansweredLine(prefix, request, last, maxChars) {
-	// Only when the reason and the progress alone pass the limit is the progress cut, between whole letters.
-	const shown = fit(last, maxChars - `${prefix}; 마지막 진행: .`.length);
-	const tail = shown ? `; 마지막 진행: ${shown}.` : ".";
-	// The request takes what room is left; with no letter of it fitting it goes, colon and all.
-	const fitted = fit(request, maxChars - `${prefix}: `.length - tail.length);
-	return fitted ? `${prefix}: ${fitted}${tail}` : `${prefix}${tail}`;
+/**
+ * The unanswered line names no request or progress text, only when the request was handed over, why it ended and how
+ * far it got (README "Live voice"): free text stays on the card.
+ */
+function unansweredLine({ why, createdAt, last, nowMs, tz }) {
+	const handed = `${spokenTime(createdAt, tz)}에 넘긴 요청`;
+	const head = why === "overdue" ? `${handed}에 총괄이 ${INQUIRY_MAX_MS / 60000}분 안에 답하지 못했고`
+		: why === "ended" ? `${handed}은 총괄 세션이 답 없이 끝났고`
+		: `${handed}에 총괄이 아직 답하지 못했고`;
+	if (!last) return `${head}, 진행 보고는 없었습니다.`;
+	const minutes = Math.floor(Math.max(0, nowMs - last.at) / 60000);
+	return `${head}, 진행 보고는 ${last.n}번, 마지막은 ${minutes < 1 ? "방금" : `${minutes}분 전`}입니다.`;
 }
 
 export function createLiveInquiry({
-	org, command, now, resumeMs, watchMs, setTimer, clearTimer, model, policy, speak, speakable, refused, replyText,
+	org, command, now, resumeMs, watchMs, setTimer, clearTimer, model, policy, speak, refused, replyText,
 	serial, loadState, saveState, readTurns, record,
 }) {
 	const held = new Set();
@@ -171,7 +131,7 @@ export function createLiveInquiry({
 		return (typeof short === "string" && speak(short)) || speak(text);
 	}
 
-	async function make({ id, state, intent, text, progress, reason }, recorded) {
+	async function make({ id, state, intent, text, progress, reason, createdAt }, recorded) {
 		const answered = state === "answered";
 		const why = REASON_LINES[reason] ? reason : "silent";
 		const last = progress?.at(-1)?.text;
@@ -181,13 +141,7 @@ export function createLiveInquiry({
 				const body = withoutEvidence(text);
 				say = body.trim() ? speak(`총괄의 답: ${await shorten(body)}`) : speak(POINTER);
 			} else {
-				const prefix = why === "overdue" ? `총괄이 ${INQUIRY_MAX_MS / 60000}분 안에 답하지 못했습니다`
-					: why === "ended" ? `총괄 세션이 답 없이 끝났습니다`
-					: `총괄이 아직 답하지 못했습니다`;
-				// A progress line is plain by its own rule; the request is said only when it is plain too. The line is built
-				// to fit, so no shaping pass runs over it.
-				const request = plainText(intent) ? clause(intent, speakable) : "";
-				say = unansweredLine(prefix, request, last ? clause(last, speakable) : "", policy().voice.maxChars);
+				say = unansweredLine({ why, createdAt, last: progress?.at(-1), nowMs: now(), tz: policy().tz });
 			}
 		}
 		const title = answered ? "총괄의 답" : "총괄의 답 없음";
