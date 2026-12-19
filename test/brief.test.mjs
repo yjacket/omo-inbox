@@ -326,29 +326,3 @@ test("spoken text drops paths, URLs, ids, code and table marks and keeps the sam
 		["deferred", "미뤄 둔 일", 0, 0],
 	]);
 });
-
-test("speakable cuts a long text only between whole letters, the ellipsis within the limit", () => {
-	assert.equal(speakable("가나다라", 3), "가나…");
-	assert.equal(speakable("𠮷𠮷𠮷", 4), "𠮷…");
-	assert.equal(speakable("𠮷田𠮷田", 5), "𠮷田…");
-	assert.equal(speakable("가👍🏽나", 5), "가…");
-	assert.equal(speakable("𠮷𠮷", 2), "");
-	for (let limit = 0; limit <= 12; limit++) {
-		const said = speakable("𠮷田 👍🏽 가\u0301 검토", limit);
-		assert.ok(said.isWellFormed() && said.length <= limit, `${limit}: ${JSON.stringify(said)}`);
-	}
-});
-
-test("speakable drops a token that starts as a path whole and keeps a slash or a pair of words joined by one", () => {
-	assert.equal(speakable("확인 /data/year=2026/month=LEAK 완료", Infinity), "확인 완료");
-	assert.equal(speakable("확인 ~/x/LEAK ../y/LEAK C:\\x\\LEAK 완료", Infinity), "확인 완료");
-	assert.equal(speakable("50 / 50, A/B 테스트", Infinity), "50 / 50, A/B 테스트");
-	// A path inside brackets or quotes goes with them; a CJK sentence mark or a word glued after it stays.
-	assert.equal(speakable("확인 (/data/xxxxx/year=2026/month=LEAK) 완료", Infinity), "확인 완료");
-	assert.equal(speakable("확인 「C:\\x\\LEAK」 “https://h.invalid/a?q=LEAK” 완료", Infinity), "확인 완료");
-	assert.equal(speakable("/tmp/a.csv。승인", Infinity), "。 승인");
-	assert.equal(speakable("pwd=`LEAK`의！자료, password=x、확인", Infinity), "… 자료, … 확인");
-	assert.equal(speakable("승인、'passwd: LEAK', 확인", Infinity), "승인、 '… 확인");
-	assert.equal(speakable("/tmp/a.csv를 확인, https://h.invalid/LEAK에서 승인", Infinity), "를 확인, 에서 승인");
-	assert.equal(speakable("/srv/a.csv값=LEAK /home/사용자/LEAK 완료", Infinity), "완료");
-});

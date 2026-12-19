@@ -71,13 +71,13 @@ test("two questions keep only the last one", () => {
 	assert.deepEqual(shape("First? Fact. Second?"), { speech: "Fact. Second?", overflow: true });
 });
 
-test("the injected scrub runs whole first, then again with the policy's maxChars, and that result is spoken", () => {
+test("the injected scrub gets the policy's maxChars and its result is spoken", () => {
 	const limits = [];
 	const { speech } = shape("See https://example.com/a now.", (text, limit) => {
 		limits.push(limit);
 		return identity(text.replace(/https?:\/\/\S+/g, ""));
 	});
-	assert.deepEqual(limits, [Infinity, DEFAULT_POLICY.voice.maxChars]);
+	assert.deepEqual(limits, [DEFAULT_POLICY.voice.maxChars]);
 	assert.ok(!speech.includes("http"));
 });
 
@@ -163,13 +163,4 @@ test("each digest item names its sender first and carries the DIGEST fields", ()
 	assert.deepEqual([ask.card.href, ask.workId, ask.proposalId], ["/org#p-one", null, "p-one"]);
 	assert.deepEqual([report.card.href, report.workId, report.proposalId], ["/org#w-one", "w-one", null]);
 	assert.deepEqual(reminded.card, reminder.card);
-});
-
-test("an id inside a link or a path never leaves the rest of it to be heard, and an id on its own still is dropped", () => {
-	const linked = shape("결과는 https://example.invalid/w-261207-abc123?token=ABCD 에 있습니다.", speakable);
-	assert.deepEqual(linked, { speech: `결과는 에 있습니다. ${SCREEN_POINTER}`, overflow: true });
-	const pathed = shape("파일은 /home/w-261207-abc123/PRIVATE 와 C:\\Users\\w-261207-abc123\\PRIVATE 에 있습니다.", speakable);
-	assert.ok(!pathed.speech.includes("PRIVATE") && !pathed.speech.includes("w-261207"), pathed.speech);
-	const bare = shape(`일감 ${WORK_ID} 확인했습니다.`, speakable);
-	assert.deepEqual(bare, { speech: `일감 확인했습니다. ${SCREEN_POINTER}`, overflow: true });
 });

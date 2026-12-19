@@ -563,12 +563,10 @@ const CODE_SPAN = /`[^`\n]*`/g;
 const WINDOWS_PATH = /[A-Za-z]:\\[^\s"'`()[\],;]+/g;
 const POSIX_PATH = /(?<![\w.-])\/(?:[\w.@+-]+\/)+[\w.@+-]*|(?<![\w.-])\/[\w.@+-]*\.[A-Za-z0-9]{1,8}/g;
 
-export function stripCode(text) {
-	return text.replace(CODE_FENCE, " ").replace(CODE_SPAN, " ");
-}
-
 export function stripPaths(text) {
-	return stripCode(String(text ?? ""))
+	return String(text ?? "")
+		.replace(CODE_FENCE, " ")
+		.replace(CODE_SPAN, " ")
 		.replace(WINDOWS_PATH, " ")
 		.replace(POSIX_PATH, " ")
 		.replace(/[ \t]{2,}/g, " ")

@@ -20,19 +20,12 @@ const RULES = [
 	new RegExp(`${PATH_PREFIX}\\.(?:ssh|ssh-mcp)(?![A-Za-z0-9_.-])(?:[\\\\/][A-Za-z0-9_.~$-]+)*`, "g"),
 	new RegExp(`${PATH_PREFIX}\\.mcp-secrets\\.env\\b`, "g"),
 	/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+	/[A-Za-z0-9+/=_-]{32,}/g,
 ];
-// Any long unbroken run, last: it would cut links and paths that callers want to take out whole.
-const LONG_TOKEN = /[A-Za-z0-9+/=_-]{32,}/g;
 
-/** The credential-shaped rules alone, without the long-token mask. */
-export function redactSecrets(text) {
+export function redact(text) {
 	if (typeof text !== "string" || text === "") return text;
 	let out = text;
 	for (const rule of RULES) out = out.replace(rule, PLACEHOLDER);
 	return out;
-}
-
-export function redact(text) {
-	const out = redactSecrets(text);
-	return typeof out === "string" ? out.replace(LONG_TOKEN, PLACEHOLDER) : out;
 }

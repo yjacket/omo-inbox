@@ -2,37 +2,13 @@
  * Worker feedback made fit to hear (plan todo 15). Pure: the text scrub and the
  * work ranking are passed in.
  */
-import { speaks } from "../brief.mjs";
 
 export const SCREEN_POINTER = "나머지는 화면에서 보세요.";
 
 const LIST_ITEMS_SPOKEN = 3;
 const LIST_MARK = /^\s*(?:[-*+•]|\d+[.)])\s+/;
-// Bounded by anything but a letter or digit, so `_k-…_` and `k-…_결과` count as ids too.
-const ORG_ID = /(?<![A-Za-z0-9])[wtpdk]-\d{6}-[a-z0-9]{6}(?![A-Za-z0-9])/g;
-// An id goes with what underscores join to it in ASCII (`report_k-…_v2`); a word in another script after `_` stays.
-const ORG_ID_WITH_UNDERSCORES = new RegExp(`(?:[A-Za-z0-9-]*_)*${ORG_ID.source}(?:_[A-Za-z0-9-]*)*`, "g");
-// Ids go after speakable, which drops links, paths and code whole: cutting an id out first would split them and leave the rest heard.
-// A pair holding no letter, number or emoji, as a removed id or moved punctuation can leave: "( )", "(“, ”)".
-const HOLLOW_PAIR = /\([^()\p{L}\p{N}\p{Extended_Pictographic}]*\)|\[[^[\]\p{L}\p{N}\p{Extended_Pictographic}]*\]|"[^"\p{L}\p{N}\p{Extended_Pictographic}]*"|“[^“”\p{L}\p{N}\p{Extended_Pictographic}]*”|'[^'\p{L}\p{N}\p{Extended_Pictographic}]*'|「[^「」\p{L}\p{N}\p{Extended_Pictographic}]*」|『[^『』\p{L}\p{N}\p{Extended_Pictographic}]*』/gu;
-function withoutHollowPairs(text) {
-	let out = text;
-	// Nested pairs empty one level at a time: "[ (k-…) ]".
-	for (let before = ""; before !== out;) {
-		before = out;
-		out = out.replace(HOLLOW_PAIR, " ");
-	}
-	return out;
-}
-function withoutOrgIds(text) {
-	return withoutHollowPairs(text.replace(ORG_ID_WITH_UNDERSCORES, " ")).replace(/\s{2,}/g, " ").replace(/^[,;:\s]+|[,;:\s]+$/g, "");
-}
+const ORG_ID = /\b[wtpdk]-\d{6}-[a-z0-9]{6}\b/g;
 const SENTENCE_BREAK = /(?<=[.?!…。？！]["'”’)\]]*)\s+/;
-const CLOSERS = "\"'”’)\\]」』";
-// A run holding any of these ends a sentence, spaced or not, and goes as one: between two values it leaves a comma.
-const TERMINAL = new RegExp(`[.?!…。？！]*[?!…。？！][.?!…。？！]*([${CLOSERS}]*)`, "gu");
-// A period ends one only before a space or the end: 3.5, v2.0 and U.S inside stay.
-const PERIOD = new RegExp(`\\.+([${CLOSERS}]*)(?=\\s|$)`, "gu");
 const QUESTION = /[?？]["'”’)\]]*$/;
 
 const isTableLine = (line) => line.trimStart().startsWith("|") || line.split("|").length > 2;
@@ -59,21 +35,11 @@ function heardLines(text) {
 		}
 		// The marker goes too: "1." would otherwise count as a sentence.
 		const body = mark ? line.slice(mark[0].length) : line;
-		if (body.search(ORG_ID) !== -1) dropped = true;
-		kept.push(body);
+		const spoken = body.replace(ORG_ID, "");
+		if (spoken !== body) dropped = true;
+		kept.push(spoken);
 	}
 	return { text: kept.join("\n"), dropped };
-}
-
-/**
- * Text as one clause that shapeSpeech keeps whole inside a longer sentence: no organization id, what speakable leaves
- * (no table marks, so no line reads as a table), its sentence ends turned into commas and no question mark left.
- */
-export function spokenClause(text, speakable) {
-	const clause = withoutHollowPairs(withoutOrgIds(speakable(text, Infinity)).replace(TERMINAL, "$1, ").replace(PERIOD, "$1, "))
-		.replace(/\s*,[\s,]*/gu, ", ")
-		.replace(/^[,;:\s]+|[,;:\s]+$/gu, "");
-	return speaks(clause) ? clause : "";
 }
 
 export function shapeSpeech(text, { maxSentences, maxQuestions, maxChars, speakable }) {
@@ -81,8 +47,7 @@ export function shapeSpeech(text, { maxSentences, maxQuestions, maxChars, speaka
 	// The pointer takes one of the allowed sentences, and its characters and the space before it.
 	const sentenceRoom = heard.dropped ? maxSentences - 1 : maxSentences;
 	const charRoom = heard.dropped ? maxChars - SCREEN_POINTER.length - 1 : maxChars;
-	// Scrubbed whole first and ids out before the scrub runs again with the limit, so its cut never splits what it would remove.
-	const scrubbed = speakable(withoutOrgIds(speakable(heard.text, Infinity)), charRoom);
+	const scrubbed = speakable(heard.text, charRoom);
 	const clipped = scrubbed.endsWith("…") && !heard.text.trimEnd().endsWith("…");
 	const sentences = scrubbed.split(SENTENCE_BREAK).filter(Boolean);
 	const questions = sentences.filter((sentence) => QUESTION.test(sentence));
