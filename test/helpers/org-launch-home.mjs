@@ -45,7 +45,8 @@ export const herdrExe = "C:\\bin\\herdr.exe";
 export const nodeExe = "C:\\bin\\node.exe";
 const reply = JSON.stringify({ ok: true, result: { terminal: { handle: "term_qa" } } });
 
-export function orcaFixture(t, { mode, fault, orgHome, automatic, known, deadline, closeTab, env: extraEnv = {}, target, hcFault, herdrFault, viewFault, herdrKnown, herdrIds = ["w1", "p1", "p2"] } = {}) {
+// Tests name their target; `target: "orca"` keeps the Orca tab tests on that path, and `omitTarget` exercises the default.
+export function orcaFixture(t, { mode, fault, orgHome, automatic, known, deadline, closeTab, env: extraEnv = {}, target = "orca", omitTarget, hcFault, herdrFault, viewFault, herdrKnown, herdrIds = ["w1", "p1", "p2"] } = {}) {
 	const tmp = makeLaunchHome("org-orca-");
 	t.after(tmp.cleanup);
 	const folder = { id: "project", kind: "folder", path: orgHome ?? path.dirname(tmp.home) };
@@ -81,7 +82,10 @@ export function orcaFixture(t, { mode, fault, orgHome, automatic, known, deadlin
 				}
 				child.stdout.emit("data", JSON.stringify({ address: "t7", name: null, state: "live", pid: 50 }));
 				child.emit("close", 0);
-				supervised(JSON.parse(Buffer.from(args.at(-1), "base64url")));
+				// With a deadline the test drives the supervisor, as it does for an Orca tab.
+				const session = JSON.parse(Buffer.from(args.at(-1), "base64url"));
+				if (deadline) payload = session;
+				else supervised(session);
 			});
 			return child;
 		}
@@ -119,7 +123,7 @@ export function orcaFixture(t, { mode, fault, orgHome, automatic, known, deadlin
 				child.stdout.emit("data", fault === `${args[1]} invalid` ? "oops" : JSON.stringify({ ok: true, result }));
 				return child.emit("close", 0);
 			}
-			if (/ attach t7; exit$/.test(args[7])) {
+			if (/ attach t7(; exit)?$/.test(args[7])) {
 				// The orca+hc view tab: it only shows the hc terminal.
 				if (viewFault) return child.emit("close", 2);
 				child.stdout.emit("data", JSON.stringify({ ok: true, result: { terminal: { handle: "term_view" } } }));
@@ -147,9 +151,8 @@ export function orcaFixture(t, { mode, fault, orgHome, automatic, known, deadlin
 	};
 	const restart = ({ pidAlive = (pid) => pid === 77, pidCommandLine = async () => payload.plan.args.join(" ") } = {}) => createOrgLauncher({
 		home: tmp.home, orgHome: folder.path, env: { PATH: "C:\\bin;", ...extraEnv },
-		...automatic ? {} : { orgLaunch: { mode, worktree } },
+		...automatic && omitTarget ? {} : { orgLaunch: { ...automatic ? {} : { mode, worktree }, ...omitTarget ? {} : { target } } },
 		...closeTab === undefined ? {} : { closeTab },
-		...target === undefined ? {} : { orgLaunch: { mode, worktree, target } },
 		exists: (file) => file === omo || file === nodeExe || (file === orca && fault !== "missing")
 			|| (file === hcExe && hcFault !== "missing") || (file === herdrExe && herdrFault !== "missing"),
 		spawnImpl, log: (line) => logs.push(line), pidAlive, pidCommandLine,

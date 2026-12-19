@@ -129,7 +129,8 @@ async function check() {
 		spec = dispatch(home);
 		let registration = "";
 		const launcher = createOrgLauncher({
-			env, home: env.OMO_INBOX_HOME, orgHome: env.OMO_ORG_HOME, ...readConfig(env), log: console.log,
+			// The Orca tab path itself, pinned: the default target would run in hc, which this QA does not isolate.
+			env, home: env.OMO_INBOX_HOME, orgHome: env.OMO_ORG_HOME, ...readConfig(env), orgLaunch: { ...readConfig(env).orgLaunch, target: "orca" }, log: console.log,
 			spawnImpl(cmd, args, options) {
 				const child = spawn(cmd, args, options);
 				if (args[0] === "repo" && args[1] === "add") child.stdout.on("data", (chunk) => { registration += chunk; });

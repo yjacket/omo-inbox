@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { superviseOrca } from "../src/org-launch.mjs";
-import { hcExe, herdrExe, makeLaunchHome, nodeExe, omo, orca, orcaFixture, worktree } from "./helpers/org-launch-home.mjs";
+import { hcExe, herdrExe, makeLaunchHome, nodeExe, omo, orca, orcaFixture, stall, worktree } from "./helpers/org-launch-home.mjs";
 
 test("hc runs a live session as an hc terminal titled for it, in the omo-org space, removed when it ends", async (t) => {
 	const { launcher, spec, calls, payload } = orcaFixture(t, { target: "hc" });
@@ -97,10 +97,72 @@ for (const [value, name] of [["tmux", "tmux"], [null, "null"]]) {
 	});
 }
 
-test("an omitted target is orca and logs nothing", async (t) => {
-	const { launcher, spec, logs } = orcaFixture(t, { mode: "orca" });
-	assert.equal((await launcher.launch(spec)).via, "orca");
-	assert.deepEqual(logs, []);
+test("with no target a live session runs in hc and an Orca tab shows it, with nothing logged", async (t) => {
+	for (const automatic of [false, true]) {
+		const { launcher, spec, calls, logs } = orcaFixture(t, { omitTarget: true, automatic });
+		assert.deepEqual(await launcher.launch(spec), { via: "hc", pid: 77, address: "t7", view: "term_view" }, `automatic ${automatic}`);
+		assert.equal(calls.filter(({ cmd }) => cmd === hcExe).length, 1);
+		assert.deepEqual(logs, []);
+	}
+});
+
+for (const [hcFault, options] of [["missing", { omitTarget: true }], ["refuse", { target: "orca+hc" }]]) {
+	test(`orca+hc whose hc is ${hcFault === "missing" ? "missing" : "refusing"} runs in the Orca tab itself and logs why once`, async (t) => {
+		const { launcher, spec, calls, logs, payload } = orcaFixture(t, { ...options, hcFault });
+		const result = await launcher.launch(spec);
+		assert.equal(result.via, "orca");
+		assert.equal(result.view, undefined, "no view tab: the Orca tab runs the session");
+		assert.equal(payload().plan.surface, "orca");
+		assert.equal(calls.filter(({ cmd, args }) => cmd === orca && args[1] === "create").length, 1);
+		assert.equal(calls.some(({ cmd }) => cmd === omo), false, "no headless session");
+		assert.equal(logs.length, 1);
+		assert.match(logs[0], /hc fallback/);
+		assert.equal(launcher.sessionEvidence(spec.sessionId).runtime, "orca");
+	});
+}
+
+test("orca+hc with neither hc nor Orca runs one headless session and logs both reasons", async (t) => {
+	const { launcher, spec, calls, logs } = orcaFixture(t, { omitTarget: true, hcFault: "missing", fault: "missing" });
+	assert.equal((await launcher.launch(spec)).via, "headless");
+	assert.equal(calls.filter(({ cmd }) => cmd === omo).length, 1);
+	assert.equal(logs.length, 2);
+	assert.match(logs[0], /hc fallback/);
+	assert.match(logs[1], /orca fallback/);
+});
+
+test("orca+hc with hc but no Orca keeps the session in hc and logs only the view", async (t) => {
+	const { launcher, spec, calls, logs } = orcaFixture(t, { omitTarget: true, automatic: true, fault: "missing" });
+	assert.deepEqual(await launcher.launch(spec), { via: "hc", pid: 77, address: "t7", view: null });
+	assert.equal(calls.some(({ cmd }) => cmd === omo), false, "no headless session");
+	assert.equal(logs.length, 1);
+	assert.match(logs[0], /view failed: missing_binary/);
+});
+
+test("a late hc start whose engine cannot be identified keeps the order pending: no second session under either id", async (t) => {
+	// The supervisor is spawning when the deadline passes; its engine starts afterwards and stays alive, unreadable.
+	const { launcher, restart, spec, calls, logs, payload } = orcaFixture(t, { omitTarget: true, deadline: stall("spawning", 77) });
+	assert.equal((await launcher.launch(spec)).error, "launch_failed");
+	const { prefix } = payload();
+	const pending = path.join(path.dirname(prefix), `${spec.message}.pending.json`);
+	fs.writeFileSync(`${prefix}.start.json`, JSON.stringify({ pid: 77 }));
+	const before = calls.length;
+	for (const sessionId of [spec.sessionId, "12345678-bbbb"]) {
+		assert.equal((await restart({ pidCommandLine: async () => null }).launch({ ...spec, sessionId })).error, "launch_failed", sessionId);
+	}
+	assert.equal(calls.length, before, "no CLI call: no second engine");
+	assert.equal(fs.existsSync(pending), true);
+	assert.match(logs.at(-1), /hc failed: unidentified pid 77 /);
+	// Once that engine's exit is recorded, the order launches again.
+	fs.writeFileSync(`${prefix}.exit.json`, JSON.stringify({ pid: 77, code: 0 }));
+	await restart({ pidCommandLine: async () => null }).launch({ ...spec, sessionId: "12345678-cccc" });
+	assert.equal(calls.filter(({ cmd }) => cmd === hcExe).length, 2);
+});
+
+test("next.closeTab false keeps the orca+hc view tab once the session ends", async (t) => {
+	const { launcher, spec, calls } = orcaFixture(t, { target: "orca+hc", closeTab: false });
+	assert.equal((await launcher.launch(spec)).view, "term_view");
+	const view = calls.find(({ cmd, args }) => cmd === orca && args[0] === "terminal");
+	assert.equal(view.args[7], `& "${hcExe}" attach t7`);
 });
 
 test("a herdr session's supervisor closes its pane after the exit record; an hc session's closes nothing (hc removes it)", async (t) => {

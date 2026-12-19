@@ -3,8 +3,9 @@
 //   hc:      an isolated hc core runs the session; its screen shows a tool result, owner input sent with `hc send` is
 //            answered, it quits with exit code 0, and its terminal is removed; a failing model request records code 1.
 //   herdr:   an isolated herdr session runs it in the omo-org workspace; same screen, input and exit; its pane closes.
-//   orca+hc: the hc session plus an Orca tab attached to it; input typed in the Orca tab reaches it; when it ends the
-//            hc terminal is removed and the Orca tab closes by itself.
+//   orca+hc: the default (no target): the hc session plus an Orca tab attached to it; input typed in the Orca tab
+//            reaches it; when it ends the hc terminal is removed and the Orca tab closes by itself. Without hc on PATH
+//            the default runs in the Orca tab itself.
 // Launches run from Node with the isolated environment, as the inbox server does. No console window may open, and the
 // owner's real hc core, default herdr session, omo-inbox Run value and 4387/4388 listeners must be unchanged.
 // Usage: bun qa/launch-targets-qa.mjs [--worktree <Orca selector>] [--evidence <dir>]
@@ -26,7 +27,7 @@ const model = "fake/fake-1";
 const ownerLine = "추가 지시: 한 줄만 더";
 const ownerReply = "추가 지시를 반영했습니다.";
 const marker = "QA_TOOL_RESULT_48";
-const tokens = { hc: "org-docket k-261219-hc0001", herdr: "org-docket k-261219-hd0001", orcahc: "org-docket k-261219-oh0001" };
+const tokens = { hc: "org-docket k-261219-hc0001", herdr: "org-docket k-261219-hd0001", orcahc: "org-docket k-261219-oh0001", nohc: "org-docket k-261219-nh0001" };
 const failing = { hc: "org-docket k-261219-hf0001", herdr: "org-docket k-261219-hf0002", orcahc: "org-docket k-261219-hf0003" };
 const checks = [];
 const check = (name, ok, detail = "") => {
@@ -151,9 +152,10 @@ const sessionFile = (sessionId) => {
 };
 
 // Launch the way the inbox server does: from Node, with the server's environment.
+// No target is the default (orca+hc).
 async function launch(target, token, launchEnv) {
 	const sessionId = randomUUID();
-	const spec = { runtime: "headless", cwd, sessionId, resume: false, model, thinking: "high", name: `targets-qa-${target}`, message: token, skills: [] };
+	const spec = { runtime: "headless", cwd, sessionId, resume: false, model, thinking: "high", name: `targets-qa-${target ?? "default"}`, message: token, skills: [] };
 	const code = `const { createOrgLauncher } = await import(${JSON.stringify(pathToFileURL(path.join(repo, "src", "org-launch.mjs")).href)});
 const launcher = createOrgLauncher(${JSON.stringify({ home: inbox, orgHome: org, orgLaunch: { target, worktree }, closeTab: true })});
 console.log(JSON.stringify(await launcher.launch(${JSON.stringify(spec)})));`;
@@ -171,7 +173,7 @@ async function liveScenario(name, token, { start, screen, send, gone }) {
 	}, { timeoutMs: 30000 });
 	check(`${name}: its screen shows the session and a tool result without a keypress`, shown.includes(token) || shown.includes(marker));
 	fs.mkdirSync(evidence, { recursive: true });
-	fs.writeFileSync(path.join(evidence, `${name.replace("+", "-")}-screen.txt`), shown);
+	fs.writeFileSync(path.join(evidence, `${name.replace("+", "-").replaceAll(" ", "-")}-screen.txt`), shown);
 	await send(result, ownerLine);
 	holds.get(token).release.resolve();
 	const exit = await until(`${name} exit record`, () => receiptOf(sessionId, "exit"), { timeoutMs: 120000 });
@@ -239,12 +241,21 @@ try {
 	// orca+hc: the view tab is opened through the Orca CLI, which finds the running app through its own variable.
 	const viewEnv = { ...hcEnv, ORCA_USER_DATA_PATH: process.env.ORCA_USER_DATA_PATH ?? path.join(process.env.APPDATA, "orca") };
 	const orcahc = await liveScenario("orca+hc", tokens.orcahc, {
-		start: () => launch("orca+hc", tokens.orcahc, viewEnv),
+		start: () => launch(undefined, tokens.orcahc, viewEnv),
 		screen: async ({ view }) => ((await orca("terminal", "read", "--terminal", view, "--screen", "--limit", "200"))?.terminal?.tail ?? []).join("\n"),
 		send: ({ view }, text) => output([orcaExe, "terminal", "send", "--terminal", view, "--text", text, "--enter", "--json"]),
 		gone: async (result) => await hcGone(result) && await orcaGone(result),
 	});
-	check("orca+hc: the Orca tab only attaches; it closes by itself when the hc session ends", Boolean(orcahc.view));
+	check("orca+hc: it is the default, and the Orca tab only attaches; it closes by itself when the hc session ends", orcahc.via === "hc" && Boolean(orcahc.view));
+	// The default where hc is not installed: the session runs in the Orca tab itself.
+	const noHcPath = env.PATH.split(";").filter((dir) => dir && !fs.existsSync(path.join(dir, "hc.exe"))).join(";");
+	const nohc = await liveScenario("default without hc", tokens.nohc, {
+		start: () => launch(undefined, tokens.nohc, { ...viewEnv, PATH: noHcPath }),
+		screen: async ({ handle }) => ((await orca("terminal", "read", "--terminal", handle, "--screen", "--limit", "200"))?.terminal?.tail ?? []).join("\n"),
+		send: ({ handle }, text) => output([orcaExe, "terminal", "send", "--terminal", handle, "--text", text, "--enter", "--json"]),
+		gone: ({ handle }) => orcaGone({ view: handle }),
+	});
+	check("default without hc: it runs in the Orca tab itself", nohc.via === "orca" && Boolean(nohc.handle) && nohc.view === undefined, JSON.stringify(nohc));
 	await failingScenario("orca+hc", () => launch("orca+hc", failing.orcahc, viewEnv), (result) => result.via === "hc" && Boolean(result.address) && Boolean(result.view),
 		async (result) => await hcGone(result) && await orcaGone(result));
 
