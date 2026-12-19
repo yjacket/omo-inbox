@@ -774,21 +774,21 @@ test("a greeting is only shown, never said, while the vendor can't speak or anyt
 	}
 });
 
-test("an expected echo stays expected through a tap that cut nothing and ends when its speech is cut", () => {
+test("an expected echo stays expected through a cut and ends with its own final", () => {
 	let state = paidListening();
 	for (const event of [arrival, grant, echo]) state = reduce(state, event).state;
 	state = reduce(state, { type: "vendor", event: { type: "interrupted" }, paid: true }).state;
-	assert.equal(state.echoOf, chief.turnId);
 	state = reduce(state, { type: "vendor", event: { type: "assistant_text", text: "내일", final: false }, paid: true }).state;
 	state = reduce(state, { type: "vendor", event: { type: "interrupted" }, paid: true }).state;
+	// A cut reply can still send its tail; only its own final or the owner's words end what is expected.
+	assert.equal(state.echoOf, chief.turnId);
+	state = reduce(state, { type: "vendor", event: { type: "assistant_text", text: "", final: true }, paid: true }).state;
 	assert.equal(state.echoOf, null);
-	assert.deepEqual(only(reduce(state, second).effects, "claim"), [{ type: "claim", key: "k2:answered" }]);
 });
 
-test("in every interleaving of up to four steps a greeting is shown, said only into a quiet talk, and an echo ends only with its own speech or the owner", () => {
+test("in every interleaving of up to four steps a greeting is shown, said only into a quiet talk, and an echo ends only with its own final or the owner", () => {
 	const owes = (state) => state.repliesOwed > 0 || state.outbox.some(({ handled, turn }) => !handled && state.sendTried.includes(turn.turnId));
 	const paid = (event) => ({ type: "vendor", paid: true, event });
-	const openTurn = (state) => state.turns.findLast((turn) => turn.role === "assistant" && !turn.final && !turn.interrupted);
 	let n = 0;
 	// Each step as the page makes it; null where the step can't happen in that state.
 	function make(state, kind) {
@@ -826,8 +826,8 @@ test("in every interleaving of up to four steps a greeting is shown, said only i
 			} else assert.deepEqual(said, [], `${where}: only a greeting is said`);
 			if (state.echoOf && kind === "tap") echoTaps += 1;
 			if (state.echoOf && !out.state.echoOf && event.type === "vendor") {
-				const own = event.event.type === "user_text" || (event.event.type === "assistant_text" && event.event.final) || (event.event.type === "interrupted" && Boolean(openTurn(state)?.echoOf));
-				assert.ok(own, `${where}: an echo ends only with its own speech or the owner`);
+				const own = event.event.type === "user_text" || (event.event.type === "assistant_text" && event.event.final);
+				assert.ok(own, `${where}: an echo ends only with its own final or the owner`);
 			}
 			checked += 1;
 			// The page: a granted announcement is said and taken; a typed turn is sent.

@@ -367,11 +367,7 @@ function handleVendor(state, effects, vendor) {
 		}
 		case "interrupted": {
 			const turn = openAssistant(state);
-			if (turn) {
-				turn.interrupted = true;
-				// A cut echo ends here; a tap that cut nothing leaves an expected echo expected.
-				if (turn.echoOf) state.echoOf = null;
-			}
+			if (turn) turn.interrupted = true;
 			flushHeard(state, effects);
 			state.phase = "listening";
 			return;
