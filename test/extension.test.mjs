@@ -4,7 +4,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fsp from "node:fs/promises";
 import net from "node:net";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createInbox } from "../extension/inbox/core.ts";
 import { safeSegment } from "../extension/inbox/util.ts";
@@ -1242,7 +1243,7 @@ test("agent_settled posts a turn item after the injected settle delay", async ()
 	h.cleanup();
 });
 
-test("an organization session with the settled-exit flag shuts down once when the agent settles; any other session never does", async () => {
+test("an organization session with the settled-exit flag asks to quit while its run is active, so the engine quits at its own idle point; any other session never does", async () => {
 	for (const [env, expected] of [[{ INBOX_ORG_EXIT_WHEN_SETTLED: "1" }, 1], [{}, 0], [{ INBOX_ORG_EXIT_WHEN_SETTLED: "0" }, 0]]) {
 		const s = setup({ env });
 		let shutdowns = 0;
@@ -1250,14 +1251,67 @@ test("an organization session with the settled-exit flag shuts down once when th
 			shutdowns += 1;
 		};
 		await s.pi.emit("session_start", s.ctx);
+		assert.equal(shutdowns, 0, "an idle session at start would quit at once");
 		await s.pi.emit("agent_start", s.ctx);
-		await s.pi.emit("agent_end", s.ctx, { messages: [{ role: "assistant", content: [{ type: "text", text: "끝났습니다." }] }] });
-		assert.equal(shutdowns, 0, "the end of a run alone ends nothing");
-		await s.pi.emit("agent_settled", s.ctx);
-		await s.pi.emit("agent_settled", s.ctx);
 		assert.equal(shutdowns, expected, JSON.stringify(env));
+		await s.pi.emit("agent_end", s.ctx, { messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "끝났습니다." }] }] });
+		await s.pi.emit("agent_settled", s.ctx);
+		await s.pi.emit("agent_start", s.ctx);
+		await s.pi.emit("agent_settled", s.ctx);
+		assert.equal(shutdowns, expected, "asked once");
 		s.cleanup();
 	}
+});
+
+test("a flagged session that settles without ever starting a run asks to quit then", async () => {
+	const s = setup({ env: { INBOX_ORG_EXIT_WHEN_SETTLED: "1" } });
+	let shutdowns = 0;
+	s.ctx.shutdown = () => {
+		shutdowns += 1;
+	};
+	await s.pi.emit("session_start", s.ctx);
+	await s.pi.emit("agent_settled", s.ctx);
+	await s.pi.emit("agent_settled", s.ctx);
+	assert.equal(shutdowns, 1);
+	s.cleanup();
+});
+
+test("a flagged session starts with tool output expanded; any other session leaves it alone", async () => {
+	for (const [env, expected] of [[{ INBOX_ORG_EXIT_WHEN_SETTLED: "1" }, [[true]]], [{}, []]]) {
+		const s = setup({ env });
+		const calls = [];
+		s.ctx.ui = { ...s.ctx.ui, setToolsExpanded: (...args) => calls.push(args) };
+		await s.pi.emit("session_start", s.ctx);
+		assert.deepEqual(calls, expected, JSON.stringify(env));
+		s.cleanup();
+	}
+});
+
+test("the outcome file holds whether the latest finished run's last reply failed, as print mode judges it", async (t) => {
+	const dir = mkdtempSync(path.join(os.tmpdir(), "inbox-outcome-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const file = path.join(dir, "attempt.outcome.json");
+	const s = setup({ env: { INBOX_ORG_EXIT_WHEN_SETTLED: "1", INBOX_ORG_OUTCOME: file } });
+	s.ctx.shutdown = () => {};
+	const read = () => JSON.parse(readFileSync(file, "utf8"));
+	const end = (messages) => s.pi.emit("agent_end", s.ctx, { messages });
+	const reply = (stopReason) => ({ role: "assistant", stopReason, content: [{ type: "text", text: "답" }] });
+	await s.pi.emit("session_start", s.ctx);
+	await end([{ role: "user", content: "go" }, reply("error")]);
+	assert.deepEqual(read(), { failed: true });
+	await end([reply("toolUse"), { role: "toolResult", content: [] }, reply("stop")]);
+	assert.deepEqual(read(), { failed: false });
+	await end([reply("aborted")]);
+	assert.deepEqual(read(), { failed: true });
+	await end([{ role: "user", content: "no reply" }]);
+	assert.deepEqual(read(), { failed: true }, "a run without a reply leaves the last outcome");
+	s.cleanup();
+	const plain = setup({ env: {} });
+	const other = path.join(dir, "other.outcome.json");
+	await plain.pi.emit("session_start", plain.ctx);
+	await plain.pi.emit("agent_end", plain.ctx, { messages: [reply("error")] });
+	assert.equal(existsSync(other), false);
+	plain.cleanup();
 });
 
 test("the turn item's dedupe key is the send time of the last assistant reply", async () => {

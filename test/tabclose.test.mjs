@@ -1,6 +1,11 @@
 import { EventEmitter } from "node:events";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { closeTabAfterExit } from "../src/tabclose.mjs";
 
 function fakeSpawn({ code = 0, error = null } = {}) {
@@ -95,3 +100,27 @@ test("non-zero exit or spawn error returns failed", async () => {
 		isAlive: () => false, wait: immediate, spawnImpl: throwing,
 	}), "failed");
 });
+
+const closeTab = fileURLToPath(new URL("../bin/close-tab.mjs", import.meta.url));
+
+async function runCloseTab(args, env) {
+	const child = spawn(process.execPath, [closeTab, ...args], { env, stdio: "ignore", windowsHide: true });
+	return new Promise((resolve, reject) => {
+		child.once("error", reject);
+		child.once("exit", resolve);
+	});
+}
+
+for (const [name, args, result] of [
+	["Orca is missing", ["--pid", "2147483646", "--terminal", "term_abc"], "no_orca"],
+	["its arguments are invalid", ["--pid", "zero", "--terminal", "term_abc"], "bad_args"],
+]) {
+	test(`close-tab records why it did not close when ${name}`, async (t) => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "close-tab-"));
+		t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+		const receipt = path.join(dir, "attempt.close.json");
+		const env = { SystemRoot: process.env.SystemRoot, PATH: "", LOCALAPPDATA: dir };
+		assert.equal(await runCloseTab([...args, "--receipt", receipt], env), 1);
+		assert.deepEqual(JSON.parse(fs.readFileSync(receipt, "utf8")), { result });
+	});
+}

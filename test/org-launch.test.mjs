@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { createOrgLauncher, planOrgLaunch } from "../src/org-launch.mjs";
+import * as orgLaunch from "../src/org-launch.mjs";
 import { makeLaunchHome as makeTmpHome } from "./helpers/org-launch-home.mjs";
 
 const SID = "01a251cf-27c2-7026-ba08-666d36ea5b73";
@@ -24,7 +24,16 @@ function setup(t, { env = {}, files = [WT, OMO], pidAlive = () => false, pidComm
 	const tmp = makeTmpHome("org-launch-");
 	t.after(tmp.cleanup);
 	const spawned = [];
+	const supervisors = [];
 	const spawnImpl = (cmd, args, options) => {
+		if (args?.[1] === "--org-headless-supervisor") {
+			// The real supervisor runs in this process, so the engine it starts is recorded in `spawned`.
+			const supervisor = fakeChild(9000);
+			supervisors.push({ cmd, args, options, child: supervisor });
+			orgLaunch.superviseHeadless(JSON.parse(Buffer.from(args[2], "base64url")), { spawnImpl, env: options.env, now: () => 1000 })
+				.then((code) => supervisor.emit("exit", code, null));
+			return supervisor;
+		}
 		const child = fakeChild(4242);
 		spawned.push({ cmd, args, options, child });
 		// A tab attempt is awaited until wt closes; the listeners are attached right after spawn returns.
@@ -33,8 +42,8 @@ function setup(t, { env = {}, files = [WT, OMO], pidAlive = () => false, pidComm
 	};
 	const deps = { ...tmp.config, env: { PATH: "C:\\bin;", ...env }, home: tmp.home, orgHome: path.dirname(tmp.home), exists: (p) => files.includes(p), spawnImpl, pidAlive, pidCommandLine, now: () => 1000 };
 	const spec = (extra) => ({ runtime: "tab", cwd: tmp.home, sessionId: SID, resume: false, model: "provider/model-1", thinking: "high", name: "Head", message: "org-order w-261207-abc123", ...extra });
-	const plan = (extra) => planOrgLaunch(spec(extra), { env: deps.env, exists: deps.exists, isDir: () => true });
-	return { home: tmp.home, deps, launcher: createOrgLauncher(deps), spawned, spec, plan, runFile: path.join(tmp.home, "data", "org-runs", `${SID}.json`) };
+	const plan = (extra) => orgLaunch.planOrgLaunch(spec(extra), { env: deps.env, exists: deps.exists, isDir: () => true });
+	return { home: tmp.home, deps, launcher: orgLaunch.createOrgLauncher(deps), spawned, supervisors, spec, plan, runFile: path.join(tmp.home, "data", "org-runs", `${SID}.json`) };
 }
 
 test("a tab spec opens a tab in the org window with the message last", async (t) => {
@@ -126,15 +135,21 @@ test("the tab sink takes tab specs only", async (t) => {
 	assert.equal(fs.readFileSync(sink, "utf8").trimEnd().split("\n").length, 1);
 });
 
-test("a headless run is recorded until it exits, then logged with the end of stderr", async (t) => {
-	const { launcher, spawned, spec, runFile, home } = setup(t);
+test("a headless run goes through its own supervisor and is recorded until it exits, then logged with the end of stderr", async (t) => {
+	const { launcher, spawned, supervisors, spec, runFile, home } = setup(t);
 	assert.deepEqual(await launcher.launch(spec({ runtime: "headless" })), { via: "headless", pid: 4242 });
+	// The supervisor has no console (detached); the engine it starts gets a console with no window, which everything
+	// the engine starts shares, so no window opens.
+	assert.equal(supervisors.length, 1, "one supervisor");
+	const [supervisor] = supervisors;
+	assert.deepEqual([supervisor.cmd, path.basename(supervisor.args[0]), supervisor.args[1]], [process.execPath, "org-launch.mjs", "--org-headless-supervisor"]);
+	assert.deepEqual([supervisor.options.detached, supervisor.options.windowsHide, supervisor.options.stdio], [true, true, "ignore"]);
 	const [{ cmd, args, options, child }] = spawned;
 	assert.equal(cmd, OMO);
 	assert.equal(args[0], "-p");
 	assert.equal(args.at(-1), "org-order w-261207-abc123");
 	assert.equal(options.cwd, home.replaceAll("\\", "/"));
-	assert.equal(options.detached, true);
+	assert.equal(options.detached, undefined);
 	assert.equal(options.windowsHide, true);
 	assert.deepEqual(options.stdio, ["ignore", "ignore", "pipe"]);
 	assert.deepEqual(JSON.parse(fs.readFileSync(runFile, "utf8")), { pid: 4242, startedAt: 1000 });
@@ -143,7 +158,12 @@ test("a headless run is recorded until it exits, then logged with the end of std
 	child.stderr.emit("data", "a".repeat(1500));
 	child.stderr.emit("data", "b".repeat(1500));
 	child.emit("exit", 3);
+	const ended = once(supervisor.child, "exit");
 	child.emit("close", 3);
+	await ended;
+	const attempts = path.join(home, "data", "org-attempts");
+	const exitFile = fs.readdirSync(attempts).find((name) => name.endsWith(".exit.json"));
+	assert.deepEqual(JSON.parse(fs.readFileSync(path.join(attempts, exitFile), "utf8")), { pid: 4242, code: 3, signal: null, error: null });
 	assert.equal(fs.existsSync(runFile), false);
 	assert.equal(await launcher.isRunning(SID), false);
 	const entry = JSON.parse(fs.readFileSync(path.join(home, "logs", "org-sessions.log"), "utf8"));
@@ -154,9 +174,9 @@ test("a headless run is recorded until it exits, then logged with the end of std
 
 test("a spawn that yields no process is an error and leaves no run", async (t) => {
 	const { deps, spec, runFile } = setup(t);
-	const failing = createOrgLauncher({ ...deps, spawnImpl: () => fakeChild(undefined) });
+	const failing = orgLaunch.createOrgLauncher({ ...deps, spawnImpl: () => fakeChild(undefined) });
 	assert.deepEqual(await failing.launch(spec({ runtime: "headless" })), { error: "launch_failed" });
-	const throwing = createOrgLauncher({ ...deps, spawnImpl: () => { throw new Error("EINVAL"); } });
+	const throwing = orgLaunch.createOrgLauncher({ ...deps, spawnImpl: () => { throw new Error("EINVAL"); } });
 	assert.deepEqual(await throwing.launch(spec({ runtime: "headless" })), { error: "launch_failed" });
 	assert.equal(fs.existsSync(runFile), false);
 });
@@ -166,7 +186,7 @@ test("a new launcher follows the recorded pid", async (t) => {
 	const asked = [];
 	const { launcher, deps, spec, runFile } = setup(t, { pidAlive: (pid) => { asked.push(pid); return alive; } });
 	await launcher.launch(spec({ runtime: "headless" }));
-	const restarted = createOrgLauncher(deps);
+	const restarted = orgLaunch.createOrgLauncher(deps);
 	assert.equal(await restarted.isRunning(SID), true);
 	assert.deepEqual(asked, [4242]);
 	alive = false;
@@ -180,7 +200,7 @@ test("stop ends the tree of a recorded pid only", async (t) => {
 	assert.equal(spawned.length, 0);
 	await launcher.launch(spec({ runtime: "headless" }));
 	assert.equal(await launcher.stop(SID), true);
-	assert.equal(await createOrgLauncher(deps).stop(SID), true);
+	assert.equal(await orgLaunch.createOrgLauncher(deps).stop(SID), true);
 	assert.equal(await launcher.stop("01a251cf-0000-7000-8000-000000000000"), false);
 	assert.deepEqual(spawned.slice(1).map(({ cmd, args }) => [cmd, ...args]), [["taskkill", "/pid", "4242", "/t", "/f"], ["taskkill", "/pid", "4242", "/t", "/f"]]);
 });
@@ -201,7 +221,7 @@ async function restartedOver(t, commandLine) {
 	const context = setup(t, { pidAlive: () => true, pidCommandLine: async (pid) => { asked.push(pid); return commandLine; } });
 	await context.launcher.launch(context.spec({ runtime: "headless" }));
 	context.spawned.length = 0;
-	return { ...context, asked, restarted: createOrgLauncher(context.deps) };
+	return { ...context, asked, restarted: orgLaunch.createOrgLauncher(context.deps) };
 }
 
 test("after a restart a pid whose command line names the session is running and can be stopped", async (t) => {
@@ -220,7 +240,7 @@ test("after a restart a pid taken by another program is not the session and is l
 	assert.equal(fs.existsSync(runFile), false);
 	assert.equal(await restarted.stop(SID), false);
 	fs.writeFileSync(runFile, run);
-	assert.equal(await createOrgLauncher(deps).stop(SID), false);
+	assert.equal(await orgLaunch.createOrgLauncher(deps).stop(SID), false);
 	assert.equal(fs.existsSync(runFile), false);
 	assert.equal(spawned.length, 0);
 });
@@ -238,7 +258,7 @@ async function withKill(t, kill) {
 	const { launcher, deps, spec, runFile } = setup(t);
 	await launcher.launch(spec({ runtime: "headless" }));
 	const { pidAlive, ...rest } = deps;
-	return { restarted: createOrgLauncher({ ...rest, kill }), runFile };
+	return { restarted: orgLaunch.createOrgLauncher({ ...rest, kill }), runFile };
 }
 
 const killError = (code) => () => { throw Object.assign(new Error(code), { code }); };
@@ -277,7 +297,7 @@ test("the default command line reader asks PowerShell and gives up after five se
 	const timers = [];
 	const cleared = [];
 	let answer;
-	const restarted = createOrgLauncher({
+	const restarted = orgLaunch.createOrgLauncher({
 		...rest,
 		spawnImpl: (cmd, args) => {
 			const child = fakeChild(cmd === "taskkill" ? 1 : 77);
@@ -316,7 +336,7 @@ test("the default command line reader asks PowerShell and gives up after five se
 test("a cwd outside the organization home is refused before anything is spawned", async (t) => {
 	const { deps, spawned, spec, home } = setup(t);
 	const orgHome = path.join(home, "org");
-	const launcher = createOrgLauncher({ ...deps, orgHome, isDir: () => true });
+	const launcher = orgLaunch.createOrgLauncher({ ...deps, orgHome, isDir: () => true });
 	for (const cwd of ["C:/Windows", `${orgHome}-other`, `${orgHome}/../elsewhere`, home, orgHome, `${orgHome}/`, `${orgHome}/dev/..`]) {
 		for (const runtime of ["tab", "headless"]) assert.deepEqual(await launcher.launch(spec({ cwd, runtime })), { error: "bad_cwd" });
 	}
@@ -326,6 +346,54 @@ test("a cwd outside the organization home is refused before anything is spawned"
 
 test("Windows compares the cwd with the organization home without case", { skip: process.platform !== "win32" }, async (t) => {
 	const { deps, spec, home } = setup(t);
-	const launcher = createOrgLauncher({ ...deps, orgHome: home.toLowerCase(), isDir: () => true });
+	const launcher = orgLaunch.createOrgLauncher({ ...deps, orgHome: home.toLowerCase(), isDir: () => true });
 	assert.deepEqual(await launcher.launch(spec({ cwd: path.join(home.toUpperCase(), "dev") })), { via: "wt", pid: null });
+});
+
+test("the headless supervisor starts the engine on a console with no window, writes its receipts and logs the end of stderr", async (t) => {
+	const tmp = makeTmpHome("org-headless-");
+	t.after(tmp.cleanup);
+	const attempts = path.join(tmp.home, "data", "org-attempts");
+	fs.mkdirSync(attempts, { recursive: true });
+	const prefix = path.join(attempts, `${SID}.a1`);
+	const log = path.join(tmp.home, "logs", "org-sessions.log");
+	const engine = fakeChild(5151);
+	let started;
+	const done = orgLaunch.superviseHeadless({ prefix, plan: { cmd: OMO, args: ["-p", "go"], cwd: tmp.home }, log, sessionId: SID },
+		{ spawnImpl: (cmd, args, options) => { started = { cmd, args, options }; return engine; }, env: { A: "1" }, now: () => 7 });
+	assert.deepEqual([started.cmd, started.args], [OMO, ["-p", "go"]]);
+	assert.deepEqual([started.options.detached, started.options.windowsHide, started.options.stdio, started.options.env, started.options.cwd],
+		[undefined, true, ["ignore", "ignore", "pipe"], { A: "1" }, tmp.home]);
+	assert.deepEqual(JSON.parse(fs.readFileSync(`${prefix}.start.json`, "utf8")), { pid: 5151 });
+	engine.stderr.emit("data", "boom");
+	engine.emit("exit", 2, null);
+	engine.emit("close", 2);
+	assert.equal(await done, 2);
+	assert.deepEqual(JSON.parse(fs.readFileSync(`${prefix}.exit.json`, "utf8")), { pid: 5151, code: 2, signal: null, error: null });
+	assert.deepEqual(JSON.parse(fs.readFileSync(log, "utf8")), { at: 7, sessionId: SID, code: 2, stderr: "boom" });
+});
+
+test("a headless supervisor that cannot start the engine records why", async (t) => {
+	const tmp = makeTmpHome("org-headless-");
+	t.after(tmp.cleanup);
+	const prefix = path.join(tmp.home, `${SID}.a1`);
+	const done = orgLaunch.superviseHeadless({ prefix, plan: { cmd: OMO, args: ["-p"], cwd: tmp.home }, log: path.join(tmp.home, "org.log"), sessionId: SID },
+		{ spawnImpl: () => { throw Object.assign(new Error("missing"), { code: "ENOENT" }); } });
+	assert.equal(await done, 1);
+	assert.deepEqual(JSON.parse(fs.readFileSync(`${prefix}.start.json`, "utf8")), { pid: null });
+	assert.deepEqual(JSON.parse(fs.readFileSync(`${prefix}.exit.json`, "utf8")), { pid: null, code: null, signal: null, error: "ENOENT" });
+});
+
+test("a supervisor that dies before the engine starts fails the launch with a reason", async (t) => {
+	const { deps, spec, runFile, home } = setup(t);
+	const launcher = orgLaunch.createOrgLauncher({ ...deps, spawnImpl: () => {
+		const supervisor = fakeChild(9001);
+		queueMicrotask(() => supervisor.emit("exit", 1, null));
+		return supervisor;
+	} });
+	assert.deepEqual(await launcher.launch(spec({ runtime: "headless" })), { error: "launch_failed" });
+	const attempts = path.join(home, "data", "org-attempts");
+	const exitFile = fs.readdirSync(attempts).find((name) => name.endsWith(".exit.json"));
+	assert.deepEqual(JSON.parse(fs.readFileSync(path.join(attempts, exitFile), "utf8")), { pid: null, code: null, signal: null, error: "supervisor_died" });
+	assert.equal(fs.existsSync(runFile), false);
 });

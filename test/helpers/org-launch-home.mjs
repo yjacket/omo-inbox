@@ -1,7 +1,9 @@
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
-import { createOrgLauncher, superviseOrca } from "../../src/org-launch.mjs";
+import * as orgLaunch from "../../src/org-launch.mjs";
+
+const { createOrgLauncher, superviseOrca } = orgLaunch;
 import { makeTmpHome } from "./tmp-home.mjs";
 
 // Other fixtures need an empty directory, including tests of missing config.
@@ -52,6 +54,12 @@ export function orcaFixture(t, { mode, fault, orgHome, automatic, known, deadlin
 		const child = Object.assign(new EventEmitter(), {
 			pid: 42, stdout: new EventEmitter(), stderr: new EventEmitter(), kill: () => queueMicrotask(() => child.emit("close", 1)),
 		});
+		if (args?.[1] === "--org-headless-supervisor") {
+			// The real headless supervisor runs in this process; the engine it starts is the call recorded.
+			const supervisor = Object.assign(new EventEmitter(), { pid: 43, unref() {} });
+			orgLaunch.superviseHeadless(JSON.parse(Buffer.from(args[2], "base64url")), { spawnImpl, now: () => 1 }).then((code) => supervisor.emit("exit", code, null));
+			return supervisor;
+		}
 		calls.push({ cmd, args });
 		if (cmd === omo) return child;
 		queueMicrotask(() => {

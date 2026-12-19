@@ -21,24 +21,43 @@ export const SETTLED_EXIT = "INBOX_ORG_EXIT_WHEN_SETTLED";
 function supervise(prefix, { cmd, args, cwd, verbatim, env: extra, closeTab }, { env, spawnImpl = spawn } = {}) {
 	let child;
 	const start = (pid) => writeJsonIfChanged(`${prefix}.start.json`, { pid });
+	const closed = (result) => writeJsonIfChanged(`${prefix}.close.json`, { result });
 	const end = (pid, code, signal, error) => {
+		// A live session always exits 0 itself; print mode returns 1 when its last reply failed or was cancelled.
+		let failed = false;
 		try {
-			writeJsonIfChanged(`${prefix}.exit.json`, { pid, code, signal, error });
+			failed = code === 0 && readJson(`${prefix}.outcome.json`, null)?.failed === true;
+		} catch (readError) {
+			console.error(`org session outcome not read: ${readError.message}`);
+		}
+		const recorded = failed ? 1 : code;
+		try {
+			writeJsonIfChanged(`${prefix}.exit.json`, { pid, code: recorded, signal, error });
 		} catch (writeError) {
+			// Without a receipt the tab stays open, showing this error.
 			console.error(`org tab exit receipt not written: ${writeError.message}`);
+			return recorded;
 		}
-		// After the receipt: close-tab waits for this supervisor to exit, then closes the whole Orca tab.
+		// After the receipt: close-tab waits for this supervisor to exit, closes the whole Orca tab and records the result.
 		const handle = env?.ORCA_TERMINAL_HANDLE;
-		if (closeTab && handle) {
-			try {
-				spawnImpl(process.execPath, [CLOSE_TAB, "--pid", String(process.pid), "--terminal", handle], { detached: true, stdio: "ignore", windowsHide: true, env })?.unref?.();
-			} catch (closeError) {
-				console.error(`org tab not closed: ${closeError.message}`);
-			}
+		if (!closeTab || !handle) return recorded;
+		const helperFailed = (closeError) => {
+			console.error(`org tab not closed: ${closeError.message}`);
+			closed("helper_failed");
+		};
+		try {
+			const helper = spawnImpl(process.execPath, [CLOSE_TAB, "--pid", String(process.pid), "--terminal", handle, "--receipt", `${prefix}.close.json`],
+				{ detached: true, stdio: "ignore", windowsHide: true, env });
+			helper?.once?.("error", helperFailed);
+			helper?.unref?.();
+		} catch (closeError) {
+			helperFailed(closeError);
 		}
+		return recorded;
 	};
+	const engineEnv = extra ? { ...env, ...extra, INBOX_ORG_OUTCOME: `${prefix}.outcome.json` } : env;
 	try {
-		child = spawnImpl(cmd, args, { cwd, env: extra ? { ...env, ...extra } : env, stdio: "inherit", windowsVerbatimArguments: verbatim === true });
+		child = spawnImpl(cmd, args, { cwd, env: engineEnv, stdio: "inherit", windowsVerbatimArguments: verbatim === true });
 	} catch (error) {
 		start(null);
 		end(null, null, null, error.code ?? "spawn_failed");
@@ -49,15 +68,61 @@ function supervise(prefix, { cmd, args, cwd, verbatim, env: extra, closeTab }, {
 		if (!child.pid) end(null, null, null, error.code ?? "spawn_failed");
 	});
 	child.once("exit", (code, signal) => {
-		end(child.pid, code, signal, null);
-		process.exitCode = code ?? 1;
+		process.exitCode = end(child.pid, code, signal, null) ?? 1;
 	});
 }
 
-function waitForFile(dir, ready, { setTimer = setTimeout, clearTimer = clearTimeout, timeout = EXIT_RECEIPT_TIMEOUT_MS } = {}) {
+/**
+ * A headless session's supervisor. The server starts it detached, so it has no console and outlives a server restart.
+ * It starts the engine attached (`windowsHide`, no inherited stdio), which gives the engine a console with no window;
+ * everything the engine starts shares that console, so no window opens. A detached engine would have no console, and
+ * each console program it started would open a visible one. Resolves with the engine's exit code.
+ */
+export function superviseHeadless({ prefix, plan, log: logFile, sessionId }, { spawnImpl = spawn, env = process.env, now = Date.now, appendFile = appendLine } = {}) {
+	return new Promise((resolve) => {
+		const notStarted = (error) => {
+			writeJsonIfChanged(`${prefix}.start.json`, { pid: null });
+			writeJsonIfChanged(`${prefix}.exit.json`, { pid: null, code: null, signal: null, error });
+			resolve(1);
+		};
+		let child;
+		try {
+			child = spawnImpl(plan.cmd, plan.args, { cwd: plan.cwd, env, windowsHide: true, windowsVerbatimArguments: plan.verbatim === true, stdio: ["ignore", "ignore", "pipe"] });
+		} catch (error) {
+			notStarted(error.code ?? "spawn_failed");
+			return;
+		}
+		child.once("error", (error) => {
+			if (!child.pid) notStarted(error.code ?? "spawn_failed");
+		});
+		if (!child.pid) return;
+		writeJsonIfChanged(`${prefix}.start.json`, { pid: child.pid });
+		let stderr = "";
+		child.stderr.setEncoding?.("utf8");
+		child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-STDERR_TAIL); });
+		let receipt = null;
+		child.once("exit", (code, signal) => {
+			try {
+				writeJsonIfChanged(`${prefix}.exit.json`, { pid: child.pid, code, signal: signal ?? null, error: null });
+			} catch (error) {
+				receipt = error.message;
+			}
+		});
+		// "exit" ends the run; "close" can come later and is when all of stderr has arrived.
+		child.once("close", (code) => {
+			appendFile(logFile, `${JSON.stringify({ at: now(), sessionId, code, stderr, ...receipt ? { receipt } : {} })}\n`);
+			resolve(code ?? 1);
+		});
+	});
+}
+
+function waitForFile(dir, ready, { setTimer = setTimeout, clearTimer = clearTimeout, timeout = EXIT_RECEIPT_TIMEOUT_MS, until } = {}) {
 	return new Promise((resolve) => {
 		let timer;
+		let settled = false;
 		const done = (value) => {
+			if (settled) return;
+			settled = true;
 			watch.close();
 			clearTimer(timer);
 			resolve(value);
@@ -68,6 +133,8 @@ function waitForFile(dir, ready, { setTimer = setTimeout, clearTimer = clearTime
 		const watch = fs.watch(dir, check);
 		watch.once("error", () => done(false));
 		timer = setTimer(() => done(false), timeout);
+		// `until` settles the wait at once with a last look, e.g. when the process that would write the file is gone.
+		void until?.then(() => done(ready()));
 		check();
 	});
 }
@@ -103,6 +170,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
 	const [mode, prefix, verbatim, cmd, ...args] = process.argv.slice(2);
 	if (mode === "--org-tab-supervisor") supervise(prefix, { cmd, args, verbatim: verbatim === "1" });
 	if (mode === "--org-orca-supervisor") await superviseOrca(JSON.parse(Buffer.from(prefix, "base64url")));
+	if (mode === "--org-headless-supervisor") process.exitCode = await superviseHeadless(JSON.parse(Buffer.from(prefix, "base64url")));
 }
 
 function isDirectory(p) {
@@ -409,54 +477,60 @@ export function createOrgLauncher({ env = process.env, home, orgHome, orgLaunch,
 		return outcome.via ? { ...outcome, handle } : { ...outcome, attempt };
 	}
 
-	function startHeadless(plan, sessionId) {
+	async function startHeadless(plan, sessionId) {
 		const prefix = newAttempt(sessionId, "headless");
 		const notStarted = (error) => {
 			writeJsonIfChanged(`${prefix}.start.json`, { pid: null });
 			writeJsonIfChanged(`${prefix}.exit.json`, { pid: null, code: null, signal: null, error });
 		};
-		let child;
+		const payload = Buffer.from(JSON.stringify({ prefix, plan, log: logFile, sessionId })).toString("base64url");
+		let supervisor;
 		try {
-			child = spawnImpl(plan.cmd, plan.args, { cwd: plan.cwd, env, detached: true, windowsHide: true, windowsVerbatimArguments: plan.verbatim === true, stdio: ["ignore", "ignore", "pipe"] });
+			// The supervisor (superviseHeadless) writes the start and exit receipts; no console of its own, no window.
+			supervisor = spawnImpl(process.execPath, [SUPERVISOR, "--org-headless-supervisor", payload], { cwd: plan.cwd, env, detached: true, windowsHide: true, stdio: "ignore" });
 		} catch (error) {
 			notStarted(error.code ?? "spawn_failed");
 			log(`org launch ${sessionId} failed ${error.message}`);
 			return { error: "launch_failed" };
 		}
-		child.on("error", (error) => {
-			if (!child.pid) notStarted(error.code ?? "spawn_failed");
-			log(`org launch ${sessionId} failed ${error.message}`);
+		let exited = false;
+		const ended = new Promise((resolve) => {
+			supervisor.once("error", (error) => {
+				log(`org launch ${sessionId} failed ${error.message}`);
+				exited = true;
+				resolve();
+			});
+			supervisor.once("exit", () => {
+				exited = true;
+				resolve();
+			});
 		});
-		if (!child.pid) return { error: "launch_failed" };
-		writeJsonIfChanged(`${prefix}.start.json`, { pid: child.pid });
-		let stderr = "";
-		child.stderr.setEncoding?.("utf8");
-		child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-STDERR_TAIL); });
-		handles.set(sessionId, child);
-		attemptHandles.set(prefix, child);
-		writeJsonIfChanged(runFile(sessionId), { pid: child.pid, startedAt: now() });
-		// "exit" ends the run; "close" can come later and is when all of stderr has arrived.
-		child.on("exit", (code, signal) => {
-			try {
-				writeJsonIfChanged(`${prefix}.exit.json`, { pid: child.pid, code, signal: signal ?? null, error: null });
-			} catch (error) {
-				log(`org launch ${sessionId} exit receipt not written: ${error.message}`);
-			}
+		if (!supervisor.pid) {
+			notStarted("spawn_failed");
+			return { error: "launch_failed" };
+		}
+		supervisor.unref?.();
+		await waitForFile(root, () => fs.existsSync(`${prefix}.start.json`), { setTimer, clearTimer, timeout: 20000, until: ended });
+		const start = readJson(`${prefix}.start.json`, null);
+		if (!start) {
+			if (!exited) supervisor.kill?.();
+			notStarted(exited ? "supervisor_died" : "supervisor_timeout");
+			log(`org launch ${sessionId} failed: no start receipt`);
+			return { error: "launch_failed" };
+		}
+		if (!Number.isInteger(start.pid) || start.pid <= 0) return { error: "launch_failed" };
+		// The engine's pid is the session's, as before: stop ends its tree, and a new server finds it by command line.
+		const held = { pid: start.pid };
+		handles.set(sessionId, held);
+		attemptHandles.set(prefix, held);
+		writeJsonIfChanged(runFile(sessionId), { pid: start.pid, startedAt: now() });
+		void ended.then(() => {
 			attemptHandles.delete(prefix);
-			if (handles.get(sessionId) !== child) return;
+			if (handles.get(sessionId) !== held) return;
 			handles.delete(sessionId);
 			forget(sessionId);
 		});
-		child.on("close", (code) => {
-			try {
-				appendFile(logFile, `${JSON.stringify({ at: now(), sessionId, code, stderr })}\n`);
-			} catch (error) {
-				log(`org session log ${sessionId} failed ${error.message}`);
-			}
-		});
-		child.unref?.();
-		child.stderr.unref?.();
-		return { via: "headless", pid: child.pid };
+		return { via: "headless", pid: start.pid };
 	}
 
 	// null: not running. `verified` says the pid is known to be this session, so it may be killed.
