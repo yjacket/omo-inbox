@@ -684,6 +684,8 @@
 		wrap._size = size;
 		wrap._frame = label;
 		wrap._img = img;
+		// a diagram rendered while the viewer is open is one more step
+		if (state.viewer.open) vSyncNav();
 		img.addEventListener("load", size);
 		// boxes restored from a draft get their crop once the picture is there
 		img.addEventListener("load", () => {
@@ -1117,6 +1119,11 @@
 		el.viewer.classList.toggle("light", wrap.classList.contains("diagram"));
 		el.vImg.alt = label;
 		el.vImg.src = vsource.currentSrc || vsource.src;
+		// a picture still loading has no size yet: lay it out again once it is there, if it is still the one on screen
+		if (!vsource.complete || !vsource.naturalWidth) {
+			const source = vsource;
+			source.addEventListener("load", () => vv.open && vsource === source && vLayout(true), { once: true });
+		}
 		vSyncNav();
 	}
 

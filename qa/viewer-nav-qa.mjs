@@ -1,8 +1,10 @@
 /* Real-browser QA for stepping between pictures in the omo-inbox frame viewer (web/board.js + web/proposal.html, issue #62):
  * the 이전/다음 buttons, the ← → keys, a one-finger swipe, the `n / total` place, stopping at both ends, 표시하기 kept on,
  * and a mark made on one picture still there (and saved) after stepping away and back. The .mmd diagram is one of the steps.
+ * A last pass goes through a proxy on port+1 that holds b.png or flow.mmd until released: a picture still loading when it is
+ * stepped to gets its real size once it arrives, and a diagram rendered while the viewer is open becomes one more step.
  *
- * Usage: bun qa/viewer-nav-qa.mjs [--app <repo>, default the repo] [--port 4393] [--save <dir>, default a new temp dir]
+ * Usage: bun qa/viewer-nav-qa.mjs [--app <repo>, default the repo] [--port 4412] [--save <dir>, default a new temp dir]
  * Starts <app>/src/server.mjs on a temp home (HOME, USERPROFILE, APPDATA, LOCALAPPDATA and OMO_INBOX_HOME all inside it,
  * OMO_/SENPI_/PI_/HERDR_ variables dropped), submits a board with two PNG frames and one .mmd frame, then drives one
  * Bun.WebView: phone pass (390x844, touch) and desktop pass (1440x900, mouse and keys). Exit 0 only when every check passes.
@@ -18,7 +20,7 @@ const opt = (flag, fallback) => {
 	return i === -1 ? fallback : args[i + 1];
 };
 const APP = path.resolve(opt("--app", path.join(path.dirname(fileURLToPath(import.meta.url)), "..")));
-const PORT = Number(opt("--port", "4393"));
+const PORT = Number(opt("--port", "4412"));
 const SAVE = opt("--save", null) ?? fs.mkdtempSync(path.join(os.tmpdir(), "inbox-qa-nav-"));
 const POST_HEADERS = { "content-type": "application/json", "x-inbox": "1" };
 const A = "첫 화면";
@@ -80,6 +82,7 @@ async function main() {
 	const base = `http://127.0.0.1:${PORT}`;
 	const view = new Bun.WebView({ width: 1440, height: 900 });
 	let server = null;
+	let proxy = null;
 	const cdp = (method, params) => view.cdp(method, params || {});
 	const ev = (expr) => view.evaluate(expr);
 	const waitFor = (cond, ms = 15000, what = cond) =>
@@ -333,6 +336,78 @@ async function main() {
 		await key("Escape", "Escape", 27);
 		const d8 = await ev("({ open: window.__vb.viewer.open, marks: window.__vb.marks.length })");
 		check("(17) PC: Esc closes the viewer after stepping, all three marks kept", !d8.open && d8.marks === 3, fmt(d8));
+		// leaving with an unsaved draft would ask first
+		await waitFor("document.getElementById('draftText').textContent === '저장됨'", 8000, "draft saved before leaving");
+
+		// ===== late loading, through a proxy that holds a chosen file until this script releases it =====
+		const gates = new Map();
+		const hold = (name) => {
+			let release;
+			const held = new Promise((resolve) => {
+				release = resolve;
+			});
+			gates.set(name, { held, release });
+		};
+		proxy = Bun.serve({
+			port: PORT + 1,
+			hostname: "127.0.0.1",
+			idleTimeout: 60,
+			async fetch(req) {
+				const u = new URL(req.url);
+				for (const [name, gate] of gates) if (u.pathname.endsWith(name)) await gate.held;
+				const headers = new Headers(req.headers);
+				headers.delete("host");
+				const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer();
+				const res = await fetch(`${base}${u.pathname}${u.search}`, { method: req.method, headers, body });
+				const out = new Headers(res.headers);
+				out.delete("content-encoding");
+				out.delete("content-length");
+				return new Response(res.body, { status: res.status, headers: out });
+			},
+		});
+		const late = `http://127.0.0.1:${PORT + 1}/p/${encodeURIComponent(id)}`;
+		const openFrame = async (i) => {
+			const r = await ev(`(() => { const f = document.querySelectorAll('.frame')[${i}]; f.scrollIntoView({ block: 'center' }); const c = f.querySelector('canvas').getBoundingClientRect(); return { cx: c.left + c.width / 2, cy: c.top + c.height / 2 }; })()`);
+			await mouseClick(r.cx, r.cy);
+			await waitFor("window.__vb.viewer.open", 4000, `viewer open on frame ${i}`);
+		};
+
+		hold("b.png");
+		await view.navigate(late);
+		await waitFor("document.querySelectorAll('.frame img')[0].naturalWidth > 0 && document.querySelectorAll('.frame canvas')[0].width > 0", 40000, "first picture loaded through the proxy");
+		await openFrame(0);
+		await ev("document.getElementById('vNext').click()");
+		await settle();
+		const l0 = await S();
+		const bLoading = await ev("document.querySelectorAll('.frame img')[1].naturalWidth");
+		gates.get("b.png").release();
+		await waitFor("document.getElementById('vImg').naturalWidth > 0 && document.querySelectorAll('.frame img')[1].naturalWidth > 0", 15000, "b.png arrived");
+		await settle();
+		const lr = await imgRect();
+		check("(18) a picture still loading when stepped to gets its real 2:1 size once it arrives", l0.label === B && bLoading === 0 && Math.abs(lr.w / lr.h - 2) < 0.05, fmt({ label: l0.label, bLoading, w: lr.w, h: lr.h }));
+		await shot("nav-1440-late-picture.png");
+		await key("Escape", "Escape", 27);
+
+		gates.clear();
+		// flow.mmd was fetched through the proxy above; a cached copy would skip the gate
+		await cdp("Network.enable");
+		await cdp("Network.setCacheDisabled", { cacheDisabled: true });
+		hold("flow.mmd");
+		await view.navigate("about:blank");
+		await view.navigate(late);
+		await waitFor("document.querySelectorAll('.frame canvas').length === 2 && [...document.querySelectorAll('.frame img')].every((i) => i.naturalWidth > 0)", 40000, "both pictures loaded, diagram held");
+		await openFrame(1);
+		const m0 = await S();
+		gates.get("flow.mmd").release();
+		await waitFor("document.querySelectorAll('.frame canvas').length === 3", 40000, "diagram rendered");
+		await settle();
+		const m1 = await S();
+		check("(19) a diagram rendered while the viewer is open becomes the next step: 2 / 2 turns into 2 / 3 with 다음 on", m0.label === B && m0.pos === "2 / 2" && m0.next === false && m1.pos === "2 / 3" && m1.next === true, fmt({ before: m0.pos, after: m1.pos, next: m1.next }));
+		await ev("document.getElementById('vNext').click()");
+		await settle();
+		const m2 = await S();
+		check("(19) 다음 then shows the late diagram at 3 / 3", m2.label === M && m2.pos === "3 / 3", fmt(m2));
+		await key("Escape", "Escape", 27);
 	} finally {
 		let serverNote = "no server";
 		if (server) {
@@ -340,6 +415,7 @@ async function main() {
 			await server.exited;
 			serverNote = `server pid ${server.pid} stopped (exit ${server.exitCode ?? server.signalCode})`;
 		}
+		if (proxy) proxy.stop(true);
 		await view.close();
 		fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 		console.log(`cleanup: ${serverNote}; browser closed; deleted ${tmp} (still exists: ${fs.existsSync(tmp)})`);
