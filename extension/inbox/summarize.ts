@@ -194,16 +194,6 @@ export function createSummarizer(deps: SummarizerDeps = {}) {
 	const timer = deps.timer ?? { setTimeout, clearTimeout };
 	const now = deps.now ?? (() => Date.now());
 
-	/** Whether any listed model is usable right now; false without a registry or on a lookup error. */
-	async function usable() {
-		try {
-			const registry = (await getRegistry()) as SummaryRegistry | undefined;
-			return Boolean(registry) && pickModels(registry, models).length > 0;
-		} catch {
-			return false;
-		}
-	}
-
 	async function run(request: { system?: string; user?: string; maxTokens?: number } = {}, signal?: AbortSignal) {
 		const user = String(request.user ?? "");
 		const content: SummaryPart[] = [{ type: "text", text: user }];
@@ -321,5 +311,5 @@ export function createSummarizer(deps: SummarizerDeps = {}) {
 		});
 	}
 
-	return { run, usable };
+	return { run };
 }

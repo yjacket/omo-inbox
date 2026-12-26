@@ -545,7 +545,7 @@
 				return h(
 					"a",
 					{ class: "row", href: "/s/" + encodeURIComponent(session), "data-session": session, "data-unread": unread || null },
-					h("div", { class: "title", "data-user-content": true }, title),
+					h("div", { class: "title" }, title),
 					h(
 						"span",
 						{ class: "when" },
@@ -556,12 +556,12 @@
 						"div",
 						{ class: "meta" },
 						chipOf(row),
-						row.next?.label ? h("span", { class: "chip chip-ended next", "data-user-content": true }, row.next.label) : null,
+						row.next?.label ? h("span", { class: "chip chip-ended next" }, row.next.label) : null,
 						row.off ? h("span", { class: "chip chip-ended off" }, "세션 꺼짐") : null,
-						where ? h("span", { class: "where", "data-user-content": true }, where) : null,
+						where ? h("span", { class: "where" }, where) : null,
 					),
 					fire ? h("span", { class: "fire", "data-until": row.cacheUntil }, fire) : null,
-					line ? h("div", { class: "line", "data-user-content": true }, line) : null,
+					line ? h("div", { class: "line" }, line) : null,
 				);
 			}
 
@@ -683,7 +683,7 @@
 			function briefLink(item) {
 				const match = /^\/s\/([^#]+)(#.*)?$/.exec(item.href || "");
 				const sid = match ? decodeURIComponent(match[1]) : null;
-				return h("a", { class: "brief-item", href: item.href, "data-brief-session": sid, "data-brief-hash": match && match[2] ? match[2] : null, "data-user-content": true }, item.text);
+				return h("a", { class: "brief-item", href: item.href, "data-brief-session": sid, "data-brief-hash": match && match[2] ? match[2] : null }, item.text);
 			}
 
 			function renderBrief() {
@@ -699,7 +699,7 @@
 						if (part.more > 0) items.push(h("li", { class: "brief-more" }, `외 ${part.more}건.`));
 						const list = items.length ? h("ul", { class: "brief-items" }, ...items) : null;
 						if (list) list.hidden = !open;
-						return h("div", { class: "brief-part", "data-part": part.key }, h("p", { class: "brief-line", "data-user-content": true }, part.line), list);
+						return h("div", { class: "brief-part", "data-part": part.key }, h("p", { class: "brief-line" }, part.line), list);
 					}),
 				);
 				els.brief.hidden = false;

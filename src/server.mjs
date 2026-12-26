@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
-import crypto from "node:crypto";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { layout, readConfig, safeSegment } from "./paths.mjs";
@@ -237,49 +236,6 @@ function readVersion() {
 	return "0.0.0";
 }
 
-function sha256(bytes) {
-	return crypto.createHash("sha256").update(bytes).digest("hex");
-}
-
-// The build id covers only the installed serving sources. Sorted relative paths make
-// the digest independent of directory enumeration order on every platform.
-export function sourceManifestId(root) {
-	const files = ["package.json"];
-	for (const [dir, pattern] of [["src", /\.mjs$/], ["web", /\.(?:html|js|css)$/]]) {
-		try {
-			for (const name of fs.readdirSync(path.join(root, dir))) {
-				if (pattern.test(name) && fs.statSync(path.join(root, dir, name)).isFile()) files.push(`${dir}/${name}`);
-			}
-		} catch {
-			// a missing source directory still leaves the rest of the manifest intact
-		}
-	}
-	files.sort();
-	const lines = files.map((rel) => {
-		try {
-			return `${rel}\n${sha256(fs.readFileSync(path.join(root, rel)))}\n`;
-		} catch {
-			return `${rel}\n${sha256(Buffer.from("missing"))}\n`;
-		}
-	});
-	return sha256(Buffer.from(lines.join(""), "utf8"));
-}
-
-function readBuildInfo(root, home) {
-	let channel = null;
-	let sourceSha = null;
-	try {
-		const source = JSON.parse(fs.readFileSync(path.join(home, "app", "source.json"), "utf8"));
-		if (source && typeof source === "object") {
-			channel = typeof source.channel === "string" ? source.channel : null;
-			sourceSha = typeof source.sha === "string" ? source.sha : null;
-		}
-	} catch {
-		// a checkout without install metadata has unknown provenance, not a fake one
-	}
-	return { buildId: sourceManifestId(root), version: readVersion(), channel, sourceSha };
-}
-
 function readTargets(webDir) {
 	try {
 		const parsed = JSON.parse(fs.readFileSync(path.join(webDir, "targets.json"), "utf8"));
@@ -359,8 +315,6 @@ export function createServer({
 	const push = pusher ?? createPusher({ dir: dir.push, log: (line) => appendLog(dir.logs, line) });
 	const targets = readTargets(webDir);
 	const version = readVersion();
-	const buildInfo = readBuildInfo(REPO_ROOT, home);
-	const buildStamp = () => (sourceManifestId(REPO_ROOT) === buildInfo.buildId ? buildInfo.buildId : null);
 	const aside = asidePath ?? asideExe();
 	const lastSeen = new Map();
 	const byeAt = new Map();
@@ -502,8 +456,6 @@ export function createServer({
 			sendJson(res, 404, { error: "not_found" });
 			return;
 		}
-		const stamp = buildStamp();
-		text = text.replace(/<head(?:\s[^>]*)?>/i, (tag) => `${tag}<meta name="inbox-build" content="${stamp ?? "null"}">`);
 		res.writeHead(200, { "content-type": contentType(file), ...headers });
 		res.end(text);
 	}
@@ -1910,7 +1862,7 @@ export function createServer({
 		});
 	}
 
-	return { listen, close, drain, store, threads, scheduler, buildInfo };
+	return { listen, close, drain, store, threads, scheduler };
 }
 
 async function probeHealth(port) {
