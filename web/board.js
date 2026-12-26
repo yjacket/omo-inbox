@@ -96,6 +96,9 @@
 		vTools: $("vTools"),
 		vUndo: $("vUndo"),
 		vClose: $("vClose"),
+		vPos: $("vPos"),
+		vPrev: $("vPrev"),
+		vNext: $("vNext"),
 		vStage: $("vStage"),
 		vImg: $("vImg"),
 		vCanvas: $("vCanvas"),
@@ -681,6 +684,8 @@
 		wrap._size = size;
 		wrap._frame = label;
 		wrap._img = img;
+		// a diagram rendered while the viewer is open is one more step
+		if (state.viewer.open) vSyncNav();
 		img.addEventListener("load", size);
 		// boxes restored from a draft get their crop once the picture is there
 		img.addEventListener("load", () => {
@@ -746,7 +751,7 @@
 		canvas.addEventListener("click", () => {
 			if (!tapped) return;
 			tapped = false;
-			openViewer(label, img, diagram);
+			openViewer(wrap);
 		});
 	}
 
@@ -889,6 +894,10 @@
 	const vpicture = { w: 0, h: 0 };
 	const vsize = { w: 0, h: 0 };
 	let vsource = null;
+	// The frame on screen, for stepping to the one before or after it.
+	let vwrap = null;
+	// Where the one finger of a pan went down, for telling a swipe to the next picture.
+	let vswipe = null;
 	// null | { type: "pan", last } | { type: "draw", start, cur } | { type: "pinch", d0, s0, px, py }
 	let vgesture = null;
 	let vtap = null;
@@ -896,6 +905,20 @@
 	let vtoken = 0;
 	// The mark whose comment the sheet's field holds.
 	let vnoted = null;
+
+	const SWIPE_PX = 60;
+
+	// The picture a step lands on, by index among count; -1 past either end, where the viewer stops.
+	function stepTo(at, count, step) {
+		const next = at + step;
+		return at < 0 || next < 0 || next >= count ? -1 : next;
+	}
+
+	// A one-finger swipe's step: mostly sideways and long enough, -1 (finger moved right) shows the previous picture, 1 the next.
+	function swipeStep(dx, dy) {
+		if (Math.abs(dx) < SWIPE_PX || Math.abs(dx) < Math.abs(dy) * 1.5) return 0;
+		return dx > 0 ? -1 : 1;
+	}
 
 	function vNatural() {
 		const rect = vsource.getBoundingClientRect();
@@ -1066,19 +1089,61 @@
 		vLayout();
 	}
 
-	function openViewer(label, source, diagram) {
-		if (vv.open) return;
-		vsource = source;
-		vopener = document.activeElement;
-		Object.assign(vv, { open: true, label, scale: 1, tx: 0, ty: 0, drawing: false, selected: null });
+	// The frames the viewer steps through, in page order: every picture and rendered diagram (a diagram shown as text has none).
+	function vFrames() {
+		return [...el.sections.querySelectorAll(".frame")].filter((wrap) => wrap._img);
+	}
+
+	function vSyncNav() {
+		const frames = vFrames();
+		const at = frames.indexOf(vwrap);
+		const many = frames.length > 1 && at >= 0;
+		for (const node of [el.vPos, el.vPrev, el.vNext]) node.hidden = !many;
+		el.vPos.textContent = many ? `${at + 1} / ${frames.length}` : "";
+		el.vPrev.disabled = stepTo(at, frames.length, -1) < 0;
+		el.vNext.disabled = stepTo(at, frames.length, 1) < 0;
+	}
+
+	// Puts a frame's picture in the viewer, fitted; 표시하기 and its tool stay as they are.
+	function vShow(wrap) {
+		vwrap = wrap;
+		vsource = wrap._img;
+		const label = wrap._frame;
+		Object.assign(vv, { label, scale: 1, tx: 0, ty: 0, selected: null });
 		vpoints.clear();
 		vgesture = null;
 		vtap = null;
+		vswipe = null;
 		el.vLabel.textContent = label;
 		el.vLabel.title = label;
-		el.viewer.classList.toggle("light", diagram);
+		el.viewer.classList.toggle("light", wrap.classList.contains("diagram"));
 		el.vImg.alt = label;
-		el.vImg.src = source.currentSrc || source.src;
+		el.vImg.src = vsource.currentSrc || vsource.src;
+		// a picture still loading has no size yet: lay it out again once it is there, if it is still the one on screen
+		if (!vsource.complete || !vsource.naturalWidth) {
+			const source = vsource;
+			source.addEventListener("load", () => vv.open && vsource === source && vLayout(true), { once: true });
+		}
+		vSyncNav();
+	}
+
+	// The picture before (-1) or after (1) the open one; nothing past the first or the last.
+	function vStep(step) {
+		const frames = vFrames();
+		const next = stepTo(frames.indexOf(vwrap), frames.length, step);
+		if (next < 0) return;
+		vShow(frames[next]);
+		vLayout(true);
+		syncViewer();
+		// a disabled button drops focus; keep it in the dialog so the keys keep working
+		if (document.activeElement && document.activeElement.disabled) el.viewer.focus({ preventScroll: true });
+	}
+
+	function openViewer(wrap) {
+		if (vv.open) return;
+		vopener = document.activeElement;
+		Object.assign(vv, { open: true, drawing: false });
+		vShow(wrap);
 		el.viewer.hidden = false;
 		document.body.classList.add("viewer-open");
 		for (const node of [el.main, el.fab, el.stopFab, el.panel]) node.inert = true;
@@ -1096,7 +1161,9 @@
 		vpoints.clear();
 		vgesture = null;
 		vtap = null;
+		vswipe = null;
 		vsource = null;
+		vwrap = null;
 		el.viewer.hidden = true;
 		el.vImg.removeAttribute("src");
 		document.body.classList.remove("viewer-open");
@@ -1171,8 +1238,16 @@
 		const up = e.type === "pointerup";
 		const tap = up && vtap && vtap.id === e.pointerId && Math.max(Math.abs(p.x - vtap.x), Math.abs(p.y - vtap.y)) < MIN_MARK_PX;
 		const drawing = up && vgesture && vgesture.type === "draw" ? vgesture : null;
+		// a finger swiped across a fitted picture, alone from start to end, steps to the next or previous one
+		const swiped = up && vswipe && vswipe.id === e.pointerId && vpoints.size === 1 && vv.scale === 1 ? swipeStep(p.x - vswipe.x, p.y - vswipe.y) : 0;
 		vpoints.delete(e.pointerId);
 		vtap = null;
+		vswipe = null;
+		if (swiped) {
+			vgesture = null;
+			vStep(swiped);
+			return;
+		}
 		// one finger left after a pinch pans; it never starts a box mid-gesture
 		vgesture = vpoints.size ? { type: "pan", last: [...vpoints.values()][0] } : null;
 		let mark = !tap && drawing ? vFinishDraw(drawing.start, p) : null;
@@ -1203,9 +1278,11 @@
 		if (vpoints.size === 1) {
 			vtap = { id: e.pointerId, x: p.x, y: p.y };
 			vgesture = vv.drawing && canMark() && DRAG_TOOLS.has(vv.tool) ? { type: "draw", start: p, cur: p } : { type: "pan", last: p };
+			vswipe = vgesture.type === "pan" && e.pointerType !== "mouse" ? { id: e.pointerId, x: p.x, y: p.y } : null;
 		} else {
 			// a second finger turns whatever was going on into a pinch
 			vtap = null;
+			vswipe = null;
 			const from = vPinchFrom();
 			vgesture = { type: "pinch", d0: from.d, s0: vv.scale, px: (from.mx - vv.tx) / vv.scale, py: (from.my - vv.ty) / vv.scale };
 		}
@@ -1261,6 +1338,8 @@
 		removeMark(mark);
 	});
 	el.vClose.addEventListener("click", () => closeViewer());
+	el.vPrev.addEventListener("click", () => vStep(-1));
+	el.vNext.addEventListener("click", () => vStep(1));
 	el.vNote.addEventListener("input", () => {
 		const mark = vv.selected;
 		if (!mark) return;
@@ -1288,9 +1367,17 @@
 		closeViewer({ popped: true });
 	});
 	document.addEventListener("keydown", (e) => {
-		if (!vv.open || e.key !== "Escape") return;
+		if (!vv.open) return;
+		if (e.key === "Escape") {
+			e.preventDefault();
+			closeViewer();
+			return;
+		}
+		// the arrows move the caret while typing in the sheet's field
+		const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+		if (!step || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.target === el.vNote) return;
 		e.preventDefault();
-		closeViewer();
+		vStep(step);
 	});
 
 	// ---------- read aloud ----------
