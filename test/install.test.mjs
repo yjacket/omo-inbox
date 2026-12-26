@@ -12,19 +12,6 @@ const DNS = "host.tailnet.ts.net";
 const PROXY = "http://127.0.0.1:4387";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-/** Every report runtime asset: the src report modules, the GitHub client, and the report pages. */
-function reportRuntimeAssets(root) {
-	const pick = (dir, pattern) =>
-		fs.readdirSync(path.join(root, dir))
-			.filter((name) => pattern.test(name))
-			.sort()
-			.map((name) => `${dir}/${name}`);
-	return [
-		...pick("src", /^(?:reports-.*|github-api)\.mjs$/),
-		...pick("web", /^(?:report-.*\.(?:js|css)|reports\.(?:html|js|css))$/),
-	];
-}
-
 function sha256Tree(root) {
 	const out = {};
 	const walk = (dir, rel) => {
@@ -504,7 +491,7 @@ test("uninstall removes extension, skill, rule and Run value, and keeps data", a
 	}
 });
 
-test("an isolated install copies every report runtime asset and no runtime file imports QA", async () => {
+test("an isolated install has no runtime file importing QA and an uninstall keeps stored report data", async () => {
 	const s = setup();
 	const opts = {
 		...s.opts,
@@ -514,25 +501,12 @@ test("an isolated install copies every report runtime asset and no runtime file 
 		env: { ...s.env, INBOX_NO_TAILSCALE: "1" },
 	};
 	try {
-		const assets = reportRuntimeAssets(REPO_ROOT);
-		assert.ok(assets.length >= 12, `expected every report runtime asset, found ${assets.length}`);
 		const { ok, lines } = await install(opts);
 		assert.equal(ok, true, lines.join("\n"));
 		assert.equal(lineFor(lines, "app"), "app: written");
-		for (const asset of assets) {
-			assert.ok(
-				fs.readFileSync(path.join(s.home, "app", asset)).equals(fs.readFileSync(path.join(REPO_ROOT, asset))),
-				`${asset} is missing or differs in the isolated copy`,
-			);
-		}
-		const important = ["src/reports-contract.mjs", "src/reports-store.mjs", "src/reports-http.mjs", "src/reports-publisher.mjs", "src/github-api.mjs", "web/report.js", "web/reports.html", "web/reports.css"];
-		for (const asset of important) assert.ok(fs.existsSync(path.join(s.home, "app", asset)), asset);
 
 		// A QA path is scaffolding: no runtime module or page script may import one.
 		const importQa = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)["'][^"']*\bqa\//;
-		for (const asset of assets.filter((name) => name.endsWith(".mjs") || name.endsWith(".js"))) {
-			assert.equal(importQa.test(fs.readFileSync(path.join(s.home, "app", asset), "utf8")), false, `${asset} imports a QA path`);
-		}
 		for (const dir of ["src", "web"]) {
 			for (const name of fs.readdirSync(path.join(s.home, "app", dir))) {
 				if (!/\.(?:mjs|js)$/.test(name)) continue;
@@ -566,7 +540,6 @@ test("an isolated install copies every report runtime asset and no runtime file 
 
 		const again = await install(opts);
 		assert.equal(again.ok, true, again.lines.join("\n"));
-		for (const asset of assets) assert.ok(fs.existsSync(path.join(s.home, "app", asset)), `${asset} after reinstall`);
 		assert.deepEqual(sha256Tree(path.join(s.home, "data", "issues")), before);
 		assert.deepEqual(sha256Tree(path.join(s.home, "data", "reports")), beforeReports);
 		assert.deepEqual(["data/proposals", "data/threads", "mailbox"].map((dir) => sha256Tree(path.join(s.home, dir))), isolationBefore);

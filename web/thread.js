@@ -178,7 +178,6 @@
 		nextSig: null,
 		handoff: null,
 	};
-	let reporter = null;
 
 	// ---------- helpers ----------
 
@@ -777,7 +776,6 @@
 				("speechSynthesis" in window) ? h("button", { type: "button", class: "text", "data-action": "listen", "aria-pressed": listening ? "true" : "false" }, listening ? "멈추기" : "듣기") : null,
 				h("button", { type: "button", class: "text", "data-action": "raw", "aria-expanded": rawOpen ? "true" : "false" }, rawOpen ? "원문 닫기" : "원문 보기"),
 				h("button", { type: "button", class: "text", "data-action": "explain", disabled: explaining || null }, "더 쉽게"),
-				h("button", { type: "button", class: "text", "data-action": "report", "data-report-item": itemId, "data-key": "report" }, "제보"),
 				h("time", { datetime: item.createdAt, "data-at": item.createdAt, title: absoluteTime(item.createdAt) }, relativeTime(item.createdAt)),
 			),
 			h("div", { class: "raw", hidden: !rawOpen || null, "data-user-content": true }, episodeOf(item) ? episodeNodes(item) : markdown(rawTextOf(item))),
@@ -1540,10 +1538,6 @@
 			refreshItem(itemId);
 			return;
 		}
-		if (action === "report") {
-			if (reporter) reporter.openFor(group, button);
-			return;
-		}
 		if (action === "raw") return toggleRaw(item, group);
 		if (action === "request") return toggleRequest(itemId);
 		if (action === "episode") return void loadEpisode(item);
@@ -1727,42 +1721,6 @@
 		}
 	}
 
-	// ---------- issue reporting ----------
-
-	// The reporter asks this frame which bubble an element belongs to; the item id is what the
-	// composer records as source.itemId. The top window reads it through this window when the
-	// thread is embedded in the split view.
-	window.__inboxReportSource = (el) => {
-		const bubble = el && typeof el.closest === "function" ? el.closest("section[data-item]") : null;
-		return { kind: "thread", threadId: sid, itemId: bubble ? bubble.getAttribute("data-item") : null };
-	};
-
-	async function loadReportBadge() {
-		const badge = document.getElementById("issuesBadge");
-		if (!badge) return;
-		try {
-			const res = await fetch("/api/reports?limit=1", { headers: { accept: "application/json", "x-inbox": "1" }, cache: "no-store" });
-			if (!res.ok) return;
-			const body = await res.json();
-			const counts = body && body.counts && typeof body.counts === "object" ? body.counts : {};
-			const n = (Number(counts.pending) || 0) + (Number(counts.failed) || 0);
-			badge.textContent = n > 0 ? String(n) : "";
-			badge.hidden = n === 0;
-			badge.setAttribute("aria-label", `보내지 못했거나 보내는 중인 제보 ${n}건`);
-		} catch (error) {
-			console.error("thread: report badge failed", error);
-		}
-	}
-
-	function bootReporting() {
-		import("/web/report.js")
-			.then(({ mountReporter }) => {
-				reporter = mountReporter({ page: { kind: "thread", route: "/s/:sid" }, sourceOf: window.__inboxReportSource });
-			})
-			.catch((error) => console.error("thread: reporting unavailable", error));
-		void loadReportBadge();
-	}
-
 	// ---------- wiring ----------
 
 	els.progressToggle.addEventListener("click", () => {
@@ -1779,15 +1737,10 @@
 	els.chat.addEventListener("click", onChatClick);
 	els.chat.addEventListener("input", onChatInput);
 	els.chat.addEventListener("change", onChatInput);
-	// The reporter owns its clicks and Escape. Touching its composer must not dismiss the term
-	// popover (which would also re-render the thread under an open report).
 	document.addEventListener("click", (event) => {
-		if (event.target.closest("[data-report-composer]")) return;
-		if (event.target.closest("[data-action=\"report\"], [data-issue-report]")) return;
 		if (ui.termOpen && !event.target.closest(".term, .term-pop")) closeTermPopover();
 	});
 	document.addEventListener("keydown", (event) => {
-		if (event.target.closest("[data-report-composer]")) return;
 		if (event.key === "Escape" && ui.termOpen) closeTermPopover(true);
 	});
 	if ("speechSynthesis" in window) {
@@ -1838,7 +1791,6 @@
 		showNotice("대화를 찾을 수 없습니다", false);
 		return;
 	}
-	void bootReporting();
 	load();
 	if (document.visibilityState === "visible") startTimer();
 })();

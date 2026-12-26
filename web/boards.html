@@ -85,21 +85,6 @@
 		.page { max-width: var(--measure); margin: 0 auto; padding: var(--s6) var(--s4) var(--s10); }
 		.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s3); margin-bottom: var(--s5); }
 		.heads { display: flex; align-items: baseline; gap: var(--s3); min-width: 0; }
-		.tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--s1) var(--s3); }
-		.count {
-			display: inline-flex;
-			align-items: center;
-			height: 18px;
-			margin-left: var(--s1);
-			padding: 0 6px;
-			border-radius: var(--r-pill);
-			background: var(--accent);
-			color: var(--accent-ink);
-			font-size: var(--fs-micro);
-			font-weight: 600;
-			font-variant-numeric: tabular-nums;
-		}
-		.count[hidden] { display: none; }
 		.top[hidden] { display: none; }
 		.back {
 			flex: none;
@@ -324,10 +309,6 @@
 				<h1>Review</h1>
 				<span class="sum" id="reportCount" hidden></span>
 			</div>
-			<nav class="tools" aria-label="도구">
-				<a class="back" href="/issues">제보함<span class="count" id="issueBadge" aria-label="확인 요청" hidden></span></a>
-				<a class="back" href="/issues/new" data-issue-report>제보</a>
-			</nav>
 		</header>
 		<main>
 			<div class="filters">
@@ -377,7 +358,6 @@
 				retry: document.getElementById("retry"),
 				list: document.getElementById("list"),
 				reportCount: document.getElementById("reportCount"),
-				issueBadge: document.getElementById("issueBadge"),
 			};
 
 			let state = readState();
@@ -633,22 +613,6 @@
 				applyData(data);
 			}
 
-			async function refreshIssueBadge() {
-				try {
-					const res = await fetch("/api/reports?limit=1", { headers: { accept: "application/json", "x-inbox": "1" }, cache: "no-store" });
-					if (!res.ok) return;
-					const data = await res.json();
-					const counts = data && data.counts ? data.counts : {};
-					const n = (Number(counts.pending) || 0) + (Number(counts.failed) || 0);
-					els.issueBadge.textContent = n > 0 ? String(n) : "";
-					els.issueBadge.hidden = n === 0;
-					if (n === 0) els.issueBadge.removeAttribute("aria-label");
-					else els.issueBadge.setAttribute("aria-label", `보내지 못했거나 보내는 중인 제보 ${n}건`);
-				} catch {
-					// the badge is an enhancement; the list must keep working without it
-				}
-			}
-
 			function update(patch) {
 				const next = { ...state, ...patch };
 				const query = queryOf(next);
@@ -693,28 +657,9 @@
 				}
 			});
 
-			async function enhanceReporting() {
-				try {
-					const { mountReporter } = await import("/web/report.js");
-					mountReporter({
-						page: { kind: "boards", route: "/boards" },
-						sourceOf: (el) => {
-							const row = el.closest(".row[data-id]");
-							if (!row) return null;
-							const proposalId = row.getAttribute("data-id");
-							return proposalId ? { kind: "proposal", proposalId, revision: null, frame: null } : null;
-						},
-					});
-					await refreshIssueBadge();
-				} catch (error) {
-					console.error("inbox: issue reporting unavailable", error);
-				}
-			}
-
 			renderFilters();
 			load();
 			if (document.visibilityState === "visible") startTimer();
-			void enhanceReporting();
 		})();
 	</script>
 </body>

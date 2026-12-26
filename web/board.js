@@ -45,7 +45,6 @@
 	const el = {
 		title: $("title"),
 		threadLink: $("threadLink"),
-		issueBadge: $("issueBadge"),
 		chips: $("chips"),
 		lead: $("lead"),
 		causeCard: $("causeCard"),
@@ -1870,52 +1869,6 @@
 		);
 	}
 
-	// ---------- issue reporting ----------
-
-	// What a report records about this page: the revision on screen and the frame it was picked from.
-	function reportSource(node) {
-		if (!id || !Number.isSafeInteger(state.rev) || state.rev < 1) return null;
-		const wrap = node && typeof node.closest === "function" ? node.closest(".frame") : null;
-		return { kind: "proposal", proposalId: id, revision: state.rev, frame: (wrap && wrap._frame) || (vv.open ? el.vLabel.textContent : null) };
-	}
-
-	// 제보함 counts the reports still waiting for GitHub: not yet sent, including failed sends.
-	function reportBadge(counts) {
-		const raw = Number(counts && counts.pending) + Number(counts && counts.failed);
-		const count = Number.isSafeInteger(raw) && raw > 0 ? raw : 0;
-		return {
-			count,
-			hidden: count === 0,
-			text: count === 0 ? "" : count > 99 ? "99+" : String(count),
-			label: count === 0 ? "" : `보내지 못했거나 보내는 중인 제보 ${count}건`,
-		};
-	}
-
-	async function loadReportBadge() {
-		if (!el.issueBadge) return;
-		try {
-			const res = await fetch("/api/reports?limit=1", { headers: { accept: "application/json", "x-inbox": "1" }, cache: "no-store" });
-			if (!res.ok) return;
-			const data = await res.json();
-			const badge = reportBadge(data.counts);
-			el.issueBadge.textContent = badge.text;
-			el.issueBadge.hidden = badge.hidden;
-			el.issueBadge.setAttribute("aria-label", badge.label || "제보함");
-		} catch (error) {
-			console.error("report badge", error);
-		}
-	}
-
-	async function enhanceReporting() {
-		try {
-			const { mountReporter } = await import("/web/report.js");
-			mountReporter({ page: { kind: "proposal", route: "/p/:id" }, sourceOf: reportSource, doc: document });
-			await loadReportBadge();
-		} catch (error) {
-			console.error("issue reporting unavailable", error);
-		}
-	}
-
 	// ---------- boot ----------
 
 	function showLoadError(message) {
@@ -2025,5 +1978,4 @@
 	});
 
 	init();
-	void enhanceReporting();
 })();
