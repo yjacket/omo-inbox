@@ -34,8 +34,6 @@
 	.top{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s-3);margin-bottom:var(--s-5)}
 	.back{color:var(--muted);text-decoration:none;font-size:var(--fs-md);padding:var(--s-1) 0}
 	.back:hover{color:var(--ink)}
-	/* 제보함/제보 are the same quiet links as ← Inbox; 제보함 carries the 확인 요청 count */
-	.back .count{display:inline-flex;align-items:center;height:18px;margin-left:var(--s-1);padding:0 6px;border-radius:var(--r-pill);background:var(--mark);color:#fff;font-size:var(--fs-xs);font-weight:700;font-variant-numeric:tabular-nums}
 	.chips{display:flex;flex-wrap:wrap;gap:var(--s-2);margin-left:auto}
 	.chip{display:inline-flex;align-items:center;gap:6px;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-pill);padding:3px var(--s-3);font-size:var(--fs-sm);color:var(--ink-2);max-width:100%}
 	.chip i{font-style:normal;color:var(--muted)}
@@ -175,10 +173,9 @@
 	.viewer:focus{outline:none}
 	.vbar{flex:none;display:flex;align-items:center;gap:var(--s-3);padding:var(--s-2) max(var(--s-4),env(safe-area-inset-right)) var(--s-2) max(var(--s-4),env(safe-area-inset-left));padding-top:max(var(--s-2),env(safe-area-inset-top))}
 	.vlabel{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-md);font-weight:700}
-	.vbar button,.vbar .vbtn{flex:none;min-height:44px;padding:0 var(--s-5);border:none;border-radius:var(--r-md);background:rgba(255,255,255,.14);color:#fff;font-size:var(--fs-md);font-weight:700;cursor:pointer}
-	.vbar .vbtn{display:inline-flex;align-items:center;justify-content:center;min-width:44px;text-decoration:none}
+	.vbar button{flex:none;min-height:44px;padding:0 var(--s-5);border:none;border-radius:var(--r-md);background:rgba(255,255,255,.14);color:#fff;font-size:var(--fs-md);font-weight:700;cursor:pointer}
 	.vbar button[aria-pressed="true"]{background:var(--mark)}
-	.viewer button:focus-visible,.viewer .vbtn:focus-visible{outline:2px solid #fff;outline-offset:2px}
+	.viewer button:focus-visible{outline:2px solid #fff;outline-offset:2px}
 	.vstage{position:relative;flex:1;min-height:0;overflow:hidden;cursor:grab;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;margin:0 max(0px,env(safe-area-inset-right)) env(safe-area-inset-bottom) max(0px,env(safe-area-inset-left))}
 	.vstage.drawing{cursor:crosshair}
 	.vstage img{position:absolute;left:0;top:0;max-width:none;transform-origin:0 0;background:#111;pointer-events:none;-webkit-user-drag:none}
@@ -210,33 +207,31 @@
 	<nav class="top">
 		<a class="back" href="/">← Inbox</a>
 		<a class="back" id="threadLink" hidden>‹ 대화</a>
-		<a class="back" href="/issues">제보함<span class="count" id="issueBadge" hidden></span></a>
-		<a class="back" data-issue-report href="/issues/new">제보</a>
 		<div class="chips" id="chips"></div>
 	</nav>
-	<div class="titlebar"><h1 id="title" data-user-content></h1><button type="button" class="listen" id="listenBtn" aria-pressed="false" hidden>듣기</button><button type="button" class="listen" id="restartBtn" hidden>처음부터</button></div>
-	<section class="card" id="causeCard" data-user-content hidden>
+	<div class="titlebar"><h1 id="title"></h1><button type="button" class="listen" id="listenBtn" aria-pressed="false" hidden>듣기</button><button type="button" class="listen" id="restartBtn" hidden>처음부터</button></div>
+	<section class="card" id="causeCard" hidden>
 		<h3 class="only">이 안이 나온 이유</h3>
 		<ol class="thread" id="cause"></ol>
 	</section>
 	<p class="lead" id="lead"></p>
 	<div class="tabs" id="tabs" role="tablist" aria-label="안"></div>
 	<div class="banner error" id="loadError" hidden></div>
-	<div class="banner new" id="revBanner" hidden><span id="revBannerText" data-user-content></span><button type="button" id="revBannerBtn">보기</button></div>
-	<div class="banner done" id="closedBanner" data-user-content hidden></div>
+	<div class="banner new" id="revBanner" hidden><span id="revBannerText"></span><button type="button" id="revBannerBtn">보기</button></div>
+	<div class="banner done" id="closedBanner" hidden></div>
 	<div class="banner old" id="oldNote" hidden>지난 안입니다. 보기만 할 수 있습니다.</div>
 	<div class="legend">
 		<span><i class="sw-edit"></i>빨간 실선: 바뀐 곳</span>
 	</div>
-	<div id="sections" data-user-content></div>
+	<div id="sections"></div>
 	<section class="card" id="marksCard">
 		<h3 class="only">표시한 곳</h3>
-		<div class="marks" id="marks" data-user-content><p class="empty">아직 표시한 곳이 없습니다.</p></div>
+		<div class="marks" id="marks"><p class="empty">아직 표시한 곳이 없습니다.</p></div>
 	</section>
 	<section class="card" id="decideCard">
 		<h3 class="only">정할 것</h3>
 		<p class="side" id="side" hidden></p>
-		<div id="questions" data-user-content></div>
+		<div id="questions"></div>
 		<div class="q" id="commentWrap"><b>전체 의견</b><textarea id="comment" style="margin-top:8px"></textarea></div>
 		<div class="send" id="sendRow">
 			<button id="sendBtn" type="button">재요청</button>
@@ -246,7 +241,7 @@
 		<p class="draft" id="draftState" role="status" hidden><span id="draftText"></span><button type="button" id="draftLoad" hidden>불러오기</button><button type="button" id="draftKeep" hidden>덮어쓰기</button></p>
 		<p id="status"></p>
 	</section>
-	<section class="card" id="threadCard" data-user-content>
+	<section class="card" id="threadCard">
 		<h3 class="only">대화</h3>
 		<ol class="thread" id="thread"></ol>
 	</section>
@@ -263,10 +258,9 @@
 	<div class="vbar">
 		<span class="vlabel" id="vLabel"></span>
 		<button type="button" id="vDraw" aria-pressed="false">표시하기</button>
-		<a class="vbtn" id="vReport" data-issue-report href="/issues/new">제보</a>
 		<button type="button" id="vClose">닫기</button>
 	</div>
-	<div class="vstage" id="vStage" data-user-content>
+	<div class="vstage" id="vStage">
 		<img id="vImg" alt="">
 		<canvas id="vCanvas"></canvas>
 	</div>

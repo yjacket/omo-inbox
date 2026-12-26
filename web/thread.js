@@ -178,7 +178,6 @@
 		nextSig: null,
 		handoff: null,
 	};
-	let reporter = null;
 
 	// ---------- helpers ----------
 
@@ -548,7 +547,7 @@
 		const where = [thread.product, thread.branch].filter(Boolean).join(" · ");
 		const fire = thread.cacheUntil ? fireText(thread.cacheUntil) : "";
 		const chips = [
-			where ? h("span", { class: "chip chip-ended where", title: where, "data-user-content": true }, where) : null,
+			where ? h("span", { class: "chip chip-ended where", title: where }, where) : null,
 			statusChip(),
 			thread.off ? h("span", { class: "chip chip-ended" }, "세션 꺼짐") : null,
 			fire ? h("span", { class: "fire", "data-until": thread.cacheUntil }, fire) : null,
@@ -571,8 +570,8 @@
 		const isRec = rec !== null && rec.label === label;
 		const why = isRec && rec.why ? rec.why : option.description || null;
 		const star = isRec ? h("span", { class: "star" }, "★권장") : null;
-		const text = h("span", { class: "label", "data-user-content": true }, label);
-		const whyNode = why ? h("span", { class: "why", "data-user-content": true }, why) : null;
+		const text = h("span", { class: "label" }, label);
+		const whyNode = why ? h("span", { class: "why" }, why) : null;
 		if (question.multiSelect === true) {
 			const input = h("input", { type: "checkbox", "data-qid": qid, "data-label": label, "data-key": `check:${qid}:${label}`, disabled: !live || null });
 			input.checked = chosen;
@@ -611,7 +610,7 @@
 		return h(
 			"div",
 			{ class: "question", "data-qid": qid },
-			showText ? h("p", { class: "qtext", "data-user-content": true }, header, text) : null,
+			showText ? h("p", { class: "qtext" }, header, text) : null,
 			ordered.length ? h("div", { class: "opts" }, ...ordered.map((option) => optionNode(item, question, option, rec, live, chosenSet.has(optionLabel(option))))) : null,
 			live ? h("div", { class: "write" }, write) : null,
 		);
@@ -641,7 +640,7 @@
 			h("button", { type: "button", class: `btn ${entry.style}`.trim(), "data-action": "perm", "data-choice": entry.choice, "data-key": `perm:${entry.choice}`, disabled: busy || null }, entry.label),
 		);
 		const nodes = [];
-		if (title) nodes.push(h("p", { class: "qtext", "data-user-content": true }, title));
+		if (title) nodes.push(h("p", { class: "qtext" }, title));
 		nodes.push(h("div", { class: "actions" }, ...buttons));
 		if (ui.feedbackOpen.has(itemId)) {
 			const area = h("textarea", { placeholder: "거부하는 이유", "aria-label": "거부하는 이유", rows: "1", "data-key": "feedback", "data-feedback": "", disabled: busy || null });
@@ -667,8 +666,8 @@
 						"button",
 						{ type: "button", class: `opt${option.rec ? " rec" : ""}`, "data-action": "reply", "data-label": String(option.label), disabled: busy || null },
 						option.rec ? h("span", { class: "star" }, "★권장") : null,
-						h("span", { class: "label", "data-user-content": true }, String(option.label)),
-						option.why ? h("span", { class: "why", "data-user-content": true }, String(option.why)) : null,
+						h("span", { class: "label" }, String(option.label)),
+						option.why ? h("span", { class: "why" }, String(option.why)) : null,
 					),
 				),
 			),
@@ -688,7 +687,7 @@
 				"div",
 				{ class: "ep-msg" },
 				h("time", { class: "ep-at", datetime: message.at, title: absoluteTime(message.at) }, clockTime(message.at)),
-				h("div", { class: "ep-body", "data-user-content": true }, ...markdown(String(message.text ?? ""))),
+				h("div", { class: "ep-body" }, ...markdown(String(message.text ?? ""))),
 			),
 		);
 	}
@@ -748,7 +747,7 @@
 				last = match.index + String(match.term.term).length;
 			}
 			if (last < value.length) parts.push(value.slice(last));
-			return h("p", { class: className, "data-user-content": true }, ...parts);
+			return h("p", { class: className }, ...parts);
 		};
 		const rawOpen = ui.rawOpen.has(itemId);
 		const explaining = ui.explain.has(itemId);
@@ -763,8 +762,8 @@
 			summary && summary.context ? termField(summary.context, "context", "하던 일 · ") : null,
 			showBody ? termField(body, "body") : null,
 			ask ? termField(ask, "ask") : null,
-			nextLine ? h("p", { class: "next", "data-user-content": true }, nextLine) : null,
-			popover ? h("div", { class: "term-pop", id: popId, "data-user-content": true }, h("b", null, String(popover.term)), h("span", null, String(popover.meaning || ""))) : null,
+			nextLine ? h("p", { class: "next" }, nextLine) : null,
+			popover ? h("div", { class: "term-pop", id: popId }, h("b", null, String(popover.term)), h("span", null, String(popover.meaning || ""))) : null,
 			...(item.kind === "question" ? questionBlock(item, live) : []),
 			...(item.kind === "permission" ? permissionBlock(item, live) : []),
 			...(item.kind !== "question" && item.kind !== "permission" ? replyOptions(item, live) : []),
@@ -777,10 +776,9 @@
 				("speechSynthesis" in window) ? h("button", { type: "button", class: "text", "data-action": "listen", "aria-pressed": listening ? "true" : "false" }, listening ? "멈추기" : "듣기") : null,
 				h("button", { type: "button", class: "text", "data-action": "raw", "aria-expanded": rawOpen ? "true" : "false" }, rawOpen ? "원문 닫기" : "원문 보기"),
 				h("button", { type: "button", class: "text", "data-action": "explain", disabled: explaining || null }, "더 쉽게"),
-				h("button", { type: "button", class: "text", "data-action": "report", "data-report-item": itemId, "data-key": "report" }, "제보"),
 				h("time", { datetime: item.createdAt, "data-at": item.createdAt, title: absoluteTime(item.createdAt) }, relativeTime(item.createdAt)),
 			),
-			h("div", { class: "raw", hidden: !rawOpen || null, "data-user-content": true }, episodeOf(item) ? episodeNodes(item) : markdown(rawTextOf(item))),
+			h("div", { class: "raw", hidden: !rawOpen || null }, episodeOf(item) ? episodeNodes(item) : markdown(rawTextOf(item))),
 		);
 		return h("article", { class: `msg agent${ui.hit === itemId ? " hit" : ""}`, "data-msg": itemId }, bubble);
 	}
@@ -838,7 +836,7 @@
 		return h(
 			"article",
 			{ class: "msg user", "data-answer": answer.answerId || answer.deliveryId },
-			h("div", { class: "bubble", "data-user-content": true }, answerText(item, answer)),
+			h("div", { class: "bubble" }, answerText(item, answer)),
 			delivery
 				? h(
 					"div",
@@ -854,7 +852,7 @@
 	// owner bubble that is a button; text past 6 lines stays clipped until a tap opens it.
 	function requestBubble(item, request) {
 		const open = ui.requestOpen.has(idOf(item));
-		return h("article", { class: "msg user request" }, h("button", { type: "button", class: "bubble", "data-action": "request", "data-key": "request", "aria-expanded": open ? "true" : "false" }, h("span", { class: "text", "data-user-content": true }, request)));
+		return h("article", { class: "msg user request" }, h("button", { type: "button", class: "bubble", "data-action": "request", "data-key": "request", "aria-expanded": open ? "true" : "false" }, h("span", { class: "text" }, request)));
 	}
 
 	function toggleRequest(itemId) {
@@ -895,12 +893,12 @@
 	}
 
 	function sysLine(text, extra) {
-		return h("article", { class: `msg sys${extra ? ` ${extra}` : ""}` }, h("div", { class: "line", "data-user-content": true }, text));
+		return h("article", { class: `msg sys${extra ? ` ${extra}` : ""}` }, h("div", { class: "line" }, text));
 	}
 
 	// external: a desk board's absolute http(s) url (validated by the server), opened in a new tab.
 	function linkLine(label, href, external) {
-		return h("article", { class: "msg sys" }, h("div", { class: "line" }, h("span", { "data-user-content": true }, label), " · ", h("a", external ? { href, target: "_blank", rel: "noopener noreferrer" } : { href }, "열기")));
+		return h("article", { class: "msg sys" }, h("div", { class: "line" }, h("span", null, label), " · ", h("a", external ? { href, target: "_blank", rel: "noopener noreferrer" } : { href }, "열기")));
 	}
 
 	function safeHref(url, prefix) {
@@ -1232,7 +1230,7 @@
 		const plan = next.facts && next.facts.plan && typeof next.facts.plan === "object" ? next.facts.plan : null;
 		openSheet({
 			title: "새 세션에서 실행할까요?",
-			lines: [h("div", { class: "facts", "data-user-content": true }, h("p", null, `폴더 · ${plan ? String(plan.root ?? "") : ""}`), h("p", null, `첫 메시지 · ${String(action.prompt ?? "")}`))],
+			lines: [h("div", { class: "facts" }, h("p", null, `폴더 · ${plan ? String(plan.root ?? "") : ""}`), h("p", null, `첫 메시지 · ${String(action.prompt ?? "")}`))],
 			buttons: [
 				{
 					key: "launch",
@@ -1540,10 +1538,6 @@
 			refreshItem(itemId);
 			return;
 		}
-		if (action === "report") {
-			if (reporter) reporter.openFor(group, button);
-			return;
-		}
 		if (action === "raw") return toggleRaw(item, group);
 		if (action === "request") return toggleRequest(itemId);
 		if (action === "episode") return void loadEpisode(item);
@@ -1727,42 +1721,6 @@
 		}
 	}
 
-	// ---------- issue reporting ----------
-
-	// The reporter asks this frame which bubble an element belongs to; the item id is what the
-	// composer records as source.itemId. The top window reads it through this window when the
-	// thread is embedded in the split view.
-	window.__inboxReportSource = (el) => {
-		const bubble = el && typeof el.closest === "function" ? el.closest("section[data-item]") : null;
-		return { kind: "thread", threadId: sid, itemId: bubble ? bubble.getAttribute("data-item") : null };
-	};
-
-	async function loadReportBadge() {
-		const badge = document.getElementById("issuesBadge");
-		if (!badge) return;
-		try {
-			const res = await fetch("/api/reports?limit=1", { headers: { accept: "application/json", "x-inbox": "1" }, cache: "no-store" });
-			if (!res.ok) return;
-			const body = await res.json();
-			const counts = body && body.counts && typeof body.counts === "object" ? body.counts : {};
-			const n = (Number(counts.pending) || 0) + (Number(counts.failed) || 0);
-			badge.textContent = n > 0 ? String(n) : "";
-			badge.hidden = n === 0;
-			badge.setAttribute("aria-label", `보내지 못했거나 보내는 중인 제보 ${n}건`);
-		} catch (error) {
-			console.error("thread: report badge failed", error);
-		}
-	}
-
-	function bootReporting() {
-		import("/web/report.js")
-			.then(({ mountReporter }) => {
-				reporter = mountReporter({ page: { kind: "thread", route: "/s/:sid" }, sourceOf: window.__inboxReportSource });
-			})
-			.catch((error) => console.error("thread: reporting unavailable", error));
-		void loadReportBadge();
-	}
-
 	// ---------- wiring ----------
 
 	els.progressToggle.addEventListener("click", () => {
@@ -1779,15 +1737,10 @@
 	els.chat.addEventListener("click", onChatClick);
 	els.chat.addEventListener("input", onChatInput);
 	els.chat.addEventListener("change", onChatInput);
-	// The reporter owns its clicks and Escape. Touching its composer must not dismiss the term
-	// popover (which would also re-render the thread under an open report).
 	document.addEventListener("click", (event) => {
-		if (event.target.closest("[data-report-composer]")) return;
-		if (event.target.closest("[data-action=\"report\"], [data-issue-report]")) return;
 		if (ui.termOpen && !event.target.closest(".term, .term-pop")) closeTermPopover();
 	});
 	document.addEventListener("keydown", (event) => {
-		if (event.target.closest("[data-report-composer]")) return;
 		if (event.key === "Escape" && ui.termOpen) closeTermPopover(true);
 	});
 	if ("speechSynthesis" in window) {
@@ -1838,7 +1791,6 @@
 		showNotice("대화를 찾을 수 없습니다", false);
 		return;
 	}
-	void bootReporting();
 	load();
 	if (document.visibilityState === "visible") startTimer();
 })();

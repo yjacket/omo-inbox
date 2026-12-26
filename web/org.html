@@ -13,9 +13,9 @@
 	<style>
 		/*
 		 * 팀 (web/org.html, web/org.js). Tokens are web/inbox.html's `:root` and its dark overrides, copied by name
-		 * and value (DESIGN.md tables), with `--accent-rgb` and `--tap` from web/thread.html. The names under
+		 * and value, with `--accent-rgb` and `--tap` from web/thread.html. The names under
 		 * "this page" are new: the section heading step, the wide measure with its aside for the two-column
-		 * layout, and the sizes of the meter, the switch and the sheet (scrim and shadow as in web/report.css).
+		 * layout, and the sizes of the meter, the switch and the sheet with its scrim and shadow.
 		 * State is text first and colour only accompanies it; depth is borders only; radius: controls 8px,
 		 * rows 10px, chips pill; spacing on the 4px base.
 		 */
@@ -516,7 +516,7 @@
 		input[role="switch"][aria-disabled="true"] { cursor: default; }
 		input[role="switch"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
-		/* sheet: a bottom sheet on a phone, a centred panel from 720px (the composer dialog of DESIGN.md) */
+		/* sheet: a bottom sheet on a phone, a centred panel from 720px */
 		.sheet {
 			position: fixed;
 			inset: auto 0 0 0;

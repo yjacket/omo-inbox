@@ -155,6 +155,16 @@ test("health reports the service with no-store", async (t) => {
 	assert.ok(body.pid > 0);
 });
 
+test("the removed report pages and report API are not served", async (t) => {
+	const ctx = await withServer(t);
+	for (const route of ["/issues", "/issues/new", "/issues/77", "/api/reports", "/api/reports/x"]) {
+		const res = await fetch(`${ctx.base}${route}`, { redirect: "manual" });
+		assert.equal(res.status, 404, route);
+	}
+	const post = await postJson(ctx.base, "/api/reports", { v: 2 });
+	assert.equal(post.status, 404);
+});
+
 test("submit returns summary and url", async (t) => {
 	const ctx = await withServer(t);
 	const dir = makeBoard(ctx.home);

@@ -1079,7 +1079,7 @@ function flagsOf(draft) {
 
 function openSheet({ title, lines = [], fields = [], ok, focus, run: action }) {
 	els.sheetTitle.textContent = title;
-	els.sheetLines.replaceChildren(...lines.map((line) => h("p", { "data-user-content": true }, line)));
+	els.sheetLines.replaceChildren(...lines.map((line) => h("p", null, line)));
 	els.sheetFields.replaceChildren(...fields.filter(Boolean));
 	els.sheetFields.hidden = fields.length === 0;
 	els.sheetStatus.textContent = "";
@@ -1219,7 +1219,7 @@ function personaStat(persona) {
 function rowBody(name, detail, stat) {
 	return [
 		icon(CHECK),
-		h("span", { class: "who" }, h("span", { class: "name", "data-user-content": true }, name), detail ? [" ", h("span", { class: "role", "data-user-content": true }, detail)] : null),
+		h("span", { class: "who" }, h("span", { class: "name" }, name), detail ? [" ", h("span", { class: "role" }, detail)] : null),
 		stat ? h("span", { class: `stat${stat.warn ? " warn" : ""}` }, stat.text) : null,
 	];
 }
@@ -1253,7 +1253,7 @@ function rosterNodes(own) {
 		if (chief.length) out.push(h("section", { class: "group" }, h("ul", null, chief.map(personaRow))));
 		for (const entry of org.data.orgs) {
 			const members = shown.filter((persona) => persona.org === entry.id).sort((a, b) => Number(b.kind === "head") - Number(a.kind === "head"));
-			const head = h("h2", { "data-user-content": true }, entry.name, entry.remote ? h("span", { class: "chip chip-ended" }, "다른 PC") : null);
+			const head = h("h2", null, entry.name, entry.remote ? h("span", { class: "chip chip-ended" }, "다른 PC") : null);
 			out.push(h("section", { class: "group" }, head, h("ul", null, members.map(personaRow))));
 		}
 	}
@@ -1316,7 +1316,7 @@ function renderBand() {
 }
 
 function turnNode(turn) {
-	return h("article", { class: `msg ${turn.role === "owner" ? "user" : "agent"}`, "data-turn": turn.turnId }, h("div", { class: "bubble", "data-user-content": true }));
+	return h("article", { class: `msg ${turn.role === "owner" ? "user" : "agent"}`, "data-turn": turn.turnId }, h("div", { class: "bubble" }));
 }
 
 function updateTurn(node, turn) {
@@ -1344,7 +1344,7 @@ function cardNode(card) {
 	return h(
 		"article",
 		{ class: "msg agent card", "data-card": true },
-		h("div", { class: "bubble" }, h("p", { class: card.failed ? "card-title error" : "card-title", "data-user-content": true }, card.title), lines.length ? h("ul", { class: "card-lines", "data-user-content": true }, lines.map((line) => h("li", null, line))) : null, card.decision ? decisionButtons(card.decision) : open),
+		h("div", { class: "bubble" }, h("p", { class: card.failed ? "card-title error" : "card-title" }, card.title), lines.length ? h("ul", { class: "card-lines" }, lines.map((line) => h("li", null, line))) : null, card.decision ? decisionButtons(card.decision) : open),
 	);
 }
 
@@ -1366,7 +1366,7 @@ function renderLog() {
 	}
 	const hearing = state.interim ? state.interim.text : "";
 	if (hearing) {
-		if (!interimNode) interimNode = h("article", { class: "msg user interim" }, h("div", { class: "bubble", "data-user-content": true }));
+		if (!interimNode) interimNode = h("article", { class: "msg user interim" }, h("div", { class: "bubble" }));
 		interimNode.firstChild.textContent = hearing;
 		els.log.append(interimNode);
 	} else if (interimNode) {
@@ -1391,9 +1391,9 @@ function renderDraft() {
 	els.draftBody.hidden = toSession || !draft.body;
 	els.draftBody.textContent = draft.body;
 	const facts = [];
-	if (draft.due) facts.push(h("dt", null, "기한"), h("dd", { "data-user-content": true }, draft.deadline ?? draft.due));
-	if (draft.why) facts.push(h("dt", null, "이유"), h("dd", { "data-user-content": true }, draft.why));
-	if (draft.doneWhen.length) facts.push(h("dt", null, "완료 조건"), h("dd", { "data-user-content": true }, h("ul", null, draft.doneWhen.map((line) => h("li", null, line)))));
+	if (draft.due) facts.push(h("dt", null, "기한"), h("dd", null, draft.deadline ?? draft.due));
+	if (draft.why) facts.push(h("dt", null, "이유"), h("dd", null, draft.why));
+	if (draft.doneWhen.length) facts.push(h("dt", null, "완료 조건"), h("dd", null, h("ul", null, draft.doneWhen.map((line) => h("li", null, line)))));
 	els.draftFacts.replaceChildren(...facts);
 	els.draftStatus.classList.toggle("error", !draftBusy && draftError !== "");
 	els.draftStatus.textContent = draftBusy ? SENDING_TEXT : draftError;
@@ -1411,7 +1411,7 @@ function renderTopic() {
 	els.topicSum.textContent = `열린 갈래 ${topic.open.length}`;
 	els.topicHead.disabled = topic.open.length === 0;
 	const rows = topic.open.map((node) =>
-		h("li", null, h("button", { type: "button", class: "row", "data-topic": node.id, "aria-current": node.id === topic.current.id ? "true" : null }, icon(CHECK), h("span", { class: "name", "data-user-content": true }, node.title))),
+		h("li", null, h("button", { type: "button", class: "row", "data-topic": node.id, "aria-current": node.id === topic.current.id ? "true" : null }, icon(CHECK), h("span", { class: "name" }, node.title))),
 	);
 	const focused = els.topicBody.contains(document.activeElement) ? document.activeElement.dataset.topic : null;
 	els.topicBody.replaceChildren(h("ul", null, rows));

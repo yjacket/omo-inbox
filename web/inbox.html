@@ -87,7 +87,7 @@
 		}
 		.page { max-width: var(--measure); margin: 0 auto; padding: var(--s6) var(--s4) var(--s10); }
 
-		/* header: Inbox, 🙋 N and the pages (대화, 팀, Review); under them 알림 받기, 제보함, 제보 */
+		/* header: Inbox, 🙋 N and the pages (대화, 팀, Review); under them 알림 받기 */
 		.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s2) var(--s3); margin-bottom: var(--s5); }
 		.heads { display: flex; align-items: center; gap: var(--s3); min-width: 0; }
 		.tools { display: flex; align-items: center; gap: var(--s2); flex: none; margin-left: auto; }
@@ -346,8 +346,6 @@
 			</nav>
 			<nav class="tools extras" aria-label="도구">
 				<button type="button" class="ctl bell" id="bell" hidden>알림 받기</button>
-				<a class="ctl review" id="issuesLink" href="/issues">제보함<span class="badge" id="issueBadge" hidden></span></a>
-				<a class="ctl" id="reportLink" data-issue-report href="/issues/new">제보</a>
 			</nav>
 		</header>
 		<main>
@@ -382,9 +380,6 @@
 				retry: document.getElementById("retry"),
 				list: document.getElementById("list"),
 				needsYou: document.getElementById("needsYou"),
-				issuesLink: document.getElementById("issuesLink"),
-				issueBadge: document.getElementById("issueBadge"),
-				reportLink: document.getElementById("reportLink"),
 				reviewLink: document.getElementById("reviewLink"),
 				reviewBadge: document.getElementById("reviewBadge"),
 				brief: document.getElementById("brief"),
@@ -550,7 +545,7 @@
 				return h(
 					"a",
 					{ class: "row", href: "/s/" + encodeURIComponent(session), "data-session": session, "data-unread": unread || null },
-					h("div", { class: "title", "data-user-content": true }, title),
+					h("div", { class: "title" }, title),
 					h(
 						"span",
 						{ class: "when" },
@@ -561,12 +556,12 @@
 						"div",
 						{ class: "meta" },
 						chipOf(row),
-						row.next?.label ? h("span", { class: "chip chip-ended next", "data-user-content": true }, row.next.label) : null,
+						row.next?.label ? h("span", { class: "chip chip-ended next" }, row.next.label) : null,
 						row.off ? h("span", { class: "chip chip-ended off" }, "세션 꺼짐") : null,
-						where ? h("span", { class: "where", "data-user-content": true }, where) : null,
+						where ? h("span", { class: "where" }, where) : null,
 					),
 					fire ? h("span", { class: "fire", "data-until": row.cacheUntil }, fire) : null,
-					line ? h("div", { class: "line", "data-user-content": true }, line) : null,
+					line ? h("div", { class: "line" }, line) : null,
 				);
 			}
 
@@ -688,7 +683,7 @@
 			function briefLink(item) {
 				const match = /^\/s\/([^#]+)(#.*)?$/.exec(item.href || "");
 				const sid = match ? decodeURIComponent(match[1]) : null;
-				return h("a", { class: "brief-item", href: item.href, "data-brief-session": sid, "data-brief-hash": match && match[2] ? match[2] : null, "data-user-content": true }, item.text);
+				return h("a", { class: "brief-item", href: item.href, "data-brief-session": sid, "data-brief-hash": match && match[2] ? match[2] : null }, item.text);
 			}
 
 			function renderBrief() {
@@ -704,7 +699,7 @@
 						if (part.more > 0) items.push(h("li", { class: "brief-more" }, `외 ${part.more}건.`));
 						const list = items.length ? h("ul", { class: "brief-items" }, ...items) : null;
 						if (list) list.hidden = !open;
-						return h("div", { class: "brief-part", "data-part": part.key }, h("p", { class: "brief-line", "data-user-content": true }, part.line), list);
+						return h("div", { class: "brief-part", "data-part": part.key }, h("p", { class: "brief-line" }, part.line), list);
 					}),
 				);
 				els.brief.hidden = false;
@@ -819,31 +814,6 @@
 				document.body.append(frame);
 			}
 
-			function loadIssueBadge() {
-				return fetch("/api/reports?limit=1", { headers: { accept: "application/json", "x-inbox": "1" }, cache: "no-store" })
-					.then(async (res) => {
-						if (!res.ok) return;
-						const data = await res.json();
-						const counts = data && data.counts ? data.counts : {};
-						const n = (Number(counts.pending) || 0) + (Number(counts.failed) || 0);
-						els.issueBadge.hidden = n === 0;
-						els.issueBadge.textContent = n > 0 ? String(n) : "";
-						if (n > 0) els.issueBadge.setAttribute("aria-label", `보내지 못했거나 보내는 중인 제보 ${n}건`);
-						else els.issueBadge.removeAttribute("aria-label");
-					})
-					.catch((error) => console.error("inbox: report badge failed", error));
-			}
-
-			function setupReporting() {
-				return import("/web/report.js").then(({ mountReporter }) => mountReporter({
-					page: "inbox",
-					sourceOf: (el) => {
-						const row = el.closest("[data-session]");
-						return row ? { kind: "thread", threadId: row.dataset.session, itemId: null } : null;
-					},
-				}));
-			}
-
 			function markRows() {
 				for (const row of els.list.querySelectorAll(".row[data-session]")) {
 					if (row.getAttribute("data-session") === selected) row.setAttribute("aria-current", "page");
@@ -901,7 +871,6 @@
 				if (document.visibilityState === "visible") {
 					load();
 					startTimer();
-					void loadIssueBadge();
 				} else {
 					stopTimer();
 				}
@@ -914,9 +883,7 @@
 				if (!applyMode()) return;
 				load();
 				initBell();
-				void loadIssueBadge();
 				if (document.visibilityState === "visible") startTimer();
-				setupReporting().catch((error) => console.error("inbox: issue reporting unavailable", error));
 			}
 
 			void boot();
