@@ -1,0 +1,14 @@
+name: issue-guard
+on:
+  issues:
+    types: [opened, edited, reopened]
+  issue_comment:
+    types: [created, edited]
+permissions: {}
+jobs:
+  guard:
+    permissions:
+      issues: write
+    uses: ./.github/workflows/issue-guard-reusable.yml
+    with:
+      guard-ref: ${{ github.sha }}

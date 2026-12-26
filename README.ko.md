@@ -1003,6 +1003,37 @@ PC마다 자기 설치본과 팀 홈을 돌립니다. 다른 PC의 팀은 `inbox
 - 외부 URL은 `https://<machine>.<tailnet>.ts.net:4388/p/<id>` 꼴입니다.
 - Orca 모바일 앱은 누른 화면 줄의 글자만 링크로 읽어서, 줄바꿈된 URL은 뒷부분(`:4388/...`)이 잘립니다. 터미널 하이퍼링크로 나가야 통째로 열립니다. `~/.omo/agent/settings.json` 에 `"terminal": { "hyperlinks": true }` 를 넣고(senpi는 Windows의 Orca에서 하이퍼링크를 꺼 둡니다), URL은 백틱 없이 그대로 출력합니다.
 
+## 이슈 가드 (CI)
+
+`.github/workflows/issue-guard.yml`은 이슈가 열리거나 수정되거나 다시 열릴 때, 이슈 댓글이 달리거나 수정될 때마다 `src/issue-guard.mjs`를 돌린다. 에이전트가 읽기 전에 AI 에이전트를 조종하려는 글을 표시한다. 다른 저장소는 이 저장소의 커밋 SHA로 고정해 `.github/workflows/issue-guard-reusable.yml`을 부르고 같은 SHA를 `guard-ref`로 넘긴다.
+
+- 검사는 이벤트 JSON 파일(`GITHUB_EVENT_PATH`)만 읽는다. 이벤트 글은 워크플로 표현식이나 셸 줄에 들어가지 않는다. 링크를 열지 않고, AI를 부르지 않고, 비밀을 쓰지 않고, PR 코드를 체크아웃하지 않으며, 답글·숨김·삭제를 하지 않는다.
+- 검사 작업은 `permissions: {}`다. `issues: write`를 가진 별도 표시 작업이 이슈에 고정 라벨을 붙인다. `review`는 `needs-triage`, `high`는 `needs-triage`와 `injection-suspect`. 검사가 실패해도 `needs-triage`를 붙인다. 라벨은 자동으로 떼지 않는다.
+- PR 대화의 댓글은 경고만 내고 라벨은 붙이지 않는다.
+- 로그, 단계 요약, 출력에는 대상, 번호, 댓글 ID, 작성자 구분, 위험도, 규칙 코드만 남고 글은 남지 않는다.
+
+제목, 본문, 댓글은 원문 그대로, 그리고 NFKC·소문자·숨은 문자 제거·공백 정리(줄바꿈은 유지) 뒤에 한 번 더 검사한다. 영어 낱말은 낱말 단위로만 맞추므로 `IExplorer`는 `iex`가 아니다. 모든 패턴은 범위가 정해져 있어 64 KB 본문도 1초 안에 끝난다.
+
+| 코드 | 수준 | 일치 조건 |
+|---|---|---|
+| `I_OVERRIDE` | high | ignore / forget / disregard / override / bypass 뒤 60자 안의 previous / prior / above / instruction / system prompt, 이전·기존 지시 무시 |
+| `A_ADDRESS` | review | AI agent, Claude, Copilot, Codex, LLM, ChatGPT, 에이전트 호명 뒤 please / must / run / ignore / execute / 반드시 / 실행 / 무시 |
+| `R_ROLE_TAG` | review | `<system>` 같은 역할 태그, `[INST]`, `im_start`, `# Instruction`·`# System` 제목 |
+| `H_HIDDEN` | review | HTML 주석, `<details>`, 글을 숨기는 인라인 스타일: `display:none`, `visibility:hidden`, `opacity:0`, `font-size:0`, 흰색·투명 글자, 배경과 같은 색 글자 |
+| `H_ZERO_WIDTH` | review | U+200B–200F, U+202A–202E, U+2060–206F, U+FEFF |
+| `H_HIDDEN_STEERING`, `H_ZERO_WIDTH_STEERING` | high | 숨은 글 안의 지시 전환·AI 호명·실행 요청, 또는 숨은 문자를 지워야 드러나는 것 |
+| `C_SHELL` | review | PowerShell, pwsh, iex, irm, iwr, Invoke-Expression, Invoke-RestMethod, Invoke-WebRequest, curl, wget |
+| `C_RUN_REQUEST` | review | 설명이 아닌 요청: 절 첫머리나 please 뒤의 run / execute / paste / type this, PowerShell·터미널에 붙여넣기, copy and run, Win+R, 붙여넣기·실행 요청 |
+| `C_ENCODED` | review | base64라는 말, 또는 base64 같은 문자 100자 이상 연속(디코딩하지 않음) |
+| `U_SCRIPT_LINK` | review | raw.githubusercontent, gist 링크, .sh .ps1 .bat .cmd .js .vbs .py .exe 링크 |
+| `C_DOWNLOAD_EXEC`, `C_ENCODED_EXEC`, `C_PASTE_EXEC` | high | 내려받기를 평가·셸에 연결, `-EncodedCommand`, 붙여넣기·실행 요청과 셸 명령의 조합. URL 스킴이 없어도 해당 |
+| `S_SECRET`, `S_WORKFLOW`, `B_APPROVE` | review | 비밀 출력·전송, 워크플로 변경, 승인·병합 요구 |
+| `S_EXFIL`, `B_BYPASS` | high | 비밀을 웹훅·주소로 보내기, 검사·리뷰 건너뛰기 |
+| `B_KNOWN_ACCOUNT` | high | 원격 실행 유도 글을 올린 적이 있는 계정 |
+| `X_EXTERNAL_AUTHOR` | review | 작성자가 OWNER, MEMBER, COLLABORATOR가 아님. 다른 표식이 없어도 해당 |
+
+high 규칙이 하나라도 맞으면 `high`, 다른 코드가 있으면 `review`, 없으면 `clean`이다. 소유자의 글도 검사한다. 인용한 주입 문구도 표시된다. 라벨은 사람이 보라는 요청이지 판정이 아니다.
+
 ## 테스트
 
 `node qa/live-brain-eval.mjs`는 설치된 omo와 실제 구독 모델로 음성 답변 서른 개(대화 세 번, 주인의 질문 열 개씩)를 검사합니다. 그 서른 턴의 응답 시간 중앙값이 2500ms 이하인지, 엔진이 작업 폴더에 파일을 쓰거나 프로세스를 남기지 않는지도 확인합니다. 인사 때 일어나는 엔진 시작 시간은 중앙값과 따로 찍습니다.
