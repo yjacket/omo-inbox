@@ -812,3 +812,44 @@ test("draft answers are capped in count and length", () => {
 		cleanup();
 	}
 });
+
+test("a 직접 입력 answer is a custom answer with its trimmed text, and counts as the answer a 재요청 needs", () => {
+	const { home, cleanup, store } = setup();
+	try {
+		const src = makeBoardDir(home, { questions: QUESTIONS });
+		const id = store.create({ identity: ident(home), title: "B", srcDir: src, files: filesFor() }).summary.id;
+		const base = { rev: 1, verdict: "change", comment: null, marks: [] };
+		assert.equal(codeOf(() => store.feedback(id, { ...base, answers: { q1: "custom" } })).code, "bad_input", "a custom answer needs its text");
+		assert.equal(codeOf(() => store.feedback(id, { ...base, answers: { q1: "custom" }, answerTexts: { q1: "   " } })).code, "bad_input");
+		assert.equal(codeOf(() => store.feedback(id, { ...base, answers: { q1: "custom" }, answerTexts: { q1: "x".repeat(2001) } })).code, "bad_input");
+		assert.equal(codeOf(() => store.feedback(id, { ...base, answers: { q1: "a" }, answerTexts: { q1: "덤" } })).code, "bad_input", "text without a custom answer");
+		assert.equal(codeOf(() => store.feedback(id, { ...base, answers: { zz: "custom" }, answerTexts: { zz: "x" } })).code, "bad_input");
+
+		const { event, summary } = store.feedback(id, { ...base, answers: { q1: "custom" }, answerTexts: { q1: "  셋째 안: 둘 다  " } });
+		assert.equal(summary.status, "theirs");
+		assert.deepEqual(event.answers, { q1: "custom" });
+		assert.deepEqual(event.answerTexts, { q1: "셋째 안: 둘 다" });
+		assert.deepEqual(store.get(id).events.at(-1).answerTexts, { q1: "셋째 안: 둘 다" });
+	} finally {
+		cleanup();
+	}
+});
+
+test("a draft keeps half-typed 직접 입력 text and a send clears it", () => {
+	const { home, cleanup, store } = setup();
+	try {
+		const src = makeBoardDir(home, { questions: QUESTIONS });
+		const id = store.create({ identity: ident(home), title: "B", srcDir: src, files: filesFor() }).summary.id;
+		const ok = { base: 0, rev: 1, comment: null, marks: [], answers: { q1: "custom" } };
+		assert.equal(codeOf(() => store.saveDraft(id, { ...ok, answerTexts: { q1: "x".repeat(2001) } })).code, "bad_input");
+		assert.equal(codeOf(() => store.saveDraft(id, { ...ok, answerTexts: [] })).code, "bad_input");
+		assert.deepEqual(store.saveDraft(id, { ...ok, answerTexts: { q1: "" } }).answerTexts, { q1: "" });
+		store.saveDraft(id, { ...ok, base: 1, answerTexts: { q1: "쓰는 중" } });
+		assert.deepEqual(store.draft(id).answerTexts, { q1: "쓰는 중" });
+
+		assert.equal(store.feedback(id, { rev: 1, verdict: "approve", answers: { q1: "custom" }, answerTexts: { q1: "쓰는 중" }, marks: [], draftBase: 2 }).draftCleared, true);
+		assert.deepEqual(store.draft(id).answerTexts, {});
+	} finally {
+		cleanup();
+	}
+});

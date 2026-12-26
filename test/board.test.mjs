@@ -270,6 +270,14 @@ test("duplicate option value within a question is rejected", () => {
 	assert.ok(errors(runBoard(board, {}))[0].includes('questions[0].options[1].value: duplicate value "a"'));
 });
 
+test("the custom option value is reserved for 직접 입력", () => {
+	const board = {
+		title: "t",
+		questions: [goodQuestion({ options: [{ value: "a", label: "A" }, { value: "custom", label: "기타" }] })],
+	};
+	assert.ok(errors(runBoard(board, {}))[0].includes('questions[0].options[1].value: "custom" is reserved'));
+});
+
 test("invalid card layout is rejected", () => {
 	const board = okBoard();
 	board.sections[0].cards[0].layout = "three";

@@ -78,6 +78,7 @@ Rules the server checks (schema `visual-board/1`, unknown keys are errors):
 - Paths are local, relative, forward slashes, inside the board folder. No URLs, no absolute paths: download images into the folder. Extensions: `.png .jpg .jpeg .gif .webp .svg .mmd`. Max 20 MiB per file, 100 MiB total.
 - The board needs at least one frame or one question.
 - Question `id` matches `[A-Za-z0-9_-]{1,40}`, option `value` matches `[A-Za-z0-9_.-]{1,60}`. Each question has 2 or more options. At most 30 questions.
+- The page adds `직접 입력` (value `custom`) after every question's options, so do not write an "other" option yourself; `custom` is reserved and rejected as an option value. A feedback that picked it reads `<question> -> 직접 입력: <text>`, and `inbox show --json` has the text in the event's `answerTexts.<id>`. Treat that text as the owner's answer to that question.
 
 Content:
 

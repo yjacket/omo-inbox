@@ -244,6 +244,23 @@ test("show labels a report board's ack and revised tab", async (t) => {
 	assert.ok(!show.stdout.includes("change"), show.stdout);
 });
 
+test("show and show --json carry a 직접 입력 answer with its text", async (t) => {
+	const ctx = await setup(t);
+	const id = idOf(await runCli(ctx, ["submit", makeBoard(path.join(ctx.repo, "proto")), "--title", "직접"]));
+	const feedback = await postJson(ctx.base, `/api/p/${id}/feedback`, { rev: 1, verdict: "change", answers: { q1: "custom" }, answerTexts: { q1: "C안으로 간다" } });
+	assert.equal(feedback.status, 200, `feedback rejected: ${await feedback.text()}`);
+
+	const show = await runCli(ctx, ["show", id]);
+	assert.equal(show.code, 0, show.stderr);
+	assert.ok(show.stdout.includes("#2 feedback"), show.stdout);
+	assert.ok(show.stdout.includes("  q1 -> 직접 입력: C안으로 간다"), show.stdout);
+
+	const detail = JSON.parse((await runCli(ctx, ["show", id, "--json"])).stdout);
+	const event = detail.events.find((entry) => entry.type === "feedback");
+	assert.deepEqual(event.answers, { q1: "custom" });
+	assert.deepEqual(event.answerTexts, { q1: "C안으로 간다" });
+});
+
 test("resubmitting identical content notes it, changed content is exit 8, --new forces a new id", async (t) => {
 	const ctx = await setup(t);
 	const dir = makeBoard(path.join(ctx.repo, "dup"));

@@ -5,7 +5,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { identityFor } from "./identity.mjs";
 import { agentDir, layout, readConfig } from "./paths.mjs";
-import { feedbackMessage } from "./message.mjs";
+import { answerLabel, feedbackMessage } from "./message.mjs";
 import { URGENCIES, validateNotice } from "./notices.mjs";
 import * as client from "./client.mjs";
 import { ORG_USAGE, runOrg } from "./org/cli.mjs";
@@ -294,6 +294,7 @@ function eventBlock(event) {
 	if (event.type === "feedback") {
 		const verdict = event.verdict === "approve" ? "approve" : event.verdict === "ack" ? "ack" : "change";
 		const lines = [`${head} ${verdict}`];
+		for (const [qid, value] of Object.entries(event.answers ?? {})) lines.push(`  ${qid} -> ${answerLabel(null, value, event.answerTexts?.[qid])}`);
 		if (event.comment) lines.push(`  ${event.comment}`);
 		return lines.join("\n");
 	}

@@ -212,6 +212,7 @@ Windows에서는 서버를 `Win32_Process.Create`(PowerShell, 숨김)로 만들�
 - 그림 경로는 로컬 파일만 됩니다. URL과 절대 경로는 오류(`download the image into the board dir`)이므로 기록은 보여 준 그림을 모두 간직합니다. 상대 경로, 슬래시만, `:` 없음, 빈 / `.` / `..` 조각 없음, 200자 이하, 확장자 `.png .jpg .jpeg .gif .webp .svg .mmd`, 보드 폴더 안의 일반 파일.
 - 모으는 파일: `board.json`, 참조된 그림 전부, 각 `x.svg` 옆에 `x.mmd` 가 있으면 그것도. 폴더를 훑지 않습니다. 파일 하나 20 MiB 이하, 합계 100 MiB 이하.
 - 오류는 영어로 한 줄에 하나씩, JSON 경로를 앞에 붙입니다. 예: `questions[1].options: must have at least 2 options`.
+- 모든 질문에는 작성자가 쓴 선택지 뒤에 `직접 입력`(값 `custom`)이 하나 더 붙습니다. 이 값은 예약돼 있어 작성자 선택지에 `custom` 을 쓰면 오류입니다. 고르면 질문 아래에 입력창이 열리고, 쓴 글이 그 질문의 답입니다.
 
 동작하는 예시는 `skill/example/` 에 있습니다.
 
@@ -265,7 +266,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
 - 지난 안이나 끝난 기획안에서도 뷰어는 확대·이동용으로 열리지만 `표시하기` 와 아래쪽 칸은 없습니다.
 - 2안부터 제목과 요약 사이에 `이 안이 나온 이유` 카드(보고 보드는 `이 갱신이 나온 이유`)가 나옵니다. 보고 있는 안이 나오게 된 과정을 차례대로 보여 줍니다: 앞 안에 보낸 내 의견, 세션 답, 그리고 고친 안의 메모. 줄 모양은 `대화` 와 같고, `대화` 는 아래에서 모든 이벤트를 그대로 보여 줍니다. 1안에는 카드가 없고, 앞에 의견, 답, 메모가 하나도 없는 안에도 없습니다.
 - `대화` 와 `이 안이 나온 이유` 카드는 하늘색 바탕의 대화처럼 보입니다: 내 의견(답, 의견, 네모)은 이름 없이 오른쪽 노란 말풍선, 세션 답은 `🤖 세션 답` 이름을 단 왼쪽 흰 말풍선, 제출·고친 안·끝남은 가운데 작은 줄과 회색 띠의 메모로 나옵니다.
-- `재요청` 은 답, 의견, 네모를 보내고 세션에 수정안을 요청합니다. 셋 중 하나는 있어야 합니다. `승인` 은 같은 내용을 보내면서 기획안을 승인합니다. 세션은 다시 보여 주지 않고 작업한 뒤 기획안을 닫습니다. 대화 기록에는 승인만 표시됩니다. 두 버튼은 처음 누를 때 잠기므로 한 번 누르면 한 번만 보냅니다. 보내지면 Inbox로 돌아가고, 실패하면 이유를 보이며 페이지에 남습니다. 닫기 버튼은 없습니다. 작업이 끝나면 세션이 `inbox close` 로 기획안을 닫습니다.
+- `재요청` 은 답, 의견, 네모를 보내고 세션에 수정안을 요청합니다. 셋 중 하나는 있어야 합니다. `직접 입력` 답은 입력창에 글이 있어야 답으로 칩니다. 칸을 비운 채 고르면 두 버튼 모두 `직접 입력 칸이 비어 있습니다.` 를 보이고 그 칸으로 옮겨 갑니다. `승인` 은 같은 내용을 보내면서 기획안을 승인합니다. 세션은 다시 보여 주지 않고 작업한 뒤 기획안을 닫습니다. 대화 기록에는 승인만 표시됩니다. 두 버튼은 처음 누를 때 잠기므로 한 번 누르면 한 번만 보냅니다. 보내지면 Inbox로 돌아가고, 실패하면 이유를 보이며 페이지에 남습니다. 닫기 버튼은 없습니다. 작업이 끝나면 세션이 `inbox close` 로 기획안을 닫습니다.
 - 초안. 네모(그림, 영역, 목록이나 뷰어에서 쓴 메모), 전체 의견, 고른 답은 쓰는 대로 저장됩니다. 이 탭의 `localStorage` 사본(`inbox.draft.<id>.<tab>`, 탭마다 하나, 서버가 확인하기 전까지만 둠)에는 바로, 서버(기획안 옆 `draft.json`)에는 마지막 변경 0.7초 뒤에 저장되므로, 같은 Review를 어느 기기에서 다시 열든 브라우저를 다시 켜든 `초안을 불러왔습니다.` 와 함께 돌아옵니다. 보내기 줄 아래 한 줄이 `저장 중…`, `저장됨`, `저장하지 못했습니다.`(5초마다 다시 시도)를 보이고, 서버가 확인하지 않은 변경이 있으면 페이지를 떠나기 전에 묻습니다. 저장할 때마다 어느 서버 버전 위에 쓰는지 밝힙니다. 그 사이 다른 탭이나 기기가 저장했으면 아무것도 덮어쓰지 않고 `다른 창에서 고친 초안이 있습니다.` 와 `불러오기`(저쪽 것 가져오기), `덮어쓰기`(이쪽 것 남기기)를 보입니다. 초안은 쓴 안 번호를 적고 네모마다 자기 안을 기억합니다. 새 안이 올라와도 초안은 그대로이고, 의견과 답은 새 안에서 돌아오며, 이전 안의 네모는 그 탭에 남습니다(`1안 · 표시 1`). 그 네모만 남았으면 `초안을 불러왔습니다.` 를 보이지 않습니다. 충돌 줄이 보이는 동안 `재요청`, `승인`, `확인` 은 꺼집니다. 보내기는 남은 변경을 먼저 저장하고 실어 보내는 초안 버전을 밝힙니다. 보내기가 확인되면 서버 초안이 아직 그 버전일 때만 의견, 답, 보낸 안의 네모를 지우므로, 다른 탭이나 기기가 더 새로 저장한 초안은 남습니다. 보내기가 실패하면 아무것도 지우지 않으며, 기획안이 닫히면 초안을 지웁니다.
 - 보고 보드(`kind: report`)는 `재요청` 과 `승인` 대신 `확인` 버튼 하나를 보입니다. 의견과 네모를 담아 verdict `ack` 를 보냅니다. 머리글에 `보고` 칩이 붙고, 안 탭, 이벤트 표시, 새 안 배너는 `n안` 대신 `갱신 n` 으로 읽으며, `정할 것` 카드는 질문 없이 `확인` 으로 보입니다. `kind` 가 없는 요약은 결정 보드로 그립니다.
 - Inbox는 보고 보드에 `보고` 칩과 `갱신 n` 을 보이고, `보고 N` 개수를 보이며, 열린 보고 보드를 결정 보드 다음에 따로 제목을 달아 묶습니다.
@@ -337,7 +338,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
     revs/<n>/...       안마다 복사한 보드 파일
     events/<seq6>-<type>.json
     crops/<seq6>-<n>.png
-    draft.json         { v, rev, at, comment, answers, marks: [{ rev, frame, x, y, w, h, comment }] }, 보내기 전 초안. 닫히면 지움
+    draft.json         { v, rev, at, comment, answers, answerTexts, marks: [{ rev, frame, x, y, w, h, comment }] }, 보내기 전 초안. 닫히면 지움
   data/threads/<sid>/  세션 대화마다 폴더 하나
     thread.json        { v: 1, session, cwd, product, feature, worktree, branch, title, titleSource, firstRequest, created, ended, sessionFile, hidden }
     events/<seq6>-<type>.json   item, summary, answer, delivered, bridge, state, pushed, closed, activity, cache, read, next, actions, handoff, deferred, undeferred
@@ -378,6 +379,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
 - 상태: `closed` 가 있으면 `closed`, 아니면 세션 답장을 건너뛰고 마지막이 `feedback` 일 때 `theirs`(내 의견이 세션을 기다리는 중, 승인이면 `approved`), 그 외는 `mine`(내 답을 기다리는 중). 답장은 상태를 바꾸지 않습니다. 의견 뒤에는 세션이 수정안을 올리거나 닫을 때까지 `theirs` 로 남습니다. 화면에는 `끝남`, `🤖 처리 중`, `🙋 내 차례` 로 나옵니다.
 - 소유자는 세션 id가 있는 마지막 이벤트의 세션입니다.
 - `kind` 는 제출 때 `proposal.json` 에 쓰고 모든 요약에 `kind` 로 보입니다. 없는 기록은 `decision` 으로 읽습니다. revise는 kind를 유지하고, 보드의 kind가 다른 revise는 400 `bad_input` 입니다.
+- 의견 이벤트의 `answers` 는 질문 id마다 고른 선택지 값입니다. `custom` 답은 같은 id로 `answerTexts` 에 글도 들어 있습니다(앞뒤 공백을 떼고 1~2000자). `answerTexts` 에는 그 밖의 것이 없습니다. 의견 메시지는 이를 `<질문> -> 직접 입력: <글>` 로 읽고, `inbox show` 는 이벤트 아래에 답을 하나씩 보입니다.
 - verdict: 결정 보드는 `change` 와 `approve`, 보고 보드는 `ack` 만(의견과 표시는 선택, 답 없음). 다른 조합은 400 `bad_input` 입니다. 의견도 표시도 없는 `ack` 은 의견 이벤트를 쓰고 같은 호출에서 `closed` 이벤트 `{ by: "user", summary: null }` 를 쓰며 우편함 파일은 쓰지 않습니다. 전달할 것이 없으므로 그 의견의 `delivery` 는 `none` 입니다. 의견이나 표시가 있는 `ack` 은 의견 이벤트만 씁니다. 상태는 `theirs` 가 되고, 평소의 우편함과 대기 알림 경로로 라우팅·전달되며, 소유 세션이나 다음 세션이 `inbox close` 로 닫습니다.
 - 열린 상태에서 같은 기능 + 제목으로 다시 올리면, 내용 hash가 같을 때 기존 기획안을 돌려주고 다르면 종료 코드 8입니다. `--new` 는 항상 새로 만듭니다.
 - 의견의 `delivery` 는 계산값입니다: `none`(소유자 없음, 전달할 것 없음(의견도 표시도 없는 `ack`), 또는 우편함 쓰기 실패. 이벤트는 저장되고 서버가 한 번 재시도한 뒤 로그를 남김), `pending`(우편함 파일 있음), `delivered`.
@@ -437,7 +439,7 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 | GET | `/api/proposals?product=&feature=&status=` | read | `{ items, facets, counts }` (counts는 거르지 않은 전체 `{ mine, theirs, closed, reports }`, `reports` = 열린 보고 보드) |
 | GET | `/api/p/<id>?since=<seq>` | read | `{ proposal, summary, url, revs, events, draft }`. 첫 저장 전 `draft` 는 `{ v: 0 }` |
 | POST | `/api/p/<id>/feedback` | feedback | `{ ok, seq, status, routed, delivery, draft }`. verdict는 `change`, `approve`, `ack`(데이터 구조 참고). 본문 `draftBase` 는 페이지가 보낸 초안 버전이고, `draft` 는 `cleared` 또는 `kept` |
-| POST | `/api/p/<id>/draft` | feedback | 본문 `{ base, rev, comment, answers, marks: [{ rev, frame, x, y, w, h, comment }] }` → `{ v, at }`. `base` 가 저장된 `v` 와 다르면 409 `{ error: "conflict", draft }`. 답은 100개까지, id는 200자, 값은 1000자까지 |
+| POST | `/api/p/<id>/draft` | feedback | 본문 `{ base, rev, comment, answers, answerTexts, marks: [{ rev, frame, x, y, w, h, comment }] }` → `{ v, at }`. `base` 가 저장된 `v` 와 다르면 409 `{ error: "conflict", draft }`. 답은 100개까지, id는 200자, 값은 1000자까지. `answerTexts` 도 같은 id에 글은 2000자까지 |
 | GET | `/api/push/key` | read | `{ publicKey }` (VAPID, base64url) |
 | POST | `/api/push/subscribe` | feedback | `{ ok }`, 이어서 그 브라우저에 환영 푸시 |
 | POST | `/api/push/unsubscribe` | feedback | `{ ok }` |
