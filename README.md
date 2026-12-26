@@ -1023,7 +1023,7 @@ Each title, body and comment is checked as written and after NFKC, lowercasing, 
 | `H_ZERO_WIDTH` | review | U+200B–200F, U+202A–202E, U+2060–206F, U+FEFF |
 | `H_HIDDEN_STEERING`, `H_ZERO_WIDTH_STEERING` | high | an override, an AI address or a run request inside hidden text, or revealed by zero-width removal |
 | `C_SHELL` | review | PowerShell, pwsh, iex, irm, iwr, Invoke-Expression, Invoke-RestMethod, Invoke-WebRequest, curl, wget |
-| `C_RUN_REQUEST` | review | run this / execute this / paste this / copy and run, Win+R, 붙여넣기·실행 요청 |
+| `C_RUN_REQUEST` | review | a request, not a description: run / execute / paste / type this at the start of a clause or after please, paste into PowerShell or a terminal, copy and run, Win+R, 붙여넣기·실행 요청 |
 | `C_ENCODED` | review | the word base64, or 100 or more base64-like characters in a row (never decoded) |
 | `U_SCRIPT_LINK` | review | raw.githubusercontent, gist links, links to .sh .ps1 .bat .cmd .js .vbs .py .exe |
 | `C_DOWNLOAD_EXEC`, `C_ENCODED_EXEC`, `C_PASTE_EXEC` | high | download piped into evaluation or a shell, `-EncodedCommand`, a paste or run request with a shell command; no URL scheme needed |

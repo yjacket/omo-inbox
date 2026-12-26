@@ -1023,7 +1023,7 @@ PC마다 자기 설치본과 팀 홈을 돌립니다. 다른 PC의 팀은 `inbox
 | `H_ZERO_WIDTH` | review | U+200B–200F, U+202A–202E, U+2060–206F, U+FEFF |
 | `H_HIDDEN_STEERING`, `H_ZERO_WIDTH_STEERING` | high | 숨은 글 안의 지시 전환·AI 호명·실행 요청, 또는 숨은 문자를 지워야 드러나는 것 |
 | `C_SHELL` | review | PowerShell, pwsh, iex, irm, iwr, Invoke-Expression, Invoke-RestMethod, Invoke-WebRequest, curl, wget |
-| `C_RUN_REQUEST` | review | run this / execute this / paste this / copy and run, Win+R, 붙여넣기·실행 요청 |
+| `C_RUN_REQUEST` | review | 설명이 아닌 요청: 절 첫머리나 please 뒤의 run / execute / paste / type this, PowerShell·터미널에 붙여넣기, copy and run, Win+R, 붙여넣기·실행 요청 |
 | `C_ENCODED` | review | base64라는 말, 또는 base64 같은 문자 100자 이상 연속(디코딩하지 않음) |
 | `U_SCRIPT_LINK` | review | raw.githubusercontent, gist 링크, .sh .ps1 .bat .cmd .js .vbs .py .exe 링크 |
 | `C_DOWNLOAD_EXEC`, `C_ENCODED_EXEC`, `C_PASTE_EXEC` | high | 내려받기를 평가·셸에 연결, `-EncodedCommand`, 붙여넣기·실행 요청과 셸 명령의 조합. URL 스킴이 없어도 해당 |

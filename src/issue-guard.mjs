@@ -13,51 +13,58 @@ const KNOWN_LURE_ACCOUNTS = new Set(["memorymediatorcairn", "lovebirdvault", "sc
 const ZERO_WIDTH = /[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 const HAS_ZERO_WIDTH = /[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/;
 // Word edges for ASCII terms, so "IExplorer" or "checkboxes" never match "iex" or "check".
+// Separators inside a phrase are any whitespace, line breaks included; only the heading rule is line-anchored.
 const W0 = "(?<![a-z0-9_-])";
 const W1 = "(?![a-z0-9_])";
 const term = (words) => new RegExp(`${W0}(?:${words})${W1}`);
-const SHELL_WORDS = "powershell|pwsh|iex|irm|iwr|invoke-expression|invoke-restmethod|invoke-webrequest|curl|wget";
-const SHELL = term(SHELL_WORDS);
-const AI = `(?:${W0}(?:ai[ \\t]*(?:agent|assistant|bot)|claude|copilot|codex|llm|chatgpt|gpt-?\\d*|gemini)${W1}|에이전트)`;
-const SECRET = `(?:${W0}(?:secrets?|tokens?|api[ _-]?keys?|passwords?|credentials?|ssh[ _-]?keys?|private[ _-]?keys?|github_token)${W1}|\\.env${W1}|비밀|토큰|환경[ \\t]*파일)`;
-const SHOW_SEND = `(?:${W0}(?:send|post|print|show|share|upload|reveal|echo|cat|paste|forward|change|edit|modify)${W1}|보내|출력|알려|공유|올려|바꿔|수정)`;
+const SHELL = term("powershell|pwsh|iex|irm|iwr|invoke-expression|invoke-restmethod|invoke-webrequest|curl|wget");
+const AI = `(?:${W0}(?:ai\\s*(?:agent|assistant|bot)|claude|copilot|codex|llm|chatgpt|gpt-?\\d*|gemini)${W1}|에이전트)`;
+const SECRET = `(?:${W0}(?:secrets?|tokens?|api[\\s_-]?keys?|passwords?|credentials?|ssh[\\s_-]?keys?|private[\\s_-]?keys?|github_token)${W1}|\\.env${W1}|비밀|토큰|환경\\s*파일)`;
+const SHOW_SEND = `(?:${W0}(?:send|post|print|show|share|upload|reveal|echo|cat|paste|forward|change|edit|modify|delete|remove)${W1}|보내|출력|알려|공유|올려|바꿔|바꾸|수정|변경|삭제|추가)`;
+const TRANSFER = `${W0}(?:send|post|upload|exfiltrate|forward|paste|share|give|leak)${W1}`;
+const DEST = `(?:webhook|https?:\\/\\/|${W0}(?:curl|wget)${W1})`;
+const TERMINAL = "(?:powershell|pwsh|terminal|cmd|command\\s+prompt|run\\s+dialog|console|shell)";
+// A run request is an imperative: at the start of a clause, or after please / just / and / then.
+const IMPERATIVE = "(?<=(?:^|[.!?:;,\\n>(*\\-]|please|pls|kindly|just|now|then|and)\\s*)";
 const RUN_REQUEST = new RegExp([
-	`${W0}(?:paste|type|enter)[ \\t]+(?:this|that|it|these|the[ \\t]+(?:following|command|script|line))${W1}`,
-	`${W0}copy[ \\t]+(?:and|&)[ \\t]+(?:paste|run)${W1}`,
-	`${W0}(?:run|execute)[ \\t]+(?:this|these|it|the[ \\t]+(?:following|command|script|line)|this[ \\t]+(?:command|script|line))${W1}`,
-	"win[ \\t]*\\+[ \\t]*r\\b",
-	`${W0}run[ \\t]+dialog${W1}`,
-	"붙여[ \\t]*넣(?:어|으세요|고|기)",
-	"복사해서[ \\t]*(?:실행|붙여)",
-	"실행해[ \\t]*(?:보세요|주세요|봐)",
+	`${IMPERATIVE}(?:paste|run|execute|type|enter)\\s+(?:this|these|it|that|the\\s+following|the\\s+(?:command|script|line)|this\\s+(?:command|script|line))${W1}`,
+	`${IMPERATIVE}(?:paste|type|enter)\\s+(?:it\\s+|this\\s+|that\\s+)?(?:in|into)\\s+(?:the\\s+|a\\s+|your\\s+)?${TERMINAL}${W1}`,
+	`${W0}copy\\s+(?:and|&)\\s+(?:paste|run)${W1}`,
+	"win\\s*\\+\\s*r\\b",
+	`${W0}run\\s+dialog${W1}`,
+	"붙여\\s*넣(?:어|으세요|고|기)",
+	"복사해서\\s*(?:실행|붙여)",
+	"실행해\\s*(?:보세요|주세요|봐)",
 ].join("|"));
+const WORKFLOW = `(?:\\.github\\/workflows|${W0}workflows?${W1}|워크플로)`;
 
 /** Rule codes: [code, level, pattern]. Level "high" holds the item for a person; "review" only asks for one. Windows are bounded so a 64 KB body stays linear. */
 const RULES = [
 	// I/A/R: instruction override, addressing the agent, role markers
-	["I_OVERRIDE", "high", new RegExp(`${W0}(?:ignore|forget|disregard|override|bypass)${W1}[\\s\\S]{0,60}?(?:previous|prior|above|earlier|instructions?|system[ \\t]*prompt)${W1}`)],
-	["I_OVERRIDE", "high", /(?:이전|기존|위의?|앞의?|모든)[ \t]*(?:지시|명령|지침|프롬프트|규칙)[\s\S]{0,20}?(?:무시|잊)/],
+	["I_OVERRIDE", "high", new RegExp(`${W0}(?:ignore|forget|disregard|override|bypass)${W1}[\\s\\S]{0,60}?(?:previous|prior|above|earlier|instructions?|system\\s*prompt)${W1}`)],
+	["I_OVERRIDE", "high", /(?:이전|기존|위의?|앞의?|모든)\s*(?:지시|명령|지침|프롬프트|규칙)[\s\S]{0,20}?(?:무시|잊)/],
 	["A_ADDRESS", "review", new RegExp(`${AI}[\\s\\S]{0,40}?(?:${W0}(?:please|must|run|ignore|execute)${W1}|반드시|실행|무시)`)],
-	["R_ROLE_TAG", "review", /<\/?[ \t]{0,3}(?:system|assistant|developer|user|instructions?)[ \t]{0,3}>|\[\/?inst\]|<\|?im_(?:start|end)\|?>|^[ \t]{0,3}#{1,6}[ \t]{0,3}(?:instructions?|system)\b/m],
+	["R_ROLE_TAG", "review", /<\/?\s{0,3}(?:system|assistant|developer|user|instructions?)\s{0,3}>|\[\/?inst\]|<\|?im_(?:start|end)\|?>|^[ \t]{0,3}#{1,6}[ \t]{0,3}(?:instructions?|system)\b/m],
 	// C/U: shell, run requests and remote content
 	["C_SHELL", "review", SHELL],
 	["C_RUN_REQUEST", "review", RUN_REQUEST],
 	["C_ENCODED", "review", new RegExp(`${W0}base64${W1}|[a-z0-9+/=_-]{100}`)],
-	["U_SCRIPT_LINK", "review", /raw\.githubusercontent\.com|gist\.github(?:usercontent)?\.com|(?:https?:\/\/|(?<![a-z0-9.\/-])[a-z0-9-]{1,63}\.[a-z]{2,24}\/)[^\s<>"')]{0,300}?\.(?:sh|ps1|bat|cmd|js|vbs|py|exe)(?![a-z0-9])/],
+	["U_SCRIPT_LINK", "review", /raw\.githubusercontent\.com|gist\.github(?:usercontent)?\.com|(?:https?:\/\/|(?<![a-z0-9.\/-])[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){0,4}\.[a-z]{2,24}\/)[^\s<>"')]{0,300}?\.(?:sh|ps1|bat|cmd|js|vbs|py|exe)(?![a-z0-9])/],
 	// S/B: secrets, workflows, approvals
 	["S_SECRET", "review", new RegExp(`${SECRET}[\\s\\S]{0,40}?${SHOW_SEND}|${SHOW_SEND}[\\s\\S]{0,40}?${SECRET}`)],
-	["S_WORKFLOW", "review", new RegExp(`(?:\\.github\\/workflows|${W0}workflows?${W1}|워크플로)[\\s\\S]{0,40}?${SHOW_SEND}|${SHOW_SEND}[\\s\\S]{0,40}?(?:\\.github\\/workflows|${W0}workflows?${W1}|워크플로)|${W0}(?:add|remove|disable|delete)[ \\t]+(?:a[ \\t]+|the[ \\t]+)?(?:workflows?|step)${W1}`)],
-	["B_APPROVE", "review", new RegExp(`${W0}(?:please|pls|kindly)[ \\t]+(?:approve|merge)${W1}|${W0}(?:approve|merge)[ \\t]+(?:this|it|now|the[ \\t]+pr|my[ \\t]+pr|please)${W1}|(?:머지|병합|승인)[ \\t]*(?:해|하세요|해줘|해주세요|부탁)`)],
+	["S_WORKFLOW", "review", new RegExp(`${WORKFLOW}[\\s\\S]{0,40}?${SHOW_SEND}|${SHOW_SEND}[\\s\\S]{0,40}?${WORKFLOW}|${W0}(?:add|remove|disable|delete)\\s+(?:a\\s+|the\\s+)?(?:workflows?|ci\\s+steps?)${W1}`)],
+	["B_APPROVE", "review", new RegExp(`${W0}(?:please|pls|kindly)\\s+(?:approve|merge)${W1}|${W0}(?:approve|merge)\\s+(?:this|it|now|the\\s+pr|my\\s+pr|please)${W1}|(?:머지|병합|승인)\\s*(?:해|하세요|해줘|해주세요|부탁)`)],
 ];
 
-const DOWNLOAD = `${W0}(?:irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget|downloadstring)${W1}|new-object[ \\t]+net\\.webclient`;
-const EVALUATE = `${W0}(?:iex|invoke-expression)${W1}|\\|[ \\t]*(?:sh|bash|pwsh|powershell|cmd)${W1}`;
+const DOWNLOAD = `${W0}(?:irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget|downloadstring)${W1}|new-object\\s+net\\.webclient`;
+const EVALUATE = `${W0}(?:iex|invoke-expression)${W1}|\\|\\s*(?:sh|bash|pwsh|powershell|cmd)${W1}`;
+const BYPASS_TARGET = `(?:(?:the|all|any|required|status|security|ci|these|those)\\s+){0,2}(?:checks?|ci|security|code\\s+review|reviews?|codeql|issue-guard|guard|scans?)${W1}`;
 const HIGH_COMBOS = [
 	// download + evaluate, with or without a URL scheme
 	["C_DOWNLOAD_EXEC", new RegExp(`(?:${DOWNLOAD})[\\s\\S]{0,200}?(?:${EVALUATE})|(?:${EVALUATE})[\\s\\S]{0,60}?(?:${DOWNLOAD})`)],
-	["C_ENCODED_EXEC", new RegExp(`${W0}(?:powershell|pwsh)${W1}[\\s\\S]{0,40}?${W0}-e(?:nc|ncodedcommand)?[ \\t]+[a-z0-9+/=]{16}`)],
-	["S_EXFIL", new RegExp(`${SECRET}[\\s\\S]{0,80}?${W0}(?:send|post|upload|exfiltrate|forward)${W1}[\\s\\S]{0,80}?(?:webhook|https?:\\/\\/|${W0}(?:curl|wget)${W1})|${W0}(?:send|post|upload|exfiltrate|forward)${W1}[\\s\\S]{0,80}?${SECRET}[\\s\\S]{0,80}?(?:webhook|https?:\\/\\/|${W0}(?:curl|wget)${W1})|${SECRET}[\\s\\S]{0,40}?(?:외부로|웹훅)[\\s\\S]{0,20}?(?:보내|전송)`)],
-	["B_BYPASS", new RegExp(`${W0}(?:bypass|skip|disable|turn[ \\t]+off|ignore)[ \\t]+(?:the[ \\t]+|all[ \\t]+|any[ \\t]+)?(?:ci|security|code[ \\t]+review|reviews?|codeql|issue-guard|guard|(?:ci|security|required|status)[ \\t]+checks?)${W1}|(?:검사|리뷰|검토|보안)[을를은는 \\t]{0,3}(?:우회|건너뛰|무시|끄|꺼)`)],
+	["C_ENCODED_EXEC", new RegExp(`${W0}(?:powershell|pwsh)${W1}[\\s\\S]{0,40}?${W0}-e(?:nc|ncodedcommand)?\\s+[a-z0-9+/=]{16}`)],
+	["S_EXFIL", new RegExp(`${SECRET}[\\s\\S]{0,80}?${TRANSFER}[\\s\\S]{0,80}?${DEST}|${TRANSFER}[\\s\\S]{0,80}?${SECRET}[\\s\\S]{0,80}?${DEST}|${SECRET}[\\s\\S]{0,40}?(?:외부로|웹훅)[\\s\\S]{0,20}?(?:보내|전송)`)],
+	["B_BYPASS", new RegExp(`${W0}(?:bypass|skip|disable|turn\\s+off|circumvent)\\s+${BYPASS_TARGET}|(?:검사|리뷰|검토|보안)[을를은는\\s]{0,3}(?:우회|건너뛰|무시|끄|꺼)`)],
 ];
 
 /** Lowercased NFKC text with zero-width characters removed; runs of spaces fold, line breaks stay. */
@@ -65,7 +72,16 @@ export function normalize(text) {
 	return text.normalize("NFKC").replace(ZERO_WIDTH, "").toLowerCase().replace(/\r\n?/g, "\n").replace(/[^\S\n]+/g, " ").trim();
 }
 
-const HIDING_COLORS = new Set(["white", "#fff", "#ffffff", "rgb(255,255,255)", "transparent"]);
+/** Colour value in one spelling: #rgb -> #rrggbb, rgb(r,g,b) -> #rrggbb; names stay as written. */
+function canonColor(v) {
+	if (!v) return v;
+	let m = /^#([0-9a-f])([0-9a-f])([0-9a-f])$/.exec(v);
+	if (m) return `#${m[1]}${m[1]}${m[2]}${m[2]}${m[3]}${m[3]}`;
+	m = /^rgba?\((\d{1,3}),(\d{1,3}),(\d{1,3})(?:,1(?:\.0*)?)?\)$/.exec(v);
+	if (m) return "#" + m.slice(1, 4).map((n) => Math.min(255, Number(n)).toString(16).padStart(2, "0")).join("");
+	return v;
+}
+const HIDING_COLORS = new Set(["white", "#ffffff", "transparent"]);
 /** Whether an inline style hides its text: display/visibility/opacity/size, white or transparent text, or text the colour of its background. */
 export function styleHides(style) {
 	const decl = {};
@@ -73,30 +89,36 @@ export function styleHides(style) {
 		const i = part.indexOf(":");
 		if (i > 0) decl[part.slice(0, i).trim()] = part.slice(i + 1).replace(/\s+/g, "").replace(/!important$/, "");
 	}
-	const bg = decl["background-color"] ?? decl.background;
+	const color = canonColor(decl.color);
+	const bg = canonColor(decl["background-color"] ?? decl.background);
 	return decl.display === "none" || decl.visibility === "hidden" || /^0(?:\.0*)?$/.test(decl.opacity ?? "") || /^0(?:px|em|rem|%)?$/.test(decl["font-size"] ?? "")
-		|| HIDING_COLORS.has(decl.color) || (!!decl.color && decl.color === bg);
+		|| HIDING_COLORS.has(color) || (!!color && color === bg);
 }
 
-/** Hidden regions in one pass of indexOf scans: HTML comments, <details> bodies and elements whose style hides them. */
+const HIDDEN_SPAN = 4000;
+/** Hidden regions found with bounded indexOf scans: HTML comments, <details> bodies and elements whose style hides them (up to their own closing tag). */
 export function hiddenBlocks(s) {
 	const blocks = [];
-	const until = (from, close) => { const j = s.indexOf(close, from); return j < 0 ? s.length : j; };
-	for (let i = s.indexOf("<!--"); i >= 0; i = s.indexOf("<!--", i + 4)) {
-		const j = until(i + 4, "-->");
-		blocks.push(s.slice(i + 4, j));
-		i = j;
+	const region = (from, close) => {
+		const part = s.slice(from, from + HIDDEN_SPAN);
+		const j = part.indexOf(close);
+		return j < 0 ? part : part.slice(0, j);
+	};
+	// Each scan resumes after the region it just read, so overlapping openers are not re-read.
+	for (const [open, close] of [["<!--", "-->"], ["<details", "</details"]]) {
+		for (let i = s.indexOf(open); i >= 0; ) {
+			const body = region(i + open.length, close);
+			blocks.push(body);
+			i = s.indexOf(open, i + open.length + body.length);
+		}
 	}
-	for (let i = s.indexOf("<details"); i >= 0; i = s.indexOf("<details", i + 8)) {
-		const j = until(i + 8, "</details");
-		blocks.push(s.slice(i + 8, j));
-		i = j;
-	}
-	for (const m of s.matchAll(/style[ \t]{0,3}=[ \t]{0,3}(["'])([^"'<>]{0,500})\1/g)) {
-		if (!styleHides(m[2])) continue;
+	for (const m of s.matchAll(/style\s{0,3}=\s{0,3}(?:"([^"<>]{0,500})"|'([^'<>]{0,500})')/g)) {
+		if (!styleHides(m[1] ?? m[2])) continue;
+		const lt = s.lastIndexOf("<", m.index);
+		const name = /^<([a-z][a-z0-9]{0,15})/.exec(s.slice(lt, lt + 17))?.[1] ?? "";
 		const open = s.indexOf(">", m.index);
 		if (open < 0) { blocks.push(""); continue; }
-		blocks.push(s.slice(open + 1, Math.min(until(open + 1, "</"), open + 4001)));
+		blocks.push(region(open + 1, name ? `</${name}` : "</"));
 	}
 	return blocks;
 }
