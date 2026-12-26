@@ -5,7 +5,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { identityFor } from "./identity.mjs";
 import { agentDir, layout, readConfig } from "./paths.mjs";
-import { answerLabel, feedbackMessage } from "./message.mjs";
+import { answerLabel, feedbackMessage, markLine, viewLine } from "./message.mjs";
 import { URGENCIES, validateNotice } from "./notices.mjs";
 import * as client from "./client.mjs";
 import { ORG_USAGE, runOrg } from "./org/cli.mjs";
@@ -289,13 +289,15 @@ async function cmdClose(rest, json) {
 	return mapError(res);
 }
 
-function eventBlock(event) {
+function eventBlock(event, cropDir) {
 	const head = `#${event.seq} ${event.type} ${event.at ?? ""}`;
 	if (event.type === "feedback") {
 		const verdict = event.verdict === "approve" ? "approve" : event.verdict === "ack" ? "ack" : "change";
 		const lines = [`${head} ${verdict}`];
 		for (const [qid, value] of Object.entries(event.answers ?? {})) lines.push(`  ${qid} -> ${answerLabel(null, value, event.answerTexts?.[qid])}`);
 		if (event.comment) lines.push(`  ${event.comment}`);
+		for (const mark of event.marks ?? []) lines.push(`  ${markLine(mark, cropDir)}`);
+		for (const view of event.views ?? []) lines.push(`  ${viewLine(view, cropDir)}`);
 		return lines.join("\n");
 	}
 	if (event.type === "reply") return `${head}\n  ${event.text ?? ""}`;
@@ -326,7 +328,8 @@ async function cmdShow(rest, json) {
 		: `${summary.status} ${summary.rev}안`;
 	out(`${res.json.proposal.title} (${summary.id}) ${chip}`);
 	out(`url: ${res.json.url}`);
-	for (const event of res.json.events) out(eventBlock(event));
+	const cropDir = path.join(layout(env).proposals, summary.id);
+	for (const event of res.json.events) out(eventBlock(event, cropDir));
 	return 0;
 }
 

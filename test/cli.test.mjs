@@ -261,6 +261,36 @@ test("show and show --json carry a 직접 입력 answer with its text", async (t
 	assert.deepEqual(event.answerTexts, { q1: "C안으로 간다" });
 });
 
+test("show prints each mark with its tool and place, and each whole-frame picture under the proposal folder", async (t) => {
+	const ctx = await setup(t);
+	const id = idOf(await runCli(ctx, ["submit", makeBoard(path.join(ctx.repo, "proto")), "--title", "표시"]));
+	const png = `data:image/png;base64,${Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]).toString("base64")}`;
+	const marks = [
+		{ tool: "arrow", frame: "로그인 화면", x: 0.2, y: 0.3, x2: 0.6, y2: 0.3, comment: "오른쪽으로" },
+		{ tool: "text", frame: "로그인 화면", x: 0.6, y: 0.3, text: "B" },
+	];
+	const feedback = await postJson(ctx.base, `/api/p/${id}/feedback`, { rev: 1, verdict: "change", answers: {}, marks, views: [{ frame: "로그인 화면", png }] });
+	assert.equal(feedback.status, 200, `feedback rejected: ${await feedback.text()}`);
+
+	const folder = path.join(ctx.home, "data", "proposals", id);
+	const show = await runCli(ctx, ["show", id]);
+	assert.equal(show.code, 0, show.stderr);
+	assert.ok(show.stdout.includes("  표시 1 (로그인 화면) 화살표 (20%, 30%) -> (60%, 30%): 오른쪽으로\n"), show.stdout);
+	assert.ok(show.stdout.includes('  표시 2 (로그인 화면) 글자 "B" (60%, 30%)\n'), show.stdout);
+	assert.ok(show.stdout.includes(`  전체 그림 (로그인 화면, 표시 1, 2): ${folder}/crops/000002-v1.png`), show.stdout);
+	assert.ok(fs.existsSync(path.join(folder, "crops", "000002-v1.png")));
+
+	const event = JSON.parse((await runCli(ctx, ["show", id, "--json"])).stdout).events.find((entry) => entry.type === "feedback");
+	assert.deepEqual(
+		event.marks.map(({ n, tool, text, where }) => ({ n, tool, text, where })),
+		[
+			{ n: 1, tool: "arrow", text: undefined, where: "(20%, 30%) -> (60%, 30%)" },
+			{ n: 2, tool: "text", text: "B", where: "(60%, 30%)" },
+		],
+	);
+	assert.deepEqual(event.views, [{ frame: "로그인 화면", image: "crops/000002-v1.png", marks: [1, 2] }]);
+});
+
 test("resubmitting identical content notes it, changed content is exit 8, --new forces a new id", async (t) => {
 	const ctx = await setup(t);
 	const dir = makeBoard(path.join(ctx.repo, "dup"));

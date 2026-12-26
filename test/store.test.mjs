@@ -195,6 +195,97 @@ test("crops decode to files named by sequence and mark number", () => {
 	}
 });
 
+test("marks by tool: each keeps its own shape and its place in percent, and bad shapes are refused", () => {
+	const { home, cleanup, store } = setup();
+	try {
+		const src = makeBoardDir(home, { frames: ["f1", "f2"], questions: QUESTIONS });
+		const id = store.create({ identity: ident(home), title: "B", srcDir: src, files: filesFor(["f1", "f2"]) }).summary.id;
+		const good = { rev: 1, verdict: "change", comment: "", answers: {} };
+		const bad = (mark) => codeOf(() => store.feedback(id, { ...good, marks: [mark] })).code;
+		assert.equal(bad({ tool: "pen", frame: "f1", x: 0, y: 0 }), "bad_input");
+		assert.equal(bad({ tool: "arrow", frame: "f1", x: 0.2, y: 0.2, x2: 0.2, y2: 0.2 }), "bad_input");
+		assert.equal(bad({ tool: "arrow", frame: "f1", x: 0.2, y: 0.2, x2: 1.2, y2: 0.2 }), "bad_input");
+		assert.equal(bad({ tool: "text", frame: "f1", x: 0.2, y: 0.2, text: "  " }), "bad_input");
+		assert.equal(bad({ tool: "text", frame: "f1", x: 0.2, y: 0.2, text: "가".repeat(201) }), "bad_input");
+		assert.equal(bad({ tool: "ellipse", frame: "f1", x: 0.2, y: 0.2 }), "bad_input");
+		assert.equal(bad({ tool: "pin", frame: "f1", x: 0.2, y: 1.5 }), "bad_input");
+
+		const result = store.feedback(id, {
+			...good,
+			marks: [
+				{ tool: "ellipse", frame: "f1", x: 0.1, y: 0.2, w: 0.3, h: 0.1, comment: "이 단어" },
+				{ tool: "arrow", frame: "f1", x: 0.5, y: 0.5, x2: 0.9, y2: 0.25, w: 9 },
+				{ tool: "pin", frame: "f2", x: 0.25, y: 0.75 },
+				{ tool: "text", frame: "f2", x: 0.5, y: 0.5, text: " B로 ", comment: "옮겨" },
+				{ frame: "f2", x: 0, y: 0, w: 0.5, h: 0.5 },
+			],
+		});
+		assert.deepEqual(
+			result.event.marks.map(({ crop, ...mark }) => mark),
+			[
+				{ n: 1, tool: "ellipse", frame: "f1", x: 0.1, y: 0.2, w: 0.3, h: 0.1, comment: "이 단어", where: "x 10-40%, y 20-30%" },
+				{ n: 2, tool: "arrow", frame: "f1", x: 0.5, y: 0.5, x2: 0.9, y2: 0.25, comment: null, where: "(50%, 50%) -> (90%, 25%)" },
+				{ n: 3, tool: "pin", frame: "f2", x: 0.25, y: 0.75, comment: null, where: "(25%, 75%)" },
+				{ n: 4, tool: "text", frame: "f2", x: 0.5, y: 0.5, text: "B로", comment: "옮겨", where: "(50%, 50%)" },
+				{ n: 5, tool: "box", frame: "f2", x: 0, y: 0, w: 0.5, h: 0.5, comment: null, where: "x 0-50%, y 0-50%" },
+			],
+		);
+		assert.equal(store.get(id).events.find((event) => event.type === "feedback").marks[1].tool, "arrow");
+	} finally {
+		cleanup();
+	}
+});
+
+test("views store each marked frame drawn whole, named by sequence, with the numbers of its marks", () => {
+	const { home, cleanup, store } = setup();
+	try {
+		const src = makeBoardDir(home, { frames: ["f1", "f2"], questions: QUESTIONS });
+		const id = store.create({ identity: ident(home), title: "B", srcDir: src, files: filesFor(["f1", "f2"]) }).summary.id;
+		const marks = [
+			{ tool: "pin", frame: "f1", x: 0.1, y: 0.1 },
+			{ tool: "pin", frame: "f2", x: 0.2, y: 0.2 },
+			{ tool: "pin", frame: "f1", x: 0.3, y: 0.3 },
+		];
+		const good = { rev: 1, verdict: "change", comment: "", answers: {}, marks };
+		const bad = (views) => codeOf(() => store.feedback(id, { ...good, views })).code;
+		assert.equal(bad([{ frame: "f9", png: DATA_URL }]), "bad_input");
+		assert.equal(bad([{ frame: "f1", png: DATA_URL }, { frame: "f1", png: DATA_URL }]), "bad_input");
+		assert.equal(bad([{ frame: "f1", png: "data:image/png;base64,aGVsbG8=" }]), "bad_input");
+
+		const plain = store.feedback(id, good);
+		assert.equal("views" in plain.event, false);
+		const result = store.feedback(id, { ...good, views: [{ frame: "f1", png: DATA_URL }, { frame: "f2", png: DATA_URL }] });
+		const seq6 = String(result.event.seq).padStart(6, "0");
+		assert.deepEqual(result.event.views, [
+			{ frame: "f1", image: `crops/${seq6}-v1.png`, marks: [1, 3] },
+			{ frame: "f2", image: `crops/${seq6}-v2.png`, marks: [2] },
+		]);
+		for (const view of result.event.views) {
+			assert.ok(fs.readFileSync(path.join(home, "data", "proposals", id, view.image)).subarray(0, 8).equals(SIG));
+		}
+	} finally {
+		cleanup();
+	}
+});
+
+test("a draft keeps each mark's tool and shape, and a 글자 mark whose text is still empty", () => {
+	const { home, cleanup, store } = setup();
+	try {
+		const src = makeBoardDir(home, { questions: QUESTIONS });
+		const id = store.create({ identity: ident(home), title: "B", srcDir: src, files: filesFor() }).summary.id;
+		const marks = [
+			{ rev: 1, tool: "arrow", frame: "f1", x: 0.1, y: 0.1, x2: 0.4, y2: 0.6, comment: "이쪽으로" },
+			{ rev: 1, tool: "text", frame: "f1", x: 0.5, y: 0.5, text: "", comment: "" },
+			{ rev: 1, tool: "box", frame: "f1", x: 0, y: 0, w: 0.2, h: 0.2, comment: "" },
+		];
+		store.saveDraft(id, { base: 0, rev: 1, comment: null, answers: {}, marks });
+		assert.deepEqual(store.draft(id).marks, marks);
+		assert.equal(codeOf(() => store.saveDraft(id, { base: 1, rev: 1, marks: [{ rev: 1, tool: "arrow", frame: "f1", x: 0.1, y: 0.1 }] })).code, "bad_input");
+	} finally {
+		cleanup();
+	}
+});
+
 test("lifecycle statuses, owner movement and the closed guard", () => {
 	const { home, cleanup, store } = setup();
 	try {

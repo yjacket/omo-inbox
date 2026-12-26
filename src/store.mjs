@@ -3,11 +3,14 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { safeSegment } from "./paths.mjs";
 import { normPath } from "./identity.mjs";
+import { markWhere } from "./message.mjs";
 
 const ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789";
 const SEQ_WIDTH = 6;
 const MAX_MARKS = 50;
 const MAX_CROP_BYTES = 5 * 1024 * 1024;
+const MARK_TOOLS = new Set(["box", "ellipse", "arrow", "pin", "text"]);
+const MAX_MARK_TEXT = 200;
 const PNG_PREFIX = "data:image/png;base64,";
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MAX_DRAFT_TEXT = 100_000;
@@ -379,31 +382,70 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		return summaryOf(entry);
 	}
 
+	function pngOf(value, what) {
+		if (typeof value !== "string" || !value.startsWith(PNG_PREFIX)) throw fail("bad_input", `${what}: must be a png data url`);
+		const png = Buffer.from(value.slice(PNG_PREFIX.length), "base64");
+		if (png.length > MAX_CROP_BYTES) throw fail("bad_input", `${what}: larger than 5 MiB`);
+		if (!png.subarray(0, 8).equals(PNG_SIGNATURE)) throw fail("bad_input", `${what}: not a png`);
+		return png;
+	}
+
+	// The shape fields of one mark by tool (README "Proposals"); a mark without `tool` is a box. A draft may hold a
+	// 글자 mark whose text is still empty; a send needs the text.
+	function markShape(mark, at, { draft = false } = {}) {
+		const tool = mark.tool ?? "box";
+		if (!MARK_TOOLS.has(tool)) throw fail("bad_input", `${at}.tool`);
+		const { x, y } = mark;
+		if (!(x >= 0 && x <= 1)) throw fail("bad_input", `${at}.x`);
+		if (!(y >= 0 && y <= 1)) throw fail("bad_input", `${at}.y`);
+		if (tool === "box" || tool === "ellipse") {
+			const { w, h } = mark;
+			if (!(w > 0 && w <= 1)) throw fail("bad_input", `${at}.w`);
+			if (!(h > 0 && h <= 1)) throw fail("bad_input", `${at}.h`);
+			if (!(x + w <= 1.001)) throw fail("bad_input", `${at}.x + w`);
+			if (!(y + h <= 1.001)) throw fail("bad_input", `${at}.y + h`);
+			return { tool, x, y, w, h };
+		}
+		if (tool === "arrow") {
+			const { x2, y2 } = mark;
+			if (!(x2 >= 0 && x2 <= 1)) throw fail("bad_input", `${at}.x2`);
+			if (!(y2 >= 0 && y2 <= 1)) throw fail("bad_input", `${at}.y2`);
+			if (x2 === x && y2 === y) throw fail("bad_input", `${at}: an arrow needs two points`);
+			return { tool, x, y, x2, y2 };
+		}
+		if (tool === "text") {
+			const text = typeof mark.text === "string" ? (draft ? mark.text : mark.text.trim()) : null;
+			if (text === null || text.length > MAX_MARK_TEXT || (!draft && !text)) throw fail("bad_input", `${at}.text`);
+			return { tool, x, y, text };
+		}
+		return { tool, x, y };
+	}
+
 	function prepareMark(mark, index, frames) {
 		if (!mark || typeof mark !== "object") throw fail("bad_input", `marks[${index}]`);
 		if (!frames.has(mark.frame)) throw fail("bad_input", `marks[${index}].frame: unknown frame label ${mark.frame}`);
-		const { x, y, w, h } = mark;
-		if (!(x >= 0 && x <= 1)) throw fail("bad_input", `marks[${index}].x`);
-		if (!(y >= 0 && y <= 1)) throw fail("bad_input", `marks[${index}].y`);
-		if (!(w > 0 && w <= 1)) throw fail("bad_input", `marks[${index}].w`);
-		if (!(h > 0 && h <= 1)) throw fail("bad_input", `marks[${index}].h`);
-		if (!(x + w <= 1.001)) throw fail("bad_input", `marks[${index}].x + w`);
-		if (!(y + h <= 1.001)) throw fail("bad_input", `marks[${index}].y + h`);
-		let crop = null;
-		if (mark.crop != null) {
-			if (typeof mark.crop !== "string" || !mark.crop.startsWith(PNG_PREFIX)) {
-				throw fail("bad_input", `marks[${index}].crop: must be a png data url`);
-			}
-			crop = Buffer.from(mark.crop.slice(PNG_PREFIX.length), "base64");
-			if (crop.length > MAX_CROP_BYTES) throw fail("bad_input", `marks[${index}].crop: larger than 5 MiB`);
-			if (!crop.subarray(0, 8).equals(PNG_SIGNATURE)) throw fail("bad_input", `marks[${index}].crop: not a png`);
-		}
-		return { n: index + 1, frame: mark.frame, x, y, w, h, comment: mark.comment ?? null, crop };
+		const shape = markShape(mark, `marks[${index}]`);
+		const crop = mark.crop != null ? pngOf(mark.crop, `marks[${index}].crop`) : null;
+		const prepared = { n: index + 1, frame: mark.frame, ...shape, comment: mark.comment ?? null, crop };
+		return { ...prepared, where: markWhere(prepared) };
+	}
+
+	// Each marked frame drawn whole with all its marks, at most one per frame.
+	function prepareViews(views, marks) {
+		if (!Array.isArray(views)) throw fail("bad_input", "views must be an array");
+		const seen = new Set();
+		return views.map((view, index) => {
+			if (!view || typeof view !== "object") throw fail("bad_input", `views[${index}]`);
+			const numbers = marks.filter((mark) => mark.frame === view.frame).map((mark) => mark.n);
+			if (!numbers.length || seen.has(view.frame)) throw fail("bad_input", `views[${index}].frame`);
+			seen.add(view.frame);
+			return { frame: view.frame, marks: numbers, png: pngOf(view.png, `views[${index}].png`) };
+		});
 	}
 
 	// draftBase: the draft version the sending page was built on. The draft is cleared only when it still is that version;
 	// a newer one holds another tab's or device's unsent work and stays.
-	function feedback(id, { rev, verdict, answers = {}, answerTexts = {}, comment = null, marks = [], draftBase, via = "local", client = "127.0.0.1", ua = "" } = {}) {
+	function feedback(id, { rev, verdict, answers = {}, answerTexts = {}, comment = null, marks = [], views = [], draftBase, via = "local", client = "127.0.0.1", ua = "" } = {}) {
 		const entry = openEntry(id);
 		if (!existingRevs(entry).includes(rev)) throw fail("bad_rev", `no such revision: ${rev}`);
 		const board = readJson(path.join(entry.dir, "revs", String(rev), "board.json")) || {};
@@ -423,6 +465,7 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		if (!Array.isArray(marks)) throw fail("bad_input", "marks must be an array");
 		if (marks.length > MAX_MARKS) throw fail("bad_input", `marks: at most ${MAX_MARKS}`);
 		const prepared = marks.map((mark, index) => prepareMark(mark, index, frames));
+		const framed = prepareViews(views, prepared);
 		if (verdict === "change" && Object.keys(answers || {}).length === 0 && !comment && marks.length === 0) {
 			throw fail("bad_input", "empty");
 		}
@@ -437,6 +480,13 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 			fs.writeFileSync(file, mark.crop);
 			return { ...mark, crop: rel };
 		});
+		const storedViews = framed.map(({ frame, marks: numbers, png }, index) => {
+			const image = `crops/${seq6}-v${index + 1}.png`;
+			const file = path.join(entry.dir, image);
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			fs.writeFileSync(file, png);
+			return { frame, image, marks: numbers };
+		});
 		const nothingToDeliver = verdict === "ack" && !comment && storedMarks.length === 0;
 		const event = {
 			seq,
@@ -448,6 +498,7 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 			...(Object.keys(texts).length ? { answerTexts: texts } : {}),
 			comment: comment ?? null,
 			marks: storedMarks,
+			...(storedViews.length ? { views: storedViews } : {}),
 			via,
 			client,
 			ua: String(ua).slice(0, 200),
@@ -500,8 +551,10 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 			if (!framesOf.has(mark.rev)) framesOf.set(mark.rev, boardFacts(readJson(path.join(entry.dir, "revs", String(mark.rev), "board.json")) || {}).frames);
 			const note = mark.comment ?? "";
 			if (typeof note !== "string" || note.length > MAX_DRAFT_TEXT) throw fail("bad_input", `marks[${index}].comment`);
-			const { frame, x, y, w, h } = prepareMark({ ...mark, crop: null }, index, framesOf.get(mark.rev));
-			return { rev: mark.rev, frame, x, y, w, h, comment: note };
+			if (!framesOf.get(mark.rev).has(mark.frame)) throw fail("bad_input", `marks[${index}].frame: unknown frame label ${mark.frame}`);
+			// a draft mark from before the tools has no `tool` and keeps none
+			const { tool, ...shape } = markShape(mark, `marks[${index}]`, { draft: true });
+			return { rev: mark.rev, frame: mark.frame, ...(mark.tool === undefined ? {} : { tool }), ...shape, comment: note };
 		});
 		const current = readDraft(entry);
 		if (base !== current.v) throw fail("conflict", "the draft changed since this save began", { draft: current });

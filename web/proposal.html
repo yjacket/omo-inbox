@@ -12,7 +12,7 @@
 		--ink:#1d2330;--ink-2:#475467;--muted:#667085;--faint:#98a2b3;
 		--line:#e4e7ec;--line-2:#d0d5dd;
 		--edit:#ff2d55;
-		--mark:#1463ff;--mark-fill:rgba(20,99,255,.10);--mark-tint:rgba(20,99,255,.12);--mark-glow:rgba(20,99,255,.35);
+		--mark:#1463ff;--mark-fill:rgba(20,99,255,.10);--mark-tint:rgba(20,99,255,.12);--mark-glow:rgba(20,99,255,.35);--pen:#e5383b;
 		--side-bg:#f0f6ff;--side-line:#c7dcff;--side-ink:#1d3a6b;
 		--rec-bg:#e7f6ec;--rec-ink:#1f7a45;
 		--chat-bg:#b2c7da;--chat-mine:#fee500;--chat-ink:#191919;--chat-meta:#33445a;--chat-line:rgba(0,0,0,.42);
@@ -175,6 +175,14 @@
 	.vlabel{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-md);font-weight:700}
 	.vbar button{flex:none;min-height:44px;padding:0 var(--s-5);border:none;border-radius:var(--r-md);background:rgba(255,255,255,.14);color:#fff;font-size:var(--fs-md);font-weight:700;cursor:pointer}
 	.vbar button[aria-pressed="true"]{background:var(--mark)}
+	/* 표시하기 tools: one row under the top bar while drawing is on. */
+	.vtools{flex:none;display:flex;align-items:center;gap:6px;padding:0 max(var(--s-4),env(safe-area-inset-right)) var(--s-2) max(var(--s-4),env(safe-area-inset-left));overflow-x:auto}
+	.vtools[hidden]{display:none}
+	.vtools button{flex:none;width:44px;height:44px;display:inline-flex;align-items:center;justify-content:center;padding:0;border:none;border-radius:var(--r-md);background:rgba(255,255,255,.14);color:#fff;cursor:pointer}
+	.vtools button[aria-pressed="true"]{background:var(--mark)}
+	.vtools button:disabled{opacity:.35;cursor:default}
+	.vtools .gap{flex:1}
+	.vtools svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 	.viewer button:focus-visible{outline:2px solid #fff;outline-offset:2px}
 	.vstage{position:relative;flex:1;min-height:0;overflow:hidden;cursor:grab;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;margin:0 max(0px,env(safe-area-inset-right)) env(safe-area-inset-bottom) max(0px,env(safe-area-inset-left))}
 	.vstage.drawing{cursor:crosshair}
@@ -259,6 +267,15 @@
 		<span class="vlabel" id="vLabel"></span>
 		<button type="button" id="vDraw" aria-pressed="false">표시하기</button>
 		<button type="button" id="vClose">닫기</button>
+	</div>
+	<div class="vtools" id="vTools" role="toolbar" aria-label="표시 도구" hidden>
+		<button type="button" data-tool="box" aria-pressed="true" aria-label="네모" title="네모"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="1.5"/></svg></button>
+		<button type="button" data-tool="ellipse" aria-pressed="false" aria-label="동그라미" title="동그라미"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="9" ry="6.5"/></svg></button>
+		<button type="button" data-tool="arrow" aria-pressed="false" aria-label="화살표" title="화살표"><svg viewBox="0 0 24 24"><path d="M5 19 18 6M10 6h8v8"/></svg></button>
+		<button type="button" data-tool="pin" aria-pressed="false" aria-label="번호" title="번호"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M10.5 9.5 12.5 8v8"/></svg></button>
+		<button type="button" data-tool="text" aria-pressed="false" aria-label="글자" title="글자"><svg viewBox="0 0 24 24"><path d="M6 6h12M12 6v13"/></svg></button>
+		<span class="gap"></span>
+		<button type="button" id="vUndo" aria-label="되돌리기" title="되돌리기" disabled><svg viewBox="0 0 24 24"><path d="M9 6 5 10l4 4M5 10h9a5 5 0 0 1 0 10h-3"/></svg></button>
 	</div>
 	<div class="vstage" id="vStage">
 		<img id="vImg" alt="">
