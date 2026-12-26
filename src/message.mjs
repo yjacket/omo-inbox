@@ -19,6 +19,35 @@ const answerLine = (board, answers, texts) => {
 
 const revLabel = (summary, rev) => (summary?.kind === "report" ? `갱신 ${rev}` : `${rev}안`);
 
+export const MARK_TOOL_LABELS = { box: "네모", ellipse: "동그라미", arrow: "화살표", pin: "번호", text: "글자" };
+
+const pct = (value) => `${Math.round(value * 100)}%`;
+const point = (x, y) => `(${pct(x)}, ${pct(y)})`;
+
+/** A mark's place in percent of its frame, from the top-left corner. A mark without `tool` is a box. */
+export function markWhere(mark) {
+	const tool = mark.tool ?? "box";
+	if (tool === "arrow") return `${point(mark.x, mark.y)} -> ${point(mark.x2, mark.y2)}`;
+	if (tool === "pin" || tool === "text") return point(mark.x, mark.y);
+	return `x ${Math.round(mark.x * 100)}-${pct(mark.x + mark.w)}, y ${Math.round(mark.y * 100)}-${pct(mark.y + mark.h)}`;
+}
+
+/** One mark as the feedback message and `inbox show` print it. */
+export function markLine(mark, cropDir) {
+	const tool = mark.tool ?? "box";
+	let line = `표시 ${mark.n} (${mark.frame}) ${MARK_TOOL_LABELS[tool] ?? tool} `;
+	if (tool === "text") line += `${JSON.stringify(mark.text ?? "")} `;
+	line += markWhere(mark);
+	if (mark.comment) line += `: ${mark.comment}`;
+	if (mark.crop) line += ` | 그림: ${cropJoin(cropDir, mark.crop)}`;
+	return line;
+}
+
+/** One marked frame drawn whole with its marks. */
+export function viewLine(view, cropDir) {
+	return `전체 그림 (${view.frame}, 표시 ${view.marks.join(", ")}): ${cropJoin(cropDir, view.image)}`;
+}
+
 const verdictLabel = (verdict) => (verdict === "approve" ? "승인" : verdict === "ack" ? "확인" : "재요청");
 
 export function feedbackMessage({ summary, board, event, url, cropDir, cli }) {
@@ -29,12 +58,8 @@ export function feedbackMessage({ summary, board, event, url, cropDir, cli }) {
 	const answers = answerLine(board, event.answers, event.answerTexts);
 	if (answers) lines.push(`답: ${answers}`);
 	if (event.comment) lines.push(`전체 의견: ${event.comment}`);
-	for (const mark of event.marks ?? []) {
-		let line = `표시 ${mark.n} (${mark.frame})`;
-		if (mark.comment) line += `: ${mark.comment}`;
-		if (mark.crop) line += ` | 그림: ${cropJoin(cropDir, mark.crop)}`;
-		lines.push(line);
-	}
+	for (const mark of event.marks ?? []) lines.push(markLine(mark, cropDir));
+	for (const view of event.views ?? []) lines.push(viewLine(view, cropDir));
 	if (event.rev < summary.rev) {
 		lines.push(`현재 안은 ${revLabel(summary, summary.rev)}입니다 (이 의견은 ${revLabel(summary, event.rev)} 기준)`);
 	}

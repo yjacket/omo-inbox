@@ -277,13 +277,11 @@ async function main() {
 		const e1 = s4.drawing && s5.marks === 1 && m1 && markMatches(m1, box1.norm) && m1.frame === PNG_LABEL && m1.rev === 1 && m1.comment === "" && m1.hasImg;
 		check("(e) drawing on, a drag zoomed in creates one mark matching the dragged region (+-2%)", Boolean(e1), `want ${fmt(box1.norm)} got ${fmt(m1)} scale ${s5.scale}`);
 		const sh1 = await ev("(() => { const s = document.getElementById('vSheet'); const d = document.getElementById('vDraw'); return { sheet: !s.hidden, num: document.getElementById('vNum').textContent, note: document.getElementById('vNote').value, pressed: d.getAttribute('aria-pressed'), label: d.textContent }; })()");
-		check("(polish) the button reads 표시하기, turns off after one box, and the new box's sheet shows its number", sh1.label === "표시하기" && !s5.drawing && sh1.pressed === "false" && s5.selected && sh1.sheet && sh1.num === "1" && sh1.note === "", fmt({ sh1, drawing: s5.drawing }));
+		check("(polish) the button reads 표시하기, stays on after a box, and the new box's sheet shows its number", sh1.label === "표시하기" && s5.drawing && sh1.pressed === "true" && s5.selected && sh1.sheet && sh1.num === "1" && sh1.note === "", fmt({ sh1, drawing: s5.drawing }));
 		// back to fit with a pinch-in, then a second mark
 		const st2 = await rectOf("#vStage");
 		await pinch(st2.cx, st2.cy, 110, 18, 10);
 		const s6 = await V();
-		const dr2 = await rectOf("#vDraw");
-		await tap(dr2.cx, dr2.cy);
 		const box2 = await visibleBox(0.35, 0.6, 0.2, 0.8);
 		await drag(box2.from.x, box2.from.y, box2.to.x, box2.to.y, 8);
 		const m2 = await lastMark();
@@ -460,7 +458,7 @@ async function main() {
 		const md = await lastMark();
 		check("(extra) PC: mouse drag in the viewer with drawing on creates a mark (+-2%)", md && markMatches(md, boxD.norm), `want ${fmt(boxD.norm)} got ${fmt(md)}`);
 		const focusD = await ev("({ focused: document.activeElement && document.activeElement.id, sheet: !document.getElementById('vSheet').hidden, drawing: window.__vb.viewer.drawing })");
-		check("(polish) PC: after a mouse-drawn box the comment field has focus", focusD.focused === "vNote" && focusD.sheet && !focusD.drawing, fmt(focusD));
+		check("(polish) PC: after a mouse-drawn box the comment field has focus and drawing stays on", focusD.focused === "vNote" && focusD.sheet && focusD.drawing, fmt(focusD));
 		await cdp("Input.insertText", { text: "여백" });
 		await settle();
 		await shot("viewer-1440.png");

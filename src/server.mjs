@@ -1704,6 +1704,7 @@ export function createServer({
 			answerTexts: body.answerTexts ?? {},
 			comment: body.comment ?? null,
 			marks: body.marks ?? [],
+			views: body.views ?? [],
 			draftBase: body.draftBase,
 			...feedbackBody(access, req),
 		});

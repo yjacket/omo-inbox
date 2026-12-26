@@ -17,6 +17,13 @@
 	// Longest edge of an encoded crop. A big mark on a full-size screenshot must stay under the server's 5 MiB crop limit.
 	const CROP_MAX_PX = 1600;
 	const MIN_MARK_PX = 8;
+	const MIN_ARROW_PX = 16;
+	// Text on a picture is this share of the picture's width (at least 12 px), so it keeps its size relative to the picture.
+	const TEXT_SIZE = 0.03;
+	const MARK_TEXT_MAX = 200;
+	const TOOL_LABELS = { box: "네모", ellipse: "동그라미", arrow: "화살표", pin: "번호", text: "글자" };
+	// Tools drawn by a drag; the others are placed by a tap.
+	const DRAG_TOOLS = new Set(["box", "ellipse", "arrow"]);
 	const DEFAULT_HEADERS = { "content-type": "application/json", "x-inbox": "1" };
 	const EVENT_LABELS = { submitted: "제출", feedback: "내 의견", reply: "세션 답", revised: "고친 안", closed: "끝남" };
 	const STATUS_LABELS = { mine: "🙋 내 차례", theirs: "🤖 처리 중", closed: "끝남" };
@@ -86,6 +93,8 @@
 		viewer: $("viewer"),
 		vLabel: $("vLabel"),
 		vDraw: $("vDraw"),
+		vTools: $("vTools"),
+		vUndo: $("vUndo"),
 		vClose: $("vClose"),
 		vStage: $("vStage"),
 		vImg: $("vImg"),
@@ -99,6 +108,7 @@
 	const MARK_COLOR = theme.getPropertyValue("--mark").trim() || "#1463ff";
 	const MARK_FILL = theme.getPropertyValue("--mark-fill").trim() || "rgba(20,99,255,0.10)";
 	const MARK_TINT = theme.getPropertyValue("--mark-tint").trim() || "rgba(20,99,255,0.12)";
+	const PEN_COLOR = theme.getPropertyValue("--pen").trim() || "#e5383b";
 	const MIN_DIAGRAM_PX = Number.parseFloat(theme.getPropertyValue("--frame-min")) || 150;
 
 	const idMatch = location.pathname.match(/^\/p\/([^/]+)/);
@@ -130,8 +140,10 @@
 		mermaid: null,
 		bannerRev: null,
 		// The full-screen frame viewer; scale is relative to the fitted picture, tx/ty place its top-left in the stage.
-		viewer: { open: false, label: "", scale: 1, tx: 0, ty: 0, drawing: false, selected: null },
+		viewer: { open: false, label: "", scale: 1, tx: 0, ty: 0, drawing: false, tool: "box", selected: null },
 	};
+	// Marks made on this page, oldest first, for 되돌리기.
+	const made = [];
 	window.__vb = state;
 
 	let pollTimer = null;
@@ -477,9 +489,138 @@
 
 	// ---------- marks ----------
 
+	const toolOf = (mark) => mark.tool || "box";
+
+	// The shape fields of a mark by its tool, as the draft and the feedback carry them (README "Proposals").
+	function markData(m) {
+		const tool = toolOf(m);
+		const shape = tool === "arrow" ? { x2: m.x2, y2: m.y2 } : DRAG_TOOLS.has(tool) ? { w: m.w, h: m.h } : tool === "text" ? { text: m.text || "" } : {};
+		return { tool, frame: m.frame, x: m.x, y: m.y, ...shape };
+	}
+
+	// What a mark's one field holds: the drawn text on a 글자 mark, the comment on every other.
+	const noteOf = (mark) => (toolOf(mark) === "text" ? mark.text || "" : mark.comment);
+
+	function setNote(mark, value) {
+		if (toolOf(mark) === "text") mark.text = value.slice(0, MARK_TEXT_MAX);
+		else mark.comment = value;
+	}
+
+	function badge(c, x, y, n, s, color, size) {
+		const r = (size || 11) * s;
+		c.setLineDash([]);
+		c.beginPath();
+		c.arc(x, y, r + 2 * s, 0, Math.PI * 2);
+		c.fillStyle = "#fff";
+		c.fill();
+		c.beginPath();
+		c.arc(x, y, r, 0, Math.PI * 2);
+		c.fillStyle = color;
+		c.fill();
+		if (!n) return;
+		c.fillStyle = "#fff";
+		c.font = `bold ${Math.round((r * 12) / 11)}px sans-serif`;
+		c.textAlign = "center";
+		c.textBaseline = "middle";
+		c.fillText(String(n), x, y + 0.5);
+	}
+
+	// A mark in canvas px over a picture drawn at (ox, oy) in pw x ph.
+	function shapeAt(mark, ox, oy, pw, ph) {
+		return {
+			tool: toolOf(mark),
+			x: ox + mark.x * pw,
+			y: oy + mark.y * ph,
+			w: (mark.w || 0) * pw,
+			h: (mark.h || 0) * ph,
+			x2: ox + (mark.x2 || 0) * pw,
+			y2: oy + (mark.y2 || 0) * ph,
+			text: String(mark.text || "").replace(/\s+/g, " ").trim(),
+			font: Math.max(12, pw * TEXT_SIZE),
+		};
+	}
+
+	// One mark; n 0 draws the shape being made, without its number. Boxes stay blue, the drawing tools use the pen color.
+	function drawShape(c, g, n, scale) {
+		const s = scale || 1;
+		if (g.tool === "box") {
+			drawMark(c, g.x, g.y, g.w, g.h, n, s);
+			return;
+		}
+		c.save();
+		c.setLineDash([]);
+		c.lineCap = "round";
+		c.lineJoin = "round";
+		if (g.tool === "ellipse") {
+			const rx = g.w / 2;
+			const ry = g.h / 2;
+			c.beginPath();
+			c.ellipse(g.x + rx, g.y + ry, rx, ry, 0, 0, Math.PI * 2);
+			c.lineWidth = 6 * s;
+			c.strokeStyle = "rgba(255,255,255,0.95)";
+			c.stroke();
+			c.lineWidth = 3 * s;
+			c.strokeStyle = PEN_COLOR;
+			c.stroke();
+			if (n) badge(c, g.x + rx - rx * Math.SQRT1_2, g.y + ry - ry * Math.SQRT1_2, n, s, PEN_COLOR);
+		} else if (g.tool === "arrow") {
+			const angle = Math.atan2(g.y2 - g.y, g.x2 - g.x);
+			const head = 16 * s;
+			const path = () => {
+				c.beginPath();
+				c.moveTo(g.x, g.y);
+				c.lineTo(g.x2, g.y2);
+				c.moveTo(g.x2 - head * Math.cos(angle - 0.45), g.y2 - head * Math.sin(angle - 0.45));
+				c.lineTo(g.x2, g.y2);
+				c.lineTo(g.x2 - head * Math.cos(angle + 0.45), g.y2 - head * Math.sin(angle + 0.45));
+			};
+			path();
+			c.lineWidth = 7 * s;
+			c.strokeStyle = "rgba(255,255,255,0.95)";
+			c.stroke();
+			path();
+			c.lineWidth = 3.5 * s;
+			c.strokeStyle = PEN_COLOR;
+			c.stroke();
+			if (n) badge(c, g.x, g.y, n, s, PEN_COLOR);
+		} else if (g.tool === "pin") {
+			badge(c, g.x, g.y, n, s, PEN_COLOR, 14);
+		} else if (g.tool === "text") {
+			badge(c, g.x, g.y, n, s, PEN_COLOR);
+			if (g.text) {
+				const tx = g.x + 15 * s;
+				c.font = `bold ${Math.round(g.font)}px sans-serif`;
+				c.textAlign = "left";
+				c.textBaseline = "middle";
+				c.lineWidth = Math.max(3, g.font / 5);
+				c.strokeStyle = "rgba(255,255,255,0.95)";
+				c.strokeText(g.text, tx, g.y);
+				c.fillStyle = PEN_COLOR;
+				c.fillText(g.text, tx, g.y);
+			}
+		}
+		c.restore();
+	}
+
+	// The part of the picture a mark covers, as fractions; a point or a thin line still gets some picture around it.
+	function markBounds(mark, aspect) {
+		const tool = toolOf(mark);
+		let [x0, y0, x1, y1] = [mark.x, mark.y, mark.x, mark.y];
+		if (DRAG_TOOLS.has(tool) && tool !== "arrow") [x1, y1] = [mark.x + mark.w, mark.y + mark.h];
+		if (tool === "arrow") [x0, y0, x1, y1] = [Math.min(mark.x, mark.x2), Math.min(mark.y, mark.y2), Math.max(mark.x, mark.x2), Math.max(mark.y, mark.y2)];
+		if (tool === "text") {
+			x1 = mark.x + TEXT_SIZE * (1 + String(mark.text || "").length);
+			y0 -= (TEXT_SIZE * aspect) / 2;
+			y1 += (TEXT_SIZE * aspect) / 2;
+		}
+		const span = 0.12;
+		if (x1 - x0 < span) [x0, x1] = [(x0 + x1 - span) / 2, (x0 + x1 + span) / 2];
+		if (y1 - y0 < span) [y0, y1] = [(y0 + y1 - span) / 2, (y0 + y1 + span) / 2];
+		return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+	}
+
 	function drawMark(c, x, y, w, h, n, scale) {
 		const s = scale || 1;
-		const r = 11 * s;
 		c.save();
 		c.fillStyle = MARK_FILL;
 		c.fillRect(x, y, w, h);
@@ -491,22 +632,7 @@
 		c.lineWidth = 3 * s;
 		c.strokeStyle = MARK_COLOR;
 		c.strokeRect(x, y, w, h);
-		if (n) {
-			c.setLineDash([]);
-			c.beginPath();
-			c.arc(x, y, r + 2 * s, 0, Math.PI * 2);
-			c.fillStyle = "#fff";
-			c.fill();
-			c.beginPath();
-			c.arc(x, y, r, 0, Math.PI * 2);
-			c.fillStyle = MARK_COLOR;
-			c.fill();
-			c.fillStyle = "#fff";
-			c.font = `bold ${Math.round(12 * s)}px sans-serif`;
-			c.textAlign = "center";
-			c.textBaseline = "middle";
-			c.fillText(String(n), x, y + 0.5);
-		}
+		if (n) badge(c, x, y, n, s, MARK_COLOR);
 		c.restore();
 	}
 
@@ -545,7 +671,7 @@
 		function redraw() {
 			ctx.clearRect(0, 0, canvas.width, canvas.height);
 			visibleMarks().forEach((m, i) => {
-				if (m.frame === label) drawMark(ctx, m.x * canvas.width, m.y * canvas.height, m.w * canvas.width, m.h * canvas.height, i + 1);
+				if (m.frame === label) drawShape(ctx, shapeAt(m, 0, 0, canvas.width, canvas.height), i + 1);
 			});
 			if (start && cur) {
 				drawMark(ctx, Math.min(start.x, cur.x), Math.min(start.y, cur.y), Math.abs(cur.x - start.x), Math.abs(cur.y - start.y), 0);
@@ -598,8 +724,9 @@
 				redraw();
 				return;
 			}
-			state.marks.push({
+			addMark({
 				rev: state.rev,
+				tool: "box",
 				frame: label,
 				x: x / canvas.width,
 				y: y / canvas.height,
@@ -608,10 +735,6 @@
 				comment: "",
 				img,
 			});
-			redrawAll();
-			renderMarks();
-			updateMode();
-			draftChanged();
 		});
 		canvas.addEventListener("pointercancel", () => {
 			down = null;
@@ -625,6 +748,15 @@
 			tapped = false;
 			openViewer(label, img, diagram);
 		});
+	}
+
+	function addMark(mark) {
+		state.marks.push(mark);
+		made.push(mark);
+		redrawAll();
+		renderMarks();
+		updateMode();
+		draftChanged();
 	}
 
 	function redrawAll() {
@@ -648,10 +780,11 @@
 		const W = img.naturalWidth || img.width;
 		const H = img.naturalHeight || img.height;
 		if (!W || !H) return null;
-		const sx = Math.max(0, (mark.x - mark.w * CROP_PAD) * W);
-		const sy = Math.max(0, (mark.y - mark.h * CROP_PAD) * H);
-		const sw = Math.min(W - sx, mark.w * (1 + 2 * CROP_PAD) * W);
-		const sh = Math.min(H - sy, mark.h * (1 + 2 * CROP_PAD) * H);
+		const b = markBounds(mark, W / H);
+		const sx = Math.max(0, (b.x - b.w * CROP_PAD) * W);
+		const sy = Math.max(0, (b.y - b.h * CROP_PAD) * H);
+		const sw = Math.min(W - sx, (b.x + b.w * (1 + CROP_PAD)) * W - sx);
+		const sh = Math.min(H - sy, (b.y + b.h * (1 + CROP_PAD)) * H - sy);
 		const k = Math.min(1, CROP_MAX_PX / Math.max(sw, sh));
 		const c = document.createElement("canvas");
 		c.width = Math.max(1, Math.round(sw * k));
@@ -661,10 +794,34 @@
 		g.fillRect(0, 0, c.width, c.height);
 		try {
 			g.drawImage(img, sx, sy, sw, sh, 0, 0, c.width, c.height);
-			drawMark(g, (mark.x * W - sx) * k, (mark.y * H - sy) * k, mark.w * W * k, mark.h * H * k, n, Math.max(1, (W * k) / 1280));
+			drawShape(g, shapeAt(mark, -sx * k, -sy * k, W * k, H * k), n, Math.max(1, (W * k) / 1280));
 			return c.toDataURL("image/png");
 		} catch (error) {
 			console.error("crop failed", mark.frame, error);
+			return null;
+		}
+	}
+
+	// A frame drawn whole with all its marks and their numbers, for the session to see where everything sits.
+	function frameView(entries) {
+		const img = frameImg(entries[0].mark);
+		if (!img) return null;
+		const W = img.naturalWidth || img.width;
+		const H = img.naturalHeight || img.height;
+		if (!W || !H) return null;
+		const k = Math.min(1, CROP_MAX_PX / Math.max(W, H));
+		const c = document.createElement("canvas");
+		c.width = Math.max(1, Math.round(W * k));
+		c.height = Math.max(1, Math.round(H * k));
+		const g = c.getContext("2d");
+		g.fillStyle = "#fff";
+		g.fillRect(0, 0, c.width, c.height);
+		try {
+			g.drawImage(img, 0, 0, c.width, c.height);
+			for (const { mark, n } of entries) drawShape(g, shapeAt(mark, 0, 0, c.width, c.height), n, Math.max(1, c.width / 1280));
+			return c.toDataURL("image/png");
+		} catch (error) {
+			console.error("view failed", entries[0].mark.frame, error);
 			return null;
 		}
 	}
@@ -690,18 +847,29 @@
 			const item = document.createElement("div");
 			item.className = "mark";
 			const picture = mark.crop ? `<img alt="표시 ${i + 1}" src="${mark.crop}">` : '<div class="nocrop"></div>';
+			const text = toolOf(mark) === "text";
+			const field = text ? "글자" : "의견";
 			item.innerHTML =
-				`${picture}<div><b><span class="num">${i + 1}</span>${esc(mark.frame)}</b>` +
-				'<textarea placeholder="의견"></textarea></div>' +
+				`${picture}<div><b><span class="num">${i + 1}</span>${esc(mark.frame)} · ${TOOL_LABELS[toolOf(mark)]}</b>` +
+				`<textarea placeholder="${field}" aria-label="${field}"${text ? ` maxlength="${MARK_TEXT_MAX}"` : ""}></textarea></div>` +
 				'<button class="del" type="button">지우기</button>';
 			const textarea = item.querySelector("textarea");
-			textarea.value = mark.comment;
-			// the viewer's comment field writes through to this one
+			textarea.value = noteOf(mark);
+			// the viewer's field writes through to this one
 			mark.listNote = textarea;
 			textarea.addEventListener("input", () => {
-				mark.comment = textarea.value;
+				setNote(mark, textarea.value);
+				if (text) redrawAll();
 				draftChanged();
 			});
+			// the drawn text is in the picture, so its picture is made again once the typing is done
+			if (text) {
+				textarea.addEventListener("change", () => {
+					mark.crop = cropOf(mark, i + 1);
+					const shown = item.querySelector("img");
+					if (shown && mark.crop) shown.src = mark.crop;
+				});
+			}
 			item.querySelector(".del").addEventListener("click", () => removeMark(mark));
 			el.marks.appendChild(item);
 		});
@@ -789,11 +957,40 @@
 		return entries;
 	}
 
-	function vRect(mark) {
-		const w = vpicture.w * vv.scale;
-		const h = vpicture.h * vv.scale;
-		return { x: vv.tx + mark.x * w, y: vv.ty + mark.y * h, w: mark.w * w, h: mark.h * h };
+	function vShape(mark) {
+		return shapeAt(mark, vv.tx, vv.ty, vpicture.w * vv.scale, vpicture.h * vv.scale);
 	}
+
+	// How far a stage point is from a mark, 0 inside it, and the area that breaks ties: the smaller, more precise mark wins.
+	function vHit(mark, p) {
+		const g = vShape(mark);
+		if (g.tool === "arrow") {
+			const dx = g.x2 - g.x;
+			const dy = g.y2 - g.y;
+			const t = Math.max(0, Math.min(1, ((p.x - g.x) * dx + (p.y - g.y) * dy) / (dx * dx + dy * dy || 1)));
+			return { d: Math.max(0, Math.hypot(p.x - g.x - t * dx, p.y - g.y - t * dy) - 10), area: 0 };
+		}
+		if (g.tool === "pin") return { d: Math.max(0, Math.hypot(p.x - g.x, p.y - g.y) - 16), area: 0 };
+		let r = { x: g.x, y: g.y, w: g.w, h: g.h };
+		if (g.tool === "text") {
+			vctx.font = `bold ${Math.round(g.font)}px sans-serif`;
+			const width = 28 + (g.text ? vctx.measureText(g.text).width : 0);
+			const half = Math.max(13, g.font / 2);
+			r = { x: g.x - 13, y: g.y - half, w: width, h: half * 2 };
+		}
+		const d = Math.max(r.x - p.x, p.x - r.x - r.w, r.y - p.y, p.y - r.y - r.h, 0);
+		return { d, area: r.w * r.h, rect: r };
+	}
+
+	// A stage point pulled onto the picture, in stage px.
+	function vClip(p) {
+		return {
+			x: Math.min(Math.max(p.x, vv.tx), vv.tx + vpicture.w * vv.scale),
+			y: Math.min(Math.max(p.y, vv.ty), vv.ty + vpicture.h * vv.scale),
+		};
+	}
+
+	const unit = (v) => Math.min(1, Math.max(0, v));
 
 	// The selected box's number, comment and 지우기 sit in a sheet at the bottom of the viewer.
 	function vSyncSheet() {
@@ -807,7 +1004,12 @@
 		el.vNum.textContent = String(entry.n);
 		if (vnoted !== entry.mark) {
 			vnoted = entry.mark;
-			el.vNote.value = entry.mark.comment;
+			const text = toolOf(entry.mark) === "text";
+			el.vNote.placeholder = text ? "글자" : "의견";
+			el.vNote.setAttribute("aria-label", el.vNote.placeholder);
+			if (text) el.vNote.maxLength = MARK_TEXT_MAX;
+			else el.vNote.removeAttribute("maxlength");
+			el.vNote.value = noteOf(entry.mark);
 		}
 	}
 
@@ -827,16 +1029,25 @@
 		const entries = vFrameMarks();
 		if (vv.selected && !entries.some((entry) => entry.mark === vv.selected)) vv.selected = null;
 		for (const { mark, n } of entries) {
-			const r = vRect(mark);
+			const g = vShape(mark);
 			if (mark === vv.selected) {
+				const hit = vHit(mark, { x: g.x, y: g.y });
+				const r = hit.rect || { x: Math.min(g.x, g.x2) - 16, y: Math.min(g.y, g.y2) - 16, w: Math.abs(g.x2 - g.x) + 32, h: Math.abs(g.y2 - g.y) + 32 };
+				if (g.tool === "pin") Object.assign(r, { x: g.x - 20, y: g.y - 20, w: 40, h: 40 });
 				vctx.fillStyle = MARK_TINT;
 				vctx.fillRect(r.x, r.y, r.w, r.h);
 			}
-			drawMark(vctx, r.x, r.y, r.w, r.h, n);
+			drawShape(vctx, g, n);
 		}
 		if (vgesture && vgesture.type === "draw") {
-			const b = vBox(vgesture.start, vgesture.cur);
-			drawMark(vctx, b.x, b.y, b.w, b.h, 0);
+			if (vv.tool === "arrow") {
+				const a = vClip(vgesture.start);
+				const b = vClip(vgesture.cur);
+				drawShape(vctx, { tool: "arrow", x: a.x, y: a.y, x2: b.x, y2: b.y }, 0);
+			} else {
+				const b = vBox(vgesture.start, vgesture.cur);
+				drawShape(vctx, { tool: vv.tool, ...b }, 0);
+			}
 		}
 		vSyncSheet();
 	}
@@ -848,8 +1059,11 @@
 		if (!can) vv.drawing = false;
 		el.vDraw.hidden = !can;
 		el.vDraw.setAttribute("aria-pressed", String(vv.drawing));
+		el.vTools.hidden = !vv.drawing;
+		for (const button of el.vTools.querySelectorAll("[data-tool]")) button.setAttribute("aria-pressed", String(button.dataset.tool === vv.tool));
+		el.vUndo.disabled = !undoable();
 		el.vStage.classList.toggle("drawing", vv.drawing);
-		vRender();
+		vLayout();
 	}
 
 	function openViewer(label, source, diagram) {
@@ -897,41 +1111,51 @@
 		let hit = null;
 		let best = Infinity;
 		for (const { mark } of vFrameMarks()) {
-			const r = vRect(mark);
-			if (p.x < r.x - VIEW_HIT_SLOP || p.x > r.x + r.w + VIEW_HIT_SLOP || p.y < r.y - VIEW_HIT_SLOP || p.y > r.y + r.h + VIEW_HIT_SLOP) continue;
-			if (r.w * r.h < best) {
-				best = r.w * r.h;
+			const { d, area } = vHit(mark, p);
+			if (d > VIEW_HIT_SLOP) continue;
+			if (area < best) {
+				best = area;
 				hit = mark;
 			}
 		}
 		vv.selected = hit;
 	}
 
+	// A new viewer mark is selected so its field can be written right away; drawing stays on for the next one.
+	function vAdd(shape) {
+		const mark = { rev: state.rev, tool: vv.tool, frame: vv.label, ...shape, comment: "", img: vsource };
+		vv.selected = mark;
+		addMark(mark);
+		return mark;
+	}
+
 	// A finished drag becomes a mark exactly like an inline one: normalized to the picture, then the same list and mode updates.
 	function vFinishDraw(a, b) {
-		const box = vBox(a, b);
-		if (box.w < MIN_MARK_PX || box.h < MIN_MARK_PX) return null;
 		const w = vpicture.w * vv.scale;
 		const h = vpicture.h * vv.scale;
-		const mark = {
-			rev: state.rev,
-			frame: vv.label,
-			x: (box.x - vv.tx) / w,
-			y: (box.y - vv.ty) / h,
-			w: box.w / w,
-			h: box.h / h,
-			comment: "",
-			img: vsource,
-		};
-		state.marks.push(mark);
-		// one 표시하기 press draws one box; the new box is selected so its comment can be written right away
-		vv.drawing = false;
-		vv.selected = mark;
-		redrawAll();
-		renderMarks();
-		updateMode();
-		draftChanged();
-		return mark;
+		if (vv.tool === "arrow") {
+			const s = vClip(a);
+			const e = vClip(b);
+			if (Math.hypot(e.x - s.x, e.y - s.y) < MIN_ARROW_PX) return null;
+			return vAdd({ x: unit((s.x - vv.tx) / w), y: unit((s.y - vv.ty) / h), x2: unit((e.x - vv.tx) / w), y2: unit((e.y - vv.ty) / h) });
+		}
+		const box = vBox(a, b);
+		if (box.w < MIN_MARK_PX || box.h < MIN_MARK_PX) return null;
+		return vAdd({ x: unit((box.x - vv.tx) / w), y: unit((box.y - vv.ty) / h), w: box.w / w, h: box.h / h });
+	}
+
+	// 번호 and 글자 go where the tap landed, on the picture only.
+	function vPlace(p) {
+		const c = vClip(p);
+		if (c.x !== p.x || c.y !== p.y) return null;
+		const at = { x: unit((p.x - vv.tx) / (vpicture.w * vv.scale)), y: unit((p.y - vv.ty) / (vpicture.h * vv.scale)) };
+		return vAdd(vv.tool === "text" ? { ...at, text: "" } : at);
+	}
+
+	// 되돌리기 takes back the newest mark made on this page that is still there on the open revision.
+	function undoable() {
+		for (let i = made.length - 1; i >= 0; i--) if (made[i].rev === state.rev && state.marks.includes(made[i])) return made[i];
+		return null;
 	}
 
 	function vPinchFrom() {
@@ -951,11 +1175,14 @@
 		vtap = null;
 		// one finger left after a pinch pans; it never starts a box mid-gesture
 		vgesture = vpoints.size ? { type: "pan", last: [...vpoints.values()][0] } : null;
-		const made = !tap && drawing ? vFinishDraw(drawing.start, p) : null;
-		if (tap) vSelectAt(p);
+		let mark = !tap && drawing ? vFinishDraw(drawing.start, p) : null;
+		if (tap) {
+			vSelectAt(p);
+			if (!vv.selected && vv.drawing && canMark() && !DRAG_TOOLS.has(vv.tool)) mark = vPlace(p);
+		}
 		vRender();
-		// with a mouse the keyboard is already there; on a phone the field waits for a tap instead of raising the keyboard
-		if (made && e.pointerType === "mouse") el.vNote.focus({ preventScroll: true });
+		// with a mouse the keyboard is already there; on a phone the field waits for a tap, except for a 글자 mark, which needs its text
+		if (mark && (e.pointerType === "mouse" || toolOf(mark) === "text")) el.vNote.focus({ preventScroll: true });
 	}
 
 	function vZoomAt(x, y, scale, px, py) {
@@ -967,13 +1194,15 @@
 
 	el.vStage.addEventListener("pointerdown", (e) => {
 		if (e.pointerType === "mouse" && e.button !== 0) return;
+		// no compatibility mousedown after a touch: it would focus the viewer and take the keyboard from a new 글자 mark
+		if (e.pointerType !== "mouse") e.preventDefault();
 		if (vpoints.size >= 2) return;
 		el.vStage.setPointerCapture(e.pointerId);
 		const p = vPoint(e);
 		vpoints.set(e.pointerId, p);
 		if (vpoints.size === 1) {
 			vtap = { id: e.pointerId, x: p.x, y: p.y };
-			vgesture = vv.drawing && canMark() ? { type: "draw", start: p, cur: p } : { type: "pan", last: p };
+			vgesture = vv.drawing && canMark() && DRAG_TOOLS.has(vv.tool) ? { type: "draw", start: p, cur: p } : { type: "pan", last: p };
 		} else {
 			// a second finger turns whatever was going on into a pinch
 			vtap = null;
@@ -1019,12 +1248,28 @@
 		vv.drawing = !vv.drawing;
 		syncViewer();
 	});
+	for (const button of el.vTools.querySelectorAll("[data-tool]")) {
+		button.addEventListener("click", () => {
+			vv.tool = button.dataset.tool;
+			syncViewer();
+		});
+	}
+	el.vUndo.addEventListener("click", () => {
+		const mark = undoable();
+		if (!mark) return;
+		if (vv.selected === mark) vv.selected = null;
+		removeMark(mark);
+	});
 	el.vClose.addEventListener("click", () => closeViewer());
 	el.vNote.addEventListener("input", () => {
 		const mark = vv.selected;
 		if (!mark) return;
-		mark.comment = el.vNote.value;
-		if (mark.listNote) mark.listNote.value = mark.comment;
+		setNote(mark, el.vNote.value);
+		if (mark.listNote) mark.listNote.value = noteOf(mark);
+		if (toolOf(mark) === "text") {
+			redrawAll();
+			vRender();
+		}
 		draftChanged();
 	});
 	if (window.visualViewport) {
@@ -1085,7 +1330,7 @@
 	// A row of 이 안이 나온 이유 for the ear: who, then what was said. A revise without a note says nothing.
 	function spokenEvent(ev) {
 		if (ev.type === "feedback") {
-			const marks = (ev.marks || []).map((mark) => mark.comment);
+			const marks = (ev.marks || []).flatMap((mark) => [mark.text, mark.comment]);
 			return spoken("내 의견", ...answerLines(ev), ev.comment, ...marks);
 		}
 		if (ev.type === "reply") return spoken("세션 답", ev.text);
@@ -1309,7 +1554,9 @@
 			if (marks.length) {
 				body += `<div class="crops">${marks
 					.map((mark) => {
-						const caption = `<span class="num">${mark.n}</span>${esc(mark.frame)}${mark.comment ? ` ${esc(mark.comment)}` : ""}`;
+						const tool = TOOL_LABELS[toolOf(mark)] || "";
+						const text = mark.text ? ` "${esc(mark.text)}"` : "";
+						const caption = `<span class="num">${mark.n}</span>${esc(mark.frame)} · ${tool}${text}${mark.comment ? ` ${esc(mark.comment)}` : ""}`;
 						const picture = mark.crop ? `<img alt="표시 ${mark.n}" src="${cropUrl(mark.crop)}">` : "";
 						return `<figure>${picture}<figcaption>${caption}</figcaption></figure>`;
 					})
@@ -1451,7 +1698,7 @@
 			comment: el.comment.value,
 			answers: { ...state.answers },
 			answerTexts: { ...state.answerTexts },
-			marks: state.marks.map((m) => ({ rev: m.rev, frame: m.frame, x: m.x, y: m.y, w: m.w, h: m.h, comment: m.comment })),
+			marks: state.marks.map((m) => ({ rev: m.rev, ...markData(m), comment: m.comment })),
 		};
 	}
 
@@ -1569,7 +1816,7 @@
 	function applyDraft(draft) {
 		state.marks = (draft.marks || [])
 			.filter((m) => state.revs.some((r) => r.n === m.rev))
-			.map((m) => ({ rev: m.rev, frame: m.frame, x: m.x, y: m.y, w: m.w, h: m.h, comment: m.comment || "", img: null }));
+			.map((m) => ({ rev: m.rev, ...markData(m), comment: m.comment || "", img: null }));
 		state.answers = { ...(draft.answers || {}) };
 		state.answerTexts = { ...(draft.answerTexts || {}) };
 		el.comment.value = draft.comment || "";
@@ -1669,8 +1916,20 @@
 			setBusy(false);
 			return;
 		}
+		const shown = visibleMarks();
+		const blank = shown.find((m) => toolOf(m) === "text" && !String(m.text || "").trim());
+		if (blank) {
+			setStatus("글자 칸이 비어 있습니다.");
+			if (blank.listNote) blank.listNote.focus();
+			setBusy(false);
+			return;
+		}
 		const comment = el.comment.value.trim();
-		const marks = visibleMarks().map((m, i) => ({ n: i + 1, frame: m.frame, x: m.x, y: m.y, w: m.w, h: m.h, comment: m.comment || null, crop: m.crop || null }));
+		// crops are made again here: a 글자 mark's picture holds its text as it is now
+		const marks = shown.map((m, i) => ({ n: i + 1, ...markData(m), comment: m.comment || null, crop: cropOf(m, i + 1) }));
+		const views = [...new Set(shown.map((m) => m.frame))]
+			.map((frame) => ({ frame, png: frameView(shown.map((mark, i) => ({ mark, n: i + 1 })).filter((entry) => entry.mark.frame === frame)) }))
+			.filter((view) => view.png);
 		if (verdict === "change" && !Object.keys(answers).length && !comment && !marks.length) {
 			setStatus("고른 것이나 의견이 없습니다.");
 			setBusy(false);
@@ -1689,7 +1948,7 @@
 			const res = await fetch(route, {
 				method: "POST",
 				headers,
-				body: JSON.stringify({ rev: state.rev, verdict, answers, answerTexts, comment: comment || null, marks, draftBase: state.draft.v }),
+				body: JSON.stringify({ rev: state.rev, verdict, answers, answerTexts, comment: comment || null, marks, views, draftBase: state.draft.v }),
 			});
 			if (res.ok) {
 				// the server cleared what this send carried from its draft, if no other tab or device saved since; this tab's copy goes

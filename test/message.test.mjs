@@ -61,8 +61,8 @@ test("change verdict maps answers to question text and option labels, marks carr
 			answers: { q1: "top", q2: "dark" },
 			comment: "상단 메뉴로 바꿔주세요",
 			marks: [
-				{ n: 1, frame: "메인", comment: "버튼이 작아요", crop: "crops/000009-1.png" },
-				{ n: 2, frame: "상세", comment: "여백이 좁아요", crop: "crops/000009-2.png" },
+				{ n: 1, frame: "메인", x: 0.1, y: 0.2, w: 0.3, h: 0.1, comment: "버튼이 작아요", crop: "crops/000009-1.png" },
+				{ n: 2, tool: "box", frame: "상세", x: 0, y: 0.5, w: 1, h: 0.25, comment: "여백이 좁아요", crop: "crops/000009-2.png" },
 			],
 		},
 		url: URL,
@@ -76,8 +76,8 @@ test("change verdict maps answers to question text and option labels, marks carr
 			"판단: 재요청",
 			"답: 레이아웃은? -> 상단 메뉴; 테마는? -> 다크",
 			"전체 의견: 상단 메뉴로 바꿔주세요",
-			`표시 1 (메인): 버튼이 작아요 | 그림: ${CROPS}/crops/000009-1.png`,
-			`표시 2 (상세): 여백이 좁아요 | 그림: ${CROPS}/crops/000009-2.png`,
+			`표시 1 (메인) 네모 x 10-40%, y 20-30%: 버튼이 작아요 | 그림: ${CROPS}/crops/000009-1.png`,
+			`표시 2 (상세) 네모 x 0-100%, y 50-75%: 여백이 좁아요 | 그림: ${CROPS}/crops/000009-2.png`,
 			"현재 안은 3안입니다 (이 의견은 2안 기준)",
 			`보기: ${URL}`,
 			`처리: ${CLI} show 240101-abcd 로 전체를 읽고 ${CLI} revise 로 수정안을 올리세요. 재요청은 승인이 아닙니다: 확정하거나 작업을 시작하지 마세요.`,
@@ -156,14 +156,51 @@ test("a mark without a crop omits the picture segment", () => {
 			verdict: "change",
 			answers: {},
 			comment: "",
-			marks: [{ n: 1, frame: "메인", comment: "여기를 봐주세요", crop: null }],
+			marks: [{ n: 1, frame: "메인", x: 0.5, y: 0.5, w: 0.1, h: 0.1, comment: "여기를 봐주세요", crop: null }],
 		},
 		url: URL,
 		cropDir: CROPS,
 		cli: CLI,
 	});
-	assert.ok(text.includes("표시 1 (메인): 여기를 봐주세요"), text);
+	assert.ok(text.includes("표시 1 (메인) 네모 x 50-60%, y 50-60%: 여기를 봐주세요"), text);
 	assert.equal(text.includes("그림:"), false);
+});
+
+test("each drawing tool reads as its label and its place in percent, and each view as one whole-frame line", () => {
+	const text = feedbackMessage({
+		summary,
+		board,
+		event: {
+			seq: 11,
+			rev: 3,
+			verdict: "change",
+			answers: {},
+			comment: "",
+			marks: [
+				{ n: 1, tool: "ellipse", frame: "메인", x: 0.05, y: 0.1, w: 0.2, h: 0.05, comment: "이 단어", crop: "crops/000011-1.png" },
+				{ n: 2, tool: "arrow", frame: "메인", x: 0.3, y: 0.4, x2: 0.7, y2: 0.45, comment: "A를 B로 옮기기", crop: null },
+				{ n: 3, tool: "pin", frame: "상세", x: 0.125, y: 0.875, comment: null, crop: null },
+				{ n: 4, tool: "text", frame: "상세", x: 0.5, y: 0.5, text: "여기 \"B\"", comment: null, crop: null },
+			],
+			views: [
+				{ frame: "메인", image: "crops/000011-v1.png", marks: [1, 2] },
+				{ frame: "상세", image: "crops/000011-v2.png", marks: [3, 4] },
+			],
+		},
+		url: "",
+		cropDir: CROPS,
+		cli: CLI,
+	});
+	const lines = text.split("\n");
+	const at = lines.indexOf("판단: 재요청") + 1;
+	assert.deepEqual(lines.slice(at, at + 6), [
+		`표시 1 (메인) 동그라미 x 5-25%, y 10-15%: 이 단어 | 그림: ${CROPS}/crops/000011-1.png`,
+		"표시 2 (메인) 화살표 (30%, 40%) -> (70%, 45%): A를 B로 옮기기",
+		"표시 3 (상세) 번호 (13%, 88%)",
+		'표시 4 (상세) 글자 "여기 \\"B\\"" (50%, 50%)',
+		`전체 그림 (메인, 표시 1, 2): ${CROPS}/crops/000011-v1.png`,
+		`전체 그림 (상세, 표시 3, 4): ${CROPS}/crops/000011-v2.png`,
+	]);
 });
 
 test("the 처리 line embeds the given cli prefix verbatim", () => {
