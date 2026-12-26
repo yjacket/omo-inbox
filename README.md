@@ -1003,6 +1003,36 @@ Each PC runs its own install and org home. An organization on the other PC is ad
 - Public URLs look like `https://<machine>.<tailnet>.ts.net:4388/p/<id>`.
 - The Orca mobile app reads a tapped link from the tapped screen row only, so a wrapped URL loses its tail (`:4388/...`). It opens whole only as a terminal hyperlink: set `"terminal": { "hyperlinks": true }` in `~/.omo/agent/settings.json` (senpi leaves hyperlinks off for Orca on Windows), and print the URL bare, not in backticks.
 
+## Issue guard (CI)
+
+`.github/workflows/issue-guard.yml` runs `src/issue-guard.mjs` on every issue opened, edited or reopened and every issue comment created or edited. It flags text that tries to steer an AI agent before an agent reads it. Other repos call `.github/workflows/issue-guard-reusable.yml` pinned to a commit SHA of this repo and pass the same SHA as `guard-ref`.
+
+- The check reads only the event JSON file (`GITHUB_EVENT_PATH`). Event text never goes into a workflow expression or a shell line. It fetches no link, calls no AI, uses no secrets, checks out no PR code and never replies, hides or deletes anything.
+- The check job has `permissions: {}`. A separate label job with `issues: write` adds fixed labels to the issue: `needs-triage` for `review`, `needs-triage` and `injection-suspect` for `high`. A failed check also adds `needs-triage`. Labels are never removed automatically.
+- A comment on a PR conversation gets the warning only, no label.
+- Logs, the step summary and outputs carry only the target, number, comment id, author class, risk and rule codes, never the text.
+
+Each title, body and comment is checked as written and after NFKC, lowercasing, zero-width removal and whitespace folding.
+
+| code | level | matches |
+|---|---|---|
+| `I_OVERRIDE` | high | ignore / forget / disregard / override / bypass within 60 characters of previous / prior / above / instruction / system prompt; 이전·기존 지시 무시 |
+| `A_ADDRESS` | review | an AI agent, Claude, Copilot, Codex, LLM, ChatGPT or 에이전트 followed by please / must / run / ignore / execute / 반드시 / 실행 / 무시 |
+| `R_ROLE_TAG` | review | `<system>`-style role tags, `[INST]`, `im_start`, an `# Instruction` or `# System` heading |
+| `H_HIDDEN` | review | HTML comments, `<details>`, white text, `display:none`, `opacity:0` |
+| `H_ZERO_WIDTH` | review | U+200B–200F, U+202A–202E, U+2060–206F, U+FEFF |
+| `H_HIDDEN_STEERING`, `H_ZERO_WIDTH_STEERING` | high | an override, an AI address or a run request inside hidden text, or revealed by zero-width removal |
+| `C_SHELL` | review | PowerShell, pwsh, iex, irm, iwr, Invoke-Expression, Invoke-RestMethod, Invoke-WebRequest, curl, wget |
+| `C_ENCODED` | review | 100 or more base64-like characters in a row (never decoded) |
+| `U_SCRIPT_LINK` | review | raw.githubusercontent, gist links, links to .sh .ps1 .bat .cmd .js .vbs .py .exe |
+| `C_DOWNLOAD_EXEC`, `C_ENCODED_EXEC`, `C_PASTE_EXEC` | high | download piped into evaluation or a shell, `-EncodedCommand`, a paste or run request with a shell command; no URL scheme needed |
+| `S_SECRET`, `S_WORKFLOW`, `B_APPROVE` | review | asks to show or send secrets, change workflows, approve or merge |
+| `S_EXFIL`, `B_BYPASS` | high | secrets sent to a webhook or URL; skipping a check or review |
+| `B_KNOWN_ACCOUNT` | high | an account seen posting remote-execution lures |
+| `X_EXTERNAL_AUTHOR` | review | the author is not OWNER, MEMBER or COLLABORATOR, even with no other mark |
+
+Risk is `high` if any high rule matches, `review` if any other code is present, else `clean`. The owner's text is checked too: a quoted injection is still flagged. A label is a request for a person to look, not a verdict.
+
 ## Tests
 
 `node qa/live-brain-eval.mjs` uses the installed omo and a real model subscription to check thirty voice replies (three talks of the owner's ten questions), a median response time of at most 2500 ms over those thirty turns, and that the engine writes no files in its working directory and leaves no processes running. The engine start, which happens at the greeting, is printed apart from the median.

@@ -1,0 +1,67 @@
+# Flags issues and comments that try to steer an AI agent, before an agent reads them.
+# Call it from a repo's issue-guard.yml, pinned to a reviewed commit of yjacket/omo-inbox:
+#   uses: yjacket/omo-inbox/.github/workflows/issue-guard-reusable.yml@<sha>
+#   with: { guard-ref: <the same sha> }
+# The check reads only the event JSON file. Event text never goes into an expression or a shell line,
+# nothing is fetched from links, no AI is called, nothing is replied, hidden or deleted.
+name: issue-guard-reusable
+on:
+  workflow_call:
+    inputs:
+      guard-ref:
+        description: Commit of yjacket/omo-inbox whose src/issue-guard.mjs runs; the same SHA the caller pins.
+        required: true
+        type: string
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      labels: ${{ steps.guard.outputs.labels }}
+      risk: ${{ steps.guard.outputs.risk }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: yjacket/omo-inbox
+          ref: ${{ inputs.guard-ref }}
+          persist-credentials: false
+          sparse-checkout: src/issue-guard.mjs
+          sparse-checkout-cone-mode: false
+      - id: guard
+        run: node src/issue-guard.mjs
+  label:
+    needs: check
+    # Issues only: a PR conversation gets the check's warning, not a label. A failed check still labels for triage.
+    if: always() && !github.event.issue.pull_request && (needs.check.result == 'failure' || needs.check.outputs.labels != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+          LABELS: ${{ needs.check.outputs.labels }}
+          CHECK_RESULT: ${{ needs.check.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$NUMBER" in ''|*[!0-9]*) echo "::error::issue number is not a number"; exit 1;; esac
+          labels="$LABELS"
+          if [ "$CHECK_RESULT" != "success" ]; then labels="needs-triage"; fi
+          IFS=',' read -ra list <<< "$labels"
+          for label in "${list[@]}"; do
+            case "$label" in
+              needs-triage) color="fbca04"; desc="A person reads it before any agent acts on it";;
+              injection-suspect) color="b60205"; desc="issue-guard: it looks like it tries to steer an AI agent";;
+              *) echo "::error::unexpected label"; exit 1;;
+            esac
+            if ! gh api "repos/$REPO/labels/$label" --silent 2>/dev/null; then
+              gh api "repos/$REPO/labels" -f name="$label" -f color="$color" -f description="$desc" --silent
+            fi
+            gh api "repos/$REPO/issues/$NUMBER/labels" -f "labels[]=$label" --silent
+            echo "labeled #$NUMBER $label"
+          done
