@@ -1,12 +1,18 @@
 const cropJoin = (dir, file) => (!dir ? file : dir.endsWith("/") ? `${dir}${file}` : `${dir}/${file}`);
 
-const answerLine = (board, answers) => {
+// `custom` is every question's 직접 입력 option; its typed text is the answer.
+export const answerLabel = (question, value, text) => {
+	if (value === "custom" && typeof text === "string") return `직접 입력: ${text}`;
+	const option = question?.options?.find((o) => o.value === value);
+	return option ? option.label : value;
+};
+
+const answerLine = (board, answers, texts) => {
 	const questions = Array.isArray(board?.questions) ? board.questions : [];
 	return Object.entries(answers ?? {})
 		.map(([qid, value]) => {
 			const question = questions.find((q) => q.id === qid);
-			const option = question?.options?.find((o) => o.value === value);
-			return `${question ? question.text : qid} -> ${option ? option.label : value}`;
+			return `${question ? question.text : qid} -> ${answerLabel(question, value, texts?.[qid])}`;
 		})
 		.join("; ");
 };
@@ -20,7 +26,7 @@ export function feedbackMessage({ summary, board, event, url, cropDir, cli }) {
 		`[omo-inbox] 의견이 왔습니다: ${summary.title} (${summary.id}, ${revLabel(summary, event.rev)}, #${event.seq})`,
 		`판단: ${verdictLabel(event.verdict)}`,
 	];
-	const answers = answerLine(board, event.answers);
+	const answers = answerLine(board, event.answers, event.answerTexts);
 	if (answers) lines.push(`답: ${answers}`);
 	if (event.comment) lines.push(`전체 의견: ${event.comment}`);
 	for (const mark of event.marks ?? []) {

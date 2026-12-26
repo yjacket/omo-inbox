@@ -14,6 +14,28 @@ const MAX_DRAFT_TEXT = 100_000;
 const MAX_DRAFT_ANSWERS = 100;
 const MAX_ANSWER_ID = 200;
 const MAX_ANSWER_VALUE = 1000;
+// Every question's `직접 입력` option (README "Board schema"); its answer's text sits in `answerTexts` under the question id.
+const CUSTOM_VALUE = "custom";
+const MAX_CUSTOM_TEXT = 2000;
+
+const isPlainObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+// The typed texts of the `custom` answers, trimmed; anything else in answerTexts is an error.
+function customTexts(answers, answerTexts) {
+	if (answerTexts == null) answerTexts = {};
+	if (!isPlainObject(answerTexts)) throw fail("bad_input", "answerTexts");
+	const texts = {};
+	for (const [qid, value] of Object.entries(answers || {})) {
+		if (value !== CUSTOM_VALUE) continue;
+		const text = typeof answerTexts[qid] === "string" ? answerTexts[qid].trim() : "";
+		if (!text || text.length > MAX_CUSTOM_TEXT) throw fail("bad_input", `answerTexts.${qid}: 1 to ${MAX_CUSTOM_TEXT} characters`);
+		texts[qid] = text;
+	}
+	for (const qid of Object.keys(answerTexts)) {
+		if (!(qid in texts)) throw fail("bad_input", `answerTexts.${qid.slice(0, MAX_ANSWER_ID)}: no ${CUSTOM_VALUE} answer`);
+	}
+	return texts;
+}
 
 function fail(code, message, extra) {
 	const error = new Error(message);
@@ -381,7 +403,7 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 
 	// draftBase: the draft version the sending page was built on. The draft is cleared only when it still is that version;
 	// a newer one holds another tab's or device's unsent work and stays.
-	function feedback(id, { rev, verdict, answers = {}, comment = null, marks = [], draftBase, via = "local", client = "127.0.0.1", ua = "" } = {}) {
+	function feedback(id, { rev, verdict, answers = {}, answerTexts = {}, comment = null, marks = [], draftBase, via = "local", client = "127.0.0.1", ua = "" } = {}) {
 		const entry = openEntry(id);
 		if (!existingRevs(entry).includes(rev)) throw fail("bad_rev", `no such revision: ${rev}`);
 		const board = readJson(path.join(entry.dir, "revs", String(rev), "board.json")) || {};
@@ -395,8 +417,9 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		if (verdict === "ack" && Object.keys(answers || {}).length > 0) throw fail("bad_input", "answers");
 		for (const [qid, value] of Object.entries(answers || {})) {
 			if (!questions.has(qid)) throw fail("bad_input", `answers: unknown question ${qid}`);
-			if (!questions.get(qid).has(value)) throw fail("bad_input", `answers.${qid}: unknown option value`);
+			if (value !== CUSTOM_VALUE && !questions.get(qid).has(value)) throw fail("bad_input", `answers.${qid}: unknown option value`);
 		}
+		const texts = customTexts(answers, answerTexts);
 		if (!Array.isArray(marks)) throw fail("bad_input", "marks must be an array");
 		if (marks.length > MAX_MARKS) throw fail("bad_input", `marks: at most ${MAX_MARKS}`);
 		const prepared = marks.map((mark, index) => prepareMark(mark, index, frames));
@@ -422,6 +445,7 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 			rev,
 			verdict,
 			answers: answers || {},
+			...(Object.keys(texts).length ? { answerTexts: texts } : {}),
 			comment: comment ?? null,
 			marks: storedMarks,
 			via,
@@ -454,7 +478,7 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		return readDraft(getEntry(id));
 	}
 
-	function saveDraft(id, { base, rev, comment = null, answers = {}, marks = [] } = {}) {
+	function saveDraft(id, { base, rev, comment = null, answers = {}, answerTexts = {}, marks = [] } = {}) {
 		const entry = openEntry(id);
 		const revs = existingRevs(entry);
 		if (!revs.includes(rev)) throw fail("bad_rev", `no such revision: ${rev}`);
@@ -463,6 +487,11 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		if (Object.keys(answers).length > MAX_DRAFT_ANSWERS) throw fail("bad_input", "answers");
 		for (const [qid, value] of Object.entries(answers)) {
 			if (qid.length > MAX_ANSWER_ID || typeof value !== "string" || value.length > MAX_ANSWER_VALUE) throw fail("bad_input", `answers.${qid.slice(0, MAX_ANSWER_ID)}`);
+		}
+		// A draft keeps a half-typed text as it is, even an empty one; only a send needs the text.
+		if (!isPlainObject(answerTexts) || Object.keys(answerTexts).length > MAX_DRAFT_ANSWERS) throw fail("bad_input", "answerTexts");
+		for (const [qid, text] of Object.entries(answerTexts)) {
+			if (qid.length > MAX_ANSWER_ID || typeof text !== "string" || text.length > MAX_CUSTOM_TEXT) throw fail("bad_input", `answerTexts.${qid.slice(0, MAX_ANSWER_ID)}`);
 		}
 		if (!Array.isArray(marks) || marks.length > MAX_MARKS) throw fail("bad_input", "marks");
 		const framesOf = new Map();
@@ -476,7 +505,7 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		});
 		const current = readDraft(entry);
 		if (base !== current.v) throw fail("conflict", "the draft changed since this save began", { draft: current });
-		const next = { v: current.v + 1, rev, at: now().toISOString(), comment, answers, marks: kept };
+		const next = { v: current.v + 1, rev, at: now().toISOString(), comment, answers, answerTexts, marks: kept };
 		writeJson(draftFile(entry), next);
 		return next;
 	}
@@ -486,7 +515,7 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		const current = readDraft(entry);
 		if (!current.v || base !== current.v) return false;
 		const marks = (current.marks || []).filter((mark) => mark.rev !== rev);
-		writeJson(draftFile(entry), { ...current, v: current.v + 1, at: now().toISOString(), comment: null, answers: {}, marks });
+		writeJson(draftFile(entry), { ...current, v: current.v + 1, at: now().toISOString(), comment: null, answers: {}, answerTexts: {}, marks });
 		return true;
 	}
 

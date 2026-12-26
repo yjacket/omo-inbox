@@ -85,6 +85,18 @@ test("change verdict maps answers to question text and option labels, marks carr
 	);
 });
 
+test("a 직접 입력 answer reads as its typed text next to the picked options", () => {
+	const text = feedbackMessage({
+		summary,
+		board,
+		event: { seq: 5, rev: 3, verdict: "approve", answers: { q1: "custom", q2: "dark" }, answerTexts: { q1: "사이드바를 접어 둔다" }, comment: "", marks: [] },
+		url: URL,
+		cropDir: CROPS,
+		cli: CLI,
+	});
+	assert.equal(text.split("\n")[2], "답: 레이아웃은? -> 직접 입력: 사이드바를 접어 둔다; 테마는? -> 다크");
+});
+
 test("unknown answer ids and unknown option values print raw", () => {
 	const text = feedbackMessage({
 		summary,

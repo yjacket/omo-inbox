@@ -17,6 +17,8 @@ const SECTION_KEYS = new Set(["title", "desc", "cards"]);
 const CARD_KEYS = new Set(["badge", "title", "layout", "diagram", "gray", "note", "say", "frames"]);
 const QUESTION_KEYS = new Set(["id", "text", "help", "options"]);
 const OPTION_KEYS = new Set(["value", "label", "rec", "why"]);
+// The page adds `직접 입력` after every question's options under this value, so no author option may take it.
+const CUSTOM_VALUE = "custom";
 
 function isPlainObject(value) {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -237,6 +239,8 @@ function validateOption(option, prefix, values, errors) {
 	pushUnknownKeys(option, OPTION_KEYS, prefix, errors);
 	if (typeof option.value !== "string" || !OPTION_VALUE.test(option.value)) {
 		errors.push(`${prefix}.value: must match ${OPTION_VALUE}`);
+	} else if (option.value === CUSTOM_VALUE) {
+		errors.push(`${prefix}.value: "${CUSTOM_VALUE}" is reserved for the 직접 입력 option every question gets`);
 	} else if (values.has(option.value)) {
 		errors.push(`${prefix}.value: duplicate value "${option.value}"`);
 	} else {

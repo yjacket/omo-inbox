@@ -26,6 +26,10 @@
 		"",
 	];
 	const PROMPT_LEAD = "\n\n[도식 원본 - 그림은 Review에 있고 여기는 글로 된 원본]";
+	// Every question ends with 직접 입력 under this reserved value (README "Board schema"); its text goes in answerTexts.
+	const CUSTOM = "custom";
+	const CUSTOM_LABEL = "직접 입력";
+	const CUSTOM_MAX = 2000;
 	// The draft is saved this long after the last change, and retried this long after a failed save.
 	const DRAFT_SAVE_MS = 700;
 	const DRAFT_RETRY_MS = 5000;
@@ -116,6 +120,8 @@
 		marks: [],
 		// Picked options by question id; kept across revision tabs and saved with the draft.
 		answers: {},
+		// What was typed under each question's 직접 입력 (value CUSTOM), by question id; saved with the draft too.
+		answerTexts: {},
 		// v: the server draft version this page builds on; rev: the revision the form is written for; edits counts changes so a
 		// save knows whether the page moved on while it was in flight; remote: the newer draft a conflicting save got back.
 		draft: { v: 0, rev: 0, edits: 0, dirty: false, saving: false, pending: null, status: "", remote: null, timer: null },
@@ -295,7 +301,7 @@
 		const formHasContent = typed || marks.length > 0 || anyChecked();
 
 		el.decideCard.hidden = state.closed && !formHasContent;
-		for (const input of el.questions.querySelectorAll("input")) input.disabled = !inputsOn;
+		for (const input of el.questions.querySelectorAll("input,textarea")) input.disabled = !inputsOn;
 		el.commentWrap.hidden = !inputsOn && !(state.closed && typed);
 		el.comment.disabled = !inputsOn;
 		el.sendRow.hidden = !inputsOn;
@@ -1114,6 +1120,7 @@
 			q.options.forEach((o, oi) => {
 				parts.push({ text: spoken(`${oi + 1}번, ${o.label}${o.rec ? ", 추천" : ""}`, o.why), node: el.decideCard });
 			});
+			parts.push({ text: spoken(`${q.options.length + 1}번, ${CUSTOM_LABEL}`), node: el.decideCard });
 		});
 		parts.push({ text: "여기까지입니다.", node: null });
 		return parts;
@@ -1214,22 +1221,61 @@
 		for (const q of isReport() ? [] : board.questions || []) {
 			const node = document.createElement("div");
 			node.className = "q";
-			const options = (q.options || [])
-				.map(
-					(o) =>
-						`<label><input type="radio" name="q_${esc(q.id)}" value="${esc(o.value)}"><span>${esc(o.label)}` +
-						`${o.rec ? ' <span class="rec">추천</span>' : ""}</span>${o.why ? `<span class="why">${esc(o.why)}</span>` : ""}</label>`,
-				)
-				.join("");
-			node.innerHTML = `<b>${esc(q.text)}</b>${q.help ? `<p class="qhelp">${esc(q.help)}</p>` : ""}<div class="opts">${options}</div>`;
+			node.innerHTML = questionHtml(q);
 			el.questions.appendChild(node);
 		}
 		checkAnswers();
 		el.comment.placeholder = board.commentPlaceholder || "전체 의견";
 	}
 
+	// The author's options, then 직접 입력 with its text field, hidden until that option is picked.
+	function questionHtml(q) {
+		const name = `q_${esc(q.id)}`;
+		const options = (q.options || [])
+			.map(
+				(o) =>
+					`<label><input type="radio" name="${name}" value="${esc(o.value)}"><span>${esc(o.label)}` +
+					`${o.rec ? ' <span class="rec">추천</span>' : ""}</span>${o.why ? `<span class="why">${esc(o.why)}</span>` : ""}</label>`,
+			)
+			.join("");
+		const custom = `<label><input type="radio" name="${name}" value="${CUSTOM}"><span>${CUSTOM_LABEL}</span></label>`;
+		const field =
+			`<textarea class="custom-text" data-custom="${esc(q.id)}" maxlength="${CUSTOM_MAX}" rows="2" hidden ` +
+			`aria-label="${esc(q.text)} ${CUSTOM_LABEL}" placeholder="${CUSTOM_LABEL}"></textarea>`;
+		return `<b>${esc(q.text)}</b>${q.help ? `<p class="qhelp">${esc(q.help)}</p>` : ""}<div class="opts">${options}${custom}</div>${field}`;
+	}
+
 	function checkAnswers() {
 		for (const input of el.questions.querySelectorAll("input")) input.checked = state.answers[input.name.slice(2)] === input.value;
+		for (const field of el.questions.querySelectorAll("textarea[data-custom]")) {
+			const qid = field.dataset.custom;
+			field.value = state.answerTexts[qid] || "";
+			field.hidden = state.answers[qid] !== CUSTOM;
+		}
+	}
+
+	// The answers a send carries. A picked 직접 입력 needs its text: `empty` names the first field left blank.
+	function pickedAnswers(questions, root) {
+		const answers = {};
+		const answerTexts = {};
+		let empty = null;
+		for (const q of questions) {
+			const picked = root.querySelector(`input[name="q_${q.id}"]:checked`);
+			if (!picked) continue;
+			if (picked.value !== CUSTOM) {
+				answers[q.id] = picked.value;
+				continue;
+			}
+			const field = root.querySelector(`textarea[data-custom="${q.id}"]`);
+			const text = field ? field.value.trim() : "";
+			if (!text) {
+				empty = empty || q.id;
+				continue;
+			}
+			answers[q.id] = CUSTOM;
+			answerTexts[q.id] = text;
+		}
+		return { answers, answerTexts, empty };
 	}
 
 	// ---------- conversation ----------
@@ -1237,10 +1283,12 @@
 	function answerLines(ev) {
 		const board = state.boards[ev.rev] || {};
 		const questions = board.questions || [];
+		const texts = ev.answerTexts || {};
 		return Object.entries(ev.answers || {}).map(([qid, value]) => {
 			const question = questions.find((q) => q.id === qid);
 			const option = question && (question.options || []).find((o) => o.value === value);
-			return `${question ? question.text : qid}: ${option ? option.label : value}`;
+			const label = value === CUSTOM && typeof texts[qid] === "string" ? `${CUSTOM_LABEL}: ${texts[qid]}` : option ? option.label : value;
+			return `${question ? question.text : qid}: ${label}`;
 		});
 	}
 
@@ -1403,6 +1451,7 @@
 			rev: state.draft.rev || state.rev,
 			comment: el.comment.value,
 			answers: { ...state.answers },
+			answerTexts: { ...state.answerTexts },
 			marks: state.marks.map((m) => ({ rev: m.rev, frame: m.frame, x: m.x, y: m.y, w: m.w, h: m.h, comment: m.comment })),
 		};
 	}
@@ -1523,6 +1572,7 @@
 			.filter((m) => state.revs.some((r) => r.n === m.rev))
 			.map((m) => ({ rev: m.rev, frame: m.frame, x: m.x, y: m.y, w: m.w, h: m.h, comment: m.comment || "", img: null }));
 		state.answers = { ...(draft.answers || {}) };
+		state.answerTexts = { ...(draft.answerTexts || {}) };
 		el.comment.value = draft.comment || "";
 		state.draft.rev = draft.rev || 0;
 		checkAnswers();
@@ -1613,10 +1663,12 @@
 		if (!canMark() || el.sendBtn.disabled) return;
 		setBusy(true);
 		const board = state.boards[state.rev] || {};
-		const answers = {};
-		for (const q of board.questions || []) {
-			const picked = el.questions.querySelector(`input[name="q_${q.id}"]:checked`);
-			if (picked) answers[q.id] = picked.value;
+		const { answers, answerTexts, empty } = pickedAnswers(board.questions || [], el.questions);
+		if (empty) {
+			setStatus(`${CUSTOM_LABEL} 칸이 비어 있습니다.`);
+			el.questions.querySelector(`textarea[data-custom="${empty}"]`).focus();
+			setBusy(false);
+			return;
 		}
 		const comment = el.comment.value.trim();
 		const marks = visibleMarks().map((m, i) => ({ n: i + 1, frame: m.frame, x: m.x, y: m.y, w: m.w, h: m.h, comment: m.comment || null, crop: m.crop || null }));
@@ -1638,7 +1690,7 @@
 			const res = await fetch(route, {
 				method: "POST",
 				headers,
-				body: JSON.stringify({ rev: state.rev, verdict, answers, comment: comment || null, marks, draftBase: state.draft.v }),
+				body: JSON.stringify({ rev: state.rev, verdict, answers, answerTexts, comment: comment || null, marks, draftBase: state.draft.v }),
 			});
 			if (res.ok) {
 				// the server cleared what this send carried from its draft, if no other tab or device saved since; this tab's copy goes
@@ -1919,7 +1971,25 @@
 	el.questions.addEventListener("change", (e) => {
 		const input = e.target;
 		if (!input || input.type !== "radio") return;
-		state.answers[input.name.slice(2)] = input.value;
+		const qid = input.name.slice(2);
+		state.answers[qid] = input.value;
+		const field = input.closest(".q").querySelector("textarea[data-custom]");
+		field.hidden = input.value !== CUSTOM;
+		// A tap on 직접 입력 goes on into its field; arrow keys stay in the options, and Tab reaches the field next.
+		if (input.value === CUSTOM && pointerPick) field.focus();
+		draftChanged();
+	});
+	let pointerPick = false;
+	el.questions.addEventListener("pointerdown", () => {
+		pointerPick = true;
+	});
+	el.questions.addEventListener("keydown", () => {
+		pointerPick = false;
+	});
+	el.questions.addEventListener("input", (e) => {
+		const field = e.target;
+		if (!field || !field.dataset || !field.dataset.custom) return;
+		state.answerTexts[field.dataset.custom] = field.value;
 		draftChanged();
 	});
 	// Leaving with changes the server has not confirmed: send them on the way out and let the browser ask.

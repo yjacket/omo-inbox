@@ -1812,7 +1812,7 @@ export function createServer({
 			}
 			if (action === "draft") {
 				if (!guard(res, access, "feedback")) return;
-				const saved = store.saveDraft(id, { base: body.base, rev: body.rev, comment: body.comment ?? null, answers: body.answers ?? {}, marks: body.marks ?? [] });
+				const saved = store.saveDraft(id, { base: body.base, rev: body.rev, comment: body.comment ?? null, answers: body.answers ?? {}, answerTexts: body.answerTexts ?? {}, marks: body.marks ?? [] });
 				return sendJson(res, 200, { v: saved.v, at: saved.at });
 			}
 			if (action === "revise") {
@@ -1906,6 +1906,7 @@ export function createServer({
 			rev: body.rev,
 			verdict: body.verdict,
 			answers: body.answers,
+			answerTexts: body.answerTexts ?? {},
 			comment: body.comment ?? null,
 			marks: body.marks ?? [],
 			draftBase: body.draftBase,
