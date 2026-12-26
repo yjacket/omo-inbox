@@ -532,11 +532,29 @@ export function createInbox(pi, deps = {}) {
 		return open ? info : null;
 	}
 
+	/** A setup holding setup.lock (live pid, under 10 minutes old, as install judges it) is replacing the app and starts the server itself. */
+	async function setupRunning() {
+		let lock;
+		try {
+			lock = JSON.parse(String(await fsImpl.readFile(path.join(home, "setup.lock"), "utf8")));
+		} catch {
+			return false;
+		}
+		if (!Number.isInteger(lock?.pid) || lock.pid <= 0 || !Number.isFinite(lock?.startedMs) || now() - lock.startedMs >= 10 * 60_000) return false;
+		try {
+			process.kill(lock.pid, 0);
+			return true;
+		} catch (error) {
+			return error?.code === "EPERM";
+		}
+	}
+
 	/** The CLI launches the server outside this session's job (WMI on Windows); at most one attempt per 120 s. */
 	const ensureServer = safe("ensure", async () => {
 		// A package install that has not finished setup has no app yet; setup starts the server itself.
 		if (await exists(path.join(home, "disabled")) || (packageMode && !(await exists(path.join(home, "app", "bin", "inbox.mjs"))))) return;
 		if (now() - lastSpawnAt < SPAWN_COOLDOWN_MS) return;
+		if (await setupRunning()) return;
 		const running = await serverRunning();
 		if (running) {
 			await log(`ensure: server pid ${running.pid} still holds port ${running.port}; not starting another`);

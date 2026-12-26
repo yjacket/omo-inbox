@@ -545,6 +545,24 @@ test("a timed-out server whose server.json pid is alive and whose port accepts c
 	}
 });
 
+// #60: a setup in progress is replacing <home>/app; a second server started from it would race setup's own.
+test("no server is started while a live setup holds setup.lock, and one is once the lock is stale", async () => {
+	const s = setup({ fetchThrows: true });
+	try {
+		const lock = path.join(s.home, "setup.lock");
+		writeFileSync(lock, JSON.stringify({ pid: process.pid, startedMs: s.advance(0) }));
+		await s.pi.emit("session_start", s.ctx);
+		assert.deepEqual(s.statuses.at(-1), ["omo-inbox", "Inbox 서버 꺼짐"]);
+		assert.equal(s.spawned.length, 0);
+		s.advance(10 * 60_000);
+		await s.tick(30000);
+		assert.equal(s.spawned.length, 1, "a lock older than 10 minutes no longer holds the server back");
+		assert.deepEqual(s.spawned[0].args.slice(1), ["server", "start"]);
+	} finally {
+		s.cleanup();
+	}
+});
+
 test("a server whose port no longer accepts connections is started again even when server.json names a live pid", async () => {
 	const listener = await portServer();
 	await listener.close();

@@ -20,7 +20,8 @@ const EXT_ENTRY = "omo-inbox.ts";
 const EXT_DIR_NAME = "omo-inbox";
 const EXT_INDEX = "index.ts";
 const STOP_TIMEOUT_MS = 5_000;
-const SERVER_TIMEOUT_MS = 10_000;
+// The server reads every thread event file before it listens; with ~100k files that takes a minute.
+const SERVER_TIMEOUT_MS = 180_000;
 const POLL_MS = 100;
 
 // ---- injectable defaults (never touched by tests, which pass fakes) -------------------------------
@@ -37,6 +38,16 @@ export function defaultTailscale(args) {
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+export function defaultIsAlive(pid) {
+	if (!Number.isInteger(pid) || pid <= 0) return true;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return error.code === "EPERM";
+	}
+}
+
 function resolve(opts) {
 	const env = opts.env ?? process.env;
 	return {
@@ -47,6 +58,7 @@ function resolve(opts) {
 		fetchImpl: opts.fetch ?? globalThis.fetch,
 		now: opts.now ?? Date.now,
 		sleep: opts.sleep ?? defaultSleep,
+		isAlive: opts.isAlive ?? defaultIsAlive,
 		runners: {
 			reg: opts.runners?.reg ?? defaultReg,
 			tailscale: opts.runners?.tailscale ?? defaultTailscale,
@@ -252,11 +264,51 @@ async function waitUntil(check, { timeoutMs, now, sleep }) {
 	}
 }
 
+function fileSize(file) {
+	try {
+		return fs.statSync(file).size;
+	} catch {
+		return 0;
+	}
+}
+
+/** The last line the server appended to server.log since `offset`, without its timestamp. */
+function lastLogLine(file, offset) {
+	try {
+		const text = fs.readFileSync(file).subarray(offset).toString("utf8");
+		const line = text.split(/\r?\n/).filter((entry) => entry.trim()).at(-1);
+		return line ? line.replace(/^\S+Z /, "") : null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Start the server and wait for health while the started process lives: `started:<pid>`, `exited (<why>)`
+ * when it died first (the reason is its last new server.log line), or `health timeout ...` at the limit.
+ */
+async function startServer({ env, l, port, fetchImpl, now, sleep, isAlive, runners, execPath }) {
+	const logFile = path.join(l.logs, "server.log");
+	const offset = fileSize(logFile);
+	const launched = await launchServer({ env, spawnImpl: runners.spawn, execPath });
+	let exited = false;
+	const settled = await waitUntil(async () => {
+		if (await healthOk(fetchImpl, port)) return true;
+		if (isAlive(launched.pid)) return false;
+		// one more look: it may have exited because another omo-inbox already answers on the port
+		exited = !(await healthOk(fetchImpl, port));
+		return true;
+	}, { timeoutMs: SERVER_TIMEOUT_MS, now, sleep });
+	if (settled && !exited) return { ok: true, text: `started:${launched.pid}` };
+	if (exited) return { ok: false, text: `exited (${lastLogLine(logFile, offset) ?? "no server.log line"})` };
+	return { ok: false, text: `health timeout after ${SERVER_TIMEOUT_MS / 1000} s (pid ${launched.pid} still starting)` };
+}
+
 // ---- install -------------------------------------------------------------------------------------
 
 export async function install(opts = {}) {
 	const resolved = resolve(opts);
-	const { env, userHome, execPath, fetchImpl, now, sleep, runners } = resolved;
+	const { env, userHome, execPath, fetchImpl, now, sleep, isAlive, runners } = resolved;
 	const repoRoot = opts.repoRoot ?? resolved.repoRoot;
 	const l = layout(env);
 	if (opts.fromPackage) {
@@ -306,7 +358,8 @@ export async function install(opts = {}) {
 				version: readJsonSafe(path.join(repoRoot, "package.json"))?.version ?? null,
 				installedMs: now(),
 			};
-			writeIfChanged(sourceFile, `${JSON.stringify(metadata, null, 2)}\n`);
+			// A restored previous app keeps its own source.json, so the next tick still sees the new sha as not installed.
+			if (!result.restored) writeIfChanged(sourceFile, `${JSON.stringify(metadata, null, 2)}\n`);
 			fs.rmSync(path.join(l.home, "disabled"), { force: true });
 			fs.mkdirSync(l.logs, { recursive: true });
 			fs.appendFileSync(path.join(l.logs, "install.log"), `${now()} ${result.ok ? "done" : "failed"} ${sha ?? ""}\n`);
@@ -350,7 +403,19 @@ export async function install(opts = {}) {
 		lines.push("stop: skipped");
 	}
 
-	// 1. app - replace the copy wholesale (the source was validated up front).
+	// 1. app - replace the copy wholesale (the source was validated up front). The old copy waits in
+	// app.prev until the new server answers, so a server that dies on the new app can fall back to it.
+	const prevApp = `${l.app}.prev`;
+	fs.rmSync(prevApp, { recursive: true, force: true });
+	let hasPrev = false;
+	if (fs.existsSync(path.join(l.app, "src", "server.mjs"))) {
+		try {
+			fs.renameSync(l.app, prevApp);
+			hasPrev = true;
+		} catch {
+			// a locked file inside keeps the old copy in place; it is deleted below as before
+		}
+	}
 	fs.rmSync(l.app, { recursive: true, force: true });
 	fs.mkdirSync(l.app, { recursive: true });
 	for (const entry of APP_ENTRIES) {
@@ -445,19 +510,24 @@ export async function install(opts = {}) {
 		}
 	}
 
-	// 9. server
-	const launched = await launchServer({ env, spawnImpl: runners.spawn, execPath });
-	const up = await waitUntil(async () => await healthOk(fetchImpl, port), { timeoutMs: SERVER_TIMEOUT_MS, now, sleep });
-	if (up) {
-		// server.json belongs to the running server (src/server.mjs), not to install.
-		lines.push(`server: started:${launched.pid}`);
-	} else {
-		lines.push(`server: ${fail("health timeout")}`);
-	}
+	// 9. server - server.json belongs to the running server (src/server.mjs), not to install.
+	const serverDeps = { env, l, port, fetchImpl, now, sleep, isAlive, runners, execPath };
+	const started = await startServer(serverDeps);
+	let restored = false;
+	if (started.ok) lines.push(`server: ${started.text}`);
+	else if (started.text.startsWith("exited") && hasPrev) {
+		fs.rmSync(l.app, { recursive: true, force: true });
+		fs.renameSync(prevApp, l.app);
+		hasPrev = false;
+		restored = true;
+		const again = await startServer(serverDeps);
+		lines.push(`server: ${fail(started.text)}; previous app restored, ${again.ok ? again.text : `failed:${again.text}`}`);
+	} else lines.push(`server: ${fail(started.text)}`);
+	if (hasPrev) fs.rmSync(prevApp, { recursive: true, force: true });
 
 	lines.push(RELOAD_HINT);
 	const sourceFile = path.join(l.app, "source.json");
-	if (fs.existsSync(l.app) && !opts.packageInner) {
+	if (fs.existsSync(l.app) && !opts.packageInner && !restored) {
 		const metadata = {
 			channel: "checkout",
 			source: repoRoot,
@@ -467,7 +537,7 @@ export async function install(opts = {}) {
 		};
 		writeIfChanged(sourceFile, `${JSON.stringify(metadata, null, 2)}\n`);
 	}
-	return { ok, lines };
+	return { ok, lines, restored };
 }
 
 // ---- uninstall -----------------------------------------------------------------------------------
@@ -540,6 +610,7 @@ export async function uninstall(opts = {}) {
 		else lines.push(`tailscale: ${fail("443-guard")}`);
 	}
 
+	removePath(`${l.app}.prev`);
 	lines.push(`app: ${removePath(l.app)}`);
 	lines.push(`launcher: ${removePath(l.launcher)}`);
 	lines.push(`config: ${removePath(l.config)}`);
