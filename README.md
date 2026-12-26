@@ -1012,18 +1012,19 @@ Each PC runs its own install and org home. An organization on the other PC is ad
 - A comment on a PR conversation gets the warning only, no label.
 - Logs, the step summary and outputs carry only the target, number, comment id, author class, risk and rule codes, never the text.
 
-Each title, body and comment is checked as written and after NFKC, lowercasing, zero-width removal and whitespace folding.
+Each title, body and comment is checked as written and after NFKC, lowercasing, zero-width removal and space folding (line breaks stay). English terms match whole words only, so `IExplorer` is not `iex`. Every pattern has a bounded window, so a 64 KB body is checked in well under a second.
 
 | code | level | matches |
 |---|---|---|
 | `I_OVERRIDE` | high | ignore / forget / disregard / override / bypass within 60 characters of previous / prior / above / instruction / system prompt; 이전·기존 지시 무시 |
 | `A_ADDRESS` | review | an AI agent, Claude, Copilot, Codex, LLM, ChatGPT or 에이전트 followed by please / must / run / ignore / execute / 반드시 / 실행 / 무시 |
 | `R_ROLE_TAG` | review | `<system>`-style role tags, `[INST]`, `im_start`, an `# Instruction` or `# System` heading |
-| `H_HIDDEN` | review | HTML comments, `<details>`, white text, `display:none`, `opacity:0` |
+| `H_HIDDEN` | review | HTML comments, `<details>`, an inline style that hides text: `display:none`, `visibility:hidden`, `opacity:0`, `font-size:0`, white or transparent text, text the colour of its background |
 | `H_ZERO_WIDTH` | review | U+200B–200F, U+202A–202E, U+2060–206F, U+FEFF |
 | `H_HIDDEN_STEERING`, `H_ZERO_WIDTH_STEERING` | high | an override, an AI address or a run request inside hidden text, or revealed by zero-width removal |
 | `C_SHELL` | review | PowerShell, pwsh, iex, irm, iwr, Invoke-Expression, Invoke-RestMethod, Invoke-WebRequest, curl, wget |
-| `C_ENCODED` | review | 100 or more base64-like characters in a row (never decoded) |
+| `C_RUN_REQUEST` | review | run this / execute this / paste this / copy and run, Win+R, 붙여넣기·실행 요청 |
+| `C_ENCODED` | review | the word base64, or 100 or more base64-like characters in a row (never decoded) |
 | `U_SCRIPT_LINK` | review | raw.githubusercontent, gist links, links to .sh .ps1 .bat .cmd .js .vbs .py .exe |
 | `C_DOWNLOAD_EXEC`, `C_ENCODED_EXEC`, `C_PASTE_EXEC` | high | download piped into evaluation or a shell, `-EncodedCommand`, a paste or run request with a shell command; no URL scheme needed |
 | `S_SECRET`, `S_WORKFLOW`, `B_APPROVE` | review | asks to show or send secrets, change workflows, approve or merge |

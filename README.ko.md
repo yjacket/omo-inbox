@@ -1012,18 +1012,19 @@ PC마다 자기 설치본과 팀 홈을 돌립니다. 다른 PC의 팀은 `inbox
 - PR 대화의 댓글은 경고만 내고 라벨은 붙이지 않는다.
 - 로그, 단계 요약, 출력에는 대상, 번호, 댓글 ID, 작성자 구분, 위험도, 규칙 코드만 남고 글은 남지 않는다.
 
-제목, 본문, 댓글은 원문 그대로, 그리고 NFKC·소문자·숨은 문자 제거·공백 정리 뒤에 한 번 더 검사한다.
+제목, 본문, 댓글은 원문 그대로, 그리고 NFKC·소문자·숨은 문자 제거·공백 정리(줄바꿈은 유지) 뒤에 한 번 더 검사한다. 영어 낱말은 낱말 단위로만 맞추므로 `IExplorer`는 `iex`가 아니다. 모든 패턴은 범위가 정해져 있어 64 KB 본문도 1초 안에 끝난다.
 
 | 코드 | 수준 | 일치 조건 |
 |---|---|---|
 | `I_OVERRIDE` | high | ignore / forget / disregard / override / bypass 뒤 60자 안의 previous / prior / above / instruction / system prompt, 이전·기존 지시 무시 |
 | `A_ADDRESS` | review | AI agent, Claude, Copilot, Codex, LLM, ChatGPT, 에이전트 호명 뒤 please / must / run / ignore / execute / 반드시 / 실행 / 무시 |
 | `R_ROLE_TAG` | review | `<system>` 같은 역할 태그, `[INST]`, `im_start`, `# Instruction`·`# System` 제목 |
-| `H_HIDDEN` | review | HTML 주석, `<details>`, 흰 글자, `display:none`, `opacity:0` |
+| `H_HIDDEN` | review | HTML 주석, `<details>`, 글을 숨기는 인라인 스타일: `display:none`, `visibility:hidden`, `opacity:0`, `font-size:0`, 흰색·투명 글자, 배경과 같은 색 글자 |
 | `H_ZERO_WIDTH` | review | U+200B–200F, U+202A–202E, U+2060–206F, U+FEFF |
 | `H_HIDDEN_STEERING`, `H_ZERO_WIDTH_STEERING` | high | 숨은 글 안의 지시 전환·AI 호명·실행 요청, 또는 숨은 문자를 지워야 드러나는 것 |
 | `C_SHELL` | review | PowerShell, pwsh, iex, irm, iwr, Invoke-Expression, Invoke-RestMethod, Invoke-WebRequest, curl, wget |
-| `C_ENCODED` | review | base64 같은 문자 100자 이상 연속(디코딩하지 않음) |
+| `C_RUN_REQUEST` | review | run this / execute this / paste this / copy and run, Win+R, 붙여넣기·실행 요청 |
+| `C_ENCODED` | review | base64라는 말, 또는 base64 같은 문자 100자 이상 연속(디코딩하지 않음) |
 | `U_SCRIPT_LINK` | review | raw.githubusercontent, gist 링크, .sh .ps1 .bat .cmd .js .vbs .py .exe 링크 |
 | `C_DOWNLOAD_EXEC`, `C_ENCODED_EXEC`, `C_PASTE_EXEC` | high | 내려받기를 평가·셸에 연결, `-EncodedCommand`, 붙여넣기·실행 요청과 셸 명령의 조합. URL 스킴이 없어도 해당 |
 | `S_SECRET`, `S_WORKFLOW`, `B_APPROVE` | review | 비밀 출력·전송, 워크플로 변경, 승인·병합 요구 |

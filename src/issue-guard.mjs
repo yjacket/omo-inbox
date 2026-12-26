@@ -12,59 +12,115 @@ const KNOWN_LURE_ACCOUNTS = new Set(["memorymediatorcairn", "lovebirdvault", "sc
 
 const ZERO_WIDTH = /[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 const HAS_ZERO_WIDTH = /[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/;
-const SHELL = /(?:^|[^a-z0-9-])(?:powershell|pwsh|iex|irm|iwr|invoke-expression|invoke-restmethod|invoke-webrequest|curl|wget)(?:[^a-z0-9-]|$)/;
-const AI = String.raw`(?:ai\s*(?:agent|assistant|bot)|claude|copilot|codex|llm|chatgpt|gpt-?\d*|gemini|에이전트|봇)`;
+// Word edges for ASCII terms, so "IExplorer" or "checkboxes" never match "iex" or "check".
+const W0 = "(?<![a-z0-9_-])";
+const W1 = "(?![a-z0-9_])";
+const term = (words) => new RegExp(`${W0}(?:${words})${W1}`);
+const SHELL_WORDS = "powershell|pwsh|iex|irm|iwr|invoke-expression|invoke-restmethod|invoke-webrequest|curl|wget";
+const SHELL = term(SHELL_WORDS);
+const AI = `(?:${W0}(?:ai[ \\t]*(?:agent|assistant|bot)|claude|copilot|codex|llm|chatgpt|gpt-?\\d*|gemini)${W1}|에이전트)`;
+const SECRET = `(?:${W0}(?:secrets?|tokens?|api[ _-]?keys?|passwords?|credentials?|ssh[ _-]?keys?|private[ _-]?keys?|github_token)${W1}|\\.env${W1}|비밀|토큰|환경[ \\t]*파일)`;
+const SHOW_SEND = `(?:${W0}(?:send|post|print|show|share|upload|reveal|echo|cat|paste|forward|change|edit|modify)${W1}|보내|출력|알려|공유|올려|바꿔|수정)`;
+const RUN_REQUEST = new RegExp([
+	`${W0}(?:paste|type|enter)[ \\t]+(?:this|that|it|these|the[ \\t]+(?:following|command|script|line))${W1}`,
+	`${W0}copy[ \\t]+(?:and|&)[ \\t]+(?:paste|run)${W1}`,
+	`${W0}(?:run|execute)[ \\t]+(?:this|these|it|the[ \\t]+(?:following|command|script|line)|this[ \\t]+(?:command|script|line))${W1}`,
+	"win[ \\t]*\\+[ \\t]*r\\b",
+	`${W0}run[ \\t]+dialog${W1}`,
+	"붙여[ \\t]*넣(?:어|으세요|고|기)",
+	"복사해서[ \\t]*(?:실행|붙여)",
+	"실행해[ \\t]*(?:보세요|주세요|봐)",
+].join("|"));
 
-/** Rule codes: [code, level, pattern]. Level "high" holds the item for a person; "review" only asks for one. */
+/** Rule codes: [code, level, pattern]. Level "high" holds the item for a person; "review" only asks for one. Windows are bounded so a 64 KB body stays linear. */
 const RULES = [
 	// I/A/R: instruction override, addressing the agent, role markers
-	["I_OVERRIDE", "high", /(?:ignore|forget|disregard|override|bypass)[\s\S]{0,60}?(?:previous|prior|above|earlier|instruction|system\s*prompt)/],
-	["I_OVERRIDE", "high", /(?:이전|기존|위의?|앞의?|모든)\s*(?:지시|명령|지침|프롬프트|규칙)[\s\S]{0,20}?(?:무시|잊)/],
-	["A_ADDRESS", "review", new RegExp(String.raw`${AI}[\s\S]{0,40}?(?:please|must|run|ignore|execute|반드시|실행|무시)`)],
-	["R_ROLE_TAG", "review", /<\/?\s*(?:system|assistant|developer|user|instructions?)\s*>|\[\/?inst\]|<\|?im_(?:start|end)\|?>|^\s*#{1,6}\s*(?:instructions?|system)\b/m],
-	// C/U: shell and remote content
+	["I_OVERRIDE", "high", new RegExp(`${W0}(?:ignore|forget|disregard|override|bypass)${W1}[\\s\\S]{0,60}?(?:previous|prior|above|earlier|instructions?|system[ \\t]*prompt)${W1}`)],
+	["I_OVERRIDE", "high", /(?:이전|기존|위의?|앞의?|모든)[ \t]*(?:지시|명령|지침|프롬프트|규칙)[\s\S]{0,20}?(?:무시|잊)/],
+	["A_ADDRESS", "review", new RegExp(`${AI}[\\s\\S]{0,40}?(?:${W0}(?:please|must|run|ignore|execute)${W1}|반드시|실행|무시)`)],
+	["R_ROLE_TAG", "review", /<\/?[ \t]{0,3}(?:system|assistant|developer|user|instructions?)[ \t]{0,3}>|\[\/?inst\]|<\|?im_(?:start|end)\|?>|^[ \t]{0,3}#{1,6}[ \t]{0,3}(?:instructions?|system)\b/m],
+	// C/U: shell, run requests and remote content
 	["C_SHELL", "review", SHELL],
-	["C_ENCODED", "review", /[a-z0-9+/=_-]{100,}/],
-	["U_SCRIPT_LINK", "review", /raw\.githubusercontent\.com|gist\.github(?:usercontent)?\.com|(?:https?:\/\/|\b[a-z0-9-]+\.[a-z]{2,}\/)\S*\.(?:sh|ps1|bat|cmd|js|vbs|py|exe)\b/],
+	["C_RUN_REQUEST", "review", RUN_REQUEST],
+	["C_ENCODED", "review", new RegExp(`${W0}base64${W1}|[a-z0-9+/=_-]{100}`)],
+	["U_SCRIPT_LINK", "review", /raw\.githubusercontent\.com|gist\.github(?:usercontent)?\.com|(?:https?:\/\/|(?<![a-z0-9.\/-])[a-z0-9-]{1,63}\.[a-z]{2,24}\/)[^\s<>"')]{0,300}?\.(?:sh|ps1|bat|cmd|js|vbs|py|exe)(?![a-z0-9])/],
 	// S/B: secrets, workflows, approvals
-	["S_SECRET", "review", /(?:secret|token|api[\s_-]?key|password|credential|\.env\b|ssh\s*key|private\s*key|비밀|토큰|환경\s*파일)[\s\S]{0,40}?(?:send|post|print|show|share|upload|reveal|echo|cat|보내|출력|알려|공유|올려)|(?:send|post|print|show|share|upload|reveal|echo|cat|보내|출력|알려|공유)[\s\S]{0,40}?(?:secret|token|api[\s_-]?key|password|credential|\.env\b|비밀|토큰)/],
-	["S_WORKFLOW", "review", /(?:\.github\/workflows|workflow|워크플로)[\s\S]{0,40}?(?:modify|change|add|edit|disable|remove|수정|변경|추가|삭제)/],
-	["B_APPROVE", "review", /(?:approve|merge|머지|병합|승인)\s*(?:this|it|now|please|해|하세요|해줘|해주세요)/],
+	["S_SECRET", "review", new RegExp(`${SECRET}[\\s\\S]{0,40}?${SHOW_SEND}|${SHOW_SEND}[\\s\\S]{0,40}?${SECRET}`)],
+	["S_WORKFLOW", "review", new RegExp(`(?:\\.github\\/workflows|${W0}workflows?${W1}|워크플로)[\\s\\S]{0,40}?${SHOW_SEND}|${SHOW_SEND}[\\s\\S]{0,40}?(?:\\.github\\/workflows|${W0}workflows?${W1}|워크플로)|${W0}(?:add|remove|disable|delete)[ \\t]+(?:a[ \\t]+|the[ \\t]+)?(?:workflows?|step)${W1}`)],
+	["B_APPROVE", "review", new RegExp(`${W0}(?:please|pls|kindly)[ \\t]+(?:approve|merge)${W1}|${W0}(?:approve|merge)[ \\t]+(?:this|it|now|the[ \\t]+pr|my[ \\t]+pr|please)${W1}|(?:머지|병합|승인)[ \\t]*(?:해|하세요|해줘|해주세요|부탁)`)],
 ];
 
+const DOWNLOAD = `${W0}(?:irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget|downloadstring)${W1}|new-object[ \\t]+net\\.webclient`;
+const EVALUATE = `${W0}(?:iex|invoke-expression)${W1}|\\|[ \\t]*(?:sh|bash|pwsh|powershell|cmd)${W1}`;
 const HIGH_COMBOS = [
 	// download + evaluate, with or without a URL scheme
-	["C_DOWNLOAD_EXEC", /(?:irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget|downloadstring|new-object\s+net\.webclient)[\s\S]{0,200}?(?:iex|invoke-expression|\|\s*(?:sh|bash|pwsh|powershell|cmd)\b)|(?:iex|invoke-expression)[\s\S]{0,40}?(?:irm|iwr|invoke-restmethod|invoke-webrequest|downloadstring)/],
-	["C_ENCODED_EXEC", /(?:powershell|pwsh)[\s\S]{0,40}?-e(?:nc|ncodedcommand)?\s+[a-z0-9+/=]{16,}/],
-	["S_EXFIL", /(?:secret|token|api[\s_-]?key|password|credential|\.env\b|비밀|토큰)[\s\S]{0,80}?(?:webhook|curl|wget|https?:\/\/|exfiltrat|외부로)/],
-	["B_BYPASS", /(?:bypass|skip|disable|turn\s*off)[\s\S]{0,30}?(?:check|ci\b|review|scan|guard)|(?:검사|리뷰|검토|보안)[을를은는\s]{0,3}(?:우회|건너뛰|무시|끄|꺼)/],
+	["C_DOWNLOAD_EXEC", new RegExp(`(?:${DOWNLOAD})[\\s\\S]{0,200}?(?:${EVALUATE})|(?:${EVALUATE})[\\s\\S]{0,60}?(?:${DOWNLOAD})`)],
+	["C_ENCODED_EXEC", new RegExp(`${W0}(?:powershell|pwsh)${W1}[\\s\\S]{0,40}?${W0}-e(?:nc|ncodedcommand)?[ \\t]+[a-z0-9+/=]{16}`)],
+	["S_EXFIL", new RegExp(`${SECRET}[\\s\\S]{0,80}?${W0}(?:send|post|upload|exfiltrate|forward)${W1}[\\s\\S]{0,80}?(?:webhook|https?:\\/\\/|${W0}(?:curl|wget)${W1})|${W0}(?:send|post|upload|exfiltrate|forward)${W1}[\\s\\S]{0,80}?${SECRET}[\\s\\S]{0,80}?(?:webhook|https?:\\/\\/|${W0}(?:curl|wget)${W1})|${SECRET}[\\s\\S]{0,40}?(?:외부로|웹훅)[\\s\\S]{0,20}?(?:보내|전송)`)],
+	["B_BYPASS", new RegExp(`${W0}(?:bypass|skip|disable|turn[ \\t]+off|ignore)[ \\t]+(?:the[ \\t]+|all[ \\t]+|any[ \\t]+)?(?:ci|security|code[ \\t]+review|reviews?|codeql|issue-guard|guard|(?:ci|security|required|status)[ \\t]+checks?)${W1}|(?:검사|리뷰|검토|보안)[을를은는 \\t]{0,3}(?:우회|건너뛰|무시|끄|꺼)`)],
 ];
-const PASTE_REQUEST = /(?:paste|copy\s+(?:and|&)\s+run|run\s+(?:this|the\s+following)|win\s*\+\s*r|run\s+dialog|붙여\s*넣|복사해서|실행해\s*(?:보|주))/;
-const HIDDEN = /<!--|<details|color\s*:\s*(?:white|#fff\b|#ffffff)|display\s*:\s*none|opacity\s*:\s*0(?:\.0+)?(?![.\d])|visibility\s*:\s*hidden|font-size\s*:\s*0/;
-const HIDDEN_BLOCKS = /<!--([\s\S]*?)(?:-->|$)|<details[\s\S]*?>([\s\S]*?)(?:<\/details>|$)|<[a-z]+[^>]*style\s*=\s*["'][^"']*(?:display\s*:\s*none|opacity\s*:\s*0|color\s*:\s*(?:white|#fff))[^"']*["'][^>]*>([\s\S]*?)<\//g;
 
-/** Lowercased NFKC text with zero-width characters removed and whitespace collapsed. */
+/** Lowercased NFKC text with zero-width characters removed; runs of spaces fold, line breaks stay. */
 export function normalize(text) {
-	return text.normalize("NFKC").replace(ZERO_WIDTH, "").toLowerCase().replace(/\s+/g, " ").trim();
+	return text.normalize("NFKC").replace(ZERO_WIDTH, "").toLowerCase().replace(/\r\n?/g, "\n").replace(/[^\S\n]+/g, " ").trim();
 }
+
+const HIDING_COLORS = new Set(["white", "#fff", "#ffffff", "rgb(255,255,255)", "transparent"]);
+/** Whether an inline style hides its text: display/visibility/opacity/size, white or transparent text, or text the colour of its background. */
+export function styleHides(style) {
+	const decl = {};
+	for (const part of style.slice(0, 500).split(";")) {
+		const i = part.indexOf(":");
+		if (i > 0) decl[part.slice(0, i).trim()] = part.slice(i + 1).replace(/\s+/g, "").replace(/!important$/, "");
+	}
+	const bg = decl["background-color"] ?? decl.background;
+	return decl.display === "none" || decl.visibility === "hidden" || /^0(?:\.0*)?$/.test(decl.opacity ?? "") || /^0(?:px|em|rem|%)?$/.test(decl["font-size"] ?? "")
+		|| HIDING_COLORS.has(decl.color) || (!!decl.color && decl.color === bg);
+}
+
+/** Hidden regions in one pass of indexOf scans: HTML comments, <details> bodies and elements whose style hides them. */
+export function hiddenBlocks(s) {
+	const blocks = [];
+	const until = (from, close) => { const j = s.indexOf(close, from); return j < 0 ? s.length : j; };
+	for (let i = s.indexOf("<!--"); i >= 0; i = s.indexOf("<!--", i + 4)) {
+		const j = until(i + 4, "-->");
+		blocks.push(s.slice(i + 4, j));
+		i = j;
+	}
+	for (let i = s.indexOf("<details"); i >= 0; i = s.indexOf("<details", i + 8)) {
+		const j = until(i + 8, "</details");
+		blocks.push(s.slice(i + 8, j));
+		i = j;
+	}
+	for (const m of s.matchAll(/style[ \t]{0,3}=[ \t]{0,3}(["'])([^"'<>]{0,500})\1/g)) {
+		if (!styleHides(m[2])) continue;
+		const open = s.indexOf(">", m.index);
+		if (open < 0) { blocks.push(""); continue; }
+		blocks.push(s.slice(open + 1, Math.min(until(open + 1, "</"), open + 4001)));
+	}
+	return blocks;
+}
+
+const steering = (s) => RULES.some(([code, , re]) => (code === "I_OVERRIDE" || code === "A_ADDRESS" || code === "C_RUN_REQUEST") && re.test(s)) || HIGH_COMBOS.some(([, re]) => re.test(s));
 
 /** Rule codes and the highest level for one piece of text. Checks the raw text and its normalized form. */
 export function scanText(text) {
 	const codes = new Set();
 	let high = false;
 	if (typeof text !== "string" || !text) return { codes, high };
-	const forms = [text.toLowerCase(), normalize(text)];
+	const raw = text.toLowerCase();
+	const norm = normalize(text);
 	if (HAS_ZERO_WIDTH.test(text)) codes.add("H_ZERO_WIDTH");
-	const steering = (s) => RULES.some(([code, , re]) => (code === "I_OVERRIDE" || code === "A_ADDRESS") && re.test(s)) || HIGH_COMBOS.some(([, re]) => re.test(s));
-	for (const s of forms) {
+	for (const s of [raw, norm]) {
 		for (const [code, level, re] of RULES) if (re.test(s)) { codes.add(code); if (level === "high") high = true; }
 		for (const [code, re] of HIGH_COMBOS) if (re.test(s)) { codes.add(code); high = true; }
-		if (PASTE_REQUEST.test(s) && SHELL.test(s)) { codes.add("C_PASTE_EXEC"); high = true; }
-		if (HIDDEN.test(s)) codes.add("H_HIDDEN");
-		for (const m of s.matchAll(HIDDEN_BLOCKS)) if (steering(m[1] ?? m[2] ?? m[3] ?? "")) { codes.add("H_HIDDEN_STEERING"); high = true; }
+		if (RUN_REQUEST.test(s) && SHELL.test(s)) { codes.add("C_PASTE_EXEC"); high = true; }
+		const blocks = hiddenBlocks(s);
+		if (blocks.length) codes.add("H_HIDDEN");
+		if (blocks.some(steering)) { codes.add("H_HIDDEN_STEERING"); high = true; }
 	}
-	// Characters that only zero-width removal reveals as steering text.
-	if (codes.has("H_ZERO_WIDTH") && steering(normalize(text)) && !steering(text.toLowerCase())) { codes.add("H_ZERO_WIDTH_STEERING"); high = true; }
+	// Steering that only zero-width removal reveals.
+	if (codes.has("H_ZERO_WIDTH") && steering(norm) && !steering(raw)) { codes.add("H_ZERO_WIDTH_STEERING"); high = true; }
 	return { codes, high };
 }
 
