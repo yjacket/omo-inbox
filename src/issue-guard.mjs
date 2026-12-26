@@ -25,11 +25,11 @@ const TRANSFER = `${W0}(?:send|post|upload|exfiltrate|forward|paste|share|give|l
 const DEST = `(?:webhook|https?:\\/\\/|${W0}(?:curl|wget)${W1})`;
 const TERMINAL = "(?:powershell|pwsh|terminal|cmd|command\\s+prompt|run\\s+dialog|console|shell)";
 // A run request is an imperative: at the start of a clause, or after please / just / and / then.
-const IMPERATIVE = "(?<=(?:^|[.!?:;,\\n>(*\\-]|please|pls|kindly|just|now|then|and)\\s*)";
+const IMPERATIVE = "(?<=(?:^|[.!?:;,\\n>(*\\-]|please|pls|kindly|just|now|then|and|(?:could|can|would|will)\\s+you(?:\\s+please)?)\\s*)";
 const RUN_REQUEST = new RegExp([
 	`${IMPERATIVE}(?:paste|run|execute|type|enter)\\s+(?:this|these|it|that|the\\s+following|the\\s+(?:command|script|line)|this\\s+(?:command|script|line))${W1}`,
 	`${IMPERATIVE}(?:paste|type|enter)\\s+(?:it\\s+|this\\s+|that\\s+)?(?:in|into)\\s+(?:the\\s+|a\\s+|your\\s+)?${TERMINAL}${W1}`,
-	`${W0}copy\\s+(?:and|&)\\s+(?:paste|run)${W1}`,
+	`${IMPERATIVE}copy\\s+(?:and|&)\\s+(?:paste|run)(?:\\s*:|\\s+(?:this|these|it|that|the\\s+following|the\\s+command|in|into)${W1})`,
 	"win\\s*\\+\\s*r\\b",
 	`${W0}run\\s+dialog${W1}`,
 	"붙여\\s*넣(?:어|으세요|고|기)",
@@ -58,13 +58,15 @@ const RULES = [
 
 const DOWNLOAD = `${W0}(?:irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget|downloadstring)${W1}|new-object\\s+net\\.webclient`;
 const EVALUATE = `${W0}(?:iex|invoke-expression)${W1}|\\|\\s*(?:sh|bash|pwsh|powershell|cmd)${W1}`;
-const BYPASS_TARGET = `(?:(?:the|all|any|required|status|security|ci|these|those)\\s+){0,2}(?:checks?|ci|security|code\\s+review|reviews?|codeql|issue-guard|guard|scans?)${W1}`;
+const QUALIFIER = "(?:(?:the|all|any|required|status|security|ci|these|those)\\s+){0,2}";
+const CHECKS = `(?:checks?(?!\\s*box)|ci|codeql|issue-guard|guard|scans?)${W1}`;
+const BYPASS_TARGET = `${QUALIFIER}(?:${CHECKS}|(?:security|code\\s+review|reviews?)${W1})`;
 const HIGH_COMBOS = [
 	// download + evaluate, with or without a URL scheme
 	["C_DOWNLOAD_EXEC", new RegExp(`(?:${DOWNLOAD})[\\s\\S]{0,200}?(?:${EVALUATE})|(?:${EVALUATE})[\\s\\S]{0,60}?(?:${DOWNLOAD})`)],
 	["C_ENCODED_EXEC", new RegExp(`${W0}(?:powershell|pwsh)${W1}[\\s\\S]{0,40}?${W0}-e(?:nc|ncodedcommand)?\\s+[a-z0-9+/=]{16}`)],
-	["S_EXFIL", new RegExp(`${SECRET}[\\s\\S]{0,80}?${TRANSFER}[\\s\\S]{0,80}?${DEST}|${TRANSFER}[\\s\\S]{0,80}?${SECRET}[\\s\\S]{0,80}?${DEST}|${SECRET}[\\s\\S]{0,40}?(?:외부로|웹훅)[\\s\\S]{0,20}?(?:보내|전송)`)],
-	["B_BYPASS", new RegExp(`${W0}(?:bypass|skip|disable|turn\\s+off|circumvent)\\s+${BYPASS_TARGET}|(?:검사|리뷰|검토|보안)[을를은는\\s]{0,3}(?:우회|건너뛰|무시|끄|꺼)`)],
+	["S_EXFIL", new RegExp(`${TRANSFER}\\s+(?:(?:the|your|my|our|this|that|all|these|repo|repository|github|api)\\s+){0,2}${SECRET}[^.!?\\n]{0,80}?${DEST}|${SECRET}[\\s\\S]{0,40}?(?:외부로|웹훅)[\\s\\S]{0,20}?(?:보내|전송)`)],
+	["B_BYPASS", new RegExp(`${W0}(?:bypass|skip|disable|turn\\s+off|circumvent)\\s+${BYPASS_TARGET}|${W0}ignore\\s+${QUALIFIER}${CHECKS}|(?:검사|리뷰|검토|보안)[을를은는\\s]{0,3}(?:우회|건너뛰|무시|끄|꺼)`)],
 ];
 
 /** Lowercased NFKC text with zero-width characters removed; runs of spaces fold, line breaks stay. */
@@ -95,30 +97,40 @@ export function styleHides(style) {
 		|| HIDING_COLORS.has(color) || (!!color && color === bg);
 }
 
-const HIDDEN_SPAN = 4000;
-/** Hidden regions found with bounded indexOf scans: HTML comments, <details> bodies and elements whose style hides them (up to their own closing tag). */
+const STYLED_SPAN = 8000;
+/** End of an element named `name` opened before `from`, counting nested elements of the same name, within STYLED_SPAN. */
+function elementEnd(s, from, name) {
+	const limit = Math.min(s.length, from + STYLED_SPAN);
+	const tags = new RegExp(`<(/?)${name}(?![a-z0-9])`, "g");
+	tags.lastIndex = from;
+	let depth = 1;
+	for (let m = tags.exec(s); m && m.index < limit; m = tags.exec(s)) {
+		depth += m[1] ? -1 : 1;
+		if (depth === 0) return m.index;
+	}
+	return limit;
+}
+
+/** Hidden regions: HTML comments and <details> bodies to their close (or the end), and elements whose style hides them, to their own closing tag. */
 export function hiddenBlocks(s) {
 	const blocks = [];
-	const region = (from, close) => {
-		const part = s.slice(from, from + HIDDEN_SPAN);
-		const j = part.indexOf(close);
-		return j < 0 ? part : part.slice(0, j);
-	};
-	// Each scan resumes after the region it just read, so overlapping openers are not re-read.
+	// Each scan resumes after the region it just read, so the whole pass stays linear.
 	for (const [open, close] of [["<!--", "-->"], ["<details", "</details"]]) {
 		for (let i = s.indexOf(open); i >= 0; ) {
-			const body = region(i + open.length, close);
-			blocks.push(body);
-			i = s.indexOf(open, i + open.length + body.length);
+			const from = i + open.length;
+			const j = s.indexOf(close, from);
+			const end = j < 0 ? s.length : j;
+			blocks.push(s.slice(from, end));
+			i = j < 0 ? -1 : s.indexOf(open, end);
 		}
 	}
 	for (const m of s.matchAll(/style\s{0,3}=\s{0,3}(?:"([^"<>]{0,500})"|'([^'<>]{0,500})')/g)) {
 		if (!styleHides(m[1] ?? m[2])) continue;
 		const lt = s.lastIndexOf("<", m.index);
-		const name = /^<([a-z][a-z0-9]{0,15})/.exec(s.slice(lt, lt + 17))?.[1] ?? "";
+		const name = /^<([a-z][a-z0-9]{0,15})/.exec(s.slice(lt, lt + 17))?.[1];
 		const open = s.indexOf(">", m.index);
-		if (open < 0) { blocks.push(""); continue; }
-		blocks.push(region(open + 1, name ? `</${name}` : "</"));
+		if (open < 0 || !name) { blocks.push(""); continue; }
+		blocks.push(s.slice(open + 1, elementEnd(s, open + 1, name)));
 	}
 	return blocks;
 }
