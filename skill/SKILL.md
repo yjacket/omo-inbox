@@ -85,6 +85,7 @@ Content:
 - Every question gets `help` that states the situation which produced the question and what changes with the answer, written for a first-time reader - not a definition of terms.
 - Screenshots go in as PNG.
 - Diagrams are mermaid `.mmd` files used directly as frames: `flowchart`, `erDiagram`, `sequenceDiagram`, `stateDiagram-v2`.
+- Pick the type by what the picture explains: `sequenceDiagram` when two or more parties exchange requests and responses in order (browser, server, CDN or Worker, storage; login, payment, callback, key issuance), `flowchart` for one actor's steps and branches or a decision, `stateDiagram-v2` for a status lifecycle, `erDiagram` for data.
 - Every option gets `why` (what happens if chosen). Mark exactly one option `rec: true`.
 - Every card gets `say`: one to three Korean sentences that explain its pictures to someone listening without the screen, for example while driving. Say what the picture shows and what it means for the decision. Name things instead of pointing (no 위 그림, 왼쪽), and leave out paths, code and symbols. `듣기` reads the title, `lead`, each card's title and `say`, then every question with its options and `why`, so write those to be heard as well.
 - Write user-facing text in Korean, short and label-level.
