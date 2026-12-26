@@ -175,6 +175,14 @@
 	.vlabel{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-md);font-weight:700}
 	.vbar button{flex:none;min-height:44px;padding:0 var(--s-5);border:none;border-radius:var(--r-md);background:rgba(255,255,255,.14);color:#fff;font-size:var(--fs-md);font-weight:700;cursor:pointer}
 	.vbar button[aria-pressed="true"]{background:var(--mark)}
+	.vpos{flex:none;font-size:var(--fs-md);font-variant-numeric:tabular-nums;color:rgba(255,255,255,.75)}
+	.vpos[hidden]{display:none}
+	/* 이전·다음: over the stage's side edges, outside it so the stage's pointer capture never takes their taps. */
+	.vnav{position:absolute;top:50%;z-index:1;width:44px;height:64px;margin-top:-32px;display:flex;align-items:center;justify-content:center;padding:0 0 4px;border:none;border-radius:var(--r-md);background:rgba(0,0,0,.45);color:#fff;font-size:40px;line-height:1;cursor:pointer}
+	.vnav.prev{left:max(var(--s-2),env(safe-area-inset-left))}
+	.vnav.next{right:max(var(--s-2),env(safe-area-inset-right))}
+	.vnav:disabled{visibility:hidden}
+	.vnav[hidden]{display:none}
 	/* 표시하기 tools: one row under the top bar while drawing is on. */
 	.vtools{flex:none;display:flex;align-items:center;gap:6px;padding:0 max(var(--s-4),env(safe-area-inset-right)) var(--s-2) max(var(--s-4),env(safe-area-inset-left));overflow-x:auto}
 	.vtools[hidden]{display:none}
@@ -265,6 +273,7 @@
 <div class="viewer" id="viewer" role="dialog" aria-modal="true" aria-label="그림 보기" tabindex="-1" hidden>
 	<div class="vbar">
 		<span class="vlabel" id="vLabel"></span>
+		<span class="vpos" id="vPos" hidden></span>
 		<button type="button" id="vDraw" aria-pressed="false">표시하기</button>
 		<button type="button" id="vClose">닫기</button>
 	</div>
@@ -281,6 +290,8 @@
 		<img id="vImg" alt="">
 		<canvas id="vCanvas"></canvas>
 	</div>
+	<button type="button" class="vnav prev" id="vPrev" aria-label="이전 그림" title="이전 그림" hidden>‹</button>
+	<button type="button" class="vnav next" id="vNext" aria-label="다음 그림" title="다음 그림" hidden>›</button>
 	<div class="vsheet" id="vSheet" hidden>
 		<span class="num" id="vNum"></span>
 		<textarea id="vNote" placeholder="의견" aria-label="의견"></textarea>
