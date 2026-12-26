@@ -269,6 +269,90 @@ test("a server that ignores shutdown aborts before the app dir is touched", asyn
 	}
 });
 
+// #60: with ~100k thread event files the server needs about a minute before it listens.
+test("a server still loading after 10 s is waited for while its process lives", async () => {
+	const s = setup();
+	try {
+		let clock = 0;
+		let launchedAt = null;
+		const fetch = async (url, init) => {
+			if (url.endsWith("/api/health") && launchedAt !== null && clock - launchedAt >= 60_000) return { ok: true };
+			return s.fetch.impl(url, init);
+		};
+		const spawn = (cmd, args, options) => {
+			launchedAt = clock;
+			return { pid: 4321, unref() {}, cmd, args, options };
+		};
+		const { ok, lines } = await install({
+			...s.opts,
+			runners: { ...s.opts.runners, spawn },
+			fetch,
+			now: () => clock,
+			sleep: async (ms) => { clock += ms; },
+			isAlive: (pid) => pid === 4321,
+		});
+		assert.equal(ok, true, lines.join("\n"));
+		assert.equal(lineFor(lines, "server"), "server: started:4321");
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
+test("a server that never answers while alive fails with the limit and its pid", async () => {
+	const s = setup();
+	try {
+		let clock = 0;
+		const { ok, lines } = await install({
+			...s.opts,
+			runners: { ...s.opts.runners, spawn: () => ({ pid: 4321, unref() {} }) },
+			now: () => clock,
+			sleep: async (ms) => { clock += ms; },
+			isAlive: () => true,
+		});
+		assert.equal(ok, false);
+		assert.equal(lineFor(lines, "server"), "server: failed:health timeout after 180 s (pid 4321 still starting)");
+		assert.ok(fs.existsSync(path.join(s.home, "app", "src", "server.mjs")));
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
+test("a new server that exits names its server.log reason and the previous app is restored and started", async () => {
+	const s = setup();
+	try {
+		await install(s.opts);
+		const oldServer = fs.readFileSync(path.join(s.home, "app", "src", "server.mjs"), "utf8");
+		fs.writeFileSync(path.join(s.repo, "src", "server.mjs"), "export const broken = 1;\n");
+		const logFile = path.join(s.home, "logs", "server.log");
+		fs.mkdirSync(path.dirname(logFile), { recursive: true });
+		fs.writeFileSync(logFile, "2026-12-26T00:00:00.000Z an older line\n");
+		const alive = new Set();
+		let nextPid = 500;
+		const spawn = (cmd, args) => {
+			const pid = nextPid++;
+			if (fs.readFileSync(args.at(-1), "utf8") === oldServer) {
+				alive.add(pid);
+				s.fetch.state.healthy = true;
+			} else {
+				fs.appendFileSync(logFile, "2026-12-27T00:00:00.000Z port 4387 is held by another process\n");
+			}
+			return { pid, unref() {} };
+		};
+		const { ok, lines } = await install({
+			...s.opts,
+			runners: { ...s.opts.runners, spawn },
+			sleep: async () => {},
+			isAlive: (pid) => alive.has(pid),
+		});
+		assert.equal(ok, false);
+		assert.equal(lineFor(lines, "server"), "server: failed:exited (port 4387 is held by another process); previous app restored, started:501");
+		assert.equal(fs.readFileSync(path.join(s.home, "app", "src", "server.mjs"), "utf8"), oldServer);
+		assert.equal(fs.existsSync(path.join(s.home, "app.prev")), false);
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
 test("--no-autostart and --no-tailscale are reported skipped", async () => {
 	const s = setup();
 	try {

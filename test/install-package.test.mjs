@@ -122,12 +122,37 @@ test("failed package setup records failedMs", async () => {
 			fromPackage: true,
 			now: (() => { let n = 0; return () => { n += 1000; return n; }; })(),
 			fetch: async (url) => ({ ok: !url.endsWith("/api/health") }),
+			isAlive: () => true,
 		});
 		assert.equal(result.ok, false);
 		const state = JSON.parse(fs.readFileSync(path.join(s.home, "setup-state.json")));
 		assert.equal(state.sha, "a".repeat(40));
 		assert.equal(typeof state.failedMs, "number");
 		assert.match(state.error, /health timeout/);
+	} finally { s.tmp.cleanup(); }
+});
+
+test("a package setup whose new server dies keeps the restored app's source.json and records the failure", async () => {
+	const s = fixture();
+	try {
+		const app = path.join(s.home, "app");
+		fs.mkdirSync(path.join(app, "src"), { recursive: true });
+		fs.writeFileSync(path.join(app, "src", "server.mjs"), "old\n");
+		const oldSource = JSON.stringify({ channel: "package", source: s.repo, sha: "b".repeat(40) });
+		fs.writeFileSync(path.join(app, "source.json"), oldSource);
+		let up = false;
+		const result = await install({
+			...s.opts,
+			fromPackage: true,
+			fetch: async (url) => ({ ok: url.endsWith("/api/health") ? up : true }),
+			// only the old app's server comes up
+			runners: { ...s.opts.runners, spawn: (cmd, args) => { up = fs.readFileSync(args.at(-1), "utf8") === "old\n"; return { pid: 77, unref() {} }; } },
+			isAlive: () => up,
+		});
+		assert.equal(result.ok, false);
+		assert.equal(fs.readFileSync(path.join(app, "source.json"), "utf8"), oldSource);
+		const state = JSON.parse(fs.readFileSync(path.join(s.home, "setup-state.json")));
+		assert.match(state.error, /server: failed:exited \(no server\.log line\); previous app restored, started:77/);
 	} finally { s.tmp.cleanup(); }
 });
 

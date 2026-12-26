@@ -69,7 +69,7 @@ checkout 에서:
 | # | 단계 | 동작 |
 | --- | --- | --- |
 | 0 | `stop` | `/api/health` 가 응답하면 `/api/shutdown` 을 보내고 health가 실패할 때까지 기다림(최대 5초). |
-| 1 | `app` | `<home>/app` 을 지우고 `bin src web extension skill rules org-skills package.json` 을 복사. |
+| 1 | `app` | `<home>/app` 을 `<home>/app.prev` 로 옮기고(옮기지 못하면 지움) 새 `<home>/app` 에 `bin src web extension skill rules org-skills package.json` 을 복사. |
 | 2 | `launcher` | `<home>/launch-hidden.vbs` 작성. node를 `--max-semi-space-size=1 --max-old-space-size=128` 로 `<home>\app\src\server.mjs` 에 대해 숨김 실행. |
 | 3 | `autostart` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 값 `omo-inbox` = `wscript.exe "<home>\launch-hidden.vbs"`. |
 | 4 | `extension` | `<agentDir>/extensions/omo-inbox.ts` 로 복사. 패키지 설치는 대신 그 예전 사본을 지움(`legacy removed\|absent`). |
@@ -78,7 +78,7 @@ checkout 에서:
 | 6 | `rule` | `rules/visual-board.md` 를 `~/.claude/rules/visual-board.md` 로 복사. trial이면 건너뜀. |
 | 7 | `config` | `tailscale status --json` 에서 `publicBase`, `pcTailnetIps`, `owner` 를 읽음. tailscale이 없거나 Running이 아니면 `null`, `[]`, `null`. |
 | 8 | `tailscale` | 443 보호 장치와 함께 4388 serve 핸들러 추가(Tailnet 참고). |
-| 9 | `server` | `launchServer()` 로 시작하고 `/api/health` 를 기다림(최대 10초). |
+| 9 | `server` | `launchServer()` 로 시작하고 띄운 프로세스가 살아 있는 동안 `/api/health` 를 기다림(최대 180초. 서버는 listen 전에 스레드 이벤트 파일을 모두 읽음). `started:<pid>` 이면 `app.prev` 를 지움. 프로세스가 먼저 끝나면 `failed:exited (<server.log에 새로 남은 마지막 줄>)` 이고, `app.prev` 가 있으면 그 사본을 되돌려 같은 방법으로 시작함(`; previous app restored, started:<pid>`). 패키지 설치는 이때 `source.json` 을 그대로 두어 새 sha를 다시 시도함. 끝까지 응답이 없으면 `failed:health timeout after 180 s (pid <pid> still starting)`. |
 
 패키지 설치가 `<home>/app` 에 같은 sha가 이미 있으면 아무것도 하지 않고 `app: current` 를 출력합니다. 서버가 꺼져 있으면 확장이 시작합니다.
 
@@ -549,7 +549,7 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 시각 보드에 대해서는 확장이 omo-desk의 동작을 그대로 지킵니다. 하위 세션이나 task member 세션에서는 아무것도 하지 않습니다. 일반 세션에서는:
 
 - 3초마다 `<home>/mailbox/<session>/*.json` 의 보드 의견을 읽습니다. 기획안이 아직 `theirs` 이거나 서버에 닿지 않으면 문구를 턴을 시작하는 후속 메시지로 전달하고 파일을 지웁니다. 메모리의 집합이 중복 전달을 막습니다.
-- 30초마다, 세션 시작 때, 전달 직후에 `/api/here` 를 부릅니다. 하단 표시줄에 `🙋 {mine} 🤖 {theirs}` 가 나오고, 0인 쪽은 뺍니다. 서버가 답하지 않으면 `Inbox 서버 꺼짐` 을 보이고 120초에 한 번까지 `inbox server start` 를 실행합니다. 다만 `server.json` 의 pid가 살아 있고 그 포트가 연결을 받으면 서버가 느릴 뿐 꺼진 것이 아니므로 띄우지 않습니다.
+- 30초마다, 세션 시작 때, 전달 직후에 `/api/here` 를 부릅니다. 하단 표시줄에 `🙋 {mine} 🤖 {theirs}` 가 나오고, 0인 쪽은 뺍니다. 서버가 답하지 않으면 `Inbox 서버 꺼짐` 을 보이고 120초에 한 번까지 `inbox server start` 를 실행합니다. 다만 `server.json` 의 pid가 살아 있고 그 포트가 연결을 받으면 서버가 느릴 뿐 꺼진 것이 아니므로 띄우지 않습니다. 설치가 `<home>/setup.lock` 을 잡고 있을 때(pid가 살아 있고 10분이 안 됨)도 띄우지 않습니다. 설치가 직접 서버를 시작합니다.
 - 알림: 이 워크트리에서 기다리는 의견 중 소유 세션이 살아 있지 않은 것(90초 동안 `/api/here` 호출 없음, 종료, 하위 세션, id 없음)은 세션마다 한 번 알립니다. 재개된 세션은 시작할 때 자기에게 온 답 안 한 의견을 다시 안내받습니다.
 - 종료 때 `/api/bye` 를 불러 소유자가 바로 떠난 것으로 셉니다. 종료 이유가 `reload` 가 아니면 `closed: true` 를 함께 보냅니다. 그냥 bye(`/reload`)는 세션을 90초 동안 살아 있는 것으로 둡니다. 서버는 세션마다 마지막 `/api/here` 시각을 `<home>/data/live.json` 에 두고, 시작할 때 90초가 안 된 것을 되살립니다. 확장은 30초마다 `/api/here` 를 부르니, 살아 있는 대화가 끝남이나 `세션 꺼짐` 으로 깜빡이지 않습니다.
 - 기다리는 보드: `/api/here` 갱신이 성공할 때마다 답 시간 안의 `waiting` 보드를 senpi에 깨우기 출처 `omo-inbox` 로 알리고(`wake_source_state` `{ source: "omo-inbox", activeCount }`, 보류보다 먼저 보냄) goal 이어가기를 보류합니다(`continuation_hold_state` `{ source: "omo-inbox", active }`). 이게 없으면 goal이 바로 다시 재촉하고, 에이전트는 보드를 질문 도구로 한 번 더 묻는데 보드 답으로는 그 질문이 풀리지 않습니다. senpi는 `source`/`activeCount` 와 `active` 만 읽습니다.

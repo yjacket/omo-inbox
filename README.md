@@ -69,7 +69,7 @@ Steps, in order, each reporting `written | unchanged | skipped | failed:<reason>
 | # | Step | What happens |
 | --- | --- | --- |
 | 0 | `stop` | If `/api/health` answers, POST `/api/shutdown` and wait until health fails (up to 5 s). |
-| 1 | `app` | Delete `<home>/app`, copy `bin src web extension skill rules org-skills package.json` into it. |
+| 1 | `app` | Move `<home>/app` to `<home>/app.prev` (delete it when the move fails), copy `bin src web extension skill rules org-skills package.json` into a new `<home>/app`. |
 | 2 | `launcher` | Write `<home>/launch-hidden.vbs`, which runs node with `--max-semi-space-size=1 --max-old-space-size=128` on `<home>\app\src\server.mjs`, hidden. |
 | 3 | `autostart` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `omo-inbox` = `wscript.exe "<home>\launch-hidden.vbs"`. |
 | 4 | `extension` | Copy to `<agentDir>/extensions/omo-inbox.ts`. A package setup instead removes that old copy (`legacy removed\|absent`). |
@@ -78,7 +78,7 @@ Steps, in order, each reporting `written | unchanged | skipped | failed:<reason>
 | 6 | `rule` | Copy `rules/visual-board.md` to `~/.claude/rules/visual-board.md`. Skipped in trial mode. |
 | 7 | `config` | Read `tailscale status --json` into `publicBase`, `pcTailnetIps`, `owner`. Tailscale missing or not Running gives `null`, `[]`, `null`. |
 | 8 | `tailscale` | Add the 4388 serve handler with the 443 guard (see Tailnet). |
-| 9 | `server` | Start with `launchServer()` and wait for `/api/health` (up to 10 s). |
+| 9 | `server` | Start with `launchServer()` and wait for `/api/health` while the started process lives (up to 180 s; the server reads every thread event file before it listens). `started:<pid>` deletes `app.prev`. A process that exits first gives `failed:exited (<its last new server.log line>)`; with an `app.prev` that copy is put back and started the same way (`; previous app restored, started:<pid>`), and a package setup keeps its `source.json`, so the new sha is retried. Still no answer at the limit gives `failed:health timeout after 180 s (pid <pid> still starting)`. |
 
 A package setup that finds the same sha already in `<home>/app` does nothing and prints `app: current`. The extension starts the server if it is down.
 
@@ -549,7 +549,7 @@ The extension (`extension/omo-inbox.ts` with `extension/inbox/*.ts`) captures on
 For visual boards the extension keeps omo-desk's behavior. It does nothing in child or task-member sessions. In a normal session:
 
 - Every 3 s it reads `<home>/mailbox/<session>/*.json` board feedback. When the proposal is still `theirs` (or the server is unreachable) it delivers the text as a follow-up message that starts a turn, then deletes the file. An in-memory set prevents double delivery.
-- Every 30 s, at session start and after each delivery it calls `/api/here`. The footer shows `🙋 {mine} 🤖 {theirs}`, leaving out a side whose count is 0. If the server does not answer it shows `Inbox 서버 꺼짐` and runs `inbox server start` at most once per 120 s, unless `server.json` names a live pid whose port still accepts a connection: that server is slow, not gone, and is left alone.
+- Every 30 s, at session start and after each delivery it calls `/api/here`. The footer shows `🙋 {mine} 🤖 {theirs}`, leaving out a side whose count is 0. If the server does not answer it shows `Inbox 서버 꺼짐` and runs `inbox server start` at most once per 120 s, unless `server.json` names a live pid whose port still accepts a connection: that server is slow, not gone, and is left alone. Nor while a setup holds `<home>/setup.lock` (live pid, under 10 minutes old): setup starts the server itself.
 - Notices: feedback waiting in this worktree whose owner isn't live (no `/api/here` call in 90 s, ended, child, or no id) is announced once per session. A resumed session is reminded of its own unanswered feedback at start.
 - On shutdown it calls `/api/bye` so the owner counts as gone at once; when the shutdown reason is not `reload` it adds `closed: true`. A plain bye (`/reload`) keeps the session counted as live for 90 s, and the server keeps the last `/api/here` time per session in `<home>/data/live.json` and restores entries younger than 90 s at start. Since extensions touch `/api/here` every 30 s, a live thread never flickers to 끝남 or `세션 꺼짐`.
 - Waiting boards: after every successful `/api/here` refresh it reports the `waiting` boards inside the answer window to senpi as wake source `omo-inbox` (`wake_source_state` `{ source: "omo-inbox", activeCount }`, emitted before the hold) and holds goal continuation (`continuation_hold_state` `{ source: "omo-inbox", active }`). Without this, a goal re-prompts at once and the agent mirrors the board with the question tool, which a board answer can't settle. senpi reads only `source`/`activeCount` and `active`.
