@@ -556,12 +556,43 @@ export function createInbox(pi, deps = {}) {
 		}
 	}
 
+	/**
+	 * A server that is still reading its threads before it listens: server-start.lock names a live pid, under 10 minutes
+	 * old, that server.json does not name yet (src/launch.mjs judges the lock the same way).
+	 */
+	async function serverStarting() {
+		let lock;
+		try {
+			lock = JSON.parse(String(await fsImpl.readFile(path.join(home, "server-start.lock"), "utf8")));
+		} catch {
+			return null;
+		}
+		if (!Number.isInteger(lock?.pid) || lock.pid <= 0 || !Number.isFinite(lock?.startedMs) || now() - lock.startedMs >= 10 * 60_000) return null;
+		try {
+			process.kill(lock.pid, 0);
+		} catch (error) {
+			if (error?.code !== "EPERM") return null;
+		}
+		let info;
+		try {
+			info = JSON.parse(String(await fsImpl.readFile(path.join(home, "server.json"), "utf8")).replace(/^\uFEFF/, ""));
+		} catch {
+			// nothing has listened yet
+		}
+		return info?.pid === lock.pid ? null : { pid: lock.pid, startedMs: lock.startedMs };
+	}
+
 	/** The CLI launches the server outside this session's job (WMI on Windows); at most one attempt per 120 s. */
 	const ensureServer = safe("ensure", async () => {
 		// A package install that has not finished setup has no app yet; setup starts the server itself.
 		if (await exists(path.join(home, "disabled")) || (packageMode && !(await exists(path.join(home, "app", "bin", "inbox.mjs"))))) return;
 		if (now() - lastSpawnAt < SPAWN_COOLDOWN_MS) return;
 		if (await setupRunning()) return;
+		const starting = await serverStarting();
+		if (starting) {
+			await log(`ensure: server pid ${starting.pid} is starting (${Math.round((now() - starting.startedMs) / 1000)} s); not starting another`);
+			return;
+		}
 		const running = await serverRunning();
 		if (running) {
 			await log(`ensure: server pid ${running.pid} still holds port ${running.port}; not starting another`);

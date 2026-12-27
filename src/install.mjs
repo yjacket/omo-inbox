@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { launchServer } from "./launch.mjs";
+import { SERVER_NODE_ARGS, launchServer } from "./launch.mjs";
 import { agentDir, layout, readConfig } from "./paths.mjs";
 import { SERVE_PROXY, guard, parseServe, serveOff, serveOn, status } from "./tailscale.mjs";
 
@@ -215,7 +215,7 @@ export function runCommandValue(paths) {
 export function launcherContent({ nodeExe, serverPath }) {
 	return [
 		'Set sh = CreateObject("WScript.Shell")',
-		`sh.Run """${nodeExe}"" --max-semi-space-size=1 --max-old-space-size=128 ""${serverPath}""", 0, False`,
+		`sh.Run """${nodeExe}"" ${SERVER_NODE_ARGS.join(" ")} ""${serverPath}""", 0, False`,
 		"",
 	].join("\r\n");
 }
@@ -290,7 +290,8 @@ function lastLogLine(file, offset) {
 async function startServer({ env, l, port, fetchImpl, now, sleep, isAlive, runners, execPath }) {
 	const logFile = path.join(l.logs, "server.log");
 	const offset = fileSize(logFile);
-	const launched = await launchServer({ env, spawnImpl: runners.spawn, execPath });
+	// A server another launcher is already starting is waited for like our own.
+	const launched = await launchServer({ env, spawnImpl: runners.spawn, execPath, now, isAlive });
 	let exited = false;
 	const settled = await waitUntil(async () => {
 		if (await healthOk(fetchImpl, port)) return true;

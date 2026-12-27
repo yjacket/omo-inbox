@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 import { homeDir } from "../src/paths.mjs";
-import { SERVER_NODE_ARGS, launchServer } from "../src/launch.mjs";
+import { SERVER_NODE_ARGS, START_LOCK, launchServer, startingServer } from "../src/launch.mjs";
 
 function fakeSpawn(plan) {
 	const calls = [];
@@ -74,7 +74,7 @@ test("win32 without INBOX_/OMO_INBOX_ env creates the process through WMI", asyn
 		assert.match(call.args[3], /INBOX_LAUNCH_CMD/);
 		assert.match(call.args[3], /Win32_Process/);
 		assert.match(call.options.env.INBOX_LAUNCH_CMD, /--max-semi-space-size=1/);
-		assert.match(call.options.env.INBOX_LAUNCH_CMD, /--max-old-space-size=128/);
+		assert.match(call.options.env.INBOX_LAUNCH_CMD, /--max-old-space-size=1024/);
 		assert.match(call.options.env.INBOX_LAUNCH_CMD, /server\.mjs/);
 		assert.equal(call.options.env.INBOX_LAUNCH_CWD, tmp.home);
 	} finally {
@@ -144,6 +144,75 @@ test("a non-win32 platform uses the plain spawn without powershell", async () =>
 	}
 });
 
+// #66: every session finds the server down while it reads its threads; only the first launch may start one.
+test("launches while a server is starting start nothing and name the starting pid", async () => {
+	const tmp = makeTmpHome();
+	try {
+		const env = { OMO_INBOX_HOME: tmp.home };
+		const fake = fakeSpawn(() => ({ pid: 4321 }));
+		const isAlive = (pid) => pid === 4321 || pid === process.pid;
+		const results = await Promise.all([1, 2, 3, 4].map(() => launchServer({ env, platform: "win32", spawnImpl: fake.impl, isAlive })));
+		assert.equal(fake.calls.length, 1);
+		assert.deepEqual(results[0], { via: "spawn", pid: 4321 });
+		for (const result of results.slice(1)) assert.deepEqual(result, { via: "starting", pid: process.pid }, "the launcher holds the lock until the server's pid is known");
+		const lock = JSON.parse(fs.readFileSync(path.join(tmp.home, START_LOCK), "utf8"));
+		assert.equal(lock.pid, 4321);
+		assert.deepEqual(await launchServer({ env, platform: "win32", spawnImpl: fake.impl, isAlive }), { via: "starting", pid: 4321 });
+		assert.equal(fake.calls.length, 1);
+		assert.deepEqual(startingServer(tmp.home, { isAlive }), { pid: 4321, startedMs: lock.startedMs });
+	} finally {
+		tmp.cleanup();
+	}
+});
+
+test("the start lock is taken over once its server listens, its pid is gone or it is 10 minutes old", async () => {
+	const tmp = makeTmpHome();
+	try {
+		const env = { OMO_INBOX_HOME: tmp.home };
+		let nextPid = 100;
+		const fake = fakeSpawn(() => ({ pid: ++nextPid }));
+		let clock = 1_000_000;
+		const now = () => clock;
+		const dead = new Set();
+		const isAlive = (pid) => !dead.has(pid);
+		const launch = () => launchServer({ env, platform: "linux", spawnImpl: fake.impl, now, isAlive });
+		assert.deepEqual(await launch(), { via: "spawn", pid: 101 });
+		assert.deepEqual(await launch(), { via: "starting", pid: 101 });
+		fs.writeFileSync(path.join(tmp.home, "server.json"), JSON.stringify({ v: 1, name: "omo-inbox", port: 4387, pid: 101 }));
+		assert.deepEqual(await launch(), { via: "spawn", pid: 102 }, "a server that listens no longer holds the lock");
+		dead.add(102);
+		assert.deepEqual(await launch(), { via: "spawn", pid: 103 }, "a dead starter frees the lock");
+		clock += 10 * 60_000 - 1;
+		assert.deepEqual(await launch(), { via: "starting", pid: 103 });
+		clock += 1;
+		assert.deepEqual(await launch(), { via: "spawn", pid: 104 }, "a lock 10 minutes old is stale");
+		assert.equal(fake.calls.length, 4);
+	} finally {
+		tmp.cleanup();
+	}
+});
+
+test("a start lock with no readable owner holds launches for 10 s, and a launch that fails gives the lock back", async () => {
+	const tmp = makeTmpHome();
+	try {
+		const env = { OMO_INBOX_HOME: tmp.home };
+		const lock = path.join(tmp.home, START_LOCK);
+		fs.writeFileSync(lock, "");
+		const written = 1_700_000_000_000;
+		fs.utimesSync(lock, written / 1000, written / 1000);
+		const fake = fakeSpawn(() => ({ pid: 4321 }));
+		const at = (ms) => launchServer({ env, platform: "linux", spawnImpl: fake.impl, now: () => ms, isAlive: () => true });
+		assert.deepEqual(await at(written + 9_999), { via: "starting", pid: null });
+		assert.equal(fake.calls.length, 0);
+		assert.deepEqual(await at(written + 10_000), { via: "spawn", pid: 4321 });
+		fs.rmSync(lock);
+		await assert.rejects(launchServer({ env: { OMO_INBOX_HOME: tmp.home, PATH: "" }, platform: "win32", execPath: "C:/omo/omo.exe", spawnImpl: fake.impl }), /Node executable not found/);
+		assert.equal(fs.existsSync(lock), false, "a launch that never started a server leaves no lock behind");
+	} finally {
+		tmp.cleanup();
+	}
+});
+
 test("a live organization session's own variables never reach a server it starts, and alone keep the WMI launch", async () => {
 	const tmp = makeTmpHome();
 	try {
@@ -152,7 +221,7 @@ test("a live organization session's own variables never reach a server it starts
 		assert.deepEqual(await launchServer({ env, platform: "win32", home: tmp.home, spawnImpl: fake.impl }), { via: "wmi", pid: 1234 });
 		assert.deepEqual(Object.keys(fake.calls[0].options.env).filter((key) => /^INBOX_ORG_/i.test(key)), []);
 		const plain = fakeSpawn(() => ({ pid: 4321 }));
-		await launchServer({ env: { ...env, OMO_INBOX_HOME: tmp.home }, platform: "win32", spawnImpl: plain.impl });
+		await launchServer({ env: { ...env, OMO_INBOX_HOME: tmp.home }, platform: "win32", spawnImpl: plain.impl, isAlive: () => false });
 		assert.deepEqual(Object.keys(plain.calls[0].options.env).filter((key) => /^INBOX_ORG_/i.test(key)), []);
 	} finally {
 		tmp.cleanup();

@@ -205,7 +205,7 @@ test("fresh install writes every step and copies the app", async () => {
 
 		const launcher = fs.readFileSync(path.join(s.home, "launch-hidden.vbs"), "utf8");
 		assert.ok(launcher.startsWith('Set sh = CreateObject("WScript.Shell")\r\n'));
-		assert.ok(launcher.includes("--max-semi-space-size=1 --max-old-space-size=128"));
+		assert.ok(launcher.includes("--max-semi-space-size=1 --max-old-space-size=1024 --report-exclude-env --report-exclude-network"));
 		assert.ok(launcher.endsWith('", 0, False\r\n'));
 		assert.equal(s.reg.values.get(RUN_VALUE), `wscript.exe "${path.join(s.home, "launch-hidden.vbs")}"`);
 

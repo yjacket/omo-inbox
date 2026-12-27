@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
+import v8 from "node:v8";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { layout, readConfig, safeSegment } from "./paths.mjs";
@@ -21,6 +22,7 @@ import { createOrgRuntime } from "./org-http.mjs";
 import { computeNext, finalText, planSlugOf, validateProviderActions } from "./next.mjs";
 import { probeFacts } from "./facts.mjs";
 import { buildBrief } from "./brief.mjs";
+import { claimStart, pidAlive } from "./launch.mjs";
 
 const BODY_LIMIT = 30 * 1024 * 1024;
 const URL_LIMIT = 30000;
@@ -1594,6 +1596,7 @@ export function createServer({
 		}
 		if (parts[1] === "api" && parts[2] === "shutdown" && parts.length === 3) {
 			if (!guard(res, access, "session")) return;
+			appendLog(dir.logs, `shutdown requested (${access})`);
 			sendJson(res, 200, { ok: true });
 			close().then(() => process.exit(0));
 			return;
@@ -1928,8 +1931,92 @@ export function createOrphanWatch({
 	};
 }
 
+export const FATAL_REPORT = "fatal-report.json";
+const FATAL_REPORT_PREV = "fatal-report.prev.json";
+const LOG_TAIL_BYTES = 256 * 1024;
+
+const mb = (bytes) => (Number.isFinite(bytes) ? Math.round(bytes / 1048576) : "?");
+
+function heapLine() {
+	const heap = v8.getHeapStatistics();
+	return `heap ${mb(heap.used_heap_size)} MB of ${mb(heap.heap_size_limit)} MB`;
+}
+
+/**
+ * A death must leave a reason: an exit writes its code, and a fatal error (out of memory) that ends the process
+ * before any JavaScript can run writes Node's diagnostic report to `<logs>/fatal-report.json` instead. stderr goes
+ * nowhere: the launcher starts the server hidden through WMI or the Run value. SERVER_NODE_ARGS keep the environment
+ * and network interfaces out of that report.
+ */
+export function armDeathLog(logsDir) {
+	try {
+		fs.mkdirSync(logsDir, { recursive: true });
+		Object.assign(process.report, { directory: logsDir, filename: FATAL_REPORT, compact: true, reportOnFatalError: true });
+	} catch (error) {
+		appendLog(logsDir, `fatal error report unavailable: ${error && error.message}`);
+	}
+	process.on("exit", (code) => appendLog(logsDir, `server pid ${process.pid} exit code ${code}`));
+}
+
+function logTail(file) {
+	try {
+		const bytes = fs.readFileSync(file);
+		return bytes.subarray(Math.max(0, bytes.length - LOG_TAIL_BYTES)).toString("utf8");
+	} catch {
+		return "";
+	}
+}
+
+/**
+ * At start, name how the previous server ended when it could not say so itself: the fatal error report it left,
+ * or a server.json server that is gone without an exit line (killed, or a crash outside JavaScript).
+ */
+export function notePreviousEnd({ home, logsDir, isAlive = pidAlive }) {
+	const report = path.join(logsDir, FATAL_REPORT);
+	if (fs.existsSync(report)) {
+		let parsed = null;
+		try {
+			parsed = JSON.parse(fs.readFileSync(report, "utf8"));
+		} catch {
+			// a report cut short still says that the process died
+		}
+		const header = parsed?.header ?? {};
+		const heap = parsed?.javascriptHeap ?? {};
+		// dumpEventTime is local time marked Z; the epoch stamp is not
+		const at = Number(header.dumpEventTimeStamp);
+		appendLog(
+			logsDir,
+			`server pid ${header.processId ?? "?"} died at ${Number.isFinite(at) ? new Date(at).toISOString() : "?"}: ${header.event ?? "fatal error"} (heap ${mb(heap.usedMemory)} MB of ${mb(heap.memoryLimit)} MB; logs/${FATAL_REPORT_PREV})`,
+		);
+		try {
+			fs.renameSync(report, path.join(logsDir, FATAL_REPORT_PREV));
+		} catch {
+			fs.rmSync(report, { force: true });
+		}
+	}
+	let last = null;
+	try {
+		last = JSON.parse(fs.readFileSync(path.join(home, "server.json"), "utf8").replace(/^\uFEFF/, ""));
+	} catch {
+		return;
+	}
+	if (!Number.isInteger(last?.pid) || last.pid === process.pid || isAlive(last.pid)) return;
+	const tail = logTail(path.join(logsDir, "server.log"));
+	if (["exit code", "died", "(listening since"].some((said) => tail.includes(`server pid ${last.pid} ${said}`))) return;
+	appendLog(logsDir, `server pid ${last.pid} (listening since ${last.started ?? "?"}) ended without a line: killed, or crashed outside JavaScript`);
+}
+
 async function main() {
 	const l = layout();
+	armDeathLog(l.logs);
+	notePreviousEnd({ home: l.home, logsDir: l.logs });
+	appendLog(l.logs, `server pid ${process.pid} starting (node ${process.version}, ${heapLine()})`);
+	// A server started without a launcher (the Run value at login) holds the start lock itself while it loads.
+	try {
+		claimStart(l.home);
+	} catch (error) {
+		appendLog(l.logs, `start lock: ${error && error.message}`);
+	}
 	// A bug outside a request or timer must still leave a log line. Keep serving.
 	process.on("uncaughtException", (error) => appendLog(l.logs, `uncaught exception: ${error && error.stack ? error.stack : error}`));
 	process.on("unhandledRejection", (error) => appendLog(l.logs, `unhandled rejection: ${error && error.stack ? error.stack : error}`));
@@ -1942,12 +2029,16 @@ async function main() {
 		config,
 	});
 	try {
-		await server.listen();
+		const { port } = await server.listen();
+		appendLog(l.logs, `server pid ${process.pid} listening on ${port} after ${Math.round(process.uptime() * 1000)} ms (${heapLine()})`);
 		const orphan = createOrphanWatch({ home: l.home, graceMs: Number(process.env.INBOX_ORPHAN_GRACE_MS) || 20 * 60_000 });
 		setInterval(() => orphan.tick(), 60_000).unref();
 	} catch (error) {
 		if (error && error.code === "EADDRINUSE") {
-			if (await probeHealth(wanted)) process.exit(0);
+			if (await probeHealth(wanted)) {
+				appendLog(l.logs, `port ${wanted} already answers as omo-inbox; this copy exits`);
+				process.exit(0);
+			}
 			appendLog(l.logs, `port ${wanted} is held by another process`);
 			process.exit(3);
 		}
