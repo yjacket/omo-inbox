@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { launchServer } from "./launch.mjs";
+import { SERVER_NODE_ARGS, START_LOCK, launchServer, pidAlive, startingServer } from "./launch.mjs";
 import { agentDir, layout, readConfig } from "./paths.mjs";
 import { SERVE_PROXY, guard, parseServe, serveOff, serveOn, status } from "./tailscale.mjs";
 
@@ -40,12 +40,7 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function defaultIsAlive(pid) {
 	if (!Number.isInteger(pid) || pid <= 0) return true;
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		return error.code === "EPERM";
-	}
+	return pidAlive(pid);
 }
 
 function resolve(opts) {
@@ -215,7 +210,7 @@ export function runCommandValue(paths) {
 export function launcherContent({ nodeExe, serverPath }) {
 	return [
 		'Set sh = CreateObject("WScript.Shell")',
-		`sh.Run """${nodeExe}"" --max-semi-space-size=1 --max-old-space-size=128 ""${serverPath}""", 0, False`,
+		`sh.Run """${nodeExe}"" ${SERVER_NODE_ARGS.join(" ")} ""${serverPath}""", 0, False`,
 		"",
 	].join("\r\n");
 }
@@ -285,21 +280,42 @@ function lastLogLine(file, offset) {
 
 /**
  * Start the server and wait for health while the started process lives: `started:<pid>`, `exited (<why>)`
- * when it died first (the reason is its last new server.log line), or `health timeout ...` at the limit.
+ * when the server setup started died first (the reason is its last new server.log line), or `health timeout ...`
+ * at the limit. A server another launcher is starting is followed through the start lock instead.
  */
 async function startServer({ env, l, port, fetchImpl, now, sleep, isAlive, runners, execPath }) {
 	const logFile = path.join(l.logs, "server.log");
 	const offset = fileSize(logFile);
-	const launched = await launchServer({ env, spawnImpl: runners.spawn, execPath });
+	const launch = () => launchServer({ env, spawnImpl: runners.spawn, execPath, now, isAlive });
+	// A server another launcher is already starting is waited for like our own.
+	let launched = await launch();
 	let exited = false;
 	const settled = await waitUntil(async () => {
+		if (launched.via === "starting") {
+			// the other launcher hands the lock to its server once that pid is known
+			const current = startingServer(l.home, { now, isAlive });
+			if (current?.pid != null) launched = { via: "starting", pid: current.pid };
+		}
 		if (await healthOk(fetchImpl, port)) return true;
-		if (isAlive(launched.pid)) return false;
+		// a lock with no readable owner yet names no pid to watch: read it again below
+		if (!(launched.via === "starting" && launched.pid == null) && isAlive(launched.pid)) return false;
 		// one more look: it may have exited because another omo-inbox already answers on the port
-		exited = !(await healthOk(fetchImpl, port));
+		if (await healthOk(fetchImpl, port)) return true;
+		if (launched.via === "starting") {
+			// That pid may be the other launcher, which handed the lock to its server and quit: follow the lock,
+			// or start the server here when nothing is starting any more.
+			const next = startingServer(l.home, { now, isAlive });
+			launched = next ? { via: "starting", pid: next.pid } : await launch();
+			return false;
+		}
+		exited = true;
 		return true;
 	}, { timeoutMs: SERVER_TIMEOUT_MS, now, sleep });
-	if (settled && !exited) return { ok: true, text: `started:${launched.pid}` };
+	if (settled && !exited) {
+		// a followed server may have listened before its launcher handed the lock over: server.json names it
+		const listening = launched.via === "starting" ? readJsonSafe(l.serverJson)?.pid : null;
+		return { ok: true, text: `started:${Number.isInteger(listening) ? listening : launched.pid}` };
+	}
 	if (exited) return { ok: false, text: `exited (${lastLogLine(logFile, offset) ?? "no server.log line"})` };
 	return { ok: false, text: `health timeout after ${SERVER_TIMEOUT_MS / 1000} s (pid ${launched.pid} still starting)` };
 }
@@ -611,6 +627,7 @@ export async function uninstall(opts = {}) {
 	}
 
 	removePath(`${l.app}.prev`);
+	removePath(path.join(l.home, START_LOCK));
 	lines.push(`app: ${removePath(l.app)}`);
 	lines.push(`launcher: ${removePath(l.launcher)}`);
 	lines.push(`config: ${removePath(l.config)}`);

@@ -1,10 +1,125 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { withoutLiveSessionEnv } from "./org-launch.mjs";
 import { homeDir } from "./paths.mjs";
 
-export const SERVER_NODE_ARGS = ["--max-semi-space-size=1", "--max-old-space-size=128"];
+// The server keeps every thread event in memory: ~1 KB of heap per event (125 MB at 121k events, #66). Its fatal-error
+// report (src/server.mjs armDeathLog) leaves out the environment and network interfaces; on Node 24 only these flags do
+// that, the runtime process.report properties do not reach a fatal-error report.
+export const SERVER_NODE_ARGS = ["--max-semi-space-size=1", "--max-old-space-size=1024", "--report-exclude-env", "--report-exclude-network"];
+
+export const START_LOCK = "server-start.lock";
+export const START_LOCK_MS = 10 * 60_000;
+// A lock with no readable owner this young is another launcher between creating and writing it.
+const START_LOCK_WRITE_MS = 10_000;
+
+export function pidAlive(pid) {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return error?.code === "EPERM";
+	}
+}
+
+function readStartLock(home) {
+	const file = path.join(home, START_LOCK);
+	try {
+		return { text: fs.readFileSync(file, "utf8"), mtimeMs: fs.statSync(file).mtimeMs };
+	} catch {
+		return null;
+	}
+}
+
+function holderOf(seen, home, now, isAlive) {
+	if (!seen) return null;
+	let lock = null;
+	try {
+		lock = JSON.parse(seen.text);
+	} catch {
+		// judged by age below
+	}
+	if (!Number.isInteger(lock?.pid) || lock.pid <= 0 || !Number.isFinite(lock?.startedMs)) {
+		return now() - seen.mtimeMs < START_LOCK_WRITE_MS ? { pid: null, startedMs: seen.mtimeMs } : null;
+	}
+	if (now() - lock.startedMs >= START_LOCK_MS || !isAlive(lock.pid)) return null;
+	let listening = null;
+	try {
+		listening = JSON.parse(fs.readFileSync(path.join(home, "server.json"), "utf8").replace(/^\uFEFF/, ""));
+	} catch {
+		// no server.json: nothing has listened yet
+	}
+	return listening?.pid === lock.pid ? null : { pid: lock.pid, startedMs: lock.startedMs };
+}
+
+/**
+ * The server that is starting now: `<home>/server-start.lock` names a live pid, is under 10 minutes old, and
+ * server.json does not name that pid yet (it has not listened). Null when no server is starting.
+ */
+export function startingServer(home, { now = Date.now, isAlive = pidAlive } = {}) {
+	return holderOf(readStartLock(home), home, now, isAlive);
+}
+
+// Move a stale lock aside; one a racing launcher created in its place between our read and the move goes back.
+function dropStale(home, staleText) {
+	const file = path.join(home, START_LOCK);
+	const aside = `${file}.${process.pid}-${crypto.randomBytes(4).toString("hex")}.stale`;
+	try {
+		fs.renameSync(file, aside);
+	} catch {
+		return;
+	}
+	try {
+		if (fs.readFileSync(aside, "utf8") !== staleText) fs.linkSync(aside, file);
+	} catch {
+		// another lock is in place again, or the fresh one could not be restored
+	} finally {
+		fs.rmSync(aside, { force: true });
+	}
+}
+
+/**
+ * Take the start lock for `pid`, or return the server that is already starting. A lock whose pid is gone,
+ * that is older than 10 minutes, or whose server already listens is stale and taken over. A stale lock that
+ * cannot be moved aside after three tries does not hold the start back (null, as if taken).
+ */
+export function claimStart(home, { pid = process.pid, now = Date.now, isAlive = pidAlive } = {}) {
+	const file = path.join(home, START_LOCK);
+	fs.mkdirSync(home, { recursive: true });
+	for (let attempt = 0; attempt < 3; attempt++) {
+		try {
+			const fd = fs.openSync(file, "wx");
+			try {
+				fs.writeSync(fd, JSON.stringify({ pid, startedMs: now() }));
+			} finally {
+				fs.closeSync(fd);
+			}
+			return null;
+		} catch (error) {
+			if (error.code !== "EEXIST") throw error;
+		}
+		const seen = readStartLock(home);
+		const holder = holderOf(seen, home, now, isAlive);
+		if (holder) return holder;
+		if (seen) dropStale(home, seen.text);
+	}
+	return startingServer(home, { now, isAlive });
+}
+
+// The launcher holds the lock under its own pid until the server's pid is known.
+function handOver(home, from, to) {
+	const file = path.join(home, START_LOCK);
+	try {
+		const lock = JSON.parse(fs.readFileSync(file, "utf8"));
+		if (lock?.pid !== from) return;
+		if (Number.isInteger(to) && to > 0) fs.writeFileSync(file, JSON.stringify({ pid: to, startedMs: lock.startedMs }));
+		else fs.rmSync(file, { force: true });
+	} catch {
+		// a lock that is gone or unreadable is judged by its readers
+	}
+}
 
 const WMI_TIMEOUT_MS = 30_000;
 
@@ -42,7 +157,32 @@ function findNode(env, platform) {
 	throw new Error("Node executable not found on PATH for the omo-inbox server");
 }
 
-export function launchServer({ env: given = process.env, script = path.join(homeDir(given), "app", "src", "server.mjs"), execPath = process.execPath, platform = process.platform, spawnImpl = spawn, home = homeDir(given) } = {}) {
+/**
+ * Launch the server unless one is already starting: then `{ via: "starting", pid }` and nothing is launched.
+ * Several sessions find the server down at once while it loads its threads; only the first one starts it.
+ */
+export function launchServer({ env: given = process.env, script = path.join(homeDir(given), "app", "src", "server.mjs"), execPath = process.execPath, platform = process.platform, spawnImpl = spawn, home = homeDir(given), now = Date.now, isAlive = pidAlive } = {}) {
+	let holder = null;
+	try {
+		holder = claimStart(home, { now, isAlive });
+	} catch (error) {
+		// an unwritable lock must not stop the launch
+		logLaunchError(error, home);
+	}
+	if (holder) return Promise.resolve({ via: "starting", pid: holder.pid });
+	return launchUnlocked({ given, script, execPath, platform, spawnImpl, home }).then(
+		(result) => {
+			handOver(home, process.pid, result.pid);
+			return result;
+		},
+		(error) => {
+			handOver(home, process.pid, null);
+			throw error;
+		},
+	);
+}
+
+function launchUnlocked({ given, script, execPath, platform, spawnImpl, home }) {
 	// A server started from inside a live organization session must not inherit that session's own variables.
 	const env = withoutLiveSessionEnv(given);
 	const args = [...SERVER_NODE_ARGS, script];

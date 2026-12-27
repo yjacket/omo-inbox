@@ -166,6 +166,8 @@ function setup({ stubborn = false } = {}) {
 		userHome,
 		runners: { reg: reg.runner, tailscale: ts.runner, spawn: spawn.impl },
 		fetch: fetch.impl,
+		// the fake pids (4321) must never be judged by the real process table
+		isAlive: () => false,
 	};
 	return { tmp, home, userHome, agent, repo, env, reg, ts, fetch, spawn, opts };
 }
@@ -205,7 +207,7 @@ test("fresh install writes every step and copies the app", async () => {
 
 		const launcher = fs.readFileSync(path.join(s.home, "launch-hidden.vbs"), "utf8");
 		assert.ok(launcher.startsWith('Set sh = CreateObject("WScript.Shell")\r\n'));
-		assert.ok(launcher.includes("--max-semi-space-size=1 --max-old-space-size=128"));
+		assert.ok(launcher.includes("--max-semi-space-size=1 --max-old-space-size=1024 --report-exclude-env --report-exclude-network"));
 		assert.ok(launcher.endsWith('", 0, False\r\n'));
 		assert.equal(s.reg.values.get(RUN_VALUE), `wscript.exe "${path.join(s.home, "launch-hidden.vbs")}"`);
 
@@ -348,6 +350,89 @@ test("a new server that exits names its server.log reason and the previous app i
 		assert.equal(lineFor(lines, "server"), "server: failed:exited (port 4387 is held by another process); previous app restored, started:501");
 		assert.equal(fs.readFileSync(path.join(s.home, "app", "src", "server.mjs"), "utf8"), oldServer);
 		assert.equal(fs.existsSync(path.join(s.home, "app.prev")), false);
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
+// #66: setup meets another session's launch; that launcher hands the start lock to its server and quits.
+test("setup follows the server another launcher is starting after that launcher quits, and starts none itself", async () => {
+	const s = setup();
+	try {
+		let clock = 1_000_000;
+		const alive = new Set([7001]);
+		const lock = path.join(s.home, "server-start.lock");
+		fs.writeFileSync(lock, JSON.stringify({ pid: 7001, startedMs: clock }));
+		let polls = 0;
+		const { ok, lines } = await install({
+			...s.opts,
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+				polls += 1;
+				if (polls === 1) {
+					fs.writeFileSync(lock, JSON.stringify({ pid: 7002, startedMs: 1_000_000 }));
+					alive.delete(7001);
+					alive.add(7002);
+				}
+				if (polls === 30) s.fetch.state.healthy = true;
+			},
+			isAlive: (pid) => alive.has(pid),
+		});
+		assert.equal(ok, true, lines.join("\n"));
+		assert.equal(lineFor(lines, "server"), "server: started:7002");
+		assert.equal(s.spawn.calls.length, 0);
+		assert.equal(fs.existsSync(path.join(s.home, "app.prev")), false, "the new app stays");
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
+test("setup names the server, not its launcher, when the server answers while the launcher still runs", async () => {
+	const s = setup();
+	try {
+		let clock = 1_000_000;
+		const lock = path.join(s.home, "server-start.lock");
+		fs.writeFileSync(lock, JSON.stringify({ pid: 7001, startedMs: clock }));
+		let polls = 0;
+		const { ok, lines } = await install({
+			...s.opts,
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+				polls += 1;
+				if (polls === 1) fs.writeFileSync(lock, JSON.stringify({ pid: 7002, startedMs: 1_000_000 }));
+				if (polls === 3) s.fetch.state.healthy = true;
+			},
+			isAlive: (pid) => pid === 7001 || pid === 7002,
+		});
+		assert.equal(ok, true, lines.join("\n"));
+		assert.equal(lineFor(lines, "server"), "server: started:7002");
+		assert.equal(s.spawn.calls.length, 0);
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
+test("setup starts the server itself when the launcher it waited for quit without starting one", async () => {
+	const s = setup();
+	try {
+		let clock = 1_000_000;
+		const alive = new Set([7001]);
+		const lock = path.join(s.home, "server-start.lock");
+		fs.writeFileSync(lock, JSON.stringify({ pid: 7001, startedMs: clock }));
+		const { ok, lines } = await install({
+			...s.opts,
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+				alive.delete(7001);
+			},
+			isAlive: (pid) => alive.has(pid) || pid === 4321,
+		});
+		assert.equal(ok, true, lines.join("\n"));
+		assert.equal(lineFor(lines, "server"), "server: started:4321");
+		assert.equal(s.spawn.calls.length, 1);
 	} finally {
 		s.tmp.cleanup();
 	}
@@ -548,8 +633,10 @@ test("uninstall removes extension, skill, rule and Run value, and keeps data", a
 		await install(s.opts);
 		fs.mkdirSync(path.join(s.home, "data", "proposals"), { recursive: true });
 		fs.writeFileSync(path.join(s.home, "data", "keep.json"), "{}\n");
+		assert.equal(fs.existsSync(path.join(s.home, "server-start.lock")), true, "the install's launch left its start lock");
 		const { ok, lines } = await uninstall(s.opts);
 		assert.equal(ok, true, lines.join("\n"));
+		assert.equal(fs.existsSync(path.join(s.home, "server-start.lock")), false);
 		assert.equal(lineFor(lines, "server"), "server: stopped");
 		assert.equal(lineFor(lines, "autostart"), "autostart: removed");
 		assert.equal(lineFor(lines, "extension"), "extension: removed");
