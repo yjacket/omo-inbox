@@ -169,6 +169,40 @@ test("generation guard rejects a second owner and shutdown frees it", async () =
 	await s.close();
 });
 
+test("a reload that loads the next generation before shutting the old one down keeps the inbox running (#64)", async () => {
+	// senpi _rebuildRuntimeNow: resourceLoader.reload runs the new factory, then session_shutdown(reload), then session_start(reload).
+	const fetch = async () => ({ ok: true, status: 200, json: async () => ({ footer: "", waiting: [] }) });
+	const s = await setup({ fetch });
+	const ctx = { sessionManager: { getSessionId: () => "s-1" } };
+	await s.handlers.get("session_start")({ reason: "startup" }, ctx);
+	const handlers = new Map();
+	const timers = [];
+	const next = createInbox({ on(event, fn) { handlers.set(event, fn); }, registerCommand() {} }, {
+		packageMode: true, source: s.source, home: s.home, agentDir: s.agentDir, loadedSha: sha1, fetch, platform: "win32",
+		timer: { setInterval(fn, ms) { const timer = { fn, ms }; timers.push(timer); return timer; }, clearInterval(timer) { const i = timers.indexOf(timer); if (i >= 0) timers.splice(i, 1); } },
+		spawn() { return { unref() {} }; },
+	});
+	assert.notEqual(next, null, "the next generation registers");
+	assert.ok(handlers.has("session_start"));
+	await s.handlers.get("session_shutdown")({ reason: "reload" });
+	const duplicate = createInbox({ on() {} }, { packageMode: true, source: s.source, home: s.home, agentDir: s.agentDir, loadedSha: sha1 });
+	assert.equal(duplicate, null, "the old shutdown left the next generation's marker in place");
+	await handlers.get("session_start")({ reason: "reload" }, ctx);
+	assert.ok(timers.some((timer) => timer.ms === 3000), "the next generation drains the mailbox");
+	await next.stop();
+	await s.close();
+});
+
+test("a marker from an older release (a plain string) is a previous generation and is taken over (#64)", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "inbox-extension-legacy-"));
+	const source = path.join(root, "clone");
+	globalThis[Symbol.for("omo-inbox.extension.active")] = source;
+	const next = createInbox({ on() {} }, { packageMode: true, source, home: path.join(root, "home"), agentDir: path.join(root, "agent"), loadedSha: sha1 });
+	assert.notEqual(next, null);
+	await next.stop();
+	await fs.rm(root, { recursive: true, force: true });
+});
+
 test("/inbox takeover, handback, status and bogus use the CLI or notify", async () => {
 	const s = await setup({ fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }) });
 	const notices = [];

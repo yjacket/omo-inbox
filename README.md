@@ -560,6 +560,7 @@ For visual boards the extension keeps omo-desk's behavior. It does nothing in ch
 - No answer: when a `mine` board passes the window it stops counting and the session gets one follow-up message `[omo-inbox] 답이 없습니다: <title> (<id>), <n>분` that starts a turn, once per board and last-event time. After a session start or reload, a board that's already past the window gets no notice.
 - While a board counts, senpi treats it as background work, so a Stop hook for that turn is deferred until the answer turn (the omo-inbox push notification is what tells the owner). While held, senpi shows no goal countdown; the footer `🙋 N` is the indicator. Child sessions and non-senpi sessions get neither the hold nor the notice.
 - After `/reload` the replaced copy of the extension stops its timers the first time senpi reports its generation as stale, so only the current copy polls and wakes the session.
+- One copy runs per omo process. A reload loads the new copy before it shuts the old one down, so a copy that already got its session start, or one from a release before #64, belongs to the previous generation and the new copy takes over; the old copy's shutdown leaves it running. A second copy loaded before the first one's session start registers nothing.
 
 Session ids come from `INBOX_SESSION` or `PI_SESSION_ID`. The extension isn't changed by board kinds: it already delivers `theirs` boards, including a report acked with a comment.
 
