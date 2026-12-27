@@ -72,10 +72,17 @@ export function createInbox(pi, deps = {}) {
 	const packageMode = deps.packageMode ?? (!deps.home && existsSync(path.join(source, ".git")) && existsSync(path.join(source, "bin", "inbox.mjs")) && path.resolve(path.dirname(ownFile)) !== path.resolve(path.join(agentDir, "extensions")));
 	const setupOnly = packageMode && existsSync(legacyExtension);
 	const loadedSha = deps.loadedSha ?? (packageMode ? readCloneSha(source) : null);
+	/**
+	 * The owner of this process: { key, started }. A second owner loaded before that one's session_start is a duplicate
+	 * in one extension generation and registers nothing. A reload loads the next generation before it shuts the old one
+	 * down (senpi _rebuildRuntimeNow: resourceLoader.reload, then session_shutdown), so a holder that already started,
+	 * or a release older than this one (a plain string), is a previous generation and is taken over (#64).
+	 */
 	const activeKey = Symbol.for("omo-inbox.extension.active");
 	const owner = packageMode && !setupOnly;
-	if (owner && globalThis[activeKey]) return null;
-	if (owner) globalThis[activeKey] = source;
+	const generation = { key: source, started: false };
+	if (owner && globalThis[activeKey] && globalThis[activeKey].started === false) return null;
+	if (owner) globalThis[activeKey] = generation;
 	let reloadTries = 0;
 	let lastReloadAt = -Infinity;
 
@@ -787,7 +794,8 @@ export function createInbox(pi, deps = {}) {
 		} catch {
 			// the UI may already be gone
 		}
-		if (owner && globalThis[activeKey] === source) delete globalThis[activeKey];
+		// The next generation may already hold the marker (#64); only the holder frees it.
+		if (owner && globalThis[activeKey] === generation) delete globalThis[activeKey];
 	}
 
 	// Asked while a run is active, the engine quits at its own idle point: after queued turns, background work and
@@ -810,6 +818,7 @@ export function createInbox(pi, deps = {}) {
 	};
 
 	const onSessionStart = safe("session_start", async (event, nextCtx) => {
+		generation.started = true;
 		ctx = nextCtx;
 		await packageTick();
 		start();
@@ -834,7 +843,6 @@ export function createInbox(pi, deps = {}) {
 
 	const onSessionShutdown = safe("session_shutdown", async (event) => {
 		stop();
-		if (owner && globalThis[activeKey] === source) delete globalThis[activeKey];
 		if (setupOnly) return;
 		pi?.events?.emit?.(HOLD_EVENT, { source: WAKE_SOURCE, active: false });
 		pi?.events?.emit?.(WAKE_EVENT, { source: WAKE_SOURCE, activeCount: 0 });
