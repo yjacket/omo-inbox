@@ -280,7 +280,8 @@ function lastLogLine(file, offset) {
 
 /**
  * Start the server and wait for health while the started process lives: `started:<pid>`, `exited (<why>)`
- * when it died first (the reason is its last new server.log line), or `health timeout ...` at the limit.
+ * when the server setup started died first (the reason is its last new server.log line), or `health timeout ...`
+ * at the limit. A server another launcher is starting is followed through the start lock instead.
  */
 async function startServer({ env, l, port, fetchImpl, now, sleep, isAlive, runners, execPath }) {
 	const logFile = path.join(l.logs, "server.log");
@@ -290,6 +291,11 @@ async function startServer({ env, l, port, fetchImpl, now, sleep, isAlive, runne
 	let launched = await launch();
 	let exited = false;
 	const settled = await waitUntil(async () => {
+		if (launched.via === "starting") {
+			// the other launcher hands the lock to its server once that pid is known
+			const current = startingServer(l.home, { now, isAlive });
+			if (current?.pid != null) launched = { via: "starting", pid: current.pid };
+		}
 		if (await healthOk(fetchImpl, port)) return true;
 		// a lock with no readable owner yet names no pid to watch: read it again below
 		if (!(launched.via === "starting" && launched.pid == null) && isAlive(launched.pid)) return false;
@@ -305,7 +311,11 @@ async function startServer({ env, l, port, fetchImpl, now, sleep, isAlive, runne
 		exited = true;
 		return true;
 	}, { timeoutMs: SERVER_TIMEOUT_MS, now, sleep });
-	if (settled && !exited) return { ok: true, text: `started:${launched.pid}` };
+	if (settled && !exited) {
+		// a followed server may have listened before its launcher handed the lock over: server.json names it
+		const listening = launched.via === "starting" ? readJsonSafe(l.serverJson)?.pid : null;
+		return { ok: true, text: `started:${Number.isInteger(listening) ? listening : launched.pid}` };
+	}
 	if (exited) return { ok: false, text: `exited (${lastLogLine(logFile, offset) ?? "no server.log line"})` };
 	return { ok: false, text: `health timeout after ${SERVER_TIMEOUT_MS / 1000} s (pid ${launched.pid} still starting)` };
 }

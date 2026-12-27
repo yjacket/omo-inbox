@@ -78,7 +78,7 @@ checkout 에서:
 | 6 | `rule` | `rules/visual-board.md` 를 `~/.claude/rules/visual-board.md` 로 복사. trial이면 건너뜀. |
 | 7 | `config` | `tailscale status --json` 에서 `publicBase`, `pcTailnetIps`, `owner` 를 읽음. tailscale이 없거나 Running이 아니면 `null`, `[]`, `null`. |
 | 8 | `tailscale` | 443 보호 장치와 함께 4388 serve 핸들러 추가(Tailnet 참고). |
-| 9 | `server` | `launchServer()` 로 시작하고 띄운 프로세스가 살아 있는 동안 `/api/health` 를 기다림(최대 180초. 서버는 listen 전에 스레드 이벤트 파일을 모두 읽음). 다른 실행기가 이미 시작 중인 서버도 같은 방법으로 기다림. `started:<pid>` 이면 `app.prev` 를 지움. 프로세스가 먼저 끝나면 `failed:exited (<server.log에 새로 남은 마지막 줄>)` 이고, `app.prev` 가 있으면 그 사본을 되돌려 같은 방법으로 시작함(`; previous app restored, started:<pid>`). 패키지 설치는 이때 `source.json` 을 그대로 두어 새 sha를 다시 시도함. 끝까지 응답이 없으면 `failed:health timeout after 180 s (pid <pid> still starting)`. |
+| 9 | `server` | `launchServer()` 로 시작하고 띄운 프로세스가 살아 있는 동안 `/api/health` 를 기다림(최대 180초. 서버는 listen 전에 스레드 이벤트 파일을 모두 읽음). 다른 실행기가 이미 시작 중인 서버는 대신 기다림: 시작 잠금이 가리키는 pid를 따라가고(다른 실행기는 잠금을 자기 서버에 넘기고 끝남), 시작 중인 서버가 더 없으면 직접 서버를 시작함. `started:<pid>` 는 그 서버를 가리킴. `started:<pid>` 이면 `app.prev` 를 지움. 설치가 띄운 서버가 먼저 끝나면 `failed:exited (<server.log에 새로 남은 마지막 줄>)` 이고, `app.prev` 가 있으면 그 사본을 되돌려 같은 방법으로 시작함(`; previous app restored, started:<pid>`). 패키지 설치는 이때 `source.json` 을 그대로 두어 새 sha를 다시 시도함. 끝까지 응답이 없으면 `failed:health timeout after 180 s (pid <pid> still starting)`. |
 
 패키지 설치가 `<home>/app` 에 같은 sha가 이미 있으면 아무것도 하지 않고 `app: current` 를 출력합니다. 서버가 꺼져 있으면 확장이 시작합니다.
 

@@ -388,6 +388,32 @@ test("setup follows the server another launcher is starting after that launcher 
 	}
 });
 
+test("setup names the server, not its launcher, when the server answers while the launcher still runs", async () => {
+	const s = setup();
+	try {
+		let clock = 1_000_000;
+		const lock = path.join(s.home, "server-start.lock");
+		fs.writeFileSync(lock, JSON.stringify({ pid: 7001, startedMs: clock }));
+		let polls = 0;
+		const { ok, lines } = await install({
+			...s.opts,
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+				polls += 1;
+				if (polls === 1) fs.writeFileSync(lock, JSON.stringify({ pid: 7002, startedMs: 1_000_000 }));
+				if (polls === 3) s.fetch.state.healthy = true;
+			},
+			isAlive: (pid) => pid === 7001 || pid === 7002,
+		});
+		assert.equal(ok, true, lines.join("\n"));
+		assert.equal(lineFor(lines, "server"), "server: started:7002");
+		assert.equal(s.spawn.calls.length, 0);
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
 test("setup starts the server itself when the launcher it waited for quit without starting one", async () => {
 	const s = setup();
 	try {
@@ -607,8 +633,10 @@ test("uninstall removes extension, skill, rule and Run value, and keeps data", a
 		await install(s.opts);
 		fs.mkdirSync(path.join(s.home, "data", "proposals"), { recursive: true });
 		fs.writeFileSync(path.join(s.home, "data", "keep.json"), "{}\n");
+		assert.equal(fs.existsSync(path.join(s.home, "server-start.lock")), true, "the install's launch left its start lock");
 		const { ok, lines } = await uninstall(s.opts);
 		assert.equal(ok, true, lines.join("\n"));
+		assert.equal(fs.existsSync(path.join(s.home, "server-start.lock")), false);
 		assert.equal(lineFor(lines, "server"), "server: stopped");
 		assert.equal(lineFor(lines, "autostart"), "autostart: removed");
 		assert.equal(lineFor(lines, "extension"), "extension: removed");
