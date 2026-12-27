@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { SERVER_NODE_ARGS, launchServer } from "./launch.mjs";
+import { SERVER_NODE_ARGS, START_LOCK, launchServer, pidAlive, startingServer } from "./launch.mjs";
 import { agentDir, layout, readConfig } from "./paths.mjs";
 import { SERVE_PROXY, guard, parseServe, serveOff, serveOn, status } from "./tailscale.mjs";
 
@@ -40,12 +40,7 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function defaultIsAlive(pid) {
 	if (!Number.isInteger(pid) || pid <= 0) return true;
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		return error.code === "EPERM";
-	}
+	return pidAlive(pid);
 }
 
 function resolve(opts) {
@@ -290,14 +285,24 @@ function lastLogLine(file, offset) {
 async function startServer({ env, l, port, fetchImpl, now, sleep, isAlive, runners, execPath }) {
 	const logFile = path.join(l.logs, "server.log");
 	const offset = fileSize(logFile);
+	const launch = () => launchServer({ env, spawnImpl: runners.spawn, execPath, now, isAlive });
 	// A server another launcher is already starting is waited for like our own.
-	const launched = await launchServer({ env, spawnImpl: runners.spawn, execPath, now, isAlive });
+	let launched = await launch();
 	let exited = false;
 	const settled = await waitUntil(async () => {
 		if (await healthOk(fetchImpl, port)) return true;
-		if (isAlive(launched.pid)) return false;
+		// a lock with no readable owner yet names no pid to watch: read it again below
+		if (!(launched.via === "starting" && launched.pid == null) && isAlive(launched.pid)) return false;
 		// one more look: it may have exited because another omo-inbox already answers on the port
-		exited = !(await healthOk(fetchImpl, port));
+		if (await healthOk(fetchImpl, port)) return true;
+		if (launched.via === "starting") {
+			// That pid may be the other launcher, which handed the lock to its server and quit: follow the lock,
+			// or start the server here when nothing is starting any more.
+			const next = startingServer(l.home, { now, isAlive });
+			launched = next ? { via: "starting", pid: next.pid } : await launch();
+			return false;
+		}
+		exited = true;
 		return true;
 	}, { timeoutMs: SERVER_TIMEOUT_MS, now, sleep });
 	if (settled && !exited) return { ok: true, text: `started:${launched.pid}` };
@@ -612,6 +617,7 @@ export async function uninstall(opts = {}) {
 	}
 
 	removePath(`${l.app}.prev`);
+	removePath(path.join(l.home, START_LOCK));
 	lines.push(`app: ${removePath(l.app)}`);
 	lines.push(`launcher: ${removePath(l.launcher)}`);
 	lines.push(`config: ${removePath(l.config)}`);

@@ -86,7 +86,7 @@ checkout 에서:
 
 `<home>` 은 `OMO_INBOX_HOME` 또는 `~/.omo-inbox`. `<agentDir>` 은 `INBOX_AGENT_DIR`, `OMO_CODING_AGENT_DIR`, `SENPI_CODING_AGENT_DIR`, `PI_CODING_AGENT_DIR` 또는 `~/.omo/agent`.
 
-`inbox uninstall` 은 서버를 끄고, Run 값을 지우고, 확장, 스킬 폴더 두 개, 규칙을 지우고, 같은 보호 장치로 4388 핸들러를 끄고, `<home>/app`, 실행기, `config.json`, `server.json` 을 지웁니다. `<home>/data` 는 남기고 `data kept: <path>` 를 출력합니다. 지운 앱이 패키지 설치였으면 `<home>/disabled` 도 씁니다.
+`inbox uninstall` 은 서버를 끄고, Run 값을 지우고, 확장, 스킬 폴더 두 개, 규칙을 지우고, 같은 보호 장치로 4388 핸들러를 끄고, `<home>/app`, 실행기, `config.json`, `server.json`, `server-start.lock` 을 지웁니다. `<home>/data` 는 남기고 `data kept: <path>` 를 출력합니다. 지운 앱이 패키지 설치였으면 `<home>/disabled` 도 씁니다.
 
 테스트와 격리 환경용 덮어쓰기: `INBOX_USER_HOME`(사용자 home, 기본 `os.homedir()`), `INBOX_RUN_VALUE`(Run 값 이름, 기본 `omo-inbox`), `INBOX_NO_TAILSCALE=1`(install, uninstall, doctor가 tailscale 호출을 모두 건너뜀), `INBOX_AGENT_DIR`(`<agentDir>` 로 가장 먼저 확인), `INBOX_ORPHAN_GRACE_MS`(주인 없는 서버의 자동 제거 지연, 기본 20분).
 
@@ -188,7 +188,7 @@ checkout 에서:
 
 Windows에서는 서버를 `Win32_Process.Create`(PowerShell, 숨김)로 만들어 호출한 터미널이 닫혀도 살아남게 합니다. WMI가 실패하거나 env 키 중 `OMO_INBOX_` 또는 `INBOX_` 로 시작하는 것이 있으면 분리된 `spawn` 으로 대신합니다.
 
-서버 시작. 서버는 한 번에 하나만 시작합니다. `launchServer()`(`ensure`, `inbox server start`, 설치가 씀)는 `<home>/server-start.lock` `{ pid, startedMs }` 를 배타적으로 만들고, 띄운 서버의 pid로 바꿔 둡니다. 잠금의 pid가 살아 있고 10분이 안 됐고 `server.json` 이 아직 그 pid를 가리키지 않으면(서버가 아직 스레드를 읽는 중), 다른 실행은 아무것도 띄우지 않고 `{ via: "starting", pid }` 로 답합니다. CLI는 그때 health만 기다립니다. pid가 없어졌거나, 10분이 됐거나, 서버가 이미 listen 한 잠금은 넘겨받습니다. 주인을 읽을 수 없는 잠금은 10초 동안 잡힌 것으로 봅니다(만든 쪽이 아직 쓰는 중). 실행기 없이 시작한 서버(로그인 때 Run 값)는 잠금을 직접 잡습니다.
+서버 시작. 다른 서버가 아직 읽는 중이면 실행은 서버를 새로 띄우지 않습니다. `launchServer()`(`ensure`, `inbox server start`, 설치가 씀)는 `<home>/server-start.lock` `{ pid, startedMs }` 를 배타적으로 만들고, 띄운 서버의 pid로 바꿔 둡니다. 잠금의 pid가 살아 있고 10분이 안 됐고 `server.json` 이 아직 그 pid를 가리키지 않으면(서버가 아직 스레드를 읽는 중), 다른 실행은 아무것도 띄우지 않고 `{ via: "starting", pid }` 로 답합니다. CLI는 그때 health만 기다립니다. pid가 없어졌거나, 10분이 됐거나, 서버가 이미 listen 한 잠금은 넘겨받습니다. 주인을 읽을 수 없는 잠금은 10초 동안 잡힌 것으로 봅니다(만든 쪽이 아직 쓰는 중). 실행기 없이 시작한 서버(로그인 때 Run 값)는 잠금을 직접 잡으므로 그 뒤의 실행은 기다립니다. 다른 서버가 읽는 중에 Run 값이 띄운 서버는 그래도 다 읽은 뒤 포트가 잡힌 것을 보고 끝납니다. 설치는 기다리던 실행기가 잠금을 넘기고 끝났으면 잠금이 가리키는 pid를 따라가고, 시작 중인 서버가 더 없으면 직접 서버를 시작합니다.
 
 서버는 `--max-semi-space-size=1 --max-old-space-size=1024 --report-exclude-env --report-exclude-network` 로 돕니다. 스레드 이벤트를 모두 메모리에 두며, 이벤트 하나에 힙 약 1 KB입니다(이벤트 121,000개에 125 MB. 예전 128 MB 한도는 큰 스레드를 보여 주다 바닥났음). `<home>/logs/server.log` 에 `server pid <pid> starting (node <v>, heap <used> MB of <limit> MB)`, `server pid <pid> listening on <port> after <ms> ms (heap ...)`, `shutdown requested (<access>)`, `port <port> already answers as omo-inbox; this copy exits`, `server pid <pid> exit code <code>` 를 씁니다. stderr는 어디에도 남지 않으므로(WMI와 Run 값이 숨김으로 띄움), 자바스크립트가 돌기 전에 프로세스를 끝내는 치명적 오류(힙 부족 등)는 Node 진단 보고서를 `<home>/logs/fatal-report.json` 에 씁니다(compact. `--report-exclude-*` 두 인자가 환경 변수와 네트워크 인터페이스를 뺌). 다음에 시작하는 서버가 이를 `server pid <pid> died at <time>: <event> (heap <used> MB of <limit> MB; logs/fatal-report.prev.json)` 로 남기고 보고서는 `fatal-report.prev.json` 으로 둡니다. `server.json` 의 이전 서버가 종료나 died 줄 없이 사라졌으면 `server pid <pid> (listening since <time>) ended without a line: killed, or crashed outside JavaScript` 를 남깁니다.
 
