@@ -554,7 +554,7 @@ export function createServer({
 		return latest?.type === "revised" ? latest.default ?? null : null;
 	}
 
-	// When a shown Review default may proceed: a page view counts at once, a phone display from the end of quiet hours (README "Board wake").
+	// When a shown Review default may proceed: a page confirmation counts at once, a phone display from the end of quiet hours (README "Board wake").
 	// Fixed when the default is shown and stored with it, so a later policy change never moves it.
 	function proceedAtFor(atMs, source) {
 		const policy = loadPolicy(readJson(orgFiles.policy, {}));

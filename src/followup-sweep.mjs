@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ASK_BACK_RE, DISAGREE_RE, decide, ownerLatency } from "./followup.mjs";
-import { DEFAULT_POLICY } from "./org/policy.mjs";
+import { reserveFollowup } from "./followup-log.mjs";
+import { DEFAULT_POLICY, tzOffsetMin } from "./org/policy.mjs";
 import { orgHome } from "./org/paths.mjs";
 
 const atMs = (value) => typeof value === "number" ? value : Date.parse(value);
@@ -115,8 +116,19 @@ export function createFollowupSweep({
 		for (const target of targets()) {
 			const pushedAt = atMs(target.pushedAt ?? target.createdAt);
 			if (!Number.isFinite(pushedAt)) continue;
-			const restated = target.meta?.restates ? threads.getItem(target.meta.restates) : null;
-			const prior = target.kind === "board" ? (records.boards?.[target.id] ?? []) : [...(target.followups ?? []), ...(restated?.followups ?? [])];
+			const prior = target.kind === "board" ? (records.boards?.[target.id] ?? []) : (() => {
+				const history = [...(target.followups ?? [])];
+				const seen = new Set([target.id]);
+				let id = target.meta?.restates;
+				for (let hops = 0; id && hops < 10 && !seen.has(id); hops++) {
+					seen.add(id);
+					const previous = threads.getItem(id);
+					if (!previous) break;
+					history.push(...(previous.followups ?? []));
+					id = previous.meta?.restates;
+				}
+				return history;
+			})();
 			const relevant = ownerEvents.filter((event) => atMs(event.at) > pushedAt);
 			if (target.kind === "board" && relevant.some((event) => event.kind === "feedback" && event.target === target.id)) continue;
 			const text = relevant.filter((event) => event.session === target.session && event.kind === "answer").map((event) => event.text).join("\n");
@@ -146,12 +158,15 @@ export function createFollowupSweep({
 				usedForms: prior.map((entry) => entry.form),
 			}, { nowMs: now, latencyMin, policy, routine, logLines: lines });
 			if (result.action !== "followup") continue;
+			const record = { at: new Date(now).toISOString(), why: result.why, guess: result.guess, form: result.form, reason: result.reason };
+			if (!reserveFollowup(sharedLog, { at: record.at, source: "inbox", target: target.id }, {
+				max: policy.nudge.maxPerDay, nowMs: now, tzOffsetMin: tzOffsetMin(policy.tz),
+			})) continue;
 			const tier = target.kind === "question" ? "card" : "session";
 			const action = {
 				targetId: target.id, kind: target.kind, session: target.session, tier,
 				why: result.why, guess: result.guess, form: result.form, reason: result.reason,
 			};
-			const record = { at: new Date(now).toISOString(), why: result.why, guess: result.guess, form: result.form, reason: result.reason };
 			// A Review's follow-ups live beside its proposal; an item's (a question or a final) on the item.
 			if (target.kind === "board") {
 				records.boards[target.id] = [...(records.boards[target.id] ?? []), record];
@@ -162,8 +177,6 @@ export function createFollowupSweep({
 			} else {
 				threads.addFollowup(target.id, { ...result, tier });
 			}
-			fs.mkdirSync(path.dirname(sharedLog), { recursive: true });
-			fs.appendFileSync(sharedLog, `${JSON.stringify({ at: record.at, source: "inbox", target: target.id })}\n`);
 			lines.push(JSON.stringify({ at: record.at, source: "inbox", target: target.id }));
 			actions.push(action);
 		}

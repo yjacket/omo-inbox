@@ -148,7 +148,7 @@ export function decide(target, ctx) {
 export const AGENT_KINDS = ["plain"];
 
 // Wording of decisions only the owner makes (README "Board wake"); a match keeps a default from proceeding.
-export const OWNER_ONLY_RE = /\b(?:merge|deploy|release|tag|version|payment|pay|purchase|billing|cost|price|account|password|credential|token|secret|permission|firewall|delete|remove|wipe|reset|restart|reboot|shutdown|publish)\b|force[- ]push|머지|배포|릴리스|릴리즈|태그|버전|결제|구매|청구|과금|비용|요금|가격|계정|비밀번호|자격 증명|토큰|비밀|권한|방화벽|삭제|지우|제거|초기화|재시작|종료|강제 푸시|공개/i;
+export const OWNER_ONLY_RE = /\b(?:merge|deploy|release|tag|version|payment|pay|purchase|billing|cost|price|account|password|credential|token|secret|permission|firewall|delete|remove|wipe|reset|restart|reboot|shutdown|publish|spend|transfer|refund|invoice)\b|force[- ]push|[$₩€£]\s*\d|\d[\d,.]*\s*(?:원|만원|천원|억|달러)|\d[\d,.]*\s*(?:usd|krw|won|dollars?)\b|머지|배포|릴리스|릴리즈|태그|버전|결제|구매|청구|과금|비용|요금|가격|계정|비밀번호|자격 증명|토큰|비밀|권한|방화벽|삭제|지우|제거|초기화|재시작|종료|강제 푸시|공개|지출|송금|이체|환불|계좌|입금|출금/i;
 
 /** A default may proceed without the owner only for a declared kind the policy leaves to agents, with no owner-only wording. */
 export function autonomyAllowed({ kind, text = "" } = {}, policy = DEFAULT_POLICY) {

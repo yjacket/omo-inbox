@@ -193,6 +193,10 @@ test("autonomy needs a declared kind the policy leaves to agents and no owner-on
 	for (const text of ["make payment", "tag v2", "change account", "Remove the old file"]) {
 		assert.equal(autonomyAllowed({ kind: "plain", text }), false, text);
 	}
+	for (const text of ["spend $100", "계좌에서 10만원 지출", "$100 결제 없이", "20 dollars", "송금하기", "10만원으로 고치기", "100원 아끼기", "3억 정도", "5,000원"]) {
+		assert.equal(autonomyAllowed({ kind: "plain", text }), false, text);
+	}
+	assert.equal(autonomyAllowed({ kind: "plain", text: "README 문구를 짧게 고치기" }), true);
 	const strict = { ...DEFAULT_POLICY, decision: { ...DEFAULT_POLICY.decision, owner: [...DEFAULT_POLICY.decision.owner, "plain"] } };
 	assert.equal(autonomyAllowed({ kind: "plain", text: "README 문구 고치기" }, strict), false);
 });

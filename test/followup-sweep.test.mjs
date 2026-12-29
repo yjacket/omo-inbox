@@ -58,7 +58,7 @@ function fixture({ items = ["question"], boards = [], logCount = 0, hidden = fal
 	const sweep = createFollowupSweep({
 		home: temp.home, threads, store, views, live,
 		loadPolicy: () => policy, loadRoutine: () => routine,
-		loadProfile: () => [{ text: "간결하게" }], nowMs: () => NOW,
+		loadProfile: () => [{ text: "간결하게" }], nowMs: () => at,
 		orgHomeDir,
 	});
 	return {
@@ -124,6 +124,31 @@ test("a restating item shares its source follow-up count and forms", (t) => {
 	assert.equal(f.threads.getItem(restated.itemId).followups.length, 1);
 	assert.equal(actions.filter((entry) => entry.targetId === restated.itemId).length, 1);
 	assert.equal(f.sweep.tick().some((entry) => entry.targetId === restated.itemId), false);
+});
+
+test("two restatements inherit the whole chain's follow-up limit", (t) => {
+	const f = fixture({ items: [] });
+	t.after(f.temp.cleanup);
+	let previous = null;
+	let total = 0;
+	for (const [offset, nextOffset] of [[0, 7], [7, 53], [53, 99]]) {
+		const item = f.threads.createItem("session-a", {
+			kind: "turn", policy: "quiet", raw: { text: "최종 답" },
+			...(previous ? { meta: { restates: previous.itemId } } : {}),
+		}).item;
+		f.threads.setNext(item.itemId, { state: "ask" });
+		f.threads.markPushed(item.itemId, NOW + offset * MINUTE);
+		if (previous) f.threads.close(previous.itemId, "resolved");
+		f.setTime(NOW + (nextOffset - 6) * MINUTE);
+		f.threads.markRead("session-a", 99);
+		f.setTime(NOW + nextOffset * MINUTE);
+		const actions = f.sweep.tick().filter((entry) => entry.targetId === item.itemId);
+		if (nextOffset === 99) assert.equal(actions.length, 0);
+		else assert.equal(actions.length, 1, `sweep at +${nextOffset}`);
+		total += f.threads.getItem(item.itemId).followups?.length ?? 0;
+		previous = item;
+	}
+	assert.equal(total, 2);
 });
 
 test("latency uses the newest 60 answers by answer time", (t) => {
@@ -256,6 +281,21 @@ test("six shared log entries today suppress another action", (t) => {
 	f.threads.markRead("session-a", 99);
 	f.setTime(NOW);
 	assert.deepEqual(f.sweep.tick(), []);
+	assert.equal(itemOf(f).followups?.length ?? 0, 0);
+});
+
+test("a held fresh shared-log lock prevents recording and returning an action", (t) => {
+	const f = fixture();
+	t.after(f.temp.cleanup);
+	f.setTime(NOW - 6 * MINUTE);
+	f.threads.markRead("session-a", 99);
+	f.setTime(NOW);
+	const lock = path.join(path.dirname(f.log), "followups.lock");
+	fs.mkdirSync(lock, { recursive: true });
+	const clock = Date.now();
+	fs.utimesSync(lock, new Date(clock), new Date(clock));
+	assert.deepEqual(f.sweep.tick(), []);
+	assert.equal(itemOf(f).followups?.length ?? 0, 0);
 });
 
 test("a thread read from before the item was shown is not a view of it", (t) => {
