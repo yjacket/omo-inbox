@@ -12,6 +12,8 @@ import { homeDir } from "./paths.mjs";
 export const SERVER_NODE_ARGS = ["--max-semi-space-size=1", "--max-old-space-size=1024", "--report-exclude-env", "--report-exclude-network"];
 
 export const START_LOCK = "server-start.lock";
+// Written only by the server that holds the port (#71): no launcher or other copy can change or remove it.
+export const BOUND = "server-bound.json";
 export const START_LOCK_MS = 10 * 60_000;
 // A lock with no readable owner this young is another launcher between creating and writing it.
 const START_LOCK_WRITE_MS = 10_000;
@@ -65,21 +67,37 @@ function holderOf(seen, home, now, isAlive) {
 		return now() - seen.mtimeMs < START_LOCK_WRITE_MS ? { pid: null, startedMs: seen.mtimeMs } : null;
 	}
 	if (now() - lock.startedMs >= START_LOCK_MS || !isAlive(lock.pid)) return null;
-	let listening = null;
+	return listeningPid(home) === lock.pid ? null : { pid: lock.pid, startedMs: lock.startedMs };
+}
+
+function listeningPid(home) {
 	try {
-		listening = JSON.parse(fs.readFileSync(path.join(home, "server.json"), "utf8").replace(/^\uFEFF/, ""));
+		return JSON.parse(fs.readFileSync(path.join(home, "server.json"), "utf8").replace(/^\uFEFF/, ""))?.pid ?? null;
 	} catch {
 		// no server.json: nothing has listened yet
+		return null;
 	}
-	return listening?.pid === lock.pid ? null : { pid: lock.pid, startedMs: lock.startedMs };
+}
+
+/** The server that holds the port and is still reading its threads, from `<home>/server-bound.json`. */
+function boundServer(home, now, isAlive) {
+	let bound = null;
+	try {
+		bound = JSON.parse(fs.readFileSync(path.join(home, BOUND), "utf8"));
+	} catch {
+		return null;
+	}
+	if (!Number.isInteger(bound?.pid) || bound.pid <= 0 || !Number.isFinite(bound?.boundMs)) return null;
+	if (now() - bound.boundMs >= START_LOCK_MS || !isAlive(bound.pid)) return null;
+	return listeningPid(home) === bound.pid ? null : { pid: bound.pid, startedMs: bound.boundMs };
 }
 
 /**
- * The server that is starting now: `<home>/server-start.lock` names a live pid, is under 10 minutes old, and
- * server.json does not name that pid yet (it has not listened). Null when no server is starting.
+ * The server that is starting now: `<home>/server-bound.json` or else `<home>/server-start.lock` names a live pid,
+ * under 10 minutes old, that server.json does not name yet (it has not listened). Null when no server is starting.
  */
 export function startingServer(home, { now = Date.now, isAlive = pidAlive } = {}) {
-	return holderOf(readStartLock(home), home, now, isAlive);
+	return boundServer(home, now, isAlive) ?? holderOf(readStartLock(home), home, now, isAlive);
 }
 
 // A lock's text goes to a temporary file first, so a reader never sees a lock half written (#69 review).
@@ -155,6 +173,9 @@ function dropStale(home, staleText) {
 export function claimStart(home, { pid = process.pid, now = Date.now, isAlive = pidAlive } = {}) {
 	const file = path.join(home, START_LOCK);
 	fs.mkdirSync(home, { recursive: true });
+	// a server that already holds the port is starting, whatever happened to the lock
+	const bound = boundServer(home, now, isAlive);
+	if (bound) return bound;
 	for (let attempt = 0; attempt < 3; attempt++) {
 		if (createLock(file, JSON.stringify({ pid, startedMs: now() }))) return null;
 		const seen = readStartLock(home);
@@ -165,7 +186,19 @@ export function claimStart(home, { pid = process.pid, now = Date.now, isAlive = 
 	return startingServer(home, { now, isAlive });
 }
 
-/** The server that bound the port names itself in the start lock while it reads its threads, whoever held it. */
+/**
+ * The server that bound `port` records it in server-bound.json before it reads a thread. Only the port's holder writes
+ * this file, so it names that server whatever launchers do to the start lock (#71).
+ */
+export function markBound(home, port, { pid = process.pid, now = Date.now } = {}) {
+	fs.mkdirSync(home, { recursive: true });
+	replaceLock(path.join(home, BOUND), JSON.stringify({ pid, port, boundMs: now() }));
+}
+
+/**
+ * The server that bound the port also names itself in the start lock while it reads its threads, whoever held it, so the
+ * lock no longer counts once that server listens. Launchers may still remove it; server-bound.json is the record.
+ */
 export function holdStart(home, { pid = process.pid, now = Date.now } = {}) {
 	fs.mkdirSync(home, { recursive: true });
 	replaceLock(path.join(home, START_LOCK), JSON.stringify({ pid, startedMs: now() }));

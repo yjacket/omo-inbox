@@ -22,7 +22,7 @@ import { createOrgRuntime } from "./org-http.mjs";
 import { computeNext, finalText, planSlugOf, validateProviderActions } from "./next.mjs";
 import { probeFacts } from "./facts.mjs";
 import { buildBrief } from "./brief.mjs";
-import { holdStart, pidAlive, releaseStart, startingServer } from "./launch.mjs";
+import { holdStart, markBound, pidAlive, releaseStart, startingServer } from "./launch.mjs";
 
 const BODY_LIMIT = 30 * 1024 * 1024;
 const URL_LIMIT = 30000;
@@ -2116,7 +2116,12 @@ async function main() {
 		if (error && error.code === "EADDRINUSE") return leave(...(await holderOfPort(l.home, wanted, ours)));
 		return leave(1, `listen failed: ${error && error.message}`);
 	}
-	// Launchers read the start lock while this server reads its threads: from now on it names this server.
+	// Launchers and copies that cannot bind read these while this server reads its threads: from now on they name it.
+	try {
+		markBound(l.home, wanted);
+	} catch (error) {
+		appendLog(l.logs, `server-bound.json: ${error && error.message}`);
+	}
 	try {
 		holdStart(l.home);
 	} catch (error) {

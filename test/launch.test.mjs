@@ -165,6 +165,40 @@ test("launches while a server is starting start nothing and name the starting pi
 	}
 });
 
+// #71: any launcher may take over or remove the start lock; only the server that holds the port writes server-bound.json.
+test("a launch starts nothing while server-bound.json names a live server that has not listened yet, even with no start lock", async () => {
+	const tmp = makeTmpHome();
+	try {
+		const env = { OMO_INBOX_HOME: tmp.home };
+		const boundMs = 1_000_000;
+		fs.writeFileSync(path.join(tmp.home, "server-bound.json"), JSON.stringify({ pid: 4321, port: 4387, boundMs }));
+		const fake = fakeSpawn(() => ({ pid: 999 }));
+		let clock = boundMs + 1000;
+		const now = () => clock;
+		const dead = new Set();
+		const isAlive = (pid) => !dead.has(pid);
+		const launch = () => launchServer({ env, platform: "linux", spawnImpl: fake.impl, now, isAlive });
+		assert.deepEqual(await launch(), { via: "starting", pid: 4321 });
+		assert.deepEqual(startingServer(tmp.home, { now, isAlive }), { pid: 4321, startedMs: boundMs });
+		assert.equal(fake.calls.length, 0);
+		assert.equal(fs.existsSync(path.join(tmp.home, START_LOCK)), false, "no lock was taken");
+		// it holds launches back only while it is alive, under 10 minutes and has not listened
+		fs.writeFileSync(path.join(tmp.home, "server.json"), JSON.stringify({ v: 1, name: "omo-inbox", port: 4387, pid: 4321 }));
+		assert.deepEqual(await launch(), { via: "spawn", pid: 999 }, "a bound server that listens holds nothing back");
+		fs.rmSync(path.join(tmp.home, "server.json"));
+		fs.rmSync(path.join(tmp.home, START_LOCK));
+		dead.add(4321);
+		assert.deepEqual(await launch(), { via: "spawn", pid: 999 }, "a gone bound server holds nothing back");
+		fs.rmSync(path.join(tmp.home, START_LOCK));
+		dead.delete(4321);
+		clock = boundMs + 10 * 60_000;
+		assert.deepEqual(await launch(), { via: "spawn", pid: 999 }, "a bound file 10 minutes old holds nothing back");
+		assert.equal(fake.calls.length, 3);
+	} finally {
+		tmp.cleanup();
+	}
+});
+
 test("the start lock is taken over once its server listens, its pid is gone or it is 10 minutes old", async () => {
 	const tmp = makeTmpHome();
 	try {

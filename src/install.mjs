@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { SERVER_NODE_ARGS, START_LOCK, launchServer, pidAlive, startingServer } from "./launch.mjs";
+import { BOUND, SERVER_NODE_ARGS, START_LOCK, launchServer, pidAlive, portAccepts, startingServer } from "./launch.mjs";
 import { agentDir, layout, readConfig } from "./paths.mjs";
 import { SERVE_PROXY, guard, parseServe, serveOff, serveOn, status } from "./tailscale.mjs";
 
@@ -19,7 +19,8 @@ const APP_ENTRIES = ["bin", "src", "web", "extension", "skill", "rules", "org-sk
 const EXT_ENTRY = "omo-inbox.ts";
 const EXT_DIR_NAME = "omo-inbox";
 const EXT_INDEX = "index.ts";
-const STOP_TIMEOUT_MS = 5_000;
+// A server shutting down keeps its port until the work it started has settled (src/server.mjs close()).
+const STOP_TIMEOUT_MS = 30_000;
 // The server reads every thread event file before it listens; with ~100k files that takes a minute.
 const SERVER_TIMEOUT_MS = 180_000;
 const POLL_MS = 100;
@@ -54,6 +55,7 @@ function resolve(opts) {
 		now: opts.now ?? Date.now,
 		sleep: opts.sleep ?? defaultSleep,
 		isAlive: opts.isAlive ?? defaultIsAlive,
+		portOpen: opts.portAccepts ?? ((port) => portAccepts(port)),
 		runners: {
 			reg: opts.runners?.reg ?? defaultReg,
 			tailscale: opts.runners?.tailscale ?? defaultTailscale,
@@ -324,7 +326,7 @@ async function startServer({ env, l, port, fetchImpl, now, sleep, isAlive, runne
 
 export async function install(opts = {}) {
 	const resolved = resolve(opts);
-	const { env, userHome, execPath, fetchImpl, now, sleep, isAlive, runners } = resolved;
+	const { env, userHome, execPath, fetchImpl, now, sleep, isAlive, portOpen, runners } = resolved;
 	const repoRoot = opts.repoRoot ?? resolved.repoRoot;
 	const l = layout(env);
 	if (opts.fromPackage) {
@@ -399,9 +401,23 @@ export async function install(opts = {}) {
 		return { ok, lines };
 	}
 
-	// 0. stop - a running server must not serve a half-copied app.
+	// 0. stop - a running server must not serve a half-copied app. A busy server, or one still reading its threads, holds
+	// the port without answering health in time (#71): it is waited for and stopped like any other, never left serving the
+	// old app beside a copy started below. Stopped means the port is free as well.
 	const port = readConfig(env).port;
-	if (await healthOk(fetchImpl, port)) {
+	let answers = await healthOk(fetchImpl, port);
+	if (!answers && (await portOpen(port))) {
+		const answered = async () => {
+			answers = await healthOk(fetchImpl, port);
+			return answers || !(await portOpen(port));
+		};
+		await waitUntil(answered, { timeoutMs: SERVER_TIMEOUT_MS, now, sleep });
+		if (!answers && (await portOpen(port))) {
+			lines.push(`stop: ${fail(`port ${port} is held but does not answer`)}`);
+			return { ok, lines };
+		}
+	}
+	if (answers) {
 		try {
 			await fetchImpl(`http://127.0.0.1:${port}/api/shutdown`, {
 				method: "POST",
@@ -411,7 +427,7 @@ export async function install(opts = {}) {
 		} catch {
 			// the wait below is the source of truth
 		}
-		const down = await waitUntil(async () => !(await healthOk(fetchImpl, port)), { timeoutMs: STOP_TIMEOUT_MS, now, sleep });
+		const down = await waitUntil(async () => !(await healthOk(fetchImpl, port)) && !(await portOpen(port)), { timeoutMs: STOP_TIMEOUT_MS, now, sleep });
 		lines.push(`stop: ${down ? "stopped" : fail("server did not stop")}`);
 		// a live server still holds <home>/app open - copying over it only produces EPERM noise.
 		if (!down) return { ok, lines };
@@ -559,7 +575,7 @@ export async function install(opts = {}) {
 // ---- uninstall -----------------------------------------------------------------------------------
 
 export async function uninstall(opts = {}) {
-	const { env, userHome, fetchImpl, now, sleep, runners } = resolve(opts);
+	const { env, userHome, fetchImpl, now, sleep, portOpen, runners } = resolve(opts);
 	const l = layout(env);
 	const priorSource = readJsonSafe(path.join(l.app, "source.json"));
 	const cwd = process.cwd();
@@ -587,7 +603,7 @@ export async function uninstall(opts = {}) {
 		} catch {
 			// the wait below is the source of truth
 		}
-		const down = await waitUntil(async () => !(await healthOk(fetchImpl, cfg.port)), { timeoutMs: STOP_TIMEOUT_MS, now, sleep });
+		const down = await waitUntil(async () => !(await healthOk(fetchImpl, cfg.port)) && !(await portOpen(cfg.port)), { timeoutMs: STOP_TIMEOUT_MS, now, sleep });
 		lines.push(`server: ${down ? "stopped" : fail("server did not stop")}`);
 	} else {
 		lines.push("server: not-running");
@@ -628,6 +644,7 @@ export async function uninstall(opts = {}) {
 
 	removePath(`${l.app}.prev`);
 	removePath(path.join(l.home, START_LOCK));
+	removePath(path.join(l.home, BOUND));
 	lines.push(`app: ${removePath(l.app)}`);
 	lines.push(`launcher: ${removePath(l.launcher)}`);
 	lines.push(`config: ${removePath(l.config)}`);

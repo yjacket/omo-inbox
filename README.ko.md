@@ -68,7 +68,7 @@ checkout 에서:
 
 | # | 단계 | 동작 |
 | --- | --- | --- |
-| 0 | `stop` | `/api/health` 가 응답하면 `/api/shutdown` 을 보내고 health가 실패할 때까지 기다림(최대 5초). |
+| 0 | `stop` | `/api/health` 가 응답하면 `/api/shutdown` 을 보내고 health가 실패하고 포트가 빌 때까지 기다림(최대 30초. 끄는 서버는 할 일이 끝날 때까지 포트를 쥠). 포트는 연결을 받는데 health에 아직 답하지 않는 서버(바쁘거나 아직 스레드를 읽는 중)는 먼저 기다림: 답하거나 포트가 빌 때까지 최대 180초. 끝까지 포트를 쥔 채 답이 없으면 `failed:port <port> is held but does not answer` 이고 다른 것은 건드리지 않음. |
 | 1 | `app` | `<home>/app` 을 `<home>/app.prev` 로 옮기고(옮기지 못하면 지움) 새 `<home>/app` 에 `bin src web extension skill rules org-skills package.json` 을 복사. |
 | 2 | `launcher` | `<home>/launch-hidden.vbs` 작성. node를 `--max-semi-space-size=1 --max-old-space-size=1024 --report-exclude-env --report-exclude-network` 로 `<home>\app\src\server.mjs` 에 대해 숨김 실행. |
 | 3 | `autostart` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 값 `omo-inbox` = `wscript.exe "<home>\launch-hidden.vbs"`. |
@@ -78,7 +78,7 @@ checkout 에서:
 | 6 | `rule` | `rules/visual-board.md` 를 `~/.claude/rules/visual-board.md` 로 복사. trial이면 건너뜀. |
 | 7 | `config` | `tailscale status --json` 에서 `publicBase`, `pcTailnetIps`, `owner` 를 읽음. tailscale이 없거나 Running이 아니면 `null`, `[]`, `null`. |
 | 8 | `tailscale` | 443 보호 장치와 함께 4388 serve 핸들러 추가(Tailnet 참고). |
-| 9 | `server` | `launchServer()` 로 시작하고 띄운 프로세스가 살아 있는 동안 `/api/health` 를 기다림(최대 180초. 서버는 listen 전에 스레드를 모두 읽음). 다른 실행기가 이미 시작 중인 서버는 대신 기다림: 시작 잠금이 가리키는 pid를 따라가고(다른 실행기는 잠금을 자기 서버에 넘기고 끝남), 시작 중인 서버가 더 없으면 직접 서버를 시작함. `started:<pid>` 는 그 서버를 가리킴. `started:<pid>` 이면 `app.prev` 를 지움. 설치가 띄운 서버가 먼저 끝나면 `failed:exited (<server.log에 새로 남은 마지막 줄>)` 이고, `app.prev` 가 있으면 그 사본을 되돌려 같은 방법으로 시작함(`; previous app restored, started:<pid>`). 패키지 설치는 이때 `source.json` 을 그대로 두어 새 sha를 다시 시도함. 끝까지 응답이 없으면 `failed:health timeout after 180 s (pid <pid> still starting)`. |
+| 9 | `server` | `launchServer()` 로 시작하고 띄운 프로세스가 살아 있는 동안 `/api/health` 를 기다림(최대 180초. 서버는 listen 전에 스레드를 모두 읽음). 다른 실행기가 이미 시작 중인 서버는 대신 기다림: `server-bound.json` 이나 시작 잠금이 가리키는 pid를 따라가고(다른 실행기는 잠금을 자기 서버에 넘기고 끝남), 시작 중인 서버가 더 없으면 직접 서버를 시작함. `started:<pid>` 는 그 서버를 가리킴. `started:<pid>` 이면 `app.prev` 를 지움. 설치가 띄운 서버가 먼저 끝나면 `failed:exited (<server.log에 새로 남은 마지막 줄>)` 이고, `app.prev` 가 있으면 그 사본을 되돌려 같은 방법으로 시작함(`; previous app restored, started:<pid>`). 패키지 설치는 이때 `source.json` 을 그대로 두어 새 sha를 다시 시도함. 끝까지 응답이 없으면 `failed:health timeout after 180 s (pid <pid> still starting)`. |
 
 패키지 설치가 `<home>/app` 에 같은 sha가 이미 있으면 아무것도 하지 않고 `app: current` 를 출력합니다. 서버가 꺼져 있으면 확장이 시작합니다.
 
@@ -86,7 +86,7 @@ checkout 에서:
 
 `<home>` 은 `OMO_INBOX_HOME` 또는 `~/.omo-inbox`. `<agentDir>` 은 `INBOX_AGENT_DIR`, `OMO_CODING_AGENT_DIR`, `SENPI_CODING_AGENT_DIR`, `PI_CODING_AGENT_DIR` 또는 `~/.omo/agent`.
 
-`inbox uninstall` 은 서버를 끄고, Run 값을 지우고, 확장, 스킬 폴더 두 개, 규칙을 지우고, 같은 보호 장치로 4388 핸들러를 끄고, `<home>/app`, 실행기, `config.json`, `server.json`, `server-start.lock` 을 지웁니다. `<home>/data` 는 남기고 `data kept: <path>` 를 출력합니다. 지운 앱이 패키지 설치였으면 `<home>/disabled` 도 씁니다.
+`inbox uninstall` 은 서버를 끄고, Run 값을 지우고, 확장, 스킬 폴더 두 개, 규칙을 지우고, 같은 보호 장치로 4388 핸들러를 끄고, `<home>/app`, 실행기, `config.json`, `server.json`, `server-bound.json`, `server-start.lock` 을 지웁니다. `<home>/data` 는 남기고 `data kept: <path>` 를 출력합니다. 지운 앱이 패키지 설치였으면 `<home>/disabled` 도 씁니다.
 
 테스트와 격리 환경용 덮어쓰기: `INBOX_USER_HOME`(사용자 home, 기본 `os.homedir()`), `INBOX_RUN_VALUE`(Run 값 이름, 기본 `omo-inbox`), `INBOX_NO_TAILSCALE=1`(install, uninstall, doctor가 tailscale 호출을 모두 건너뜀), `INBOX_AGENT_DIR`(`<agentDir>` 로 가장 먼저 확인), `INBOX_ORPHAN_GRACE_MS`(주인 없는 서버의 자동 제거 지연, 기본 20분).
 
@@ -180,7 +180,7 @@ checkout 에서:
 
 종료 코드 8은 stderr에 `open proposal exists: <id> <url> - use: inbox revise <id> <boardDir>, or inbox submit --new` 를 출력합니다.
 
-`submit` 과 `revise` 는 보드 폴더의 절대 경로와 현재 폴더의 identity를 보내고, 검사는 서버가 합니다. CLI는 서버와 통신하기 전에 `ensure` 를 실행합니다. `/api/health` 를 1500ms 제한으로 확인하고, 다른 프로그램이 응답하면 3으로 끝나고, 버전이 다르면 설치된 앱 버전이 CLI 버전과 같을 때만 `/api/shutdown` 후 다시 띄우고, 아니면 `server version <x> differs from cli <y>; run install to update` 경고를 내고 실행 중인 서버를 그대로 쓰고, 응답이 없으면 서버를 띄운 뒤(이미 시작 중인 서버가 있거나(아래 서버 시작 참고) 포트가 아직 연결을 받으면 띄우지 않음. 포트를 잡고 제때 답하지 않는 서버는 바쁠 뿐 꺼진 것이 아니고, 두 번째 서버는 어차피 그 포트를 잡지 못함. 이때 CLI는 stderr에 `port <port> is held but does not answer; not starting another server` 를 씀) health를 최대 20번 확인합니다. `INBOX_URL` 은 기본 URL을 바꾸고, `INBOX_NO_ENSURE=1` 은 서버 실행을 건너뛰고, `INBOX_WAIT_POLL_MS`(기본 2000)와 `INBOX_ENSURE_POLL_MS`(기본 500)는 확인 간격입니다.
+`submit` 과 `revise` 는 보드 폴더의 절대 경로와 현재 폴더의 identity를 보내고, 검사는 서버가 합니다. CLI는 서버와 통신하기 전에 `ensure` 를 실행합니다. `/api/health` 를 1500ms 제한으로 확인하고, 다른 프로그램이 응답하면 3으로 끝나고, 버전이 다르면 설치된 앱 버전이 CLI 버전과 같을 때만 `/api/shutdown` 후 다시 띄우고, 아니면 `server version <x> differs from cli <y>; run install to update` 경고를 내고 실행 중인 서버를 그대로 쓰고, 응답이 없으면 서버를 띄운 뒤(이미 시작 중인 서버가 있거나(아래 서버 시작 참고) 포트가 아직 연결을 받으면 띄우지 않음. 포트를 잡고 제때 답하지 않는 서버는 바쁠 뿐 꺼진 것이 아니고, 두 번째 서버는 어차피 그 포트를 잡지 못함. 이때 CLI는 stderr에 `port <port> is held but does not answer; not starting another server` 를 쓰고, 이어지는 확인 중에 포트가 비면 그때 띄움. 끄는 서버는 할 일이 끝날 때까지 포트를 쥐고 있음) health를 최대 20번 확인합니다. 시작 중이거나 끄는 중인 서버의 503은 응답이 없는 것으로 봅니다. `INBOX_URL` 은 기본 URL을 바꾸고, `INBOX_NO_ENSURE=1` 은 서버 실행을 건너뛰고, `INBOX_WAIT_POLL_MS`(기본 2000)와 `INBOX_ENSURE_POLL_MS`(기본 500)는 확인 간격입니다.
 
 호출자 신원. `--session <id>` 와 `--session-file <path>` 는 호출한 세션을 명시합니다. 세션 ID는 명시한 `--session` > `INBOX_SESSION` > `PI_SESSION_ID` > null 순으로 정합니다. 두 옵션이 없으면 env 동작은 그대로입니다. `--session` 만 주면 파일은 null로 기록하고, `--session-file` 은 준 값 그대로 기록하며, 그것만 주면 ID는 위 순서대로 정합니다. 경로를 읽거나 추측하지 않습니다. 값이 없거나 비었거나 `--` 로 시작하면(다음 옵션을 먹게 되면) 사용법 오류입니다. 종료 코드 1이며 `ensure` 와 모든 네트워크 호출보다 먼저 검사합니다. 다른 옵션 해석, 모르는 옵션 처리, 받아들이는 ID 형식은 바뀌지 않습니다. `sessionOf` 가 CLI의 유일한 소유 결정 지점입니다. `submit` 은 `identity.session` 으로, `revise`, `reply`, `close` 는 `session` 으로 보내고, `pending` 은 그것으로 조회합니다. `submit` 과 `revise` 는 서버의 `summary.owner` 로 `owner:` 줄을 출력하고, `--json` 출력은 그대로입니다.
 
@@ -188,7 +188,7 @@ checkout 에서:
 
 Windows에서는 서버를 `Win32_Process.Create`(PowerShell, 숨김)로 만들어 호출한 터미널이 닫혀도 살아남게 합니다. WMI가 실패하거나 env 키 중 `OMO_INBOX_` 또는 `INBOX_` 로 시작하는 것이 있으면 분리된 `spawn` 으로 대신합니다.
 
-서버 시작. 어느 서버가 돌지는 포트가 정하고, 다른 서버가 아직 읽는 중이면 실행은 서버를 새로 띄우지 않습니다. 서버는 스레드를 하나도 읽기 전에 포트를 잡고 그 소켓으로 서비스합니다. 포트를 잡지 못한 사본은 누가 포트를 쥐었는지 로그에 남기고 바로 끝나며(아래 참고), 잠금이 그 사본이나 그 실행기를 가리키면 지웁니다(실행기는 `--launched-by <pid>` 를 넘김). 그래서 두 서버가 함께 스레드를 읽는 일은 없습니다. 설정의 포트는 1-65535의 고정 포트여야 합니다. 그 밖의 값이면 사본마다 다른 포트를 받게 되므로 `config port <port> is not a fixed port 1-65535; this copy exits` 를 남기고 1로 끝납니다. 서버는 끌 때 새 요청에 503 `{ error: "closing" }` 으로 답하고, 본문이 다 오지 않은 요청은 끊고, 처리 중인 요청이 끝나기를 기다린 뒤에야 포트를 놓습니다. 그래서 다음 서버가 옆에서 함께 쓰는 일이 없습니다. 서버가 스레드를 읽는 동안 온 요청은 기다리고, 처리기가 붙기 전에 답한 요청은 503 `{ error: "starting" }` 을 받습니다. `launchServer()`(`ensure`, `inbox server start`, 설치가 씀)는 `<home>/server-start.lock` `{ pid, startedMs }` 를 배타적으로 만들고, 띄운 서버의 pid로 바꿔 둡니다. 포트를 잡은 서버는 누가 쥐고 있었든 잠금에 자기를 적습니다. 잠금의 pid가 살아 있고 10분이 안 됐고 `server.json` 이 아직 그 pid를 가리키지 않으면(서버가 아직 스레드를 읽는 중), 다른 실행은 아무것도 띄우지 않고 `{ via: "starting", pid }` 로 답합니다. CLI는 그때 health만 기다립니다. pid가 없어졌거나, 10분이 됐거나, 서버가 이미 listen 한 잠금은 넘겨받습니다. 주인을 읽을 수 없는 잠금은 마지막으로 쓴 때부터 10초 동안 잡힌 것으로 봅니다. 잠금은 임시 파일의 하드 링크로 만들고 이름 바꾸기로 바꾸므로 읽는 쪽은 반만 쓴 잠금을 보지 않습니다(하드 링크가 없는 파일 시스템에서는 제자리에 만듦). 잠금은 곧 끝날 사본을 띄우지 않게 할 뿐입니다. 두 실행이 오래된 잠금 하나를 함께 넘겨받으면 사본 둘이 뜨고, 포트를 잡지 못한 쪽이 끝납니다. 설치는 기다리던 실행기가 잠금을 넘기고 끝났으면 잠금이 가리키는 pid를 따라가고, 시작 중인 서버가 더 없으면 직접 서버를 시작합니다.
+서버 시작. 어느 서버가 돌지는 포트가 정하고, 다른 서버가 아직 읽는 중이면 실행은 서버를 새로 띄우지 않습니다. 서버는 스레드를 하나도 읽기 전에 포트를 잡고 그 소켓으로 서비스합니다. 포트를 잡지 못한 사본은 누가 포트를 쥐었는지 로그에 남기고 바로 끝나며(아래 참고), 잠금이 그 사본이나 그 실행기를 가리키면 지웁니다(실행기는 `--launched-by <pid>` 를 넘김). 그래서 두 서버가 함께 스레드를 읽는 일은 없습니다. 설정의 포트는 1-65535의 고정 포트여야 합니다. 그 밖의 값이면 사본마다 다른 포트를 받게 되므로 `config port <port> is not a fixed port 1-65535; this copy exits` 를 남기고 1로 끝납니다. 서버는 끌 때 새 요청에 503 `{ error: "closing" }` 으로 답하고, 본문이 다 오지 않은 요청은 끊고, 알림·리마인더·멈춤 감시 타이머를 취소합니다. 처리 중인 요청과, 그 요청이나 타이머가 시작해 아직 쓸 수 있는 일(다음 행동 계산, 보내는 중인 알림과 그 `pushed` 표시, 조직 런타임 닫기)이 끝나기를 기다립니다. 그다음 스레드와 pack 쓰기를 멈추고(그 뒤의 쓰기는 `closing` 으로 실패) 그제야 포트를 놓습니다. 그래서 다음 서버가 옆에서 함께 쓰는 일이 없습니다. 서버가 스레드를 읽는 동안 온 요청은 기다리고, 처리기가 붙기 전에 답한 요청은 503 `{ error: "starting" }` 을 받습니다. `launchServer()`(`ensure`, `inbox server start`, 설치가 씀)는 `<home>/server-start.lock` `{ pid, startedMs }` 를 배타적으로 만들고, 띄운 서버의 pid로 바꿔 둡니다. 포트를 잡은 서버는 누가 쥐고 있었든 잠금에 자기를 적으므로, 그 서버가 listen 하면 잠금은 더 세지 않습니다. 그 서버는 스레드를 읽기 전에 `<home>/server-bound.json` `{ pid, port, boundMs }` 도 씁니다. 포트를 쥔 프로세스만 쓰므로 실행기나 다른 사본이 바꾸거나 지울 수 없습니다. `server-bound.json` 이나 잠금이 살아 있고 10분이 안 된 pid를 가리키고 `server.json` 이 아직 그 pid를 가리키지 않으면(서버가 아직 스레드를 읽는 중), 다른 실행은 아무것도 띄우지 않고 `{ via: "starting", pid }` 로 답합니다(pid는 `server-bound.json` 의 것이 먼저). CLI는 그때 health만 기다립니다. pid가 없어졌거나, 10분이 됐거나, 서버가 이미 listen 한 잠금은 넘겨받습니다. 주인을 읽을 수 없는 잠금은 마지막으로 쓴 때부터 10초 동안 잡힌 것으로 봅니다. 잠금은 임시 파일의 하드 링크로 만들고 이름 바꾸기로 바꾸므로 읽는 쪽은 반만 쓴 잠금을 보지 않습니다(하드 링크가 없는 파일 시스템에서는 제자리에 만듦). 잠금은 곧 끝날 사본을 띄우지 않게 할 뿐이고, 어느 실행기든 넘겨받거나 지울 수 있습니다. 두 실행이 오래된 잠금 하나를 함께 넘겨받으면 사본 둘이 뜨고, 포트를 잡지 못한 쪽이 끝납니다. 서버가 포트를 잡은 뒤에는 잠금이 어떻게 됐든 `server-bound.json` 이 그 서버를 가리킵니다. 설치는 기다리던 실행기가 잠금을 넘기고 끝났으면 잠금이 가리키는 pid를 따라가고, 시작 중인 서버가 더 없으면 직접 서버를 시작합니다.
 
 서버는 `--max-semi-space-size=1 --max-old-space-size=1024 --report-exclude-env --report-exclude-network` 로 돕니다. 스레드 이벤트를 모두 메모리에 두며, 이벤트 하나에 힙 약 1 KB입니다(이벤트 121,000개에 125 MB. 예전 128 MB 한도는 큰 스레드를 보여 주다 바닥났음). `<home>/logs/server.log` 에 `server pid <pid> starting (node <v>, heap <used> MB of <limit> MB)`, `server pid <pid> listening on <port> after <ms> ms (heap ...)`, `shutdown requested (<access>)`, `port <port> is held by server pid <pid>; this copy exits`, `port <port> already answers as omo-inbox; this copy exits`, `port <port> is held by another process`, `port <port> is held by server pid <pid>, still starting; this copy exits`, `server pid <pid> exit code <code>` 를 씁니다. stderr는 어디에도 남지 않으므로(WMI와 Run 값이 숨김으로 띄움), 자바스크립트가 돌기 전에 프로세스를 끝내는 치명적 오류(힙 부족 등)는 Node 진단 보고서를 `<home>/logs/fatal-report.json` 에 씁니다(compact. `--report-exclude-*` 두 인자가 환경 변수와 네트워크 인터페이스를 뺌). 다음에 시작하는 서버가 이를 `server pid <pid> died at <time>: <event> (heap <used> MB of <limit> MB; logs/fatal-report.prev.json)` 로 남기고 보고서는 `fatal-report.prev.json` 으로 둡니다. `server.json` 의 이전 서버가 종료나 died 줄 없이 사라졌으면 `server pid <pid> (listening since <time>) ended without a line: killed, or crashed outside JavaScript` 를 남깁니다.
 
@@ -335,6 +335,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
   push/vapid.json      서버의 VAPID 키 쌍. 한 번만 만듦
   push/subscriptions.json   알림을 켠 브라우저들
   server-start.lock    { pid, startedMs }: 시작 중인 서버(서버 시작 참고)
+  server-bound.json    { pid, port, boundMs }: 포트를 쥔 서버(서버 시작 참고)
   logs/server.log  logs/fatal-report.json   서버 기록과 치명적 오류 보고서(서버 시작 참고)
   logs/  config.json  server.json  launch-hidden.vbs
 ```
@@ -501,7 +502,7 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 
 질문에 대한 답은 질문과 맞춰 봅니다. 비어 있지 않은 의견은 `comment-submitted`, 아니면 질문 하나 이상에 답해야 하고(아니면 400 `question_incomplete`), 라벨은 선택지 라벨과 정확히 같아야 하며 하나만 고르는 질문에는 하나만 됩니다(아니면 400 `invalid_answer`). 60초가 지나도 `delivered` 가 없는 답은 `deliveryUnconfirmed: true` 로 알립니다.
 
-포트가 이미 잡혀 있으면 `node src/server.mjs` 는 스레드를 읽기 전에 끝납니다. 쥔 쪽이 omo-inbox 서버이면(`server.json` 이 그 포트의 살아 있는 pid를 가리키거나, 잠금이 자기 실행기가 아닌, 아직 시작 중인 서버를 가리키거나, 포트가 `/api/health` 에 omo-inbox로 답함) 0으로, 아니면 `port <port> is held by another process` 를 남기고 3으로 끝납니다.
+포트가 이미 잡혀 있으면 `node src/server.mjs` 는 스레드를 읽기 전에 끝납니다. 쥔 쪽이 omo-inbox 서버이면(`server.json` 이 그 포트의 살아 있는 pid를 가리키거나, `server-bound.json` 이나 잠금이 자기나 자기 실행기가 아닌, 아직 시작 중인 서버를 가리키거나, 포트가 `/api/health` 에 omo-inbox로 답함) 0으로, 아니면 `port <port> is held by another process` 를 남기고 3으로 끝납니다.
 
 ## 접근 권한
 요청마다 `local`, `pc`, `tailnet`, `reject` 중 하나로 분류합니다.

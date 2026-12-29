@@ -168,6 +168,8 @@ function setup({ stubborn = false } = {}) {
 		fetch: fetch.impl,
 		// the fake pids (4321) must never be judged by the real process table
 		isAlive: () => false,
+		// nor the configured port by whatever listens on this machine's 4387
+		portAccepts: async () => false,
 	};
 	return { tmp, home, userHome, agent, repo, env, reg, ts, fetch, spawn, opts };
 }
@@ -263,6 +265,71 @@ test("a server that ignores shutdown aborts before the app dir is touched", asyn
 		const { ok, lines } = await install(opts);
 		assert.equal(ok, false);
 		assert.equal(lineFor(lines, "stop"), "stop: failed:server did not stop");
+		assert.equal(lines.some((line) => line.startsWith("app:")), false);
+		assert.equal(fs.existsSync(path.join(s.home, "app")), false);
+		assert.equal(s.spawn.calls.length, 0);
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
+// #71: a busy server, or one still reading its threads, holds the port without answering health in time. Setup skipped
+// stopping it, copied the app under it and started a copy beside it, which left at once, so setup failed.
+test("a server that holds the port but does not answer health yet is waited for and stopped, and stopped means its port is free", async () => {
+	const s = setup();
+	try {
+		let clock = 0;
+		let held = true;
+		let shutdownAt = null;
+		const fetch = async (url, init) => {
+			// the old server answers once it has read its threads (60 s), and keeps its port 3 s after a shutdown
+			if (url.endsWith("/api/health") && shutdownAt === null) return clock >= 60_000 ? { ok: true } : Promise.reject(new Error("timeout"));
+			if (url.endsWith("/api/shutdown")) shutdownAt = clock;
+			return s.fetch.impl(url, init);
+		};
+		const portAccepts = async () => {
+			if (shutdownAt !== null && clock - shutdownAt >= 3000) held = false;
+			return held;
+		};
+		let copiedWhileHeld = null;
+		const spawn = (cmd, args, options) => {
+			copiedWhileHeld = held;
+			return s.spawn.impl(cmd, args, options);
+		};
+		const { ok, lines } = await install({
+			...s.opts,
+			fetch,
+			portAccepts,
+			runners: { ...s.opts.runners, spawn },
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+			},
+		});
+		assert.equal(ok, true, lines.join("\n"));
+		assert.equal(lineFor(lines, "stop"), "stop: stopped");
+		assert.equal(s.spawn.calls.length, 1);
+		assert.equal(copiedWhileHeld, false, "the new server was started while the old one still held the port");
+		assert.equal(lineFor(lines, "server"), "server: started:4321");
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
+test("a port that stays held without a health answer fails the stop and touches nothing", async () => {
+	const s = setup();
+	try {
+		let clock = 0;
+		const { ok, lines } = await install({
+			...s.opts,
+			portAccepts: async () => true,
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+			},
+		});
+		assert.equal(ok, false);
+		assert.equal(lineFor(lines, "stop"), "stop: failed:port 4387 is held but does not answer");
 		assert.equal(lines.some((line) => line.startsWith("app:")), false);
 		assert.equal(fs.existsSync(path.join(s.home, "app")), false);
 		assert.equal(s.spawn.calls.length, 0);
@@ -634,9 +701,11 @@ test("uninstall removes extension, skill, rule and Run value, and keeps data", a
 		fs.mkdirSync(path.join(s.home, "data", "proposals"), { recursive: true });
 		fs.writeFileSync(path.join(s.home, "data", "keep.json"), "{}\n");
 		assert.equal(fs.existsSync(path.join(s.home, "server-start.lock")), true, "the install's launch left its start lock");
+		fs.writeFileSync(path.join(s.home, "server-bound.json"), JSON.stringify({ pid: 4321, port: 4387, boundMs: 1 }));
 		const { ok, lines } = await uninstall(s.opts);
 		assert.equal(ok, true, lines.join("\n"));
 		assert.equal(fs.existsSync(path.join(s.home, "server-start.lock")), false);
+		assert.equal(fs.existsSync(path.join(s.home, "server-bound.json")), false);
 		assert.equal(lineFor(lines, "server"), "server: stopped");
 		assert.equal(lineFor(lines, "autostart"), "autostart: removed");
 		assert.equal(lineFor(lines, "extension"), "extension: removed");

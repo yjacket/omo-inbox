@@ -58,6 +58,8 @@ function installedVersion(env) {
 async function probe(env) {
 	try {
 		const response = await fetch(baseUrl(env) + "/api/health", { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) });
+		// a server that is starting or shutting down answers 503: it does not serve (yet, or any more)
+		if (response.status === 503) return null;
 		const json = JSON.parse(await response.text());
 		if (json && typeof json === "object") return json;
 	} catch {
@@ -73,17 +75,30 @@ function foreign(env) {
 }
 
 async function start(env, version) {
-	// A server that holds the port but did not answer health in time is busy, not gone, and a second one could not
-	// bind the port anyway (#69): wait for its health instead.
+	// A server that holds the port but did not answer health in time is busy, starting or shutting down, and a second one
+	// could not bind the port anyway (#69): wait for its health instead, and launch only once the port is free (#71: a
+	// server shutting down keeps its port until its work has settled).
 	const base = new URL(baseUrl(env));
 	const port = Number(base.port) || (base.protocol === "https:" ? 443 : 80);
-	if (await portAccepts(port, { host: base.hostname })) process.stderr.write(`port ${port} is held but does not answer; not starting another server\n`);
-	else await launchServer({ env });
+	let launched = false;
+	let told = false;
+	const launchOnceFree = async () => {
+		if (launched) return;
+		if (await portAccepts(port, { host: base.hostname })) {
+			if (!told) process.stderr.write(`port ${port} is held but does not answer; not starting another server\n`);
+			told = true;
+			return;
+		}
+		launched = true;
+		await launchServer({ env });
+	};
+	await launchOnceFree();
 	const waitMs = Number(env.INBOX_ENSURE_POLL_MS) || 500;
 	for (let attempt = 0; attempt < ENSURE_ATTEMPTS; attempt++) {
 		await sleep(waitMs);
 		const health = await probe(env);
 		if (health && health.name !== NAME) throw foreign(env);
+		if (!health) await launchOnceFree();
 		if (health && health.ok === true) {
 			if (version !== null && health.version !== version) {
 				process.stderr.write(`server version ${health.version} differs from cli ${version}\n`);

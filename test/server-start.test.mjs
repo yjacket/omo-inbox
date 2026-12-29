@@ -136,6 +136,26 @@ test("a server that binds the port names itself in the start lock its launcher t
 	assert.equal(await run.outcome, "listened");
 	assert.deepEqual([...readThreads(tmp.home)], [run.child.pid], "the witness sees the server read its threads");
 	assert.equal(JSON.parse(fs.readFileSync(path.join(tmp.home, START_LOCK), "utf8")).pid, run.child.pid);
+	const bound = JSON.parse(fs.readFileSync(path.join(tmp.home, "server-bound.json"), "utf8"));
+	assert.deepEqual([bound.pid, bound.port], [run.child.pid, JSON.parse(fs.readFileSync(path.join(tmp.home, "config.json"), "utf8")).port]);
+});
+
+// #71: a launcher may remove the start lock of a server that is still reading (releaseStart, or a stale-lock takeover),
+// and that server may fail to rewrite it; server-bound.json, which only the port's holder writes, still names it.
+test("a server started beside one that holds the port and is still reading leaves at once from server-bound.json when no start lock is left", async (t) => {
+	const tmp = makeTmpHome("inbox-start-bound-");
+	const port = await busyPort(t);
+	writeConfig(tmp.home, port);
+	fs.writeFileSync(path.join(tmp.home, "server-bound.json"), JSON.stringify({ pid: process.pid, port, boundMs: Date.now() }));
+	const run = startServer(tmp.home);
+	t.after(async () => {
+		await run.stop();
+		tmp.cleanup();
+	});
+	assert.equal(await run.outcome, 0);
+	assert.match(logOf(tmp.home), new RegExp(`port ${port} is held by server pid ${process.pid}, still starting; this copy exits`));
+	assert.equal(readThreads(tmp.home).size, 0, "it read no thread");
+	assert.equal(fs.existsSync(path.join(tmp.home, START_LOCK)), false);
 });
 
 // #69 review 3: a port freed while a request it took can still write lets the next server write the same seq.
@@ -351,4 +371,5 @@ test("of three servers started at once on one home, one reads its threads and li
 	for (const run of runs.filter((run) => run !== winners[0])) assert.match(log, new RegExp(`server pid ${run.child.pid} exit code 0`));
 	assert.equal((log.match(/this copy exits/g) ?? []).length, 2, log);
 	assert.equal(JSON.parse(fs.readFileSync(path.join(tmp.home, START_LOCK), "utf8")).pid, winners[0].child.pid);
+	assert.equal(JSON.parse(fs.readFileSync(path.join(tmp.home, "server-bound.json"), "utf8")).pid, winners[0].child.pid);
 });

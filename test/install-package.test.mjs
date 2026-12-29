@@ -45,7 +45,8 @@ function fixture() {
 	};
 	// The fake server answers health only after install spawned it.
 	const fetch = async (url) => ({ ok: url.endsWith("/api/health") ? serverUp : true });
-	const opts = { env, repoRoot: repo, userHome, fetch, runners, now: () => 123456, sleep: async () => {} };
+	// nothing holds the configured port: the real check would reach whatever listens on this machine's 4387
+	const opts = { env, repoRoot: repo, userHome, fetch, runners, now: () => 123456, sleep: async () => {}, portAccepts: async () => false };
 	return { tmp, home, userHome, agent, repo, env, calls, opts };
 }
 
