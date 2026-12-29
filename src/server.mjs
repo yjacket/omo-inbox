@@ -23,6 +23,7 @@ import { computeNext, finalText, planSlugOf, validateProviderActions } from "./n
 import { probeFacts } from "./facts.mjs";
 import { buildBrief } from "./brief.mjs";
 import { holdStart, markBound, pidAlive, releaseStart, startingServer } from "./launch.mjs";
+import { createViews } from "./views.mjs";
 
 const BODY_LIMIT = 30 * 1024 * 1024;
 const URL_LIMIT = 30000;
@@ -353,6 +354,7 @@ export function createServer({
 	const summaryConfig = { ...DEFAULT_SUMMARY, ...(cfg.summary && typeof cfg.summary === "object" ? cfg.summary : {}) };
 	const cacheLeadMinutes = Number.isFinite(cfg.cacheLeadMinutes) && cfg.cacheLeadMinutes >= 0 ? cfg.cacheLeadMinutes : CACHE_LEAD_MINUTES;
 	const threads = createThreads({ home, now, isLive: (sid) => isLive(sid), isRecent: (sid) => isRecent(sid) });
+	const views = createViews({ file: path.join(dir.data, "views.json"), now });
 	const scheduler = createScheduler({ now: nowMs, setTimer, clearTimer, log: (line) => appendLog(dir.logs, line) });
 	const stall = createStallWatch({ setTimer, clearTimer, now: nowMs, stallMs: stallMsFrom(cfg, process.env), onFire: (sid, key) => stallFire(sid, key) });
 	// itemId -> when the model summary was asked for; itemIds whose push is parked until it arrives.
@@ -1623,6 +1625,10 @@ export function createServer({
 				if (!guard(res, access, "feedback")) return;
 				const saved = store.saveDraft(id, { base: body.base, rev: body.rev, comment: body.comment ?? null, answers: body.answers ?? {}, answerTexts: body.answerTexts ?? {}, marks: body.marks ?? [] });
 				return sendJson(res, 200, { v: saved.v, at: saved.at });
+			}
+			if (action === "viewed") {
+				if (!guard(res, access, "feedback")) return;
+				return sendJson(res, 200, { at: views.mark(id) });
 			}
 			if (action === "revise") {
 				if (!guard(res, access, "session")) return;
