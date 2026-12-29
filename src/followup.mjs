@@ -1,6 +1,6 @@
 import { FORMS, FORM_BY_GUESS } from "./org/proposals.mjs";
 import { nextNudgeAt, pushesToday } from "./org/schedule.mjs";
-import { DEFAULT_POLICY, tzOffsetMin } from "./org/policy.mjs";
+import { DEFAULT_POLICY, classify, tzOffsetMin } from "./org/policy.mjs";
 
 const MINUTE = 60000;
 const UNKNOWN_FORMS = ["short", "default-veto", "medium"];
@@ -143,4 +143,14 @@ export function decide(target, ctx) {
 	const defaultAt = form === "default-veto" ? ctx.nowMs + nudge.vetoMin * MINUTE : null;
 	const reason = reasonLine(guessValue, whyValue, { form, askedWhat: signals.askedWhat, defaultAt, defaultText: target.defaultText ?? target.recommended, tzOffset: offset });
 	return { action: "followup", at, why: whyValue, guess: guessValue, form, reason };
+}
+
+// Wording of decisions only the owner makes (README "Board wake"); a match keeps a default from proceeding.
+export const OWNER_ONLY_RE = /(머지|merge|배포|deploy|릴리스|릴리즈|release|태그|결제|구매|비용|요금|과금|계정|방화벽|firewall|삭제|delete|지우|force[- ]?push|강제 푸시|공개|publish|재시작|restart)/i;
+
+/** A default may proceed without the owner only for a declared kind the policy leaves to agents, with no owner-only wording. */
+export function autonomyAllowed({ kind, text = "" } = {}, policy = DEFAULT_POLICY) {
+	if (typeof kind !== "string" || kind.trim() === "") return false;
+	if (classify({ kind, reversible: "yes", withinGoal: true, withinBudget: true }, policy) !== "auto") return false;
+	return !OWNER_ONLY_RE.test(String(text));
 }

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import {
 	ASK_BACK_RE, DISAGREE_RE, chooseForm, contract, countToday, decide, guess,
-	ownerLatency, questionExpiry, reasonLine, signalsFor, why,
+	autonomyAllowed, ownerLatency, questionExpiry, reasonLine, signalsFor, why,
 } from "../src/followup.mjs";
 
 const MINUTE = 60000;
@@ -180,4 +180,15 @@ test("shared log lines with ISO times count like epoch times", () => {
 		"not json",
 	];
 	assert.equal(countToday(lines, NOW, 540), 2);
+});
+
+test("autonomy needs a declared kind the policy leaves to agents and no owner-only wording", () => {
+	assert.equal(autonomyAllowed({ text: "README 문구 고치기" }), false);
+	assert.equal(autonomyAllowed({ kind: "merge", text: "README 문구 고치기" }), false);
+	assert.equal(autonomyAllowed({ kind: "spend", text: "테스트 더 돌리기" }), false);
+	assert.equal(autonomyAllowed({ kind: "plain", text: "README 문구 고치기" }), true);
+	assert.equal(autonomyAllowed({ kind: "plain", text: "main에 머지하고 배포" }), false);
+	assert.equal(autonomyAllowed({ kind: "plain", text: "Restart the server" }), false);
+	const strict = { ...DEFAULT_POLICY, decision: { ...DEFAULT_POLICY.decision, owner: [...DEFAULT_POLICY.decision.owner, "plain"] } };
+	assert.equal(autonomyAllowed({ kind: "plain", text: "README 문구 고치기" }, strict), false);
 });
