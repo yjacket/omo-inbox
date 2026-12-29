@@ -300,11 +300,13 @@ try {
 	const waitingOf = async () => (await api("GET", `/api/here?cwd=${encodeURIComponent(work)}&session=${encodeURIComponent(sid)}`)).body?.waiting?.find((entry) => entry.id === id);
 	const unseen = await waitingOf();
 	check("before it is shown the Review has its default but no proceed time", unseen?.defaultText === "README 문구를 짧게 고치기" && unseen?.proceedAt === null, JSON.stringify(unseen));
-	const viewedAt = Date.now();
 	const viewed = await api("POST", `/api/p/${encodeURIComponent(id)}/viewed`, { rev: 2 });
-	const proceedMs = Date.parse(viewed.body?.proceedAt);
-	check("a page view sets the proceed time to the view plus 60 minutes", Math.abs(proceedMs - (viewedAt + 60 * 60000)) < 60000, JSON.stringify(viewed.body));
-	check("the wait list carries the same proceed time", (await waitingOf())?.proceedAt === viewed.body?.proceedAt);
+	check("a page view starts nothing: it only offers the time to draw", viewed.body?.proceedAt === null && Boolean(viewed.body?.offer) && (await waitingOf())?.proceedAt === null, JSON.stringify(viewed.body));
+	const confirmedAt = Date.now();
+	const confirmed = await api("POST", `/api/p/${encodeURIComponent(id)}/shown`, { rev: 2, source: "page" });
+	const proceedMs = Date.parse(confirmed.body?.proceedAt);
+	check("the page's drawn-line confirmation fixes the proceed time at confirmation plus 60 minutes", Math.abs(proceedMs - (confirmedAt + 60 * 60000)) < 60000, JSON.stringify(confirmed.body));
+	check("the wait list carries the same proceed time", (await waitingOf())?.proceedAt === confirmed.body?.proceedAt);
 	for (const width of [390, 1280]) {
 		await using view = new Bun.WebView({ width, height: 900 });
 		await view.navigate(`${base}/p/${encodeURIComponent(id)}`);

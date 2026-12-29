@@ -18,7 +18,7 @@ test("reportShown posts once only when the push payload includes a shown proposa
 	assert.equal(calls.length, 1);
 	assert.equal(calls[0].url, "/api/p/p1/shown");
 	assert.deepEqual(calls[0].init.headers, { "content-type": "application/json", "x-inbox": "1" });
-	assert.deepEqual(JSON.parse(calls[0].init.body), { rev: 2 });
+	assert.deepEqual(JSON.parse(calls[0].init.body), { rev: 2, source: "display" });
 });
 
 function clientsStub() {

@@ -49,7 +49,7 @@ test("POST /api/p/<id>/viewed with feedback access records the view in views.jso
 	const ctx = await withServer(t);
 	const res = await viewed(ctx, TAILNET);
 	assert.equal(res.status, 200);
-	assert.deepEqual(await res.json(), { ok: true, proceedAt: null });
+	assert.deepEqual(await res.json(), { ok: true, proceedAt: null, offer: null });
 	const saved = JSON.parse(fs.readFileSync(path.join(ctx.home, "data", "views.json"), "utf8"));
 	assert.equal(saved.views[ctx.id], new Date(START).toISOString());
 });

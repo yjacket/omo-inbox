@@ -86,10 +86,10 @@ test("default receipts use receipt time, page views stay immediate, and push acc
 	assert.equal((await (await fetch(`${ctx.base}/api/here?cwd=${encodeURIComponent(ctx.dir)}&session=owner`, { headers: { "x-inbox": "1" } })).json()).waiting[0].proceedAt, null);
 
 	ctx.setNow(new Date("2026-12-29T05:10:00.000Z"));
-	const receipt = await ctx.post(`/api/p/${ctx.id}/shown`, { rev: revision });
+	const receipt = await ctx.post(`/api/p/${ctx.id}/shown`, { rev: revision, source: "display" });
 	assert.deepEqual(await receipt.json(), { ok: true, proceedAt: "2026-12-29T06:10:00.000Z" });
-	const duplicateView = await ctx.post(`/api/p/${ctx.id}/viewed`, {});
-	assert.deepEqual(await duplicateView.json(), { ok: true, proceedAt: "2026-12-29T06:10:00.000Z" });
+	const duplicateView = await ctx.post(`/api/p/${ctx.id}/viewed`, { rev: revision });
+	assert.deepEqual(await duplicateView.json(), { ok: true, proceedAt: "2026-12-29T06:10:00.000Z", offer: null });
 });
 
 test("a 14:00 KST display receipt proceeds at 15:00 and an unshown default is null until viewed", async (t) => {
@@ -111,20 +111,26 @@ test("an unshown push proceeds only after the page view is reported", async (t) 
 	const before = (await (await fetch(`${ctx.base}/api/here?cwd=${encodeURIComponent(ctx.dir)}&session=owner`, { headers: { "x-inbox": "1" } })).json()).waiting[0];
 	assert.equal(before.proceedAt, null);
 	const viewed = await ctx.post(`/api/p/${ctx.id}/viewed`, { rev: 2 });
-	assert.deepEqual(await viewed.json(), { ok: true, proceedAt: "2026-12-29T18:00:00.000Z" });
+	assert.deepEqual(await viewed.json(), { ok: true, proceedAt: null, offer: "2026-12-29T18:00:00.000Z" });
+	const page = await ctx.post(`/api/p/${ctx.id}/shown`, { rev: 2, source: "page" });
+	assert.deepEqual(await page.json(), { ok: true, proceedAt: "2026-12-29T18:00:00.000Z" });
+	const waiting = await (await fetch(`${ctx.base}/api/here?cwd=${encodeURIComponent(ctx.dir)}&session=owner`, { headers: { "x-inbox": "1" } })).json();
+	assert.equal(waiting.waiting[0].proceedAt, "2026-12-29T18:00:00.000Z");
 });
 
 test("quiet hours defer display receipts but not page views", async (t) => {
 	const ctx = await setup(t, new Date("2026-12-29T17:00:00.000Z"));
 	await revise(ctx);
 	const revision = 2;
-	const display = await ctx.post(`/api/p/${ctx.id}/shown`, { rev: revision });
+	const display = await ctx.post(`/api/p/${ctx.id}/shown`, { rev: revision, source: "display" });
 	assert.deepEqual(await display.json(), { ok: true, proceedAt: "2026-12-30T00:00:00.000Z" });
 
 	const other = await setup(t, new Date("2026-12-29T17:00:00.000Z"));
 	await revise(other);
 	const viewed = await other.post(`/api/p/${other.id}/viewed`, { rev: 2 });
-	assert.deepEqual(await viewed.json(), { ok: true, proceedAt: "2026-12-29T18:00:00.000Z" });
+	assert.deepEqual(await viewed.json(), { ok: true, proceedAt: null, offer: "2026-12-29T18:00:00.000Z" });
+	const page = await other.post(`/api/p/${other.id}/shown`, { rev: 2, source: "page" });
+	assert.deepEqual(await page.json(), { ok: true, proceedAt: "2026-12-29T18:00:00.000Z" });
 });
 
 test("owner-only defaults are rejected before the proposal revision is stored", async (t) => {

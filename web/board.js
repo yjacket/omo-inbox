@@ -366,6 +366,8 @@
 		await loadBoard(n);
 		if (state.rev !== n) return;
 		renderTabs();
+		// The default line belongs to the newest revision only: tell the server which one is on screen now.
+		markViewed();
 		renderCause();
 		renderDecide();
 		renderMarks();
@@ -2244,19 +2246,28 @@
 	// Opening the Review is a view: the server keeps the newest one, which a follow-up reads as "viewed" (README "Follow-ups").
 	// Sent once per revision the page absorbs, naming it; never retried, and a send that fails only leaves this view unrecorded.
 	function markViewed() {
-		const rev = state.latest;
-		fetch(`/api/p/${encodeURIComponent(id)}/viewed`, { method: "POST", headers: window.__vbSendHeaders || DEFAULT_HEADERS, body: JSON.stringify({ rev }), keepalive: true })
+		const rev = state.rev;
+		const headers = window.__vbSendHeaders || DEFAULT_HEADERS;
+		fetch(`/api/p/${encodeURIComponent(id)}/viewed`, { method: "POST", headers, body: JSON.stringify({ rev }), keepalive: true })
 			.then((res) => res.json())
-			.then((result) => {
+			.then(async (result) => {
 				// An answer for a revision the page has moved past says nothing about the one on screen.
-				if (rev === state.latest) showDefaultLine(result.proceedAt);
+				if (rev !== state.rev) return;
+				if (result.proceedAt || !result.offer) return showDefaultLine(result.proceedAt);
+				// The default counts as shown only once its line is on screen: draw it, then confirm (README "Board wake").
+				showDefaultLine(result.offer);
+				const confirmed = await fetch(`/api/p/${encodeURIComponent(id)}/shown`, { method: "POST", headers, body: JSON.stringify({ rev, source: "page" }) }).then((res) => (res.ok ? res.json() : null));
+				if (rev === state.rev) showDefaultLine(confirmed?.proceedAt ?? null);
 			})
-			.catch((error) => console.error("viewed", error));
+			.catch((error) => {
+				console.error("viewed", error);
+				showDefaultLine(null);
+			});
 	}
 
 	// The proceed line for the newest revision's default; hidden and cleared when there is no proceed time or no default.
 	function showDefaultLine(proceedAt) {
-		if (proceedAt && state.default?.text) {
+		if (proceedAt && state.default?.text && state.rev === state.latest) {
 			el.defaultLine.textContent = `답이 없으면 ${localTime(proceedAt)}에 ${state.default.text}로 진행해요.`;
 			el.defaultLine.hidden = false;
 		} else {
@@ -2280,7 +2291,6 @@
 		}
 		state.default = data.default ?? null;
 		absorb(data);
-		markViewed();
 		state.closed = data.summary.status === "closed";
 		const closedEvent = state.events.find((ev) => ev.type === "closed");
 		state.outcome = closedEvent ? closedEvent.summary ?? null : data.summary.outcome;

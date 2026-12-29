@@ -102,10 +102,10 @@ test("the first shown time for a rev wins and a newer rev replaces it", () => {
 	const { home, cleanup } = makeTmpHome();
 	try {
 		const views = createViews({ file: path.join(home, "data", "views.json") });
-		assert.deepEqual(views.markShown("p1", 1, T1.toISOString(), "display"), { rev: 1, at: T1.toISOString(), source: "display" });
-		assert.deepEqual(views.markShown("p1", 1, T2.toISOString(), "view"), { rev: 1, at: T1.toISOString(), source: "display" });
+		assert.deepEqual(views.markShown("p1", 1, T1.toISOString(), "display", T2.toISOString()), { rev: 1, at: T1.toISOString(), source: "display", proceedAt: T2.toISOString() });
+		assert.deepEqual(views.markShown("p1", 1, T2.toISOString(), "page"), { rev: 1, at: T1.toISOString(), source: "display", proceedAt: T2.toISOString() });
 		assert.equal(views.shownAt("p1", 1), T1.toISOString());
-		assert.deepEqual(views.markShown("p1", 2, T2.toISOString(), "view"), { rev: 2, at: T2.toISOString(), source: "view" });
+		assert.deepEqual(views.markShown("p1", 2, T2.toISOString(), "page"), { rev: 2, at: T2.toISOString(), source: "page", proceedAt: null });
 		assert.equal(views.shownAt("p1", 1), null);
 		assert.equal(views.shownAt("p1", 2), T2.toISOString());
 	} finally {
@@ -118,7 +118,7 @@ test("an older rev never replaces a newer shown record", () => {
 	try {
 		const views = createViews({ file: path.join(home, "data", "views.json") });
 		views.markShown("p1", 2, T2.toISOString());
-		assert.deepEqual(views.markShown("p1", 1, T1.toISOString()), { rev: 2, at: T2.toISOString(), source: "view" });
+		assert.deepEqual(views.markShown("p1", 1, T1.toISOString()), { rev: 2, at: T2.toISOString(), source: "page", proceedAt: null });
 		assert.equal(views.shownAt("p1", 2), T2.toISOString());
 	} finally {
 		cleanup();
@@ -134,7 +134,7 @@ test("a file without shown reads as empty, and markShown keeps its views", () =>
 		const views = createViews({ file });
 		assert.equal(views.shownAt("p1", 1), null);
 		views.markShown("p1", 1, T2.toISOString());
-		assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, views: { p1: T1.toISOString() }, shown: { p1: { rev: 1, at: T2.toISOString(), source: "view" } } });
+		assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, views: { p1: T1.toISOString() }, shown: { p1: { rev: 1, at: T2.toISOString(), source: "page", proceedAt: null } } });
 	} finally {
 		cleanup();
 	}

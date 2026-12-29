@@ -311,8 +311,26 @@ test("a Review view marks a default shown only for the newest revision the page 
 	assert.equal((await post(ctx, `/api/p/${id}/revise`, { srcDir: path.join(ctx.home, "views-rev"), default: "문구를 짧게 고치기", kind: "plain", session: "s1" })).status, 200);
 	assert.equal((await post(ctx, `/api/p/${id}/viewed`, { rev: 1 }, TAILNET)).body.proceedAt, null);
 	assert.equal((await post(ctx, `/api/p/${id}/viewed`, {}, TAILNET)).body.proceedAt, null);
-	const shown = (await post(ctx, `/api/p/${id}/viewed`, { rev: 2 }, TAILNET)).body.proceedAt;
+	const offered = (await post(ctx, `/api/p/${id}/viewed`, { rev: 2 }, TAILNET)).body;
+	assert.equal(offered.proceedAt, null);
+	assert.equal(Date.parse(offered.offer), START + 60 * MINUTE);
+	const shown = (await post(ctx, `/api/p/${id}/shown`, { rev: 2, source: "page" }, TAILNET)).body.proceedAt;
 	assert.equal(Date.parse(shown), START + 60 * MINUTE);
+	assert.equal((await post(ctx, `/api/p/${id}/shown`, { rev: 1, source: "page" }, TAILNET)).status, 400);
+});
+
+test("a stored proceed time does not move when vetoMin changes afterwards", async (t) => {
+	const ctx = await withServer(t);
+	const policy = path.join(ctx.home, "org", "policy.json");
+	fs.mkdirSync(path.dirname(policy), { recursive: true });
+	fs.writeFileSync(policy, JSON.stringify({ tz: "+09:00", nudge: { vetoMin: 60, quiet: "auto" } }));
+	const id = await submitBoard(ctx, "views-policy");
+	assert.equal((await post(ctx, `/api/p/${id}/revise`, { srcDir: path.join(ctx.home, "views-policy"), default: "문구를 짧게 고치기", kind: "plain", session: "s1" })).status, 200);
+	const first = (await post(ctx, `/api/p/${id}/shown`, { rev: 2, source: "page" }, TAILNET)).body.proceedAt;
+	assert.equal(Date.parse(first), START + 60 * MINUTE);
+	fs.writeFileSync(policy, JSON.stringify({ tz: "+09:00", nudge: { vetoMin: 90, quiet: "auto" } }));
+	assert.equal((await post(ctx, `/api/p/${id}/shown`, { rev: 2, source: "page" }, TAILNET)).body.proceedAt, first);
+	assert.equal((await post(ctx, `/api/p/${id}/viewed`, { rev: 2 }, TAILNET)).body.proceedAt, first);
 });
 
 test("a viewed final that asks gets a session follow-up on the item, through the sweep, and its next final is the restatement", async (t) => {

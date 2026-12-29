@@ -39,12 +39,13 @@ export function createViews({ file, now = () => new Date() } = {}) {
 		lastViewed(proposalId) {
 			return load().views[proposalId] ?? null;
 		},
-		// Records that `rev`'s default was shown at `at`: the first time for a rev wins, a newer rev replaces an older one. Returns the stored `{rev, at}`.
-		markShown(proposalId, rev, at, source = "view") {
+		// Records that `rev`'s default was shown at `at` with the proceed time fixed then: the first time for a rev wins, a newer rev
+		// replaces an older one. Returns the stored `{rev, at, source, proceedAt}`.
+		markShown(proposalId, rev, at, source = "page", proceedAt = null) {
 			const data = load();
 			const known = data.shown[proposalId];
 			if (known && known.rev >= rev) return known;
-			data.shown[proposalId] = { rev, at, source };
+			data.shown[proposalId] = { rev, at, source, proceedAt };
 			save(data);
 			return data.shown[proposalId];
 		},

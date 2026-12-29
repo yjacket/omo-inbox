@@ -555,12 +555,12 @@ export function createServer({
 	}
 
 	// When a shown Review default may proceed: a page view counts at once, a phone display from the end of quiet hours (README "Board wake").
-	function proceedAtOf(shown) {
+	// Fixed when the default is shown and stored with it, so a later policy change never moves it.
+	function proceedAtFor(atMs, source) {
 		const policy = loadPolicy(readJson(orgFiles.policy, {}));
-		const at = Date.parse(shown.at);
-		const ms = shown.source === "display"
-			? proceedTime(at, { policy, routine: usableRecord(orgFiles.routine, usableRoutine) }).proceedAt
-			: at + policy.nudge.vetoMin * 60_000;
+		const ms = source === "display"
+			? proceedTime(atMs, { policy, routine: usableRecord(orgFiles.routine, usableRoutine) }).proceedAt
+			: atMs + policy.nudge.vetoMin * 60_000;
 		return new Date(ms).toISOString();
 	}
 
@@ -1682,7 +1682,7 @@ export function createServer({
 		});
 		const waiting = session ? store.waitingFor(session).map((item) => {
 			const shown = views.shown(item.id);
-			const proceedAt = shown && shown.rev === item.defaultRev ? proceedAtOf(shown) : null;
+			const proceedAt = shown && shown.rev === item.defaultRev ? shown.proceedAt : null;
 			const { defaultKind, defaultRev, ...visible } = item;
 			return { ...visible, defaultText: item.defaultText ?? null, proceedAt };
 		}) : [];
@@ -1816,20 +1816,23 @@ export function createServer({
 				if (!guard(res, access, "feedback")) return;
 				// An unknown Review is 404 before anything is written.
 				const shownDefault = proposalDefault(id);
-				const at = views.mark(id);
-				// A view marks a default shown only for the revision the page says it shows, and only the newest one.
+				views.mark(id);
+				// A view never marks a default shown: the page confirms through /shown after it drew the line (README "Board wake").
 				const rev = store.get(id).summary.rev;
-				if (shownDefault && body.rev === rev) views.markShown(id, rev, at, "view");
 				const known = shownDefault ? views.shown(id) : null;
-				return sendJson(res, 200, { ok: true, proceedAt: known && known.rev === rev ? proceedAtOf(known) : null });
+				const proceedAt = known && known.rev === rev ? known.proceedAt : null;
+				const offer = shownDefault && !proceedAt && body.rev === rev ? proceedAtFor(nowMs(), "page") : null;
+				return sendJson(res, 200, { ok: true, proceedAt, offer });
 			}
 			if (action === "shown") {
 				if (!guard(res, access, "feedback")) return;
 				if (!Number.isInteger(body.rev) || body.rev < 1) return sendJson(res, 400, { error: "bad_input" });
 				const data = store.get(id);
 				if (!proposalDefault(id) || data.summary.rev !== body.rev) return sendJson(res, 400, { error: "bad_input" });
-				const shown = views.markShown(id, body.rev, now().toISOString(), "display");
-				return sendJson(res, 200, { ok: true, proceedAt: proceedAtOf(shown) });
+				const source = body.source === "page" ? "page" : "display";
+				const at = nowMs();
+				const shown = views.markShown(id, body.rev, new Date(at).toISOString(), source, proceedAtFor(at, source));
+				return sendJson(res, 200, { ok: true, proceedAt: shown.proceedAt });
 			}
 			if (action === "revise") {
 				if (!guard(res, access, "session")) return;

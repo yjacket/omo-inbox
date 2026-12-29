@@ -110,7 +110,7 @@ async function reportShown(data, fetchImpl) {
 		const res = await fetchImpl(`/api/p/${encodeURIComponent(proposalId)}/shown`, {
 			method: "POST",
 			headers: { "content-type": "application/json", "x-inbox": "1" },
-			body: JSON.stringify({ rev }),
+			body: JSON.stringify({ rev, source: "display" }),
 		});
 		return Boolean(res && res.ok);
 	} catch {
