@@ -42,6 +42,23 @@ const json = (text) => {
 		return null;
 	}
 };
+// A view whose layout is exactly `width` CSS pixels wide (the window has a minimum width, so the viewport is emulated).
+async function viewAt(width, url) {
+	const view = new Bun.WebView({ width: Math.max(width, 800), height: 900 });
+	await view.cdp("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 1, mobile: width < 720 });
+	await view.navigate(url);
+	return view;
+}
+
+// Saves a screenshot after checking that both the layout and the image are `width` pixels wide.
+async function capture(view, width, name) {
+	const inner = await view.evaluate("innerWidth");
+	const png = new Uint8Array(await (await view.screenshot()).arrayBuffer());
+	const pngWidth = new DataView(png.buffer).getUint32(16);
+	check(`${name} is ${width} px wide (layout ${inner}, image ${pngWidth})`, inner === width && pngWidth === width);
+	await Bun.write(path.join(evidence, name), png);
+}
+
 async function until(name, probe, { timeoutMs = 90000, everyMs = 1000 } = {}) {
 	const deadline = Date.now() + timeoutMs;
 	for (;;) {
@@ -271,15 +288,14 @@ try {
 
 	// The card on the phone page, at phone and desktop widths.
 	for (const width of [390, 1280]) {
-		await using view = new Bun.WebView({ width, height: 900 });
-		await view.navigate(`${base}/s/${encodeURIComponent(sid)}`);
+		await using view = await viewAt(width, `${base}/s/${encodeURIComponent(sid)}`);
 		const shown = await until(`the card at ${width}px`, async () => {
 			// From 720 px the thread page opens in the inbox split view, where the thread is a same-origin iframe.
 			const text = await view.evaluate(`[document, ...[...document.querySelectorAll("iframe")].map((frame) => frame.contentDocument).filter(Boolean)].flatMap((doc) => [...doc.querySelectorAll(".reason, .conflict, .alternative")].map((node) => node.textContent)).join("\\n")`);
 			return String(text).includes(first.reason) && String(text).includes("주의:") && String(text).includes("대안:") ? text : null;
 		}, { timeoutMs: 30000, everyMs: 500 });
 		check(`the card shows the reason, 주의 and 대안 at ${width}px`, Boolean(shown));
-		await Bun.write(path.join(evidence, `thread-${width}.png`), await view.screenshot());
+		await capture(view, width, `thread-${width}.png`);
 	}
 
 	// 3. A Review default.
@@ -302,21 +318,26 @@ try {
 	check("before it is shown the Review has its default but no proceed time", unseen?.defaultText === "README 문구를 짧게 고치기" && unseen?.proceedAt === null, JSON.stringify(unseen));
 	const viewed = await api("POST", `/api/p/${encodeURIComponent(id)}/viewed`, { rev: 2 });
 	check("a page view starts nothing: it only offers the time to draw", viewed.body?.proceedAt === null && Boolean(viewed.body?.offer) && (await waitingOf())?.proceedAt === null, JSON.stringify(viewed.body));
-	const confirmedAt = Date.now();
-	const confirmed = await api("POST", `/api/p/${encodeURIComponent(id)}/shown`, { rev: 2, source: "page" });
-	const proceedMs = Date.parse(confirmed.body?.proceedAt);
-	check("the page's drawn-line confirmation fixes the proceed time at confirmation plus 60 minutes", Math.abs(proceedMs - (confirmedAt + 60 * 60000)) < 60000, JSON.stringify(confirmed.body));
-	check("the wait list carries the same proceed time", (await waitingOf())?.proceedAt === confirmed.body?.proceedAt);
+	// The browser page itself confirms the default after painting its line; nothing here posts /shown.
+	const openedAt = Date.now();
+	let stored = null;
 	for (const width of [390, 1280]) {
-		await using view = new Bun.WebView({ width, height: 900 });
-		await view.navigate(`${base}/p/${encodeURIComponent(id)}`);
+		await using view = await viewAt(width, `${base}/p/${encodeURIComponent(id)}`);
+		if (!stored) {
+			stored = await until("the page's own confirmation", async () => (await waitingOf())?.proceedAt ?? null, { timeoutMs: 30000, everyMs: 500 });
+			const proceedMs = Date.parse(stored);
+			check("the page confirms its drawn line and the proceed time is that view plus 60 minutes", proceedMs >= openedAt + 59 * 60000 && proceedMs <= Date.now() + 61 * 60000, stored);
+		}
+		const at = new Date(stored);
+		const hhmm = `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
 		const line = await until(`the default line at ${width}px`, async () => {
 			const text = String(await view.evaluate("[document, ...[...document.querySelectorAll('iframe')].map((frame) => frame.contentDocument).filter(Boolean)].map((doc) => doc.body ? doc.body.innerText : '').join('\\n')"));
-			return /답이 없으면 \d\d:\d\d에 README 문구를 짧게 고치기로 진행해요/.test(text) ? text : null;
+			return text.includes(`답이 없으면 ${hhmm}에 README 문구를 짧게 고치기로 진행해요`) ? text : null;
 		}, { timeoutMs: 30000, everyMs: 500 });
-		check(`the Review page shows the default line at ${width}px`, Boolean(line));
-		await Bun.write(path.join(evidence, `review-${width}.png`), await view.screenshot());
+		check(`the Review page shows the stored proceed time ${hhmm} at ${width}px`, Boolean(line));
+		await capture(view, width, `review-${width}.png`);
 	}
+	check("the wait list carries the same proceed time", (await waitingOf())?.proceedAt === stored);
 } finally {
 	if (hcStarted) await output([hcExe, "--json", "server", "stop"], { env: hcEnv });
 	await cli("server", "stop");
