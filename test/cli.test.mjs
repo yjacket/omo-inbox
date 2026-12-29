@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
+import net from "node:net";
 import { spawn, execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
@@ -369,6 +370,24 @@ test("ensure against a foreign process on the configured port exits 3", async (t
 	const repo = makeGitRepo(tmp.home);
 	const result = await runCli({ home: tmp.home, base: null, repo }, ["list"]);
 	assert.equal(result.code, 3, result.stdout + result.stderr);
+});
+
+// #69: a health check that times out on a busy server started a second server, which loaded every thread for minutes.
+test("ensure starts no server while the configured port accepts connections but health does not answer", async (t) => {
+	const tmp = makeTmpHome("inbox-cli-busy-");
+	// accepts the connection, never answers HTTP: a server whose event loop is busy
+	const busy = net.createServer((socket) => socket.destroy());
+	await new Promise((resolve) => busy.listen(0, "127.0.0.1", resolve));
+	const { port } = busy.address();
+	t.after(async () => {
+		await new Promise((resolve) => busy.close(resolve));
+		tmp.cleanup();
+	});
+	fs.writeFileSync(path.join(tmp.home, "config.json"), JSON.stringify({ v: 1, port, publicBase: null, pcTailnetIps: [], owner: null }));
+	const result = await runCli({ home: tmp.home, base: null, repo: makeGitRepo(tmp.home) }, ["list"], { env: { INBOX_NO_ENSURE: undefined } });
+	assert.equal(result.code, 3, result.stdout + result.stderr);
+	assert.ok(result.stderr.includes(`port ${port} is held but does not answer; not starting another server`), result.stderr);
+	assert.equal(fs.existsSync(path.join(tmp.home, "server-start.lock")), false, "a launch took the start lock");
 });
 
 // A stand-in for <home>/app/src/server.mjs: it reports INBOX_FAKE_VERSION, records a

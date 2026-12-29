@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 import { homeDir } from "../src/paths.mjs";
-import { SERVER_NODE_ARGS, START_LOCK, launchServer, startingServer } from "../src/launch.mjs";
+import { SERVER_NODE_ARGS, START_LOCK, holdStart, launchServer, startingServer } from "../src/launch.mjs";
 
 function fakeSpawn(plan) {
 	const calls = [];
@@ -48,7 +48,7 @@ test("an OMO_INBOX_ env key keeps the plain detached spawn with the server node 
 		assert.equal(fake.calls.length, 1);
 		const [call] = fake.calls;
 		assert.equal(call.cmd, process.execPath);
-		assert.deepEqual(call.args, [...SERVER_NODE_ARGS, path.join(tmp.home, "app", "src", "server.mjs")]);
+		assert.deepEqual(call.args, [...SERVER_NODE_ARGS, path.join(tmp.home, "app", "src", "server.mjs"), "--launched-by", String(process.pid)]);
 		assert.equal(call.options.detached, true);
 		assert.equal(call.options.stdio, "ignore");
 		assert.equal(call.options.windowsHide, true);
@@ -75,7 +75,7 @@ test("win32 without INBOX_/OMO_INBOX_ env creates the process through WMI", asyn
 		assert.match(call.args[3], /Win32_Process/);
 		assert.match(call.options.env.INBOX_LAUNCH_CMD, /--max-semi-space-size=1/);
 		assert.match(call.options.env.INBOX_LAUNCH_CMD, /--max-old-space-size=1024/);
-		assert.match(call.options.env.INBOX_LAUNCH_CMD, /server\.mjs/);
+		assert.match(call.options.env.INBOX_LAUNCH_CMD, new RegExp(`server\\.mjs"? --launched-by ${process.pid}$`));
 		assert.equal(call.options.env.INBOX_LAUNCH_CWD, tmp.home);
 	} finally {
 		tmp.cleanup();
@@ -138,7 +138,7 @@ test("a non-win32 platform uses the plain spawn without powershell", async () =>
 		assert.equal(result.via, "spawn");
 		assert.equal(fake.calls.length, 1);
 		assert.equal(fake.calls[0].cmd, process.execPath);
-		assert.deepEqual(fake.calls[0].args, [...SERVER_NODE_ARGS, script]);
+		assert.deepEqual(fake.calls[0].args, [...SERVER_NODE_ARGS, script, "--launched-by", String(process.pid)]);
 	} finally {
 		tmp.cleanup();
 	}
@@ -211,6 +211,47 @@ test("a start lock with no readable owner holds launches for 10 s, and a launch 
 	} finally {
 		tmp.cleanup();
 	}
+});
+
+// #69 review: the started server reads the lock while its launcher hands it over, and must find one of the two.
+test("a reader never finds the start lock empty while the launcher hands it to its server or the server names itself in it", async () => {
+	const tmp = makeTmpHome();
+	const lock = path.join(tmp.home, START_LOCK);
+	const { writeFileSync, renameSync } = fs;
+	const seen = [];
+	const look = () => seen.push(startingServer(tmp.home, { isAlive: () => true })?.pid);
+	// every change of the lock is looked at in its worst moment: a write between its truncation and its text
+	fs.writeFileSync = (file, data, ...rest) => {
+		if (file !== lock) return writeFileSync(file, data, ...rest);
+		writeFileSync(file, "");
+		look();
+		return writeFileSync(file, data, ...rest);
+	};
+	fs.renameSync = (from, to) => {
+		if (to !== lock) return renameSync(from, to);
+		look();
+		renameSync(from, to);
+		look();
+	};
+	try {
+		const fake = fakeSpawn(() => ({ pid: 4321 }));
+		assert.deepEqual(await launchServer({ env: { OMO_INBOX_HOME: tmp.home }, platform: "linux", spawnImpl: fake.impl }), { via: "spawn", pid: 4321 });
+		fs.writeFileSync = writeFileSync;
+		writeFileSync(lock, JSON.stringify({ pid: process.pid, startedMs: Date.now() }));
+		fs.writeFileSync = (file, data, ...rest) => {
+			if (file !== lock) return writeFileSync(file, data, ...rest);
+			writeFileSync(file, "");
+			look();
+			return writeFileSync(file, data, ...rest);
+		};
+		holdStart(tmp.home, { pid: 4321 });
+	} finally {
+		fs.writeFileSync = writeFileSync;
+		fs.renameSync = renameSync;
+		tmp.cleanup();
+	}
+	for (const pid of seen) assert.ok(pid === process.pid || pid === 4321, `a reader found the lock naming ${pid}`);
+	assert.ok(seen.length >= 2, `the lock was looked at ${seen.length} times`);
 });
 
 test("a live organization session's own variables never reach a server it starts, and alone keep the WMI launch", async () => {

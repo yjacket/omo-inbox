@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { withoutLiveSessionEnv } from "./org-launch.mjs";
 import { homeDir } from "./paths.mjs";
@@ -14,6 +15,25 @@ export const START_LOCK = "server-start.lock";
 export const START_LOCK_MS = 10 * 60_000;
 // A lock with no readable owner this young is another launcher between creating and writing it.
 const START_LOCK_WRITE_MS = 10_000;
+const PORT_PROBE_MS = 1000;
+const RENAME_TRIES = 6;
+
+/**
+ * Whether something listens on `host:port`. The OS accepts the connection even while a server's event loop is busy,
+ * so a slow server counts; a refusal or no answer within `timeoutMs` (Windows takes about 2 s to refuse) does not.
+ */
+export function portAccepts(port, { host = "127.0.0.1", timeoutMs = PORT_PROBE_MS } = {}) {
+	return new Promise((resolve) => {
+		const socket = net.connect({ host, port });
+		const done = (open) => {
+			socket.destroy();
+			resolve(open);
+		};
+		socket.setTimeout(timeoutMs, () => done(false));
+		socket.once("connect", () => done(true));
+		socket.once("error", () => done(false));
+	});
+}
 
 export function pidAlive(pid) {
 	try {
@@ -62,6 +82,52 @@ export function startingServer(home, { now = Date.now, isAlive = pidAlive } = {}
 	return holderOf(readStartLock(home), home, now, isAlive);
 }
 
+// A lock's text goes to a temporary file first, so a reader never sees a lock half written (#69 review).
+function staged(file, text) {
+	const tmp = `${file}.${process.pid}-${crypto.randomBytes(4).toString("hex")}.tmp`;
+	fs.writeFileSync(tmp, text);
+	return tmp;
+}
+
+/** Create `file` holding `text` in one step (a hard link), or false when it exists. */
+function createLock(file, text) {
+	const tmp = staged(file, text);
+	try {
+		fs.linkSync(tmp, file);
+		return true;
+	} catch (error) {
+		if (error.code === "EEXIST") return false;
+		// a file system without hard links: create it in place
+		try {
+			fs.writeFileSync(file, text, { flag: "wx" });
+			return true;
+		} catch (inPlace) {
+			if (inPlace.code === "EEXIST") return false;
+			throw inPlace;
+		}
+	} finally {
+		fs.rmSync(tmp, { force: true });
+	}
+}
+
+/** Replace `file` with `text` in one step (a rename over it): a reader sees the old text or the new one. */
+function replaceLock(file, text) {
+	const tmp = staged(file, text);
+	try {
+		for (let attempt = 1; ; attempt++) {
+			try {
+				fs.renameSync(tmp, file);
+				return;
+			} catch (error) {
+				// Windows refuses a rename while a reader holds the file open for a moment
+				if (attempt >= RENAME_TRIES || !["EPERM", "EBUSY", "EACCES"].includes(error.code)) throw error;
+			}
+		}
+	} finally {
+		fs.rmSync(tmp, { force: true });
+	}
+}
+
 // Move a stale lock aside; one a racing launcher created in its place between our read and the move goes back.
 function dropStale(home, staleText) {
 	const file = path.join(home, START_LOCK);
@@ -83,23 +149,14 @@ function dropStale(home, staleText) {
 /**
  * Take the start lock for `pid`, or return the server that is already starting. A lock whose pid is gone,
  * that is older than 10 minutes, or whose server already listens is stale and taken over. A stale lock that
- * cannot be moved aside after three tries does not hold the start back (null, as if taken).
+ * cannot be moved aside after three tries does not hold the start back (null, as if taken). The lock only keeps
+ * launchers from starting copies that would leave at once: the port decides which server runs (src/server.mjs).
  */
 export function claimStart(home, { pid = process.pid, now = Date.now, isAlive = pidAlive } = {}) {
 	const file = path.join(home, START_LOCK);
 	fs.mkdirSync(home, { recursive: true });
 	for (let attempt = 0; attempt < 3; attempt++) {
-		try {
-			const fd = fs.openSync(file, "wx");
-			try {
-				fs.writeSync(fd, JSON.stringify({ pid, startedMs: now() }));
-			} finally {
-				fs.closeSync(fd);
-			}
-			return null;
-		} catch (error) {
-			if (error.code !== "EEXIST") throw error;
-		}
+		if (createLock(file, JSON.stringify({ pid, startedMs: now() }))) return null;
 		const seen = readStartLock(home);
 		const holder = holderOf(seen, home, now, isAlive);
 		if (holder) return holder;
@@ -108,17 +165,28 @@ export function claimStart(home, { pid = process.pid, now = Date.now, isAlive = 
 	return startingServer(home, { now, isAlive });
 }
 
+/** The server that bound the port names itself in the start lock while it reads its threads, whoever held it. */
+export function holdStart(home, { pid = process.pid, now = Date.now } = {}) {
+	fs.mkdirSync(home, { recursive: true });
+	replaceLock(path.join(home, START_LOCK), JSON.stringify({ pid, startedMs: now() }));
+}
+
 // The launcher holds the lock under its own pid until the server's pid is known.
 function handOver(home, from, to) {
 	const file = path.join(home, START_LOCK);
 	try {
 		const lock = JSON.parse(fs.readFileSync(file, "utf8"));
 		if (lock?.pid !== from) return;
-		if (Number.isInteger(to) && to > 0) fs.writeFileSync(file, JSON.stringify({ pid: to, startedMs: lock.startedMs }));
+		if (Number.isInteger(to) && to > 0) replaceLock(file, JSON.stringify({ pid: to, startedMs: lock.startedMs }));
 		else fs.rmSync(file, { force: true });
 	} catch {
 		// a lock that is gone or unreadable is judged by its readers
 	}
+}
+
+/** Remove the start lock when it names one of `pids` (a server leaving before it listens, or its launcher). */
+export function releaseStart(home, pids) {
+	for (const pid of pids) handOver(home, pid, null);
 }
 
 const WMI_TIMEOUT_MS = 30_000;
@@ -185,7 +253,8 @@ export function launchServer({ env: given = process.env, script = path.join(home
 function launchUnlocked({ given, script, execPath, platform, spawnImpl, home }) {
 	// A server started from inside a live organization session must not inherit that session's own variables.
 	const env = withoutLiveSessionEnv(given);
-	const args = [...SERVER_NODE_ARGS, script];
+	// a started server that cannot bind the port removes the lock this launcher took for it (releaseStart)
+	const args = [...SERVER_NODE_ARGS, script, "--launched-by", String(process.pid)];
 	const resolveNode = () => (isNodeExe(execPath) ? execPath : findNode(env, platform));
 	const spawnChild = (node, wmiError) => {
 		const child = spawnImpl(node, args, { detached: true, stdio: "ignore", windowsHide: true, cwd: home, env });

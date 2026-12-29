@@ -22,7 +22,7 @@ import { createOrgRuntime } from "./org-http.mjs";
 import { computeNext, finalText, planSlugOf, validateProviderActions } from "./next.mjs";
 import { probeFacts } from "./facts.mjs";
 import { buildBrief } from "./brief.mjs";
-import { claimStart, pidAlive } from "./launch.mjs";
+import { holdStart, pidAlive, releaseStart, startingServer } from "./launch.mjs";
 
 const BODY_LIMIT = 30 * 1024 * 1024;
 const URL_LIMIT = 30000;
@@ -302,6 +302,7 @@ export function createServer({
 	onNextComputed = () => {},
 	env = process.env,
 	fetchImpl = fetch,
+	httpServer: bound = null,
 } = {}) {
 	if (!home) throw fail("bad_input", "home is required");
 	const cfg = { v: 1, port, publicBase: null, pcTailnetIps: [], owner: null, ...config };
@@ -1809,11 +1810,38 @@ export function createServer({
 		return sendJson(res, 405, { error: "method" });
 	}
 
-	const httpServer = http.createServer((req, res) => {
-		handle(req, res).catch((error) => sendError(res, error));
+	// main binds the port before anything is read and hands that server in (#69); its placeholder answer goes.
+	const httpServer = bound ?? http.createServer();
+	// the requests being handled: close() gives up the port only once none of them can still write (#69 review 3)
+	const inflight = new Map();
+	httpServer.removeAllListeners("request");
+	httpServer.on("request", (req, res) => {
+		if (closing) return sendJson(res, 503, { error: "closing" });
+		const done = handle(req, res).catch((error) => sendError(res, error));
+		inflight.set(req, done);
+		done.then(() => inflight.delete(req));
 	});
 
+	function ready() {
+		actualPort = httpServer.address().port;
+		writeServerJson(path.join(home, "server.json"), dir.logs, actualPort, version);
+		try {
+			rebuildSchedules();
+		} catch (error) {
+			appendLog(dir.logs, `push schedule rebuild failed: ${error && error.stack ? error.stack : error}`);
+		}
+		try {
+			rebuildStalls();
+		} catch (error) {
+			appendLog(dir.logs, `stall rebuild failed: ${error && error.stack ? error.stack : error}`);
+		}
+		trackNext(refreshStoredNexts());
+		return { port: actualPort };
+	}
+
+	/** Serve: on the port main already bound, or bind `port` now. server.json is written once the threads are read. */
 	function listen() {
+		if (httpServer.listening) return Promise.resolve(ready());
 		return new Promise((resolve, reject) => {
 			const onError = (error) => {
 				httpServer.removeListener("listening", onListening);
@@ -1821,20 +1849,7 @@ export function createServer({
 			};
 			const onListening = () => {
 				httpServer.removeListener("error", onError);
-				actualPort = httpServer.address().port;
-				writeServerJson(path.join(home, "server.json"), dir.logs, actualPort, version);
-				try {
-					rebuildSchedules();
-				} catch (error) {
-					appendLog(dir.logs, `push schedule rebuild failed: ${error && error.stack ? error.stack : error}`);
-				}
-				try {
-					rebuildStalls();
-				} catch (error) {
-					appendLog(dir.logs, `stall rebuild failed: ${error && error.stack ? error.stack : error}`);
-				}
-				trackNext(refreshStoredNexts());
-				resolve({ port: actualPort });
+				resolve(ready());
 			};
 			httpServer.once("error", onError);
 			httpServer.once("listening", onListening);
@@ -1862,7 +1877,14 @@ export function createServer({
 				finish();
 				return;
 			}
-			httpServer.close(finish);
+			// The port goes last, so a server started next never writes beside this one: a request whose body is still
+			// coming is dropped (it never gets to write), the others are waited for.
+			const handling = [];
+			for (const [req, done] of inflight) {
+				if (req.complete) handling.push(done);
+				else req.socket.destroy();
+			}
+			Promise.allSettled(handling).then(() => httpServer.close(finish));
 		});
 	}
 
@@ -2006,44 +2028,109 @@ export function notePreviousEnd({ home, logsDir, isAlive = pidAlive }) {
 	appendLog(logsDir, `server pid ${last.pid} (listening since ${last.started ?? "?"}) ended without a line: killed, or crashed outside JavaScript`);
 }
 
+/** The pid after `--launched-by`: the launcher that took the start lock for this server (src/launch.mjs). */
+function launcherOf(argv) {
+	const at = argv.indexOf("--launched-by");
+	const pid = at >= 0 ? Number(argv[at + 1]) : Number.NaN;
+	return Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+
+/**
+ * Bind `port` before anything is read (#69): the bind is what makes this copy the one server, so two copies can never
+ * both read their threads. Requests that come while it reads them wait; one answered before the real handler is set
+ * gets 503 `{ error: "starting" }`.
+ */
+function bindPort(port, host) {
+	return new Promise((resolve, reject) => {
+		const early = http.createServer((req, res) => {
+			res.writeHead(503, { "content-type": "application/json" });
+			res.end(JSON.stringify({ error: "starting" }));
+		});
+		early.once("error", reject);
+		early.listen(port, host, () => {
+			early.removeListener("error", reject);
+			resolve(early);
+		});
+	});
+}
+
+/**
+ * Who holds `port`, as the exit code and the log line of a copy that leaves because it could not bind it. `ours` are
+ * this copy and its launcher: a start lock naming one of them says nothing about who holds the port.
+ */
+async function holderOfPort(home, port, ours) {
+	let listening = null;
+	try {
+		listening = JSON.parse(fs.readFileSync(path.join(home, "server.json"), "utf8").replace(/^\uFEFF/, ""));
+	} catch {
+		// no server.json: the start lock or the port itself says who it is
+	}
+	if (Number.isInteger(listening?.pid) && listening.pid !== process.pid && listening.port === port && pidAlive(listening.pid)) {
+		return [0, `port ${port} is held by server pid ${listening.pid}; this copy exits`];
+	}
+	const loading = () => {
+		const holder = startingServer(home);
+		return holder && !ours.includes(holder.pid) ? [0, `port ${port} is held by server pid ${holder.pid ?? "?"}, still starting; this copy exits`] : null;
+	};
+	const early = loading();
+	if (early) return early;
+	if (await probeHealth(port)) return [0, `port ${port} already answers as omo-inbox; this copy exits`];
+	// a server that bound the port a moment ago has written the start lock by now
+	return loading() ?? [3, `port ${port} is held by another process`];
+}
+
 async function main() {
 	const l = layout();
 	armDeathLog(l.logs);
 	notePreviousEnd({ home: l.home, logsDir: l.logs });
 	appendLog(l.logs, `server pid ${process.pid} starting (node ${process.version}, ${heapLine()})`);
-	// A server started without a launcher (the Run value at login) holds the start lock itself while it loads.
-	try {
-		claimStart(l.home);
-	} catch (error) {
-		appendLog(l.logs, `start lock: ${error && error.message}`);
-	}
 	// A bug outside a request or timer must still leave a log line. Keep serving.
 	process.on("uncaughtException", (error) => appendLog(l.logs, `uncaught exception: ${error && error.stack ? error.stack : error}`));
 	process.on("unhandledRejection", (error) => appendLog(l.logs, `unhandled rejection: ${error && error.stack ? error.stack : error}`));
 	const config = readConfig();
 	const wanted = config.port ?? 4387;
+	const ours = [process.pid, launcherOf(process.argv)].filter((pid) => pid !== null);
+	const leave = (code, line) => {
+		appendLog(l.logs, line);
+		releaseStart(l.home, ours);
+		process.exit(code);
+	};
+	// #69: the port decides which copy is the server, before a single thread is read; one that cannot bind it leaves.
+	// Port 0 would give every copy a port of its own.
+	if (!Number.isInteger(wanted) || wanted < 1 || wanted > 65535) return leave(1, `config port ${wanted} is not a fixed port 1-65535; this copy exits`);
+	let bound;
+	try {
+		bound = await bindPort(wanted, "127.0.0.1");
+	} catch (error) {
+		if (error && error.code === "EADDRINUSE") return leave(...(await holderOfPort(l.home, wanted, ours)));
+		return leave(1, `listen failed: ${error && error.message}`);
+	}
+	// Launchers read the start lock while this server reads its threads: from now on it names this server.
+	try {
+		holdStart(l.home);
+	} catch (error) {
+		appendLog(l.logs, `start lock: ${error && error.message}`);
+	}
 	const server = createServer({
 		home: l.home,
 		webDir: path.join(REPO_ROOT, "web"),
 		port: wanted,
 		config,
+		httpServer: bound,
 	});
 	try {
 		const { port } = await server.listen();
 		appendLog(l.logs, `server pid ${process.pid} listening on ${port} after ${Math.round(process.uptime() * 1000)} ms (${heapLine()})`);
+		// #68: the next start reads one pack per thread instead of one file per event.
+		const packStarted = Date.now();
+		server.threads
+			.pack({ log: (line) => appendLog(l.logs, line) })
+			.then((packed) => packed && appendLog(l.logs, `packed ${packed} threads in ${Date.now() - packStarted} ms`))
+			.catch((error) => appendLog(l.logs, `pack failed: ${error && error.stack ? error.stack : error}`));
 		const orphan = createOrphanWatch({ home: l.home, graceMs: Number(process.env.INBOX_ORPHAN_GRACE_MS) || 20 * 60_000 });
 		setInterval(() => orphan.tick(), 60_000).unref();
 	} catch (error) {
-		if (error && error.code === "EADDRINUSE") {
-			if (await probeHealth(wanted)) {
-				appendLog(l.logs, `port ${wanted} already answers as omo-inbox; this copy exits`);
-				process.exit(0);
-			}
-			appendLog(l.logs, `port ${wanted} is held by another process`);
-			process.exit(3);
-		}
-		appendLog(l.logs, `listen failed: ${error && error.message}`);
-		process.exit(1);
+		leave(1, `listen failed: ${error && error.message}`);
 	}
 }
 

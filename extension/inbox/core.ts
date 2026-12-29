@@ -510,8 +510,9 @@ export function createInbox(pi, deps = {}) {
 	}
 
 	/**
-	 * The server that wrote server.json is still there when its pid is alive and its port accepts a connection.
-	 * The OS accepts the connection even while the server's event loop is busy, so a slow server counts as running.
+	 * A server is still there while the port server.json names accepts a connection. The OS accepts the connection
+	 * even while the server's event loop is busy, so a slow server counts as running; and a new server could not bind
+	 * that port, so it counts even when the pid server.json names is gone (`alive` says which).
 	 */
 	async function serverRunning() {
 		let info;
@@ -521,10 +522,11 @@ export function createInbox(pi, deps = {}) {
 			return null;
 		}
 		if (!Number.isInteger(info?.pid) || !Number.isInteger(info?.port)) return null;
+		let alive = true;
 		try {
 			process.kill(info.pid, 0);
 		} catch (error) {
-			if (error?.code !== "EPERM") return null;
+			alive = error?.code === "EPERM";
 		}
 		const open = await new Promise((resolve) => {
 			const socket = net.connect({ host: "127.0.0.1", port: info.port });
@@ -536,7 +538,7 @@ export function createInbox(pi, deps = {}) {
 			socket.once("connect", () => done(true));
 			socket.once("error", () => done(false));
 		});
-		return open ? info : null;
+		return open ? { pid: info.pid, port: info.port, alive } : null;
 	}
 
 	/** A setup holding setup.lock (live pid, under 10 minutes old, as install judges it) is replacing the app and starts the server itself. */
@@ -595,10 +597,15 @@ export function createInbox(pi, deps = {}) {
 		}
 		const running = await serverRunning();
 		if (running) {
-			await log(`ensure: server pid ${running.pid} still holds port ${running.port}; not starting another`);
+			await log(
+				running.alive
+					? `ensure: server pid ${running.pid} still holds port ${running.port}; not starting another`
+					: `ensure: port ${running.port} still accepts connections (server pid ${running.pid} is gone); not starting another`,
+			);
 			return;
 		}
 		lastSpawnAt = now();
+		await log("ensure: no server answers or is starting; running inbox server start");
 		const node = await resolveNode();
 		const child = spawnImpl(node, [path.join(home, "app", "bin", "inbox.mjs"), "server", "start"], { detached: true, stdio: "ignore", windowsHide: true });
 		child?.on?.("error", (e) => void log("ensure: " + e.message));
