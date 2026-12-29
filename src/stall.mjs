@@ -150,7 +150,15 @@ export function createStallWatch({ setTimer = setTimeout, clearTimer = clearTime
 		return out.sort((a, b) => a.atMs - b.atMs || (a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 	}
 
-	return { arm, idle, cancel, rebuild, pending };
+	/** Drop every timer: a server shutting down must not write a stall after its port is free (#71). */
+	function clear() {
+		for (const state of sessions.values()) {
+			for (const entry of state.entries.values()) disarm(entry);
+		}
+		sessions.clear();
+	}
+
+	return { arm, idle, cancel, rebuild, pending, clear };
 }
 
 /**

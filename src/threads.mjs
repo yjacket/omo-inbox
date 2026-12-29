@@ -120,6 +120,16 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 	const deferIndex = new Map();
 	// the event file each event in memory came from or went to: a pack names exactly the files it holds
 	const fileOf = new WeakMap();
+	// A server shutting down seals its threads once nothing it started can still write: a write after that would land
+	// beside the next server, which may be reading these files already (#71).
+	let sealed = false;
+	function save(file, value) {
+		if (sealed) throw fail("closing", "the server is shutting down");
+		writeJson(file, value);
+	}
+	function seal() {
+		sealed = true;
+	}
 
 	/**
 	 * `<thread>/events.pack.json` `{ v: 2, names, events }` holds the events of the event files it names, in one file:
@@ -231,12 +241,13 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 	async function pack({ pause = () => new Promise((resolve) => setImmediate(resolve)), log = () => {} } = {}) {
 		let packed = 0;
 		for (const entry of [...threads.values()]) {
+			if (sealed) break;
 			const outside = entry.events.length - entry.packed;
 			if (outside === 0 || (entry.packed > 0 && outside < PACK_AFTER)) continue;
 			const events = entry.events.slice();
 			const names = events.map((event) => fileOf.get(event));
 			try {
-				writeJson(path.join(entry.dir, PACK), { v: 2, names, events });
+				save(path.join(entry.dir, PACK), { v: 2, names, events });
 				entry.packed = events.length;
 				packed++;
 			} catch (error) {
@@ -251,7 +262,7 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 		const seq = entry.nextSeq;
 		const full = { seq, at: now().toISOString(), ...event };
 		const name = `${String(seq).padStart(SEQ_WIDTH, "0")}-${event.type}.json`;
-		writeJson(path.join(entry.dir, "events", name), full);
+		save(path.join(entry.dir, "events", name), full);
 		fileOf.set(full, name);
 		entry.events.push(full);
 		indexEvent(entry, full);
@@ -282,7 +293,7 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 		};
 		fs.mkdirSync(path.join(dir, "events"), { recursive: true });
 		const entry = makeEntry(sid, dir, thread, [], 1);
-		writeJson(path.join(dir, "thread.json"), thread);
+		save(path.join(dir, "thread.json"), thread);
 		threads.set(sid, entry);
 		return entry;
 	}
@@ -576,14 +587,14 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 			// An explain writes no event, so nextSeq alone would let two quick taps overwrite
 			// the same file. Keep the C5 path shape and add a unique suffix.
 			const file = path.join(mailboxRoot, safeSegment(ref.sid), `${itemId}-${String(seq).padStart(SEQ_WIDTH, "0")}-${pick(6)}.json`);
-			writeJson(file, { v: 1, type: "explain", itemId });
+			save(file, { v: 1, type: "explain", itemId });
 			return file;
 		}
 		const file = mailboxFile(ref.sid, itemId, seq);
 		const raw = item.raw ?? {};
 		const requestId = meta.requestId ?? raw.request?.requestId ?? null;
 		const dialogId = meta.dialogId ?? raw.dialog?.id ?? null;
-		writeJson(file, {
+		save(file, {
 			v: 1,
 			type,
 			itemId,
@@ -683,7 +694,7 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 	}
 
 	function writeControlFile(sid, { itemId, action, producer, key, deliveryId }) {
-		writeJson(path.join(home, "control", safeSegment(sid), `${deliveryId}.json`), {
+		save(path.join(home, "control", safeSegment(sid), `${deliveryId}.json`), {
 			v: 1,
 			type: "session-control",
 			action,
@@ -834,7 +845,7 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 			entry.thread[key] = value;
 		}
 		if (meta.title != null && meta.titleSource == null) entry.thread.titleSource = "session-name";
-		if (changed || meta.title != null) writeJson(path.join(entry.dir, "thread.json"), entry.thread);
+		if (changed || meta.title != null) save(path.join(entry.dir, "thread.json"), entry.thread);
 		return entry.thread;
 	}
 
@@ -945,6 +956,7 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 	rebuild();
 
 	return {
+		seal,
 		createItem,
 		addSummary,
 		answer,

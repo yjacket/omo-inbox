@@ -463,11 +463,13 @@ export function createServer({
 		res.end(text);
 	}
 
-	// Fire and forget: called after the response is written, never awaited by a handler.
+	// Fire and forget: called after the response is written, never awaited by a handler; close() waits for it.
 	function notifyLater(message, options = {}) {
-		Promise.resolve()
-			.then(() => push.notify(message, options))
-			.catch((error) => appendLog(dir.logs, `push notify failed: ${error && error.stack ? error.stack : error}`));
+		track(
+			Promise.resolve()
+				.then(() => push.notify(message, options))
+				.catch((error) => appendLog(dir.logs, `push notify failed: ${error && error.stack ? error.stack : error}`)),
+		);
 	}
 
 	const org = createOrgRuntime({
@@ -590,16 +592,18 @@ export function createServer({
 		}
 		pushDeferred.delete(itemId);
 		scheduler.cancel(`wait:${itemId}`);
-		Promise.resolve()
-			.then(() => push.notify(buildPushPayload(item, view.thread, item.summary?.summary ?? null, options), { topic: topicFor(item.session) }))
-			.then(() => {
-				try {
-					threads.markPushed(itemId);
-				} catch (error) {
-					appendLog(dir.logs, `push record failed: ${error && error.stack ? error.stack : error}`);
-				}
-			})
-			.catch((error) => appendLog(dir.logs, `push notify failed: ${error && error.stack ? error.stack : error}`));
+		track(
+			Promise.resolve()
+				.then(() => push.notify(buildPushPayload(item, view.thread, item.summary?.summary ?? null, options), { topic: topicFor(item.session) }))
+				.then(() => {
+					try {
+						threads.markPushed(itemId);
+					} catch (error) {
+						appendLog(dir.logs, `push record failed: ${error && error.stack ? error.stack : error}`);
+					}
+				})
+				.catch((error) => appendLog(dir.logs, `push notify failed: ${error && error.stack ? error.stack : error}`)),
+		);
 	}
 
 	// Board items push through the desk create/revise/reply notifications, never through the scheduler.
@@ -793,12 +797,14 @@ export function createServer({
 		return !item?.next || !Number.isFinite(at) || nowMs() - at >= NEXT_STALE_MS;
 	}
 
-	// Close waits for in-flight probes so a test's temp cwd is not removed under a git child.
-	const pendingNext = new Set();
+	// Work no request awaits that can still write (next computations, pushes marking their item, the organization runtime
+	// closing): close() waits for all of it before the port goes (#71), so a test's temp cwd is not removed under a git child
+	// either.
+	const pending = new Set();
 	let closing = false;
-	function trackNext(promise) {
-		pendingNext.add(promise);
-		promise.then(() => pendingNext.delete(promise), () => pendingNext.delete(promise));
+	function track(promise) {
+		pending.add(promise);
+		promise.then(() => pending.delete(promise), () => pending.delete(promise));
 		return promise;
 	}
 
@@ -889,7 +895,7 @@ export function createServer({
 			summaryRequest = stored.kind === "progress" ? buildLineRequest(stored, info) : buildSummaryRequest(stored, info, episodeOptions(sid, stored));
 		}
 		if (summaryRequest) summaryAsked.set(stored.itemId, nowMs());
-		if (isFinal(stored)) trackNext(refreshNext(sid, stored.itemId));
+		if (isFinal(stored)) track(refreshNext(sid, stored.itemId));
 		return { item: stored, created, summaryRequest };
 	}
 
@@ -956,7 +962,7 @@ export function createServer({
 			if (!checked.ok) return sendJson(res, 400, { error: "bad_input", details: checked.errors });
 			threads.setActions(sid, checked.value.producer, checked.value.actions);
 			const open = newestOpenFinal(threads.getThread(sid).items);
-			if (open) trackNext(refreshNext(sid, open.itemId));
+			if (open) track(refreshNext(sid, open.itemId));
 			return sendJson(res, 200, { ok: true });
 		}
 		if (action === "message" || action === "read") {
@@ -1220,7 +1226,7 @@ export function createServer({
 			const summary = finalizeSummary(validated, item, summaryThread(item.session));
 			threads.addSummary(itemId, summary, "model", typeof body.model === "string" ? body.model : null, body.simpler === true);
 			summaryAsked.delete(itemId);
-			const refresh = isFinal(item) ? trackNext(refreshNext(item.session, itemId)) : Promise.resolve();
+			const refresh = isFinal(item) ? track(refreshNext(item.session, itemId)) : Promise.resolve();
 			if (pushDeferred.delete(itemId)) {
 				scheduler.cancel(`wait:${itemId}`);
 				refresh.finally(() => fireItem(itemId, { force: true }));
@@ -1356,8 +1362,8 @@ export function createServer({
 				const data = threads.getThread(sid, since);
 				const openFinal = newestOpenFinal(data.items);
 				const actionable = threads.actionableFinal(sid);
-				if (openFinal && staleNext(openFinal)) trackNext(refreshNext(sid, openFinal.itemId));
-				if (actionable && actionable.itemId !== openFinal?.itemId && staleNext(actionable)) trackNext(refreshNext(sid, actionable.itemId));
+				if (openFinal && staleNext(openFinal)) track(refreshNext(sid, openFinal.itemId));
+				if (actionable && actionable.itemId !== openFinal?.itemId && staleNext(actionable)) track(refreshNext(sid, actionable.itemId));
 				return sendJson(res, 200, { thread: threadView(data.thread), items: liteRequests(data.items.map((item) => itemView(item, true))), events: data.events.map(eventView) });
 			}
 			if (parts[2] === "threads" && parts.length === 6 && parts[4] === "episodes") {
@@ -1591,7 +1597,7 @@ export function createServer({
 					for (const item of threads.getThread(body.session).items) cancelPushes(item.itemId);
 				}
 				const final = threads.actionableFinal(body.session);
-				if (final) trackNext(refreshNext(body.session, final.itemId));
+				if (final) track(refreshNext(body.session, final.itemId));
 			}
 			return sendJson(res, 200, { ok: true });
 		}
@@ -1653,9 +1659,11 @@ export function createServer({
 		const subscription = { endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth } };
 		push.subscribe(subscription, { ua: String(req.headers["user-agent"] || "").slice(0, 200), via: access });
 		sendJson(res, 200, { ok: true });
-		Promise.resolve()
-			.then(() => push.notifyOne(subscription, WELCOME))
-			.catch((error) => appendLog(dir.logs, `push welcome failed: ${error && error.stack ? error.stack : error}`));
+		track(
+			Promise.resolve()
+				.then(() => push.notifyOne(subscription, WELCOME))
+				.catch((error) => appendLog(dir.logs, `push welcome failed: ${error && error.stack ? error.stack : error}`)),
+		);
 	}
 
 	function handleUnsubscribe(res, body) {
@@ -1835,7 +1843,7 @@ export function createServer({
 		} catch (error) {
 			appendLog(dir.logs, `stall rebuild failed: ${error && error.stack ? error.stack : error}`);
 		}
-		trackNext(refreshStoredNexts());
+		track(refreshStoredNexts());
 		return { port: actualPort };
 	}
 
@@ -1857,34 +1865,37 @@ export function createServer({
 		});
 	}
 
-	// Resolves once every next computation scheduled so far has settled (tests await this instead of sleeping).
+	// Resolves once all tracked work started so far has settled (tests await this instead of sleeping).
 	async function drain() {
-		while (pendingNext.size) await Promise.allSettled([...pendingNext]);
+		while (pending.size) await Promise.allSettled([...pending]);
 	}
 
 	function close() {
 		closing = true;
-		trackNext(org.close());
+		track(org.close());
 		scheduler.cancelPrefix("");
+		stall.clear();
 		try {
 			publisher.stop();
 		} catch {
 			// a publisher already stopped is not an error at shutdown
 		}
 		return new Promise((resolve) => {
-			const finish = () => Promise.allSettled([...pendingNext]).then(() => resolve());
-			if (!httpServer.listening) {
-				finish();
-				return;
-			}
 			// The port goes last, so a server started next never writes beside this one: a request whose body is still
-			// coming is dropped (it never gets to write), the others are waited for.
+			// coming is dropped (it never gets to write); the requests being handled and the work they or a timer started
+			// are waited for, then the threads take no more writes.
 			const handling = [];
 			for (const [req, done] of inflight) {
 				if (req.complete) handling.push(done);
 				else req.socket.destroy();
 			}
-			Promise.allSettled(handling).then(() => httpServer.close(finish));
+			Promise.allSettled(handling)
+				.then(drain)
+				.then(() => {
+					threads.seal();
+					if (httpServer.listening) httpServer.close(() => resolve());
+					else resolve();
+				});
 		});
 	}
 

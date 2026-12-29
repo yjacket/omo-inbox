@@ -11,6 +11,7 @@ import { makeTmpHome } from "./helpers/tmp-home.mjs";
 import { START_LOCK } from "../src/launch.mjs";
 import { safeSegment } from "../src/paths.mjs";
 import { createServer } from "../src/server.mjs";
+import { createThreads } from "../src/threads.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SERVER = path.join(HERE, "..", "src", "server.mjs");
@@ -164,6 +165,143 @@ test("a server shutting down keeps its port until no request it took can still w
 	const again = net.createServer();
 	await new Promise((resolve, reject) => again.once("error", reject).listen(port, "127.0.0.1", resolve));
 	await new Promise((resolve) => again.close(resolve));
+});
+
+function deferred() {
+	let resolve;
+	const promise = new Promise((done) => {
+		resolve = done;
+	});
+	return { promise, resolve };
+}
+
+// Timers the test fires itself: `run(maxMs)` fires those set for at most maxMs, `run()` every one still armed.
+function manualTimers() {
+	const armed = new Map();
+	let next = 0;
+	return {
+		setTimer: (fn, ms) => {
+			next += 1;
+			armed.set(next, { fn, ms });
+			return next;
+		},
+		clearTimer: (id) => armed.delete(id),
+		run(maxMs = Infinity) {
+			const due = [...armed].filter(([, timer]) => timer.ms <= maxMs);
+			for (const [id] of due) armed.delete(id);
+			for (const [, timer] of due) timer.fn();
+			return due.length;
+		},
+	};
+}
+
+// Bind `port` the way the next server would: resolves once bound (then closed again), rejects with EADDRINUSE while held.
+function bindOnce(port) {
+	return new Promise((resolve, reject) => {
+		const probe = net.createServer();
+		probe.once("error", reject);
+		probe.listen(port, "127.0.0.1", () => probe.close(() => resolve()));
+	});
+}
+
+const eventsOf = (home, sid) => {
+	const dir = path.join(home, "data", "threads", safeSegment(sid), "events");
+	return fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [];
+};
+
+// `held` are the deferreds the test holds work on: a failed assertion must not leave close() waiting on them.
+async function closingServer(t, tmp, options = {}, held = []) {
+	const bound = http.createServer();
+	const port = await listening(bound);
+	const server = createServer({ home: tmp.home, webDir: WEB, port, config: { v: 1, port, publicBase: null, pcTailnetIps: [], owner: null }, httpServer: bound, ...options });
+	await server.listen();
+	t.after(async () => {
+		for (const gate of held) gate.resolve();
+		await server.close();
+		tmp.cleanup();
+	});
+	return { server, port, base: `http://127.0.0.1:${port}` };
+}
+
+const post = (base, route, body = {}) => fetch(base + route, { method: "POST", headers: { "content-type": "application/json", "x-inbox": "1" }, body: JSON.stringify(body) });
+
+// #71: work no request drives (a push being sent, the stall watchdog) must not write after the port is free.
+test("a server shutting down keeps its port while a push it is sending can still mark its item, and no timer it set writes once it closed", async (t) => {
+	const tmp = makeTmpHome("inbox-close-push-");
+	// an open episode of a live session: the server arms its stall watchdog when it listens
+	const seeded = createThreads({ home: tmp.home });
+	seeded.createItem("s1", { kind: "progress", policy: "fyi", meta: { episode: { key: "e:s1:1", opener: 1 } } });
+	fs.writeFileSync(path.join(tmp.home, "data", "live.json"), JSON.stringify({ s1: Date.now() }));
+	const sending = deferred();
+	const sent = deferred();
+	const pusher = { publicKey: "k", subscribe() {}, unsubscribe() {}, list: () => [], notifyOne: async () => ({ delivered: true }), notify: () => (sent.resolve(), sending.promise) };
+	const timers = manualTimers();
+	const { server, port, base } = await closingServer(t, tmp, { pusher, setTimer: timers.setTimer, clearTimer: timers.clearTimer }, [sending]);
+	const res = await post(base, "/api/threads/s2/items", { kind: "question", policy: "needs-you", raw: { text: "어떻게 할까요?" } });
+	assert.equal(res.status, 200);
+	// the push hold-off and the summary wait are short timers; the stall watchdog is an hour away
+	for (let round = 0; round < 5 && timers.run(10 * 60_000) > 0; round++);
+	await sent.promise;
+	const closed = server.close();
+	await assert.rejects(bindOnce(port), { code: "EADDRINUSE" }, "the port was given up while a push could still mark its item");
+	sending.resolve([]);
+	await closed;
+	assert.ok(eventsOf(tmp.home, "s2").some((name) => name.endsWith("-pushed.json")), "the push marked its item before the port went");
+	const before = [eventsOf(tmp.home, "s1"), eventsOf(tmp.home, "s2")];
+	timers.run();
+	assert.deepEqual([eventsOf(tmp.home, "s1"), eventsOf(tmp.home, "s2")], before, "a timer wrote after the server closed");
+	assert.throws(() => server.threads.activity("s1", "agent-start"), { code: "closing" });
+	await bindOnce(port);
+});
+
+// #71: a next-action computation a request started settles before the port goes, not after.
+test("a server shutting down keeps its port until a next-action computation it started has settled", async (t) => {
+	const tmp = makeTmpHome("inbox-close-next-");
+	const reached = deferred();
+	const hold = deferred();
+	const { server, port, base } = await closingServer(t, tmp, {
+		onNextComputed: () => {
+			reached.resolve();
+			return hold.promise;
+		},
+	}, [hold]);
+	const res = await post(base, "/api/threads/s1/items", { kind: "turn", policy: "needs-you", raw: { text: "끝났습니다" } });
+	assert.equal(res.status, 200);
+	await reached.promise;
+	const closed = server.close();
+	await assert.rejects(bindOnce(port), { code: "EADDRINUSE" }, "the port was given up while a next computation was still running");
+	hold.resolve();
+	await closed;
+	await bindOnce(port);
+});
+
+// #71 (gate review 4 of #70 checked this by hand): a complete request still being handled holds the port; new ones get 503.
+test("a server shutting down answers a new request 503 and keeps its port until a complete request it is handling has answered", async (t) => {
+	const tmp = makeTmpHome("inbox-close-held-");
+	createThreads({ home: tmp.home }).createItem("s1", { kind: "question", policy: "needs-you" });
+	const reached = deferred();
+	const launched = deferred();
+	const reopener = {
+		reopen: () => {
+			reached.resolve();
+			return launched.promise;
+		},
+		launch: async () => ({ ok: false, error: "launch_failed" }),
+	};
+	const { server, port, base } = await closingServer(t, tmp, { reopener }, [{ resolve: () => launched.resolve({ ok: false, error: "launch_failed" }) }]);
+	const handled = post(base, "/api/threads/s1/reopen");
+	await reached.promise;
+	const closed = server.close();
+	const late = await fetch(`${base}/api/health`);
+	assert.equal(late.status, 503);
+	assert.deepEqual(await late.json(), { error: "closing" });
+	await assert.rejects(bindOnce(port), { code: "EADDRINUSE" });
+	launched.resolve({ ok: true, via: "wt" });
+	const answer = await handled;
+	assert.equal(answer.status, 200);
+	assert.deepEqual(await answer.json(), { ok: true, via: "wt" });
+	await closed;
+	await bindOnce(port);
 });
 
 test("a server whose config port is 0 leaves without reading threads: every copy would get a port of its own", async (t) => {
