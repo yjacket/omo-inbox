@@ -241,8 +241,11 @@ function logLaunchError(error, home) {
 	}
 }
 
+// One argument of a Windows command line as CommandLineToArgvW reads it back: backslashes are literal except before a
+// quote, so the ones before a quote (and before the closing quote) are doubled and the quote itself is escaped.
 function quoteArg(arg) {
-	return /[\s"]/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg;
+	if (!/[\s"]/.test(arg)) return arg;
+	return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
 }
 
 function isNodeExe(execPath) {

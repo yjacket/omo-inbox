@@ -77,9 +77,9 @@ function canonicalJson(value) {
 }
 
 function defaultRandomId(n) {
-	const bytes = crypto.randomBytes(n);
 	let out = "";
-	for (let i = 0; i < n; i++) out += ID_CHARS[bytes[i] % ID_CHARS.length];
+	// randomInt draws each character evenly; a byte modulo 36 made the first 4 characters likelier
+	for (let i = 0; i < n; i++) out += ID_CHARS[crypto.randomInt(ID_CHARS.length)];
 	return out;
 }
 
