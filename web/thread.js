@@ -576,7 +576,7 @@
 		const rawLabel = optionLabel(option);
 		// A rewritten card shows one recommendation, its own: the session's markers leave the labels and descriptions.
 		const rewritten = Boolean(followupOf(item));
-		const label = rewritten ? rawLabel.replace(/\s*\((권장|추천|recommended)\)\s*/gi, "").trim() : rawLabel;
+		const label = rewritten ? rawLabel.replace(/\s*[-–—·:]?\s*[\[(（【<]?\s*(권장|추천|recommended)\s*[\])）】>]?\s*/gi, " ").replace(/\s+/g, " ").trim() : rawLabel;
 		const isRec = rec !== null && rec.label === rawLabel;
 		const description = option.description && !(rewritten && REC_MARKERS.some((marker) => String(option.description).toLowerCase().includes(marker.toLowerCase()))) ? option.description : null;
 		const why = isRec && rec.why ? rec.why : description;

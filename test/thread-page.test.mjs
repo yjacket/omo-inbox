@@ -140,3 +140,16 @@ test("a rewritten question card drops every recommendation marker from its optio
 	assert.equal(/Recommended|권장|추천|★/.test(texts), false, texts);
 	assert.deepEqual(opts.children.map((node) => node.attrs["data-label"]), ["A (Recommended)", "B"]);
 });
+
+test("a rewritten question card strips recommendation markers in any bracket or separator form", () => {
+	const item = {
+		...final({}),
+		kind: "question",
+		raw: { request: { questions: [{ id: "q1", question: "어느 쪽?", options: [{ label: "A안 [추천]" }, { label: "B안 - 권장" }, { label: "C안【권장】" }] }] } },
+		summary: { summary: { headline: "B안이 안전해요", body: "B안은 되돌리기 쉽습니다.", ask: "어느 쪽으로 할까요? 권장: B안", options: [] }, followup: FOLLOWUP },
+	};
+	const [bubble] = page.agentBubble(item, false).children;
+	const opts = bubble.children.find((node) => node.attrs && node.attrs.class === "question").children.find((node) => node.attrs.class === "opts");
+	assert.deepEqual(opts.children.map((node) => node.textContent), ["A안", "B안", "C안"]);
+	assert.deepEqual(opts.children.map((node) => node.attrs["data-label"]), ["A안 [추천]", "B안 - 권장", "C안【권장】"]);
+});
