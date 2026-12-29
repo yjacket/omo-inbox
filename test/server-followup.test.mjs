@@ -18,6 +18,7 @@ const VIEWED = "열어 보시고 답하기 어려워 보여서 쉽게 다시 정
 async function withServer(t, { tmp = makeTmpHome("inbox-followup-"), clock = { at: START }, cleanup = true } = {}) {
 	const pushes = [];
 	const intervals = [];
+	const timers = [];
 	const server = createServer({
 		home: tmp.home,
 		webDir: path.join(tmp.home, "web"),
@@ -25,7 +26,7 @@ async function withServer(t, { tmp = makeTmpHome("inbox-followup-"), clock = { a
 		config: { v: 1, port: 0, publicBase: null, pcTailnetIps: [] },
 		env: { ...process.env, OMO_ORG_HOME: path.join(tmp.home, "org") },
 		now: () => new Date(clock.at),
-		setTimer: () => 0,
+		setTimer: (fn) => timers.push(fn),
 		clearTimer: () => {},
 		setEvery(fn, ms) {
 			const handle = { fn, ms, cleared: false, unrefed: false, unref: () => (handle.unrefed = true) };
@@ -40,7 +41,7 @@ async function withServer(t, { tmp = makeTmpHome("inbox-followup-"), clock = { a
 		await server.close();
 		if (cleanup) tmp.cleanup();
 	});
-	const ctx = { tmp, home: tmp.home, server, clock, pushes, intervals, base: `http://127.0.0.1:${port}` };
+	const ctx = { tmp, home: tmp.home, server, clock, pushes, intervals, timers, base: `http://127.0.0.1:${port}` };
 	// One sweep `minutes` after START, with the session live at that moment.
 	ctx.tickAt = async (minutes, session = "s1") => {
 		clock.at = START + minutes * MINUTE;
@@ -248,4 +249,68 @@ test("a Review revised within 30 minutes of its session follow-up uses the follo
 	await post(ctx, `/api/p/${id}/revise`, { srcDir: makeBoard(ctx, "one-r3") });
 	assert.deepEqual(ctx.pushes.map(({ title }) => title), [`${PREFIX}보드 one`, "수정본 2 · 보드 two", "수정본 3 · 보드 one"]);
 	assert.equal(ctx.pushes[0].body, "짧게 고쳤습니다");
+});
+
+test("a follow-up push only opens the card: no one-tap answer for the old recommendation", async (t) => {
+	const ctx = await withServer(t);
+	const itemId = await viewedQuestion(ctx);
+	await ctx.tickAt(7);
+	await post(ctx, `/api/items/${itemId}/summary`, { text: modelText({ ask: "B안으로 할까요? 권장: B안", conflict: "A안은 원복 원칙을 해칩니다", alternative: "B안" }), model: "m", followup: true });
+	const pushed = ctx.pushes.filter((entry) => String(entry.title).startsWith(PREFIX));
+	assert.equal(pushed.length, 1);
+	assert.equal(pushed[0].rec, undefined);
+	assert.deepEqual(pushed[0].actions, [{ action: "open", title: "열기" }]);
+});
+
+test("the session's next final after a session follow-up is its restatement: link, follow-up summary and follow-up push", async (t) => {
+	const ctx = await withServer(t);
+	await post(ctx, "/api/threads/s1/meta", { title: "배포 방식", cwd: ctx.home });
+	const first = (await post(ctx, "/api/threads/s1/items", { kind: "turn", policy: "needs-you", dedupeKey: "turn:s1:m1", raw: { final: "A안과 B안 중 어느 쪽으로 할까요?" }, meta: null })).body.item.itemId;
+	ctx.server.threads.markPushed(first);
+	ctx.clock.at = START + 7 * MINUTE;
+	ctx.server.threads.addFollowup(first, { why: "viewed", guess: "unclear", form: "split", reason: VIEWED, tier: "session" });
+	ctx.clock.at = START + 8 * MINUTE;
+	const created = (await post(ctx, "/api/threads/s1/items", { kind: "turn", policy: "needs-you", dedupeKey: "turn:s1:m2", raw: { final: "다시 정리한 결정입니다. B안을 권합니다. 어느 쪽으로 할까요?" }, meta: null })).body;
+	const restated = created.item.itemId;
+	assert.equal(created.item.meta.restates, first);
+	assert.equal(created.item.meta.followup.reason, VIEWED);
+	assert.equal(created.summaryRequest.purpose, "followup");
+	assert.match(created.summaryRequest.system, /결론 한 줄 먼저/);
+	await post(ctx, `/api/items/${restated}/summary`, { text: modelText({ headline: "결론: B안을 권합니다", conflict: "A안은 원복 원칙을 해칩니다", alternative: "B안: 일부만 먼저" }), model: "m" });
+	const item = await getItem(ctx, restated);
+	assert.equal(item.summary.followup.reason, VIEWED);
+	assert.equal(item.summary.summary.conflict, "A안은 원복 원칙을 해칩니다");
+	for (const fire of ctx.timers.splice(0)) fire();
+	await ctx.server.drain();
+	const pushed = ctx.pushes.filter((entry) => entry.itemId === restated);
+	assert.equal(pushed.length, 1);
+	assert.ok(pushed[0].title.startsWith(PREFIX));
+	assert.ok(pushed[0].body.startsWith(VIEWED));
+	assert.equal(pushed[0].rec, undefined);
+	const later = (await post(ctx, "/api/threads/s1/items", { kind: "turn", policy: "needs-you", dedupeKey: "turn:s1:m3", raw: { final: "다른 일입니다." }, meta: null })).body.item;
+	assert.equal(later.meta?.restates, undefined);
+});
+
+test("a Review default is refused for its shown title and under the loaded org policy", async (t) => {
+	const ctx = await withServer(t);
+	const srcDir = makeBoard(ctx, "deploy-order");
+	const identity = await identityFor(srcDir, {});
+	const id = (await post(ctx, "/api/proposals", { identity: { ...identity, session: { id: "s1", file: null } }, title: "배포 순서 정하기", srcDir, force: true })).body.summary.id;
+	const titled = await post(ctx, `/api/p/${id}/revise`, { srcDir, default: "문구를 짧게 고치기", kind: "plain", session: "s1" });
+	assert.deepEqual([titled.status, titled.body.error], [400, "owner_only"]);
+	const other = await submitBoard(ctx, "wording");
+	fs.mkdirSync(path.join(ctx.home, "org"), { recursive: true });
+	fs.writeFileSync(path.join(ctx.home, "org", "policy.json"), JSON.stringify({ decision: { owner: ["spend", "irreversible", "public", "hire", "retire", "merge", "goal_change", "budget_change", "plain"], tap: ["spend", "irreversible", "public"] } }));
+	const refused = await post(ctx, `/api/p/${other}/revise`, { srcDir: path.join(ctx.home, "wording"), default: "문구를 짧게 고치기", kind: "plain", session: "s1" });
+	assert.deepEqual([refused.status, refused.body.error], [400, "owner_only"]);
+});
+
+test("a Review view marks a default shown only for the newest revision the page names", async (t) => {
+	const ctx = await withServer(t);
+	const id = await submitBoard(ctx, "views-rev");
+	assert.equal((await post(ctx, `/api/p/${id}/revise`, { srcDir: path.join(ctx.home, "views-rev"), default: "문구를 짧게 고치기", kind: "plain", session: "s1" })).status, 200);
+	assert.equal((await post(ctx, `/api/p/${id}/viewed`, { rev: 1 }, TAILNET)).body.proceedAt, null);
+	assert.equal((await post(ctx, `/api/p/${id}/viewed`, {}, TAILNET)).body.proceedAt, null);
+	const shown = (await post(ctx, `/api/p/${id}/viewed`, { rev: 2 }, TAILNET)).body.proceedAt;
+	assert.equal(Date.parse(shown), START + 60 * MINUTE);
 });

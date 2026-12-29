@@ -110,7 +110,7 @@ test("an unshown push proceeds only after the page view is reported", async (t) 
 	await revise(ctx);
 	const before = (await (await fetch(`${ctx.base}/api/here?cwd=${encodeURIComponent(ctx.dir)}&session=owner`, { headers: { "x-inbox": "1" } })).json()).waiting[0];
 	assert.equal(before.proceedAt, null);
-	const viewed = await ctx.post(`/api/p/${ctx.id}/viewed`, {});
+	const viewed = await ctx.post(`/api/p/${ctx.id}/viewed`, { rev: 2 });
 	assert.deepEqual(await viewed.json(), { ok: true, proceedAt: "2026-12-29T18:00:00.000Z" });
 });
 
@@ -123,7 +123,7 @@ test("quiet hours defer display receipts but not page views", async (t) => {
 
 	const other = await setup(t, new Date("2026-12-29T17:00:00.000Z"));
 	await revise(other);
-	const viewed = await other.post(`/api/p/${other.id}/viewed`, {});
+	const viewed = await other.post(`/api/p/${other.id}/viewed`, { rev: 2 });
 	assert.deepEqual(await viewed.json(), { ok: true, proceedAt: "2026-12-29T18:00:00.000Z" });
 });
 
