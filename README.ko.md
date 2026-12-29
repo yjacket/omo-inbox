@@ -328,7 +328,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
     events/<seq6>-<type>.json   item, summary, answer, delivered, bridge, state, pushed, closed, activity, cache, read, next, actions, handoff, deferred, undeferred, followup
     events.pack.json   { v: 2, names, events }: 이름을 적은 이벤트 파일들의 이벤트를 한 파일에(대화 참고)
   data/live.json       세션 -> 마지막 /api/here 시각(epoch ms). 서버를 다시 시작해도 살아 있음을 되살림
-  data/views.json      { v: 1, views: { <Review id>: <ISO 시각> } }: Review 페이지를 오너가 마지막으로 본 시각(다시 정리 참고)
+  data/views.json      { v: 1, views: { <Review id>: <ISO 시각> }, shown: { <Review id>: { rev, at } } }: Review 페이지를 오너가 마지막으로 본 시각과, 수정본의 기본값이 처음 보인 시각(다시 정리, 보드 깨우기 참고)
   data/board-followups.json   { v: 1, boards: { <Review id>: [{ at, why, guess, form, reason }] } }: Review에 보낸 다시 정리 기록
   mailbox/<session>/<file>.json   확장을 기다리는 답과 보드 의견. 전달 후 지움
   ledger/<session>.json   확장이 이미 처리한 전달 id
@@ -426,14 +426,14 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 | GET | `/api/proposals?product=&feature=&status=` | read | `{ items, facets, counts }` (counts는 거르지 않은 전체 `{ mine, theirs, closed, reports }`, `reports` = 열린 보고 보드) |
 | GET | `/api/p/<id>?since=<seq>` | read | `{ proposal, summary, url, revs, events, draft }`. 첫 저장 전 `draft` 는 `{ v: 0 }` |
 | POST | `/api/p/<id>/feedback` | feedback | `{ ok, seq, status, routed, delivery, draft }`. verdict는 `change`, `approve`, `ack`(데이터 구조 참고). 본문 `draftBase` 는 페이지가 보낸 초안 버전이고, `draft` 는 `cleared` 또는 `kept` |
-| POST | `/api/p/<id>/viewed` | feedback | `{}` -> `{ ok }`. Review 페이지를 오너가 마지막으로 본 시각을 `data/views.json` 에 남깁니다(다시 정리 참고). 페이지가 열릴 때 한 번 보냅니다 |
+| POST | `/api/p/<id>/viewed` | feedback | `{}` -> `{ ok, proceedAt }`. Review 페이지를 오너가 마지막으로 본 시각을 `data/views.json` 에 남기고, 아직 보이지 않은 기본값이 있으면 보인 것으로 표시합니다(다시 정리, 보드 깨우기 참고). 페이지가 열릴 때 한 번 보냅니다 |
 | POST | `/api/p/<id>/draft` | feedback | 본문 `{ base, rev, comment, answers, answerTexts, marks: [{ rev, frame, x, y, w, h, comment }] }` → `{ v, at }`. `base` 가 저장된 `v` 와 다르면 409 `{ error: "conflict", draft }`. 답은 100개까지, id는 200자, 값은 1000자까지. `answerTexts` 도 같은 id에 글은 2000자까지 |
 | GET | `/api/push/key` | read | `{ publicKey }` (VAPID, base64url) |
 | POST | `/api/push/subscribe` | feedback | `{ ok }`, 이어서 그 브라우저에 환영 푸시 |
 | POST | `/api/push/unsubscribe` | feedback | `{ ok }` |
 | POST | `/api/open` | open | `{ ok, cmd }` |
 | POST | `/api/proposals` | session | `{ summary, url, existing }` |
-| POST | `/api/p/<id>/revise` | session | `{ summary, url, proceedAt }`. 본문 `default`(글, 200자까지)는 기본값을 보이고 `proceedAt` 을 정합니다(보드 깨우기 참고). 없으면 `proceedAt` 은 null |
+| POST | `/api/p/<id>/revise` | session | `{ summary, url }`. 본문 `default`(글, 200자까지)는 진행 시각과 함께 기본값을 보입니다(보드 깨우기 참고) |
 | POST | `/api/p/<id>/reply` | session | `{ summary }` |
 | POST | `/api/p/<id>/close` | session | `{ summary }` |
 | GET | `/api/here?cwd=&session=[&start=1][&idle=0\|1]` | session | `{ product, feature, mine, theirs, pending, waiting, notice, noticeKeys, footer }` |
@@ -570,7 +570,7 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 - 답 시간은 senpi의 `askUser.timeoutMinutes`(기본 30)이고 1-120분으로 제한합니다. `since`, 곧 보드의 마지막 제출, 수정, 의견 이벤트부터 재며 세션 답장은 치지 않습니다. 질문 도구의 유휴 타이머와 달리 페이지를 봐도 다시 시작하지 않습니다. 읽을 수 없는 `since` 는 지난 것으로 칩니다. 상태가 `theirs` 인 보드는 항상 셉니다.
 - 도구 실행이 끝날 때마다 갱신도 합니다(한 번에 하나, 진행 중에 요청이 오면 한 번 더). 그래서 턴 중에 제출한 보드도 턴이 끝나기 전에 셉니다.
 - 무응답: 보여 준 기본값이 없는 `mine` 보드가 답 시간을 넘기면 세지 않고, 세션은 턴을 시작하는 후속 메시지 `[omo-inbox] 답이 없습니다: <title> (<id>), <n>분` 을 보드와 마지막 이벤트 시각마다 한 번 받습니다. 메시지는 아직 진행하지 말라고 합니다. 되돌릴 수 있고 권장안이 있으면 결론부터 다시 정리해 `inbox revise <id> <boardDir> --default "<글>"` 로 기본값을 보이고, 아니면 멈춰 기다립니다. 세션 시작이나 reload 때 이미 답 시간이 지난 보드는 알리지 않습니다.
-- 보여 준 기본값: `--default` 를 붙인 revise는 `revised` 이벤트에 `default: { text, proceedAt }` 를 남깁니다. `proceedAt` 은 고친 시각에 `nudge.vetoMin`(60)분을 더한 시각입니다(조직의 `policy.json` 이 있으면 그 값). Review 페이지는 보드 위에 `답이 없으면 HH:MM에 <글>로 진행해요` 를 보이고, 고친 뒤의 푸시 본문도 그 줄로 시작하며, `/api/here` 의 `waiting` 항목에 `proceedAt` 과 `defaultText` 가 붙습니다. 이런 보드는 `proceedAt` 까지 계속 세고 `답이 없습니다` 를 받지 않습니다. `proceedAt` 이 되면 세션은 턴을 시작하는 메시지 `[omo-inbox] 진행 시각입니다: <title> (<id>)` 를 한 번 받고, 보여 준 기본값으로 진행한 뒤 `inbox reply` 로 알리거나, 되돌릴 수 없는 일로 드러나면 멈춥니다. `proceedAt` 전에 온 의견이나 다른 revise는 이를 취소합니다. 세션 시작이나 reload 때 이미 지난 `proceedAt` 은 알리지 않습니다. 그래서 Review는 오너에게 보여 준 시각보다 먼저, 그리고 보여 준 뒤 `nudge.vetoMin` 보다 일찍 진행되는 일이 없습니다.
+- 보여 준 기본값: `--default` 를 붙인 revise는 `revised` 이벤트에 `default: { text }` 를 남깁니다. 기본값은 고친 뒤의 푸시를 푸시 서비스가 구독 하나 이상에서 받아들인 시각과, 고친 뒤 오너가 Review 페이지를 처음 연 시각 중 이른 쪽에 보인 것으로 칩니다. 그 시각은 `data/views.json` 의 `shown` 에 남고, `proceedAt` 은 그 시각에 `nudge.vetoMin`(60)분을 더한 시각입니다(조직의 `policy.json` 이 있으면 그 값). 고친 뒤의 푸시 본문은 `답이 없으면 HH:MM에 <글>로 진행해요` 로 시작하고(HH:MM은 보낸 시각에 `nudge.vetoMin` 을 더해 분 단위로 버린 값이라 `proceedAt` 보다 늦지 않음), Review 페이지는 `POST /api/p/<id>/viewed` 가 돌려준 시각으로 같은 줄을 보입니다. `/api/here` 의 `waiting` 항목에는 `defaultText` 와 `proceedAt`(보이기 전에는 null)이 붙습니다. 기본값이 보인 보드는 `proceedAt` 까지 계속 세고 `답이 없습니다` 를 받지 않습니다. 기본값이 아직 보이지 않았으면 고친 시각에 답 시간을 더한 때 세기를 멈추고, 세션은 진행하지 말고 오너의 답을 기다리라는 메시지 `[omo-inbox] 기본값이 아직 전달되지 않았습니다: <title> (<id>)` 를 한 번 받습니다. `proceedAt` 이 되면 세션은 턴을 시작하는 메시지 `[omo-inbox] 진행 시각입니다: <title> (<id>)` 를 한 번 받고, 보여 준 기본값으로 진행한 뒤 `inbox reply` 로 알리거나, 되돌릴 수 없는 일로 드러나면 멈춥니다. `proceedAt` 전에 온 의견이나 다른 revise는 이를 취소합니다. 세션 시작이나 reload 때 이미 지난 `proceedAt` 은 알리지 않습니다. 그래서 Review는 오너에게 보여 준 시각보다 먼저, 그리고 보여 준 뒤 `nudge.vetoMin` 보다 일찍 진행되는 일이 없습니다.
 - 보드를 세는 동안 senpi는 이를 백그라운드 작업으로 보므로 그 턴의 Stop hook은 답 턴까지 미뤄집니다(소유자에게는 omo-inbox 푸시 알림이 알립니다). 보류 중에는 senpi가 goal 카운트다운을 보이지 않고, 하단 `🙋 N` 이 표시입니다. 하위 세션과 senpi가 아닌 세션은 보류도 알림도 받지 않습니다.
 - `/reload` 뒤에는 교체된 예전 확장 사본이 senpi가 자기 세대를 stale로 처음 알릴 때 타이머를 멈추므로, 지금 사본만 폴링하고 세션을 깨웁니다.
 - omo 프로세스 하나에는 사본 하나만 돕니다. reload는 새 사본을 먼저 불러온 뒤 예전 사본을 종료하므로, 이미 세션 시작을 받은 사본이나 #64 이전 릴리스의 사본은 이전 세대로 보고 새 사본이 넘겨받습니다. 예전 사본의 종료는 새 사본을 멈추지 않습니다. 첫 사본이 세션 시작을 받기 전에 불러온 두 번째 사본은 아무것도 등록하지 않습니다.
@@ -640,7 +640,7 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 ## 다시 정리
 기다리는 결정에 평소처럼 답하지 않으면 서버는 같은 재촉을 다시 보내지 않습니다. 기다림의 모습을 보고 늦어지는 이유를 추정해, 그 결정을 다른 형태로 다시 쓰게 합니다. 규칙은 `src/followup.mjs` 에 있고(순수 함수: 파일과 시계를 읽지 않음), 조직 기능의 추정 이름, 형태, 넌지 한도를 다시 씁니다(`src/org/proposals.mjs`, `src/org/schedule.mjs`, `src/org/policy.mjs`).
 
-- 대상: 열려 있거나, 답 없이 `timed-out` 으로 닫힌 지 24시간이 안 된 `question` 항목(폰에서 늦게 온 답도 세션에 전달됨, 답 전달 참고), 저장된 다음 판정이 `ask` 인 열린 `turn`·`blocked`·`done` 최종 보고, 상태가 `mine` 인 결정 Review. 권한 요청, 진행 줄, 공지, 보고 Review, 숨긴 스레드, `_notices` 스레드는 대상이 아닙니다. 세션이 살아 있는 대상만 봅니다(스레드 상태 참고).
+- 대상: 열린 `question` 항목(만료되면 세션이 스스로 판단해 계속하고 닫힌 질문은 답을 받지 않으므로 만료 전에 다시 정리함, 이유 참고), 저장된 다음 판정이 `ask` 인 열린 `turn`·`blocked`·`done` 최종 보고, 상태가 `mine` 인 결정 Review. 권한 요청, 진행 줄, 공지, 보고 Review, 숨긴 스레드, `_notices` 스레드는 대상이 아닙니다. 세션이 살아 있는 대상만 봅니다(스레드 상태 참고).
 - 신호는 모두 대상이 푸시된 뒤(`pushed` 이벤트, 없으면 만든 때)부터 색니다. `viewedAt` 은 그 대상을 마지막으로 본 시각(항목의 seq까지 닿는 스레드 `read` 이벤트, 또는 `data/views.json` 의 Review 페이지 열람), `elsewhereAt` 은 다른 대상이나 스레드에 처음 한 행동(답, Review 의견, 오너 `activity`, `read`, Review 열람), `askedWhat` 은 같은 스레드에서 뜻을 되묻는 글(`무슨`, `뭔`, `뭐지`, `뭐야`, `뭐냐`, `무엇`, `모르겠`, `헷갈`, `이해가 안`, `이해 안`, `설명해`, `쉽게`, `다시 정리`, `무슨 뜻`, `그게 뭐`, `이게 뭐`), `saidDisagree` 는 반대하는 글(`아니`, `아니야`, `아니라`, `그게 아니`, `왜 이렇게`, `이러면 어떻게`, `그렇게 하면 어떻게`, `말이 안`, `틀렸`), `long` 은 600자가 넘는 대상입니다.
 - 이유는 먼저 맞는 것 하나: `viewed`(본 뒤 5분), `elsewhere`(다른 행동 뒤 10분), `late`(푸시 뒤 평소 답 시간. 열린 질문은 그것과 질문 만료 10분 전 중 이른 쪽, 단 푸시 뒤 5분보다 이르지 않음). 결정 Review는 여기서 `late` 가 되지 않습니다. 그 경우는 무응답 알림이 맡습니다(보드 깨우기 참고). 열린 질문은 `askedAt` 에 `timeoutMs`(없으면 30분)를 더한 시각에 만료됩니다. 평소 답 시간은 최근 답한 질문과 결정 Review 60개의 푸시부터 답까지 걸린 시간의 75분위이고, 15~120분 사이로 둡니다. 표본이 5개보다 적으면 30분입니다.
 - 추정: `askedWhat` 은 `unclear`, `saidDisagree` 는 `disagree`. `viewed` 와 `elsewhere` 는 긴 대상이면 `too_long`, 아니면 `unclear`. `late` 는 `unknown`.
