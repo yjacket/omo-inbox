@@ -45,6 +45,8 @@ const json = (text) => {
 // A view whose layout is exactly `width` CSS pixels wide (the window has a minimum width, so the viewport is emulated).
 async function viewAt(width, url) {
 	const view = new Bun.WebView({ width: Math.max(width, 800), height: 900 });
+	// CDP needs a page session first; the emulation then holds for the next navigation.
+	await view.navigate("about:blank");
 	await view.cdp("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 1, mobile: width < 720 });
 	await view.navigate(url);
 	return view;
