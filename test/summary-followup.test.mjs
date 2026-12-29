@@ -66,6 +66,26 @@ test("buildFollowupRequest returns the followup purpose with the summary base us
 	assert.match(request.system, /alternative/);
 });
 
+test("question follow-ups preserve the session recommendation and reject a contradictory rewrite", () => {
+	const item = {
+		kind: "question",
+		raw: { request: { questions: [{ options: [{ label: "A안 (권장)" }, { label: "B안" }] }] } },
+	};
+	const request = buildFollowupRequest(item, THREAD);
+	assert.match(request.system, /원문의 선택지 label에 "\(권장\)"/);
+	assert.match(request.system, /alternative/);
+
+	assert.equal(
+		validateFollowup(summaryJson({ headline: "B안을 권합니다", ask: "권장: B안" }), item),
+		null,
+	);
+	const kept = validateFollowup(summaryJson({ headline: "A안을 권합니다", ask: "A안으로 할까요? B안은 alternative입니다" }), item);
+	assert.equal(kept.headline, "A안을 권합니다");
+
+	const noRecommendation = { kind: "question", raw: { request: { questions: [{ options: [{ label: "A안" }, { label: "B안" }] }] } } };
+	assert.ok(validateFollowup(summaryJson({ headline: "B안을 권합니다", ask: "권장: B안" }), noRecommendation));
+});
+
 test("buildFollowupRequest redacts a token-shaped string in the contract, the profile and the reason", () => {
 	const request = buildFollowupRequest(ITEM, THREAD, {
 		contractText: `계약 ${FAKE_TOKEN}`,

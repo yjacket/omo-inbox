@@ -722,7 +722,12 @@ const PROFILE_ITEM = 160;
 /** Follow-up request: the summary request plus the rewrite contract, owner profile and the reason for rewriting. */
 export function buildFollowupRequest(item, thread = {}, { contractText = "", profile = [], reason = "", episodeOptions } = {}) {
 	const base = buildSummaryRequest(item, thread, episodeOptions);
-	const system = redact([SUMMARY_SYSTEM_PROMPT, contractText, FOLLOWUP_SCHEMA_ADDITION].join("\n"));
+	const system = redact([
+		SUMMARY_SYSTEM_PROMPT,
+		contractText,
+		'질문 카드 다시 쓰기에서는 원문의 선택지 label에 "(권장)"이 붙은 선택지가 있으면 그 선택지를 계속 권장하라. 오너 선호로 더 나은 선택지를 찾아도 권장안을 바꾸지 말고, 그 선택지는 "alternative"에만 쓰며, 무엇을 해치는지 "conflict"에 밝혀라.',
+		FOLLOWUP_SCHEMA_ADDITION,
+	].join("\n"));
 	const user = [
 		base.user,
 		"",
@@ -738,6 +743,22 @@ export function validateFollowup(text, item = {}) {
 	const summary = validateSummary(text, item);
 	if (!summary) return null;
 	const draft = parseDraft(text);
+	if (item?.kind === "question") {
+		const questions = item.raw?.request?.questions;
+		const options = Array.isArray(questions) ? questions.flatMap((question) => (Array.isArray(question?.options) ? question.options : [])) : [];
+		const recommended = options.find((option) => /\(권장\)/i.test(String(option?.label ?? "")));
+		if (recommended) {
+			const recommendedLabel = String(recommended.label).replace(/\s*\(권장\)\s*/i, "").trim();
+			const recommendationText = `${summary.headline ?? ""} ${summary.ask ?? ""}`;
+			for (const option of options) {
+				const label = String(option?.label ?? "").replace(/\s*\(권장\)\s*/i, "").trim();
+				if (!label || label === recommendedLabel) continue;
+				const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+				const recommendsOther = new RegExp(`(?:권장|추천)\\s*:\\s*${escaped}|${escaped}.{0,16}(?:을|를)?\\s*(?:권|추천|낫|좋)`, "i");
+				if (recommendsOther.test(recommendationText)) return null;
+			}
+		}
+	}
 	return { ...summary, conflict: textOrNull(draft.conflict, LIMITS.ask), alternative: textOrNull(draft.alternative, LIMITS.ask) };
 }
 

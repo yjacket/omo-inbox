@@ -247,3 +247,32 @@ test("a page on an older revision posts its own revision, draws no line and post
 	assert.equal(page.requests.some((request) => request.line === `POST ${SHOWN}`), false);
 	assert.equal(page.el.defaultLine.hidden, true);
 });
+
+test("the follow-up reason is shown only on the newest Review revision", () => {
+	const renderHeader = take("function renderHeader()", "function renderTabs()");
+	const title = { textContent: "" };
+	const reason = { hidden: true, textContent: "" };
+	const context = {
+		state: {
+			summary: { title: "배포 방식", product: { name: "제품", key: "제품" }, feature: { branch: "main" }, status: "mine", owner: null },
+			rev: 2,
+			latest: 2,
+			followupReason: "열어 보시고 답하기 어려워 보여서 쉽게 다시 정리했어요",
+			events: [],
+		},
+		el: { title, followupReason: reason, chips: { innerHTML: "" }, threadLink: null },
+		document: {},
+		STATUS_LABELS: { mine: "내 차례" },
+		esc: (text) => text,
+		chip: (key, value) => `${key}:${value}`,
+		isReport: () => false,
+		sessionStart: () => "",
+	};
+	vm.runInNewContext(`${renderHeader}; renderHeader();`, context);
+	assert.equal(reason.hidden, false);
+	assert.equal(reason.textContent, context.state.followupReason);
+	context.state.rev = 1;
+	vm.runInNewContext("renderHeader();", context);
+	assert.equal(reason.hidden, true);
+	assert.equal(reason.textContent, "");
+});

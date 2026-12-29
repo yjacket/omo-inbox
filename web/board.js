@@ -51,6 +51,7 @@
 	const $ = (id) => document.getElementById(id);
 	const el = {
 		title: $("title"),
+		followupReason: $("followupReason"),
 		threadLink: $("threadLink"),
 		chips: $("chips"),
 		lead: $("lead"),
@@ -265,6 +266,9 @@
 		const s = state.summary;
 		document.title = s.title;
 		el.title.textContent = s.title;
+		const reason = state.followupReason && state.rev === state.latest ? state.followupReason : "";
+		el.followupReason.textContent = reason;
+		el.followupReason.hidden = !reason;
 		const chips = [chip("제품", s.product.name || s.product.key), chip("기능", s.feature.branch)];
 		if (isReport()) chips.push('<span class="chip">보고</span>');
 		const started = sessionStart();
@@ -357,6 +361,7 @@
 		forgetListening();
 		state.rev = n;
 		state.readOnly = n !== state.latest;
+		renderHeader();
 		if (replace) {
 			const url = new URL(location.href);
 			url.searchParams.set("rev", String(n));
@@ -1713,6 +1718,7 @@
 		state.summary = data.summary;
 		state.revs = data.revs;
 		state.latest = data.summary.rev;
+		state.followupReason = data.followupReason ?? null;
 		const fresh = [];
 		for (const ev of data.events) {
 			if (ev.seq <= state.lastSeq) continue;

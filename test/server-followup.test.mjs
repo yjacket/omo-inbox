@@ -82,7 +82,7 @@ const modelText = (extra = {}) =>
 	});
 
 /** An open question the phone was told about at START and the owner viewed a minute later. */
-async function viewedQuestion(ctx) {
+async function viewedQuestion(ctx, recommended = true) {
 	await post(ctx, "/api/threads/s1/meta", { title: "저장 방식", cwd: ctx.home });
 	const { body } = await post(ctx, "/api/threads/s1/items", {
 		kind: "question",
@@ -91,7 +91,7 @@ async function viewedQuestion(ctx) {
 		raw: {
 			request: {
 				requestId: "r1",
-				questions: [{ id: "q1", header: "방식", question: "어느 쪽으로 할까요?", options: [{ label: "A안 (권장)", description: "빠름" }, { label: "B안", description: "느림" }], multiSelect: false }],
+				questions: [{ id: "q1", header: "방식", question: "어느 쪽으로 할까요?", options: [{ label: recommended ? "A안 (권장)" : "A안", description: "빠름" }, { label: "B안", description: "느림" }], multiSelect: false }],
 				waitForAnswer: true,
 				required: false,
 				timeoutMs: 60 * MINUTE,
@@ -153,20 +153,45 @@ test("a viewed question gets one mailbox file, then one push for its follow-up s
 	assert.deepEqual(mailbox(ctx), [{ v: 1, type: "followup", itemId, tier: "card", form: "split", why: "viewed", guess: "unclear", reason: VIEWED, contract: contract("split") }]);
 	assert.deepEqual(ctx.pushes, []);
 
-	const text = modelText({ conflict: "빠른 답 선호를 해칩니다", alternative: "B안" });
 	const invalid = await post(ctx, `/api/items/${itemId}/summary`, { text: "not json", followup: true });
-	assert.deepEqual(invalid.body, { ok: false });
+	assert.equal(invalid.body.ok, false);
+	assert.ok(invalid.body.repairRequest);
+	const contradictory = await post(ctx, `/api/items/${itemId}/summary`, {
+		text: modelText({ headline: "B안을 권합니다", ask: "권장: B안", conflict: "A안은 원복 원칙을 해칩니다", alternative: "B안" }),
+		model: "m",
+		followup: true,
+	});
+	assert.equal(contradictory.body.ok, false);
+	assert.ok(contradictory.body.repairRequest.system.includes("원래 권장 선택지"));
+	assert.deepEqual(ctx.pushes, []);
+	assert.equal((await getItem(ctx, itemId)).summary.followup, null);
+	const text = modelText({ headline: "저장 방식을 정해 주세요", ask: "A안으로 할까요?", conflict: "A안은 원복 원칙을 해칩니다", alternative: "B안으로 일부를 먼저 적용" });
 	const first = await post(ctx, `/api/items/${itemId}/summary`, { text, model: "m", followup: true });
 	assert.equal(first.body.ok, true);
-	assert.equal(first.body.summary.conflict, "빠른 답 선호를 해칩니다");
+	assert.equal(first.body.summary.conflict, "A안은 원복 원칙을 해칩니다");
+	assert.equal(first.body.summary.alternative, "B안으로 일부를 먼저 적용");
 	await post(ctx, `/api/items/${itemId}/summary`, { text, model: "m", followup: true });
 
 	assert.equal(ctx.pushes.length, 1);
 	assert.equal(ctx.pushes[0].title, `${PREFIX}저장 방식`);
 	assert.equal(ctx.pushes[0].body, `${VIEWED} 저장 방식을 정해 주세요 A안으로 할까요?`);
+	assert.doesNotMatch((await getItem(ctx, itemId)).summary.summary.body, /권장:\s*B안/);
 	assert.equal(ctx.pushes[0].itemId, itemId);
 	const item = await getItem(ctx, itemId);
 	assert.deepEqual(item.summary.followup, { form: "split", why: "viewed", guess: "unclear", reason: VIEWED });
+});
+
+test("a question without a session recommendation accepts a newly recommended option", async (t) => {
+	const ctx = await withServer(t);
+	const itemId = await viewedQuestion(ctx, false);
+	await ctx.tickAt(7);
+	const result = await post(ctx, `/api/items/${itemId}/summary`, {
+		text: modelText({ headline: "B안을 권합니다", ask: "권장: B안" }),
+		model: "m",
+		followup: true,
+	});
+	assert.equal(result.body.ok, true);
+	assert.equal(ctx.pushes.length, 1);
 });
 
 test("the item carries its follow-up request for the session only, until the rewrite is stored", async (t) => {
@@ -248,14 +273,14 @@ test("a Review revised within 30 minutes of its session follow-up uses the follo
 	ctx.clock.at += MINUTE;
 	await post(ctx, `/api/p/${id}/revise`, { srcDir: makeBoard(ctx, "one-r3") });
 	assert.deepEqual(ctx.pushes.map(({ title }) => title), [`${PREFIX}보드 one`, "수정본 2 · 보드 two", "수정본 3 · 보드 one"]);
-	assert.equal(ctx.pushes[0].body, "짧게 고쳤습니다");
+	assert.equal(ctx.pushes[0].body, `${VIEWED} 짧게 고쳤습니다`);
 });
 
 test("a follow-up push only opens the card: no one-tap answer for the old recommendation", async (t) => {
 	const ctx = await withServer(t);
 	const itemId = await viewedQuestion(ctx);
 	await ctx.tickAt(7);
-	await post(ctx, `/api/items/${itemId}/summary`, { text: modelText({ ask: "B안으로 할까요? 권장: B안", conflict: "A안은 원복 원칙을 해칩니다", alternative: "B안" }), model: "m", followup: true });
+	await post(ctx, `/api/items/${itemId}/summary`, { text: modelText({ headline: "A안을 권합니다", ask: "A안으로 할까요?", conflict: "A안은 원복 원칙을 해칩니다", alternative: "B안" }), model: "m", followup: true });
 	const pushed = ctx.pushes.filter((entry) => String(entry.title).startsWith(PREFIX));
 	assert.equal(pushed.length, 1);
 	assert.equal(pushed[0].rec, undefined);
@@ -401,4 +426,38 @@ test("a display receipt without a time, arriving first after the policy was lowe
 	ctx.clock.at = START + MINUTE;
 	const receipt = await post(ctx, `/api/p/${id}/shown`, { rev: 2, source: "display" }, TAILNET);
 	assert.equal(receipt.body.proceedAt, new Date(START + 90 * MINUTE).toISOString());
+});
+
+test("a Review revised after its session follow-up pushes and returns the reason only for that revision", async (t) => {
+	const ctx = await withServer(t);
+	const id = await submitBoard(ctx, "followup-reason");
+	ctx.clock.at = START + MINUTE;
+	await post(ctx, `/api/p/${id}/viewed`, { rev: 1 }, TAILNET);
+	await ctx.tickAt(7);
+	ctx.clock.at = START + 10 * MINUTE;
+	const revised = await post(ctx, `/api/p/${id}/revise`, { srcDir: makeBoard(ctx, "followup-reason-r2"), note: "짧게 고쳤습니다", session: "s1" });
+	assert.equal(revised.status, 200);
+	assert.equal(ctx.pushes.at(-1).title, `${PREFIX}보드 followup-reason`);
+	assert.ok(ctx.pushes.at(-1).body.startsWith(`${VIEWED} `));
+	assert.ok(ctx.pushes.at(-1).body.endsWith("짧게 고쳤습니다"));
+	const latest = await (await fetch(`${ctx.base}/api/p/${id}`)).json();
+	assert.equal(latest.followupReason, VIEWED);
+
+	ctx.clock.at = START + 41 * MINUTE;
+	await post(ctx, `/api/p/${id}/revise`, { srcDir: makeBoard(ctx, "followup-reason-r3"), note: "다시 수정" });
+	const olderFollowupRevision = await (await fetch(`${ctx.base}/api/p/${id}`)).json();
+	assert.equal(olderFollowupRevision.followupReason, undefined);
+});
+
+test("a Review follow-up reason precedes its default line and location in the push", async (t) => {
+	const ctx = await withServer(t);
+	const id = await submitBoard(ctx, "followup-default");
+	ctx.clock.at = START + MINUTE;
+	await post(ctx, `/api/p/${id}/viewed`, { rev: 1 }, TAILNET);
+	await ctx.tickAt(7);
+	ctx.clock.at = START + 10 * MINUTE;
+	const srcDir = makeBoard(ctx, "followup-default-r2");
+	const revised = await post(ctx, `/api/p/${id}/revise`, { srcDir, default: "문구를 짧게 고치기", kind: "plain", session: "s1" });
+	assert.equal(revised.status, 200);
+	assert.equal(ctx.pushes.at(-1).body, `${VIEWED} 답이 없으면 12:10에 문구를 짧게 고치기로 진행해요 followup-default · -`);
 });

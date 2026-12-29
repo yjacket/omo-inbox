@@ -732,7 +732,15 @@ export function createServer({
 		const sent = item.followups.at(-1);
 		if (!sent) return sendJson(res, 409, { error: "no_followup" });
 		const validated = validateFollowup(body.text, item);
-		if (!validated) return sendJson(res, 200, { ok: false });
+		if (!validated) {
+			const repairRequest = buildFollowupRequest(item, summaryThread(item.session), {
+				contractText: `${contract(sent.form)}\n앞선 초안은 원문의 권장 선택지와 다른 선택지를 권했으므로 이를 고치세요. 헤드라인과 물음에서 원래 권장 선택지를 유지하고, 더 나은 선택지는 alternative에만 두세요.`,
+				profile: ownerProfile(),
+				reason: sent.reason,
+				episodeOptions: episodeOptions(item.session, item),
+			});
+			return sendJson(res, 200, { ok: false, repairRequest });
+		}
 		const owed = owedFollowup(item) !== null;
 		const { form, why, guess, reason } = sent;
 		const summary = finalizeSummary(validated, item, summaryThread(item.session));
@@ -782,10 +790,12 @@ export function createServer({
 		return { restates: asked.itemId, followup: { why, guess, form, reason } };
 	}
 
-	function boardFollowedUp(id) {
+	function boardFollowupReason(id, revisedAt) {
 		const records = usableRecord(path.join(dir.data, "board-followups.json"), (value) => Array.isArray(value.boards?.[id]));
 		const last = records?.boards[id].at(-1);
-		return last !== undefined && nowMs() - Date.parse(last.at) <= FOLLOWUP_REVISE_MS;
+		if (!last || typeof last.reason !== "string" || !last.reason) return null;
+		const elapsed = Date.parse(revisedAt) - Date.parse(last.at);
+		return elapsed >= 0 && elapsed <= FOLLOWUP_REVISE_MS ? last.reason : null;
 	}
 
 	// Board items push through the desk create/revise/reply notifications, never through the scheduler.
@@ -1604,7 +1614,9 @@ export function createServer({
 				const id = decodeOnce(parts[3]);
 				const since = Number.parseInt(query.get("since") || "0", 10) || 0;
 				const data = store.get(id, { since });
-				return sendJson(res, 200, { ...data, default: proposalDefault(id), draft: store.draft(id), url: url(id) });
+				const latestRev = data.revs.at(-1);
+				const followupReason = latestRev ? boardFollowupReason(id, latestRev.at) : null;
+				return sendJson(res, 200, { ...data, default: proposalDefault(id), ...(followupReason ? { followupReason } : {}), draft: store.draft(id), url: url(id) });
 			}
 		}
 		return sendJson(res, 404, { error: "not_found" });
@@ -1932,12 +1944,14 @@ export function createServer({
 		});
 		sendJson(res, 200, { summary, url: url(summary.id) });
 		const note = typeof body.note === "string" ? body.note.trim().slice(0, REPLY_BODY_LIMIT) : "";
-		const title = boardFollowedUp(id) ? followupTitle(summary.title) : `수정본 ${summary.rev} · ${summary.title}`;
+		const followupReason = boardFollowupReason(id, store.get(id).revs.at(-1)?.at);
+		const title = followupReason ? followupTitle(summary.title) : `수정본 ${summary.rev} · ${summary.title}`;
 		const policy = loadPolicy(readJson(orgFiles.policy, {}));
 		const promisedMs = nowMs() + (policy.nudge?.vetoMin ?? 60) * 60_000;
-		const bodyText = defaultText
-			? `답이 없으면 ${new Date(promisedMs + tzOffsetMin(policy.tz) * 60_000).toISOString().slice(11, 16)}에 ${defaultText}로 진행해요 ${note || where(summary)}`
-			: note || where(summary);
+		const defaultLine = defaultText
+			? `답이 없으면 ${new Date(promisedMs + tzOffsetMin(policy.tz) * 60_000).toISOString().slice(11, 16)}에 ${defaultText}로 진행해요`
+			: "";
+		const bodyText = [followupReason, defaultLine, note || where(summary)].filter(Boolean).join(" ");
 		const payload = proposalMessage(title, bodyText, summary.id);
 		// The display receipt sends the promised time back, so the stored proceed time is never earlier than this push said.
 		if (defaultText) {
