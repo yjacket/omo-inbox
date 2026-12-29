@@ -154,3 +154,10 @@ export function autonomyAllowed({ kind, text = "" } = {}, policy = DEFAULT_POLIC
 	if (classify({ kind, reversible: "yes", withinGoal: true, withinBudget: true }, policy) !== "auto") return false;
 	return !OWNER_ONLY_RE.test(String(text));
 }
+
+/** When a message posted at `atMs` can first be seen (quiet hours move it to their end) and the earliest time its default may proceed. */
+export function proceedTime(atMs, { policy = DEFAULT_POLICY, routine = null } = {}) {
+	const nudge = policy.nudge ?? DEFAULT_POLICY.nudge;
+	const shownAt = nextNudgeAt({ nowMs: atMs, lastNudgeAt: null, minGapMin: 0, quiet: nudge.quiet ?? "auto", routine, tzOffsetMin: tzOffsetMin(policy.tz) });
+	return { shownAt, proceedAt: shownAt + nudge.vetoMin * MINUTE };
+}

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import {
 	ASK_BACK_RE, DISAGREE_RE, chooseForm, contract, countToday, decide, guess,
-	autonomyAllowed, ownerLatency, questionExpiry, reasonLine, signalsFor, why,
+	autonomyAllowed, ownerLatency, proceedTime, questionExpiry, reasonLine, signalsFor, why,
 } from "../src/followup.mjs";
 
 const MINUTE = 60000;
@@ -191,4 +191,12 @@ test("autonomy needs a declared kind the policy leaves to agents and no owner-on
 	assert.equal(autonomyAllowed({ kind: "plain", text: "Restart the server" }), false);
 	const strict = { ...DEFAULT_POLICY, decision: { ...DEFAULT_POLICY.decision, owner: [...DEFAULT_POLICY.decision.owner, "plain"] } };
 	assert.equal(autonomyAllowed({ kind: "plain", text: "README 문구 고치기" }, strict), false);
+});
+
+test("a default posted in quiet hours counts as shown when they end and proceeds vetoMin after that", () => {
+	const kst = (h, m = 0) => Date.UTC(2026, 0, 5, h - 9, m);
+	assert.deepEqual(proceedTime(kst(14)), { shownAt: kst(14), proceedAt: kst(15) });
+	assert.deepEqual(proceedTime(kst(25)), { shownAt: kst(32), proceedAt: kst(33) });
+	const short = { ...DEFAULT_POLICY, nudge: { ...DEFAULT_POLICY.nudge, vetoMin: 90 } };
+	assert.equal(proceedTime(kst(14), { policy: short }).proceedAt, kst(15, 30));
 });
