@@ -671,7 +671,8 @@ export function createInbox(pi, deps = {}) {
 		return timeoutMinutes * 60_000;
 	};
 
-	const publishWaiting = safe("publishWaiting", () => {
+	/** `fresh` is true only right after /api/here returned the wait list; a proceed notice needs that read. */
+	const publishWaiting = safe("publishWaiting", (fresh = false) => {
 		try {
 			void ctx?.hasUI;
 		} catch (error) {
@@ -701,7 +702,7 @@ export function createInbox(pi, deps = {}) {
 				}
 			} else if (item.proceedAt && Number.isFinite(proceedAt)) {
 				key = `${item.id}@proceed@${item.proceedAt}`;
-				if (currentTime >= proceedAt) content = `[omo-inbox] 진행 시각입니다: ${item.title} (${item.id})\n처리: 보여 준 기본값(${item.defaultText})으로 진행하고 node "${home.replace(/\\/g, "/")}/app/bin/inbox.mjs" reply ${item.id} 로 알리세요. 되돌릴 수 없는 일로 드러나면 멈추세요.`;
+				if (fresh && currentTime >= proceedAt) content = `[omo-inbox] 진행 시각입니다: ${item.title} (${item.id})\n처리: 보여 준 기본값(${item.defaultText})으로 진행하고 node "${home.replace(/\\/g, "/")}/app/bin/inbox.mjs" reply ${item.id} 로 알리세요. 되돌릴 수 없는 일로 드러나면 멈추세요.`;
 			} else if (atWindow) {
 				key = `${item.id}@${item.since}`;
 				const minutes = Math.floor((currentTime - since) / 60_000);
@@ -783,7 +784,7 @@ export function createInbox(pi, deps = {}) {
 		}
 		await setFooter(typeof body?.footer === "string" ? body.footer : "");
 		await notice(body);
-		publishWaiting();
+		publishWaiting(true);
 	});
 
 	const status = (start, timeoutMs = FETCH_TIMEOUT_MS) => {

@@ -62,6 +62,7 @@ function boardHarness(waiting, { timeoutMinutes = 1, startAt = Date.parse("2026-
 	const { home, cleanup } = makeTmpHome("inbox-board-wake-");
 	let clock = startAt;
 	let snapshot = waiting;
+	let failure = null;
 	const sent = [];
 	const events = [];
 	const handlers = new Map();
@@ -84,7 +85,10 @@ function boardHarness(waiting, { timeoutMinutes = 1, startAt = Date.parse("2026-
 		env: { OMO_INBOX_HOME: home, INBOX_URL: "http://127.0.0.1:4387" },
 		now: () => clock,
 		timer: { setInterval(fn, ms) { const timer = { fn, ms }; timers.push(timer); return timer; }, clearInterval() {} },
+		spawn: () => ({ on() {}, unref() {} }),
 		fetch: async (url) => {
+			if (String(url).includes("/api/here") && failure === "throw") throw new Error("fetch failed");
+			if (String(url).includes("/api/here") && failure === "500") return { ok: false, status: 500, json: async () => ({}) };
 			if (String(url).includes("/api/here")) return { ok: true, json: async () => ({ footer: "", waiting: snapshot }) };
 			return { ok: true, json: async () => ({ items: [] }) };
 		},
@@ -95,6 +99,7 @@ function boardHarness(waiting, { timeoutMinutes = 1, startAt = Date.parse("2026-
 		async refresh() { await inbox.status(false); },
 		advance(ms) { clock += ms; },
 		setWaiting(value) { snapshot = value; },
+		setFailure(value) { failure = value; },
 		stop() { inbox.stop(); },
 	};
 }
@@ -116,7 +121,7 @@ test("no-default board gets one no-answer notice at its window and stops countin
 	assert.equal(s.sent.length, 1);
 });
 
-test("shown default waits until proceedAt, notifies once, and is silent after feedback", async (t) => {
+test("shown default notifies once at proceedAt and not again after it passes", async (t) => {
 	const now = Date.parse("2026-10-24T12:00:00Z");
 	const due = new Date(now + 60_000).toISOString();
 	const s = boardHarness([mine("b2", new Date(now - 60_000).toISOString(), { defaultText: "권장안", proceedAt: due })], { startAt: now });
@@ -153,5 +158,53 @@ test("unshown default gets one not-delivered notice and an already-past proceed 
 	await past.start();
 	await past.refresh();
 	assert.equal(past.sent.length, 0);
+});
+
+test("a failed deadline refresh at proceedAt sends no proceed notice until a fresh read shows the board", async (t) => {
+	const now = Date.parse("2026-10-24T12:00:00Z");
+	const due = new Date(now + 60_000).toISOString();
+	const s = boardHarness([mine("b5", new Date(now - 60_000).toISOString(), { defaultText: "권장안", proceedAt: due })], { startAt: now });
+	t.after(() => { s.stop(); s.cleanup(); });
+	await s.start();
+	s.advance(60_000);
+	for (const failure of ["throw", "500"]) {
+		s.setFailure(failure);
+		await s.refresh();
+		assert.equal(s.sent.length, 0);
+	}
+	s.setFailure(null);
+	await s.refresh();
+	assert.equal(s.sent.length, 1);
+	assert.match(s.sent[0].message.content, /진행 시각입니다/);
+});
+
+test("a successful refresh with an empty wait list after a failed one sends no proceed notice", async (t) => {
+	const now = Date.parse("2026-10-24T12:00:00Z");
+	const due = new Date(now + 60_000).toISOString();
+	const s = boardHarness([mine("b6", new Date(now - 60_000).toISOString(), { defaultText: "권장안", proceedAt: due })], { startAt: now });
+	t.after(() => { s.stop(); s.cleanup(); });
+	await s.start();
+	s.advance(60_000);
+	s.setFailure("throw");
+	await s.refresh();
+	assert.equal(s.sent.length, 0);
+	s.setFailure(null);
+	s.setWaiting([]);
+	await s.refresh();
+	assert.equal(s.sent.length, 0);
+});
+
+test("an owner answer before proceedAt sends no proceed notice after proceedAt passes", async (t) => {
+	const now = Date.parse("2026-10-24T12:00:00Z");
+	const due = new Date(now + 60_000).toISOString();
+	const s = boardHarness([mine("b7", new Date(now - 60_000).toISOString(), { defaultText: "권장안", proceedAt: due })], { startAt: now });
+	t.after(() => { s.stop(); s.cleanup(); });
+	await s.start();
+	s.advance(30_000);
+	s.setWaiting([]);
+	await s.refresh();
+	s.advance(30_000);
+	await s.refresh();
+	assert.equal(s.sent.length, 0);
 });
 
