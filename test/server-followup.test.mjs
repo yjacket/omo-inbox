@@ -481,3 +481,16 @@ test("the first rewrite of a question with a marked recommendation stores only t
 	assert.ok(item.summary.followup);
 	assert.equal(item.summary.summary.body.includes("권장: A안"), false, item.summary.summary.body);
 });
+
+test("asking a rewritten question card to be simpler keeps it a follow-up with no session recommendation inserted", async (t) => {
+	const ctx = await withServer(t);
+	const itemId = await viewedQuestion(ctx);
+	await ctx.tickAt(7);
+	await post(ctx, `/api/items/${itemId}/summary`, { text: modelText({ headline: "B안을 권합니다", body: "B안은 되돌리기 쉽습니다.", ask: "B안으로 할까요? 권장: B안", conflict: "A안은 원복 원칙을 해칩니다", alternative: "A안은 나중에" }), model: "m", followup: true });
+	const simpler = await post(ctx, `/api/items/${itemId}/summary`, { text: modelText({ headline: "B안이 쉬워요", body: "B안은 되돌리기 쉬워요.", ask: "B안으로 할까요? 권장: B안", conflict: "A안은 원복이 어려워요", alternative: "A안은 나중에" }), model: "m", simpler: true });
+	assert.equal(simpler.body.ok, true);
+	const item = await getItem(ctx, itemId);
+	assert.ok(item.summary.followup, "still a follow-up summary");
+	assert.equal(item.summary.summary.body.includes("권장: A안"), false, item.summary.summary.body);
+	assert.equal(item.summary.summary.conflict, "A안은 원복이 어려워요");
+});

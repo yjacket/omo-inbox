@@ -126,3 +126,17 @@ test("a rewritten question card shows the rewrite's ask, where its recommendatio
 	const [plain] = page.agentBubble(original, false).children;
 	assert.equal(plain.children.some((node) => node && node.attrs && node.attrs.class === "ask"), false);
 });
+
+test("a rewritten question card drops every recommendation marker from its options, labels and descriptions", () => {
+	const item = {
+		...final({}),
+		kind: "question",
+		raw: { request: { questions: [{ id: "q1", question: "Which?", options: [{ label: "A (Recommended)", description: "권장: 가장 빠름" }, { label: "B", description: "되돌리기 쉬움" }] }] } },
+		summary: { summary: { headline: "B is safer", body: "B can be undone.", ask: "A or B? 권장: B", options: [] }, followup: FOLLOWUP },
+	};
+	const [bubble] = page.agentBubble(item, false).children;
+	const opts = bubble.children.find((node) => node.attrs && node.attrs.class === "question").children.find((node) => node.attrs.class === "opts");
+	const texts = opts.children.map((node) => node.textContent).join(" | ");
+	assert.equal(/Recommended|권장|추천|★/.test(texts), false, texts);
+	assert.deepEqual(opts.children.map((node) => node.attrs["data-label"]), ["A (Recommended)", "B"]);
+});

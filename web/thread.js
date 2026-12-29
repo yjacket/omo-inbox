@@ -574,13 +574,16 @@
 	function optionNode(item, question, option, rec, live, chosen) {
 		const qid = String(question.id ?? "");
 		const rawLabel = optionLabel(option);
-		const label = followupOf(item) ? rawLabel.replace(/\s*\((권장|추천)\)\s*/gi, "").trim() : rawLabel;
+		// A rewritten card shows one recommendation, its own: the session's markers leave the labels and descriptions.
+		const rewritten = Boolean(followupOf(item));
+		const label = rewritten ? rawLabel.replace(/\s*\((권장|추천|recommended)\)\s*/gi, "").trim() : rawLabel;
 		const isRec = rec !== null && rec.label === rawLabel;
-		const why = isRec && rec.why ? rec.why : option.description || null;
+		const description = option.description && !(rewritten && REC_MARKERS.some((marker) => String(option.description).toLowerCase().includes(marker.toLowerCase()))) ? option.description : null;
+		const why = isRec && rec.why ? rec.why : description;
 		const star = isRec ? h("span", { class: "star" }, "★권장") : null;
 		const text = h("span", { class: "label" }, label);
 		const whyNode = why ? h("span", { class: "why" }, why) : null;
-		const marked = isRec && !followupOf(item);
+		const marked = isRec && !rewritten;
 		if (question.multiSelect === true) {
 			const input = h("input", { type: "checkbox", "data-qid": qid, "data-label": rawLabel, "data-key": `check:${qid}:${rawLabel}`, disabled: !live || null });
 			input.checked = chosen;

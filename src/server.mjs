@@ -1414,7 +1414,8 @@ export function createServer({
 				summaryAsked.delete(itemId);
 				return sendJson(res, 200, { ok: true, summary });
 			}
-			const restating = item.meta?.restates ? item.meta.followup ?? null : null;
+			// A restatement, or a simpler version of a rewritten card, stays a follow-up summary with its reason and its own recommendation.
+			const restating = item.meta?.restates ? item.meta.followup ?? null : body.simpler === true && item.summary?.followup ? item.summary.followup : null;
 			const validated = restating ? validateFollowup(body.text, item) : validateSummary(body.text, item);
 			if (!validated) return sendJson(res, 200, { ok: false });
 			const summary = finalizeSummary(validated, item, summaryThread(item.session), { followup: Boolean(restating) });
