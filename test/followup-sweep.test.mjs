@@ -1,0 +1,202 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { createFollowupSweep } from "../src/followup-sweep.mjs";
+import { createThreads } from "../src/threads.mjs";
+import { createStore } from "../src/store.mjs";
+import { createViews } from "../src/views.mjs";
+import { makeTmpHome } from "./helpers/tmp-home.mjs";
+
+const MINUTE = 60000;
+const NOW = Date.parse("2026-12-29T12:00:00.000Z");
+const policy = { tz: "+00:00", nudge: { minGapMin: 45, maxPerDay: 6, vetoMin: 60, quiet: null } };
+
+function fixture({ items = ["question"], boards = [], logCount = 0, hidden = false, routine = null } = {}) {
+	const temp = makeTmpHome("followup-sweep-");
+	let at = NOW - 50 * MINUTE;
+	const now = () => new Date(at);
+	const threads = createThreads({ home: temp.home, now, isLive: () => true });
+	const store = createStore({ dataDir: path.join(temp.home, "data"), inboxDir: path.join(temp.home, "mailbox"), now });
+	const views = createViews({ file: path.join(temp.home, "data", "views.json"), now });
+	threads.setMeta("session-a", { hidden });
+	const created = items.map((kind, index) => {
+		const item = threads.createItem("session-a", {
+			kind,
+			policy: kind === "question" || kind === "permission" ? "needs-you" : "quiet",
+			raw: kind === "question" ? { request: { askedAt: at, timeoutMs: 60 * MINUTE } } : { text: "최종 답" },
+		}).item;
+		threads.markPushed(item.itemId, at);
+		if (kind === "turn") threads.setNext(item.itemId, { state: "ask" });
+		if (kind === "question" && index > 0) at += 1000;
+		return item;
+	});
+	const orgHomeDir = path.join(temp.home, "org");
+	const log = path.join(orgHomeDir, "office", "owner", "followups.jsonl");
+	if (logCount) {
+		fs.mkdirSync(path.dirname(log), { recursive: true });
+		fs.writeFileSync(log, Array.from({ length: logCount }, () => JSON.stringify({ at: new Date(NOW).toISOString(), source: "dori", target: "other" })).join("\n") + "\n");
+	}
+	const boardIds = boards.map(({ kind = "decision", title = "선택" }, index) => {
+		const srcDir = path.join(temp.home, `board-src-${index}`);
+		fs.mkdirSync(srcDir, { recursive: true });
+		fs.writeFileSync(path.join(srcDir, "board.json"), JSON.stringify({
+			title, sections: [{ title: "화면", cards: [{ title: "카드", frames: [["프레임", "screen.svg"]] }] }],
+			questions: [{ id: "q1", text: "어떻게 할까요?", options: [{ value: "yes", label: "예" }, { value: "no", label: "아니요" }] }],
+		}));
+		fs.writeFileSync(path.join(srcDir, "screen.svg"), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+		const result = store.create({
+			identity: {
+				product: { key: "test", name: "테스트", remote: null },
+				feature: { key: `test#${index}`, branch: "test", worktree: temp.home },
+				session: { id: "session-a", file: null },
+			},
+			title, srcDir, files: ["board.json", "screen.svg"], force: true, kind,
+		});
+		return result.summary.id;
+	});
+	const sweep = createFollowupSweep({
+		home: temp.home, threads, store, views, live: () => true,
+		loadPolicy: () => policy, loadRoutine: () => routine,
+		loadProfile: () => [{ text: "간결하게" }], nowMs: () => NOW,
+		orgHomeDir,
+	});
+	return {
+		temp, threads, store, views, sweep, created, boardIds, orgHomeDir, log,
+		setTime(value) { at = value; },
+	};
+}
+
+function itemOf(f, index = 0) {
+	return f.threads.getThread("session-a").items[index];
+}
+
+test("viewed question creates a card action and records it", (t) => {
+	const f = fixture();
+	t.after(f.temp.cleanup);
+	f.setTime(NOW - 6 * MINUTE);
+	f.threads.markRead("session-a", 99);
+	f.setTime(NOW);
+	const [action] = f.sweep.tick();
+	assert.equal(action.kind, "question");
+	assert.equal(action.tier, "card");
+	assert.equal(action.why, "viewed");
+	assert.ok(action.request);
+	assert.equal(itemOf(f).followups.length, 1);
+	assert.match(fs.readFileSync(f.log, "utf8"), /"source":"inbox"/);
+});
+
+test("final ask skipped by another answer creates both tiers", (t) => {
+	const f = fixture({ items: ["turn", "question"] });
+	t.after(f.temp.cleanup);
+	const turn = itemOf(f);
+	f.setTime(NOW - 20 * MINUTE);
+	f.threads.answer(itemOf(f, 1).itemId, { text: "아직 모르겠어요" }, { text: "아직 모르겠어요" });
+	f.setTime(NOW);
+	const [action] = f.sweep.tick();
+	assert.equal(action.targetId, turn.itemId);
+	assert.equal(action.kind, "final-ask");
+	assert.equal(action.tier, "both");
+});
+
+test("viewed mine board creates a session action", (t) => {
+	const f = fixture({ items: [], boards: [{}] });
+	t.after(f.temp.cleanup);
+	const id = f.boardIds[0];
+	f.setTime(NOW - 6 * MINUTE);
+	f.views.mark(id);
+	f.setTime(NOW);
+	const [action] = f.sweep.tick();
+	assert.equal(action.kind, "board");
+	assert.equal(action.tier, "session");
+	assert.ok(fs.existsSync(path.join(f.temp.home, "data", "board-followups.json")));
+});
+
+test("hidden threads, report boards, and permissions are excluded", (t) => {
+	const f = fixture({ hidden: true, items: ["permission", "question"], boards: [{ kind: "report" }] });
+	t.after(f.temp.cleanup);
+	assert.deepEqual(f.sweep.targets(), []);
+});
+
+test("quiet hours suppress due actions", (t) => {
+	const f = fixture();
+	t.after(f.temp.cleanup);
+	const quiet = { ...policy, nudge: { ...policy.nudge, quiet: { from: "11:00", to: "13:00" } } };
+	const sweep = createFollowupSweep({ home: f.temp.home, threads: f.threads, store: f.store, views: f.views, live: () => true, loadPolicy: () => quiet, nowMs: () => NOW, orgHomeDir: f.orgHomeDir });
+	assert.deepEqual(sweep.tick(), []);
+});
+
+test("third follow-up is suppressed", (t) => {
+	const f = fixture();
+	t.after(f.temp.cleanup);
+	const id = itemOf(f).itemId;
+	f.threads.addFollowup(id, { at: new Date(NOW - 120 * MINUTE).toISOString(), why: "viewed", guess: "unclear", form: "short", reason: "첫째", tier: "card" });
+	f.threads.addFollowup(id, { at: new Date(NOW - 60 * MINUTE).toISOString(), why: "viewed", guess: "unclear", form: "split", reason: "둘째", tier: "card" });
+	assert.deepEqual(f.sweep.tick(), []);
+});
+
+test("closed timed-out question is excluded", (t) => {
+	const f = fixture();
+	t.after(f.temp.cleanup);
+	f.threads.close(itemOf(f).itemId, "expired");
+	assert.deepEqual(f.sweep.targets(), []);
+});
+
+test("board past latency without another signal is not due", (t) => {
+	const f = fixture({ items: [], boards: [{}] });
+	t.after(f.temp.cleanup);
+	assert.deepEqual(f.sweep.tick(), []);
+});
+
+test("closed decision boards contribute revised push-to-feedback latency", (t) => {
+	const f = fixture({ items: [], boards: [{}, {}, {}, {}, {}] });
+	t.after(f.temp.cleanup);
+	for (const id of f.boardIds) {
+		f.setTime(NOW - 30 * MINUTE);
+		f.store.revise(id, { srcDir: path.join(f.temp.home, `board-src-${f.boardIds.indexOf(id)}`), files: ["board.json", "screen.svg"], session: { id: "session-a" } });
+		f.setTime(NOW - 10 * MINUTE);
+		f.store.feedback(id, { rev: 2, verdict: "approve" });
+		f.store.close(id, { summary: "완료" });
+	}
+	assert.equal(f.sweep.latency(), 20);
+});
+
+test("six shared log entries today suppress another action", (t) => {
+	const f = fixture({ logCount: 6 });
+	t.after(f.temp.cleanup);
+	f.setTime(NOW - 6 * MINUTE);
+	f.threads.markRead("session-a", 99);
+	f.setTime(NOW);
+	assert.deepEqual(f.sweep.tick(), []);
+});
+
+test("a thread read from before the item was shown is not a view of it", (t) => {
+	const f = fixture();
+	t.after(f.temp.cleanup);
+	f.setTime(NOW - 6 * MINUTE);
+	f.threads.markRead("session-a", 0);
+	f.setTime(NOW);
+	const [action] = f.sweep.tick();
+	assert.equal(action.why, "late");
+});
+
+test("answering another Review that is no longer waiting counts as acting elsewhere", (t) => {
+	const f = fixture({ boards: [{}] });
+	t.after(f.temp.cleanup);
+	f.setTime(NOW - 15 * MINUTE);
+	f.store.feedback(f.boardIds[0], { rev: 1, verdict: "approve" });
+	f.setTime(NOW);
+	const action = f.sweep.tick().find((entry) => entry.kind === "question");
+	assert.equal(action.why, "elsewhere");
+});
+
+test("an owner answer in another session counts as acting elsewhere", (t) => {
+	const f = fixture();
+	t.after(f.temp.cleanup);
+	f.setTime(NOW - 15 * MINUTE);
+	const other = f.threads.createItem("session-b", { kind: "turn", policy: "quiet", raw: { text: "다른 세션" } }).item;
+	f.threads.answer(other.itemId, { text: "좋아요" }, { text: "좋아요" });
+	f.setTime(NOW);
+	const action = f.sweep.tick().find((entry) => entry.targetId === f.created[0].itemId);
+	assert.equal(action.why, "elsewhere");
+});

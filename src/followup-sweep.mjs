@@ -1,0 +1,177 @@
+import fs from "node:fs";
+import path from "node:path";
+import { buildFollowupRequest } from "./summary.mjs";
+import { ASK_BACK_RE, DISAGREE_RE, contract, countToday, decide, ownerLatency } from "./followup.mjs";
+import { DEFAULT_POLICY, tzOffsetMin } from "./org/policy.mjs";
+import { orgHome } from "./org/paths.mjs";
+
+const atMs = (value) => typeof value === "number" ? value : Date.parse(value);
+
+function readJson(file, fallback) {
+	try {
+		return JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+	} catch {
+		return fallback;
+	}
+}
+
+function readLines(file) {
+	try {
+		return fs.readFileSync(file, "utf8").split(/\r?\n/).filter(Boolean);
+	} catch {
+		return [];
+	}
+}
+
+export function createFollowupSweep({
+	home, threads, store, views, live = () => false, loadPolicy = () => DEFAULT_POLICY,
+	loadRoutine = () => null, loadProfile = () => [], nowMs = Date.now, orgHomeDir,
+} = {}) {
+	const ownerHome = orgHomeDir ?? orgHome(process.env, undefined, home);
+	const sharedLog = path.join(ownerHome, "office", "owner", "followups.jsonl");
+	const boardFile = path.join(home, "data", "board-followups.json");
+	const boardEvents = (id) => store.get(id).events;
+
+	function targets() {
+		const out = [];
+		for (const row of threads.list()) {
+			if (row.hidden || row.session === "_notices" || !live(row.session)) continue;
+			const view = threads.getThread(row.session);
+			// An item view has no seq; its `item` event's seq tells whether a thread read covered it.
+			const seqOf = new Map(view.events.filter((event) => event.type === "item").map((event) => [event.itemId, event.seq]));
+			for (const item of view.items) {
+				if (item.status !== "open") continue;
+				item.seq = seqOf.get(item.itemId);
+				if (item.kind === "question") out.push({ ...item, id: item.itemId, session: row.session });
+				else if (["turn", "blocked", "done"].includes(item.kind) && item.next?.state === "ask") {
+					out.push({ ...item, id: item.itemId, kind: "final-ask", session: row.session });
+				}
+			}
+		}
+		for (const board of store.waitingOnOwner?.() ?? []) {
+			const summary = store.get(board.id).summary;
+			if (summary.kind !== "decision" || !live(board.owner)) continue;
+			out.push({ ...board, kind: "board", session: board.owner, text: board.title, pushedAt: board.since });
+		}
+		return out;
+	}
+
+	function events() {
+		const rows = [];
+		for (const row of threads.list()) {
+			if (row.hidden || row.session === "_notices") continue;
+			for (const event of threads.getThread(row.session).events) {
+				if (event.type === "activity" && event.cause !== "owner") continue;
+				if (!["read", "answer", "activity"].includes(event.type)) continue;
+				rows.push({
+					...event,
+					kind: event.type,
+					session: row.session,
+					target: event.itemId ?? row.session,
+					text: event.text ?? event.payload?.text ?? "",
+				});
+			}
+		}
+		// Every Review, not only the waiting ones: answering another Review is acting elsewhere.
+		for (const board of store.list({ status: "all" })) {
+			for (const event of boardEvents(board.id)) {
+				if (event.type === "feedback") rows.push({ ...event, kind: "feedback", target: board.id });
+			}
+			const viewed = views?.lastViewed?.(board.id);
+			if (viewed) rows.push({ kind: "view", target: board.id, at: viewed });
+		}
+		return rows;
+	}
+
+	function latency() {
+		const samples = [];
+		for (const row of threads.list()) {
+			if (row.hidden || row.session === "_notices") continue;
+			for (const item of threads.getThread(row.session).items) {
+				if (item.kind !== "question") continue;
+				for (const answer of item.answers ?? []) {
+					samples.push({ pushedAt: atMs(item.pushedAt ?? item.createdAt), answeredAt: atMs(answer.at) });
+				}
+			}
+		}
+		for (const board of store.list({ status: "all" })) {
+			if (board.kind !== "decision") continue;
+			const history = boardEvents(board.id);
+			const pushed = history.findLast((event) => ["submitted", "revised"].includes(event.type));
+			const answer = history.find((event) => event.type === "feedback" && pushed && event.seq > pushed.seq);
+			if (pushed && answer) samples.push({ pushedAt: atMs(pushed.at), answeredAt: atMs(answer.at) });
+		}
+		return ownerLatency(samples.slice(-60));
+	}
+
+	function tick() {
+		const now = nowMs();
+		const policy = loadPolicy() ?? DEFAULT_POLICY;
+		const routine = loadRoutine();
+		const profileValue = loadProfile();
+		const profile = (Array.isArray(profileValue) ? profileValue : profileValue?.items ?? [])
+			.map((entry) => typeof entry === "string" ? entry : entry?.text).filter(Boolean);
+		const lines = readLines(sharedLog);
+		const offset = tzOffsetMin(policy.tz);
+		const count = countToday(lines, now, offset);
+		const records = readJson(boardFile, { v: 1, boards: {} });
+		const ownerEvents = events();
+		const latencyMin = latency();
+		const actions = [];
+		for (const target of targets()) {
+			const pushedAt = atMs(target.pushedAt ?? target.createdAt);
+			if (!Number.isFinite(pushedAt)) continue;
+			const prior = target.kind === "board" ? (records.boards?.[target.id] ?? []) : (target.followups ?? []);
+			const relevant = ownerEvents.filter((event) => atMs(event.at) > pushedAt);
+			if (target.kind === "board" && relevant.some((event) => event.kind === "feedback" && event.target === target.id)) continue;
+			const text = relevant.filter((event) => event.session === target.session && event.kind === "answer").map((event) => event.text).join("\n");
+			const ownView = target.kind !== "board" && relevant.findLast((event) => event.kind === "read" && event.session === target.session && (event.readSeq ?? 0) >= (target.seq ?? 0));
+			const viewedAt = target.kind === "board" ? atMs(views?.lastViewed?.(target.id)) : ownView ? atMs(ownView.at) : null;
+			const elsewhereAt = relevant.filter((event) =>
+				(event.session !== target.session || event.target !== target.id) &&
+				["answer", "feedback", "activity", "read", "view"].includes(event.kind),
+			).map((event) => atMs(event.at)).sort((a, b) => a - b)[0];
+			const result = decide({
+				...target,
+				pushedAt,
+				viewedAt: Number.isFinite(viewedAt) ? viewedAt : null,
+				elsewhereAt: Number.isFinite(elsewhereAt) ? elsewhereAt : null,
+				askedWhat: ASK_BACK_RE.test(text),
+				saidDisagree: DISAGREE_RE.test(text),
+				long: String(target.text ?? target.summary?.summary?.body ?? "").length > 600,
+				open: target.kind === "question",
+				askedAt: atMs(target.createdAt),
+				timeoutMs: target.raw?.request?.timeoutMs ?? target.raw?.timeoutMs,
+				followupTimes: prior.map((entry) => entry.at),
+				usedForms: prior.map((entry) => entry.form),
+			}, { nowMs: now, latencyMin, policy, routine, logLines: lines });
+			if (result.action !== "followup") continue;
+			const tier = target.kind === "question" ? "card" : target.kind === "final-ask" ? "both" : "session";
+			const thread = target.kind === "board" ? null : threads.getThread(target.session);
+			const request = tier === "card" ? buildFollowupRequest(threads.getItem(target.id), thread.thread, {
+				contractText: contract(result.form), profile, reason: result.reason,
+			}) : null;
+			const action = {
+				targetId: target.id, kind: target.kind, session: target.session, tier,
+				why: result.why, guess: result.guess, form: result.form, reason: result.reason, request,
+			};
+			const record = { at: new Date(now).toISOString(), why: result.why, guess: result.guess, form: result.form, reason: result.reason };
+			if (tier === "session") {
+				records.boards[target.id] = [...(records.boards[target.id] ?? []), record];
+				fs.mkdirSync(path.dirname(boardFile), { recursive: true });
+				const temp = `${boardFile}.${process.pid}.tmp`;
+				fs.writeFileSync(temp, JSON.stringify(records));
+				fs.renameSync(temp, boardFile);
+			} else {
+				threads.addFollowup(target.id, { ...result, tier });
+			}
+			fs.mkdirSync(path.dirname(sharedLog), { recursive: true });
+			fs.appendFileSync(sharedLog, `${JSON.stringify({ at: record.at, source: "inbox", target: target.id })}\n`);
+			lines.push(JSON.stringify({ at: record.at, source: "inbox", target: target.id }));
+			actions.push(action);
+		}
+		return actions;
+	}
+
+	return { targets, events, latency, tick };
+}
