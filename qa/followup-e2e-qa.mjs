@@ -274,7 +274,8 @@ try {
 		await using view = new Bun.WebView({ width, height: 900 });
 		await view.navigate(`${base}/s/${encodeURIComponent(sid)}`);
 		const shown = await until(`the card at ${width}px`, async () => {
-			const text = await view.evaluate(`[...document.querySelectorAll(".reason, .conflict, .alternative")].map((node) => node.textContent).join("\\n")`);
+			// From 720 px the thread page opens in the inbox split view, where the thread is a same-origin iframe.
+			const text = await view.evaluate(`[document, ...[...document.querySelectorAll("iframe")].map((frame) => frame.contentDocument).filter(Boolean)].flatMap((doc) => [...doc.querySelectorAll(".reason, .conflict, .alternative")].map((node) => node.textContent)).join("\\n")`);
 			return String(text).includes(first.reason) && String(text).includes("주의:") && String(text).includes("대안:") ? text : null;
 		}, { timeoutMs: 30000, everyMs: 500 });
 		check(`the card shows the reason, 주의 and 대안 at ${width}px`, Boolean(shown));
@@ -308,7 +309,7 @@ try {
 		await using view = new Bun.WebView({ width, height: 900 });
 		await view.navigate(`${base}/p/${encodeURIComponent(id)}`);
 		const line = await until(`the default line at ${width}px`, async () => {
-			const text = String(await view.evaluate("document.body.innerText"));
+			const text = String(await view.evaluate("[document, ...[...document.querySelectorAll('iframe')].map((frame) => frame.contentDocument).filter(Boolean)].map((doc) => doc.body ? doc.body.innerText : '').join('\\n')"));
 			return /답이 없으면 \d\d:\d\d에 README 문구를 짧게 고치기로 진행해요/.test(text) ? text : null;
 		}, { timeoutMs: 30000, everyMs: 500 });
 		check(`the Review page shows the default line at ${width}px`, Boolean(line));
