@@ -200,3 +200,30 @@ test("an owner answer in another session counts as acting elsewhere", (t) => {
 	const action = f.sweep.tick().find((entry) => entry.targetId === f.created[0].itemId);
 	assert.equal(action.why, "elsewhere");
 });
+
+test("a read that covered the item before its push is a view of it", (t) => {
+	const f = fixture({ items: ["turn"] });
+	t.after(f.temp.cleanup);
+	f.setTime(NOW - 7 * MINUTE);
+	const item = f.threads.createItem("session-a", { kind: "turn", policy: "quiet", raw: { text: "다시 묻는 최종 답" } }).item;
+	f.threads.setNext(item.itemId, { state: "ask" });
+	f.threads.markRead("session-a", 99);
+	f.setTime(NOW - 6 * MINUTE);
+	f.threads.markPushed(item.itemId, NOW - 6 * MINUTE);
+	f.setTime(NOW);
+	const action = f.sweep.tick().find((entry) => entry.targetId === item.itemId);
+	assert.equal(action?.why, "viewed");
+});
+
+test("a Review view from before its last revise is not a view of the revision", (t) => {
+	const f = fixture({ items: [], boards: [{}] });
+	t.after(f.temp.cleanup);
+	const id = f.boardIds[0];
+	f.setTime(NOW - 20 * MINUTE);
+	f.views.mark(id);
+	f.setTime(NOW - 15 * MINUTE);
+	const src = path.join(f.temp.home, "board-src-0");
+	f.store.revise(id, { srcDir: src, files: ["board.json", "screen.svg"] });
+	f.setTime(NOW);
+	assert.deepEqual(f.sweep.tick(), []);
+});

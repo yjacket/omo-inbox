@@ -125,8 +125,11 @@ export function createFollowupSweep({
 			const relevant = ownerEvents.filter((event) => atMs(event.at) > pushedAt);
 			if (target.kind === "board" && relevant.some((event) => event.kind === "feedback" && event.target === target.id)) continue;
 			const text = relevant.filter((event) => event.session === target.session && event.kind === "answer").map((event) => event.text).join("\n");
-			const ownView = target.kind !== "board" && relevant.findLast((event) => event.kind === "read" && event.session === target.session && (event.readSeq ?? 0) >= (target.seq ?? 0));
-			const viewedAt = target.kind === "board" ? atMs(views?.lastViewed?.(target.id)) : ownView ? atMs(ownView.at) : null;
+			// A read that covered the item is a view even before its push: the card was on screen. A Review view counts only after its
+			// last submit or revise, so a look at an older revision is not a look at this one.
+			const ownView = target.kind !== "board" && ownerEvents.findLast((event) => event.kind === "read" && event.session === target.session && (event.readSeq ?? 0) >= (target.seq ?? 0));
+			const boardView = target.kind === "board" ? atMs(views?.lastViewed?.(target.id)) : NaN;
+			const viewedAt = target.kind === "board" ? (boardView >= pushedAt ? boardView : null) : ownView ? atMs(ownView.at) : null;
 			const elsewhereAt = relevant.filter((event) =>
 				(event.session !== target.session || event.target !== target.id) &&
 				["answer", "feedback", "activity", "read", "view"].includes(event.kind),
