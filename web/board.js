@@ -2254,15 +2254,33 @@
 				// An answer for a revision the page has moved past says nothing about the one on screen.
 				if (rev !== state.rev) return;
 				if (result.proceedAt || !result.offer) return showDefaultLine(result.proceedAt);
-				// The default counts as shown only once its line is on screen: draw it, then confirm (README "Board wake").
+				// The default counts as shown only once its line is on screen: draw it, let two frames paint it, then confirm (README "Board wake").
 				showDefaultLine(result.offer);
-				const confirmed = await fetch(`/api/p/${encodeURIComponent(id)}/shown`, { method: "POST", headers, body: JSON.stringify({ rev, source: "page" }) }).then((res) => (res.ok ? res.json() : null));
-				if (rev === state.rev) showDefaultLine(confirmed?.proceedAt ?? null);
+				await painted();
+				if (rev !== state.rev) return;
+				let res;
+				try {
+					res = await fetch(`/api/p/${encodeURIComponent(id)}/shown`, { method: "POST", headers, body: JSON.stringify({ rev, source: "page", proceedAt: result.offer }) });
+				} catch (error) {
+					// A lost answer may hide an accepted confirmation, whose stored time is never earlier than the line: keep it.
+					console.error("shown", error);
+					return;
+				}
+				const confirmed = res.ok ? await res.json().catch(() => null) : null;
+				if (rev !== state.rev) return;
+				// Refused: nothing will proceed, so the line goes. Accepted: the stored time, never earlier than the line.
+				if (!res.ok) showDefaultLine(null);
+				else if (confirmed?.proceedAt) showDefaultLine(confirmed.proceedAt);
 			})
 			.catch((error) => {
 				console.error("viewed", error);
 				showDefaultLine(null);
 			});
+	}
+
+	// Two animation frames: the line drawn before this call has been painted.
+	function painted() {
+		return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 	}
 
 	// The proceed line for the newest revision's default; hidden and cleared when there is no proceed time or no default.

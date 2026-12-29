@@ -1831,7 +1831,11 @@ export function createServer({
 				if (!proposalDefault(id) || data.summary.rev !== body.rev) return sendJson(res, 400, { error: "bad_input" });
 				const source = body.source === "page" ? "page" : "display";
 				const at = nowMs();
-				const shown = views.markShown(id, body.rev, new Date(at).toISOString(), source, proceedAtFor(at, source));
+				// Never earlier than the time the owner was shown: the line the page drew, or the time the notification promised.
+				const shownMs = typeof body.proceedAt === "string" ? Date.parse(body.proceedAt) : Number.NaN;
+				const ruleMs = Date.parse(proceedAtFor(at, source));
+				const proceedAt = new Date(Number.isFinite(shownMs) ? Math.max(shownMs, ruleMs) : ruleMs).toISOString();
+				const shown = views.markShown(id, body.rev, new Date(at).toISOString(), source, proceedAt);
 				return sendJson(res, 200, { ok: true, proceedAt: shown.proceedAt });
 			}
 			if (action === "revise") {
@@ -1926,12 +1930,13 @@ export function createServer({
 		const note = typeof body.note === "string" ? body.note.trim().slice(0, REPLY_BODY_LIMIT) : "";
 		const title = boardFollowedUp(id) ? followupTitle(summary.title) : `수정본 ${summary.rev} · ${summary.title}`;
 		const policy = loadPolicy(readJson(orgFiles.policy, {}));
-		const sentAt = nowMs();
+		const promisedMs = nowMs() + (policy.nudge?.vetoMin ?? 60) * 60_000;
 		const bodyText = defaultText
-			? `답이 없으면 ${new Date(sentAt + (policy.nudge?.vetoMin ?? 60) * 60_000 + tzOffsetMin(policy.tz) * 60_000).toISOString().slice(11, 16)}에 ${defaultText}로 진행해요 ${note || where(summary)}`
+			? `답이 없으면 ${new Date(promisedMs + tzOffsetMin(policy.tz) * 60_000).toISOString().slice(11, 16)}에 ${defaultText}로 진행해요 ${note || where(summary)}`
 			: note || where(summary);
 		const payload = proposalMessage(title, bodyText, summary.id);
-		if (defaultText) payload.shown = { proposalId: summary.id, rev: summary.rev };
+		// The display receipt sends the promised time back, so the stored proceed time is never earlier than this push said.
+		if (defaultText) payload.shown = { proposalId: summary.id, rev: summary.rev, proceedAt: new Date(promisedMs).toISOString() };
 		notifyLater(payload);
 		boardItem(summary, `수정본 ${summary.rev}`, note);
 	}

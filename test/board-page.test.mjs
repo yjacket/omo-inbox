@@ -67,7 +67,7 @@ test("a send carries a picked 직접 입력 with its trimmed text, and names a b
 // are left out. Every request is listed; respond(url, init) answers each one as fetch would.
 async function load(respond, search = "") {
 	const requests = [];
-	const seen = { loadError: null, polling: false };
+	const seen = { loadError: null, polling: false, frames: 0 };
 	const context = {
 		id: "p1",
 		window: {},
@@ -78,8 +78,14 @@ async function load(respond, search = "") {
 		pollTimer: null,
 		state: { rev: 0, revs: [], events: [], lastSeq: 0, latest: 0, default: null, closed: false, outcome: null },
 		el: { defaultLine: { hidden: true, textContent: "" } },
+		// A frame runs its callback on the next microtask; `seen.frames` counts them, so a request can tell what was painted.
+		requestAnimationFrame(callback) {
+			seen.frames += 1;
+			queueMicrotask(callback);
+		},
 		fetch(url, init = {}) {
-			requests.push({ line: `${init.method ?? "GET"} ${url}`, headers: { ...init.headers }, body: init.body });
+			const line = context.el.defaultLine;
+			requests.push({ line: `${init.method ?? "GET"} ${url}`, headers: { ...init.headers }, body: init.body, screen: { hidden: line.hidden, text: line.textContent, frames: seen.frames } });
 			return respond(url, init);
 		},
 		loadBoard() {},
@@ -201,14 +207,29 @@ test("a Review that does not load is not marked viewed, and a viewed POST that f
 	}
 });
 
-test("a viewed response with offer draws the line, posts shown for the page, and redraws with the returned proceed time", async () => {
+test("a viewed response with offer draws the line, confirms only after two painted frames with the drawn time, then redraws with the stored time", async () => {
 	const page = await load(serve({ review: { ...REVIEW, default: A }, proceedAt: null, offer: OFFER }));
 	await flush();
 	const shown = page.requests.filter((request) => request.line === `POST ${SHOWN}`);
 	assert.equal(shown.length, 1);
-	assert.deepEqual(JSON.parse(shown[0].body), { rev: 1, source: "page" });
+	assert.deepEqual(JSON.parse(shown[0].body), { rev: 1, source: "page", proceedAt: OFFER });
+	// When the confirmation leaves, the offered line is on screen and has been through two frames.
+	assert.deepEqual(shown[0].screen, { hidden: false, text: "답이 없으면 09:30에 A로 진행해요.", frames: 2 });
 	assert.equal(page.el.defaultLine.hidden, false);
 	assert.equal(page.el.defaultLine.textContent, "답이 없으면 10:00에 A로 진행해요.");
+});
+
+test("a confirmation whose answer is lost keeps the drawn line; a refused one removes it", async () => {
+	const base = serve({ review: { ...REVIEW, default: A }, proceedAt: null, offer: OFFER });
+	const lost = await load((url, init) => (url === SHOWN ? Promise.reject(new Error("offline")) : base(url, init)));
+	await flush();
+	assert.equal(lost.requests.filter((request) => request.line === `POST ${SHOWN}`).length, 1);
+	assert.equal(lost.el.defaultLine.hidden, false);
+	assert.equal(lost.el.defaultLine.textContent, "답이 없으면 09:30에 A로 진행해요.");
+	const refused = await load((url, init) => (url === SHOWN ? Promise.resolve(answer(400, { error: "bad_input" })) : base(url, init)));
+	await flush();
+	assert.equal(refused.el.defaultLine.hidden, true);
+	assert.equal(refused.el.defaultLine.textContent, "");
 });
 
 test("a viewed request that fails posts no shown and leaves the line hidden", async () => {

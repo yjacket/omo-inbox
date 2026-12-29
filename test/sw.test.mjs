@@ -14,11 +14,11 @@ test("reportShown posts once only when the push payload includes a shown proposa
 	};
 	assert.equal(await reportShown({ title: "plain" }, fetchImpl), false);
 	assert.equal(calls.length, 0);
-	assert.equal(await reportShown({ shown: { proposalId: "p1", rev: 2 } }, fetchImpl), true);
+	assert.equal(await reportShown({ shown: { proposalId: "p1", rev: 2, proceedAt: "2026-12-30T02:30:00.000Z" } }, fetchImpl), true);
 	assert.equal(calls.length, 1);
 	assert.equal(calls[0].url, "/api/p/p1/shown");
 	assert.deepEqual(calls[0].init.headers, { "content-type": "application/json", "x-inbox": "1" });
-	assert.deepEqual(JSON.parse(calls[0].init.body), { rev: 2, source: "display" });
+	assert.deepEqual(JSON.parse(calls[0].init.body), { rev: 2, source: "display", proceedAt: "2026-12-30T02:30:00.000Z" });
 });
 
 function clientsStub() {

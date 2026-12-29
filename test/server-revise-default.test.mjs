@@ -81,7 +81,7 @@ test("default receipts use receipt time, page views stay immediate, and push acc
 	await Promise.resolve();
 	const push = ctx.pushes.find((message) => message.shown?.proposalId === ctx.id);
 	assert.ok(push);
-	assert.deepEqual(push.shown, { proposalId: ctx.id, rev: revision });
+	assert.deepEqual(push.shown, { proposalId: ctx.id, rev: revision, proceedAt: "2026-12-29T06:00:00.000Z" });
 	assert.match(push.body, /^답이 없으면 15:00에 계속 진행로 진행해요 /);
 	assert.equal((await (await fetch(`${ctx.base}/api/here?cwd=${encodeURIComponent(ctx.dir)}&session=owner`, { headers: { "x-inbox": "1" } })).json()).waiting[0].proceedAt, null);
 

@@ -104,13 +104,13 @@ async function handleClick(payload, action, fetchImpl, clientsImpl) {
 
 async function reportShown(data, fetchImpl) {
 	if (!data || !data.shown || typeof fetchImpl !== "function") return false;
-	const { proposalId, rev } = data.shown;
+	const { proposalId, rev, proceedAt } = data.shown;
 	if (typeof proposalId !== "string" || !Number.isInteger(rev)) return false;
 	try {
 		const res = await fetchImpl(`/api/p/${encodeURIComponent(proposalId)}/shown`, {
 			method: "POST",
 			headers: { "content-type": "application/json", "x-inbox": "1" },
-			body: JSON.stringify({ rev, source: "display" }),
+			body: JSON.stringify({ rev, source: "display", proceedAt }),
 		});
 		return Boolean(res && res.ok);
 	} catch {

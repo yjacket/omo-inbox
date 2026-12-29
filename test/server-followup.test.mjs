@@ -350,3 +350,21 @@ test("a viewed final that asks gets a session follow-up on the item, through the
 	const restated = (await post(ctx, "/api/threads/s1/items", { kind: "turn", policy: "needs-you", dedupeKey: "turn:s1:m2", raw: { final: "다시 정리한 결정입니다." }, meta: null })).body.item;
 	assert.equal(restated.meta.restates, first);
 });
+
+test("a display receipt never stores a time earlier than the one its push promised, even after the policy is lowered", async (t) => {
+	const ctx = await withServer(t);
+	const id = await submitBoard(ctx, "promise");
+	const org = path.join(ctx.home, "org");
+	fs.mkdirSync(org, { recursive: true });
+	fs.writeFileSync(path.join(org, "policy.json"), JSON.stringify({ nudge: { vetoMin: 90 } }));
+	assert.equal((await post(ctx, `/api/p/${id}/revise`, { srcDir: path.join(ctx.home, "promise"), default: "문구를 짧게 고치기", kind: "plain", session: "s1" })).status, 200);
+	const pushed = ctx.pushes.find((entry) => entry.shown?.proposalId === id);
+	assert.equal(pushed.shown.proceedAt, new Date(START + 90 * MINUTE).toISOString());
+	assert.match(pushed.body, /^답이 없으면 12:30에/);
+	fs.writeFileSync(path.join(org, "policy.json"), JSON.stringify({ nudge: { vetoMin: 60 } }));
+	ctx.clock.at = START + MINUTE;
+	const receipt = await post(ctx, `/api/p/${id}/shown`, { rev: 2, source: "display", proceedAt: pushed.shown.proceedAt }, TAILNET);
+	assert.equal(receipt.body.proceedAt, new Date(START + 90 * MINUTE).toISOString());
+	const here = await (await fetch(`${ctx.base}/api/here?cwd=${encodeURIComponent(ctx.home)}&session=s1`)).json();
+	assert.equal(here.waiting.find((entry) => entry.id === id).proceedAt, new Date(START + 90 * MINUTE).toISOString());
+});
