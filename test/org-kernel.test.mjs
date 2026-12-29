@@ -1422,3 +1422,23 @@ test("D11 refreshCharters rewrites an older voice.md with one commit and commits
 	await w.kernel.refreshCharters();
 	assert.equal(w.commits.length, 2);
 });
+
+// #73: a remote export that never finishes held the kernel's close, and with it the server's shutdown, until the drain cap.
+test("closing the kernel ends a remote export pull that has not finished", { timeout: 10000 }, async (t) => {
+	let started;
+	const pulling = new Promise((resolve) => {
+		started = resolve;
+	});
+	const w = await setup({
+		fetchImpl: () => (url, options) => {
+			started();
+			return new Promise((resolve, reject) => options?.signal?.addEventListener("abort", () => reject(options.signal.reason)));
+		},
+	});
+	t.after(w.cleanup);
+	await w.ok(OWNER, "registry.addRemote", { id: "corp", name: "회사", base: "http://pc2.invalid:4388" });
+	const ticking = w.tick();
+	await pulling;
+	await w.kernel.close();
+	await ticking;
+});

@@ -240,7 +240,7 @@ async function closingServer(t, tmp, options = {}, held = []) {
 		await server.close();
 		tmp.cleanup();
 	});
-	return { server, port, base: `http://127.0.0.1:${port}` };
+	return { server, port, bound, base: `http://127.0.0.1:${port}` };
 }
 
 const post = (base, route, body = {}) => fetch(base + route, { method: "POST", headers: { "content-type": "application/json", "x-inbox": "1" }, body: JSON.stringify(body) });
@@ -321,6 +321,35 @@ test("a server shutting down gives up its port after drainMs when work never set
 	await bindOnce(port);
 	assert.throws(() => server.threads.activity("s1", "agent-start"), { code: "closing" });
 	assert.match(fs.readFileSync(path.join(tmp.home, "logs", "server.log"), "utf8"), /shutdown: work still running after 5000 ms can no longer write threads/);
+});
+
+// #73: shutdown cancels the timers first and then waits for the requests it is handling; one of them created an item
+// and armed its push again, so the closed server still pushed.
+test("a request still being handled when shutdown begins arms no timer, so a closed server pushes nothing", async (t) => {
+	const tmp = makeTmpHome("inbox-close-rearm-");
+	const timers = manualTimers();
+	const pushed = [];
+	const pusher = { publicKey: "k", subscribe() {}, unsubscribe() {}, list: () => [], notifyOne: async () => ({ delivered: true }), notify: async (message) => (pushed.push(message), []) };
+	const { server, bound, base } = await closingServer(t, tmp, { pusher, setTimer: timers.setTimer, clearTimer: timers.clearTimer });
+	let closed = null;
+	// shutdown begins the moment the request's body is in, before its handler goes on to create the item
+	bound.once("request", (req) => req.once("end", () => (closed = server.close())));
+	const res = await post(base, "/api/threads/s1/items", { kind: "question", policy: "needs-you", raw: { text: "어떻게 할까요?" } });
+	assert.equal(res.status, 200);
+	assert.ok(closed, "shutdown began while the request was handled");
+	await closed;
+	assert.deepEqual(server.scheduler.pending(), [], "a timer was armed after shutdown began");
+	for (let round = 0; round < 3; round++) timers.run();
+	assert.deepEqual(pushed, []);
+});
+
+// #73: proposals and drafts are written beside the next server just like threads, so they are sealed with them.
+test("a server that has shut down takes no more proposal or draft writes", async (t) => {
+	const tmp = makeTmpHome("inbox-close-store-");
+	const { server } = await closingServer(t, tmp);
+	await server.close();
+	assert.throws(() => server.store.reply("260101-abcd", { text: "늦은 답" }), { code: "closing" });
+	assert.throws(() => server.store.saveDraft("260101-abcd", { base: 0, rev: 1 }), { code: "closing" });
 });
 
 // #71 (gate review 4 of #70 checked this by hand): a complete request still being handled holds the port; new ones get 503.

@@ -228,6 +228,7 @@ export function topicFor(sessionId) {
  */
 export function createScheduler({ now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, log = () => {} } = {}) {
 	const entries = new Map();
+	let stopped = false;
 
 	function cancel(key) {
 		const entry = entries.get(key);
@@ -241,6 +242,8 @@ export function createScheduler({ now = Date.now, setTimer = setTimeout, clearTi
 		if (typeof key !== "string" || !key) throw new Error("key is required");
 		if (typeof fn !== "function") throw new Error("fn is required");
 		cancel(key);
+		// a server shutting down arms nothing, also not from a request it is still handling (#73)
+		if (stopped) return key;
 		const target = Number(atMs);
 		if (!Number.isFinite(target)) throw new Error("atMs must be a number");
 		let handle = null;
@@ -272,5 +275,11 @@ export function createScheduler({ now = Date.now, setTimer = setTimeout, clearTi
 			.sort((a, b) => a.atMs - b.atMs || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 	}
 
-	return { schedule, cancel, cancelPrefix, pending };
+	/** Cancel everything and arm nothing from now on. */
+	function stop() {
+		stopped = true;
+		cancelPrefix("");
+	}
+
+	return { schedule, cancel, cancelPrefix, pending, stop };
 }

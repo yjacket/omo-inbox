@@ -41,6 +41,9 @@ const instant = (value) => typeof value === "string" ? Date.parse(value) : value
 // A tick plans again after a round that changed something, so a routed item's docket launches in the same tick.
 const PLAN_ROUNDS = 4;
 const EXPORT_MAX_BYTES = 64 * 1024;
+// A remote export pull gives up after this, and at once when the kernel closes (#73): a pull that never ends held the
+// server's shutdown until its drain cap, and could write the org home after the port was free.
+const PULL_MS = 15_000;
 const RECORD_ID = /^[a-z]-\d{6}-[a-z0-9]{6}$/;
 const REMINDER_KEY = /^[a-z][a-z0-9-]{0,99}$/;
 const PERSONA_KINDS = new Set(["chief", "head", "role", "consultant"]);
@@ -203,6 +206,8 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 	let chain = Promise.resolve();
 	let improvement = null;
 	let closed = false;
+	// aborts the remote export pulls still running when the kernel closes
+	const closing = new AbortController();
 
 
 	/** Commands and ticks run one at a time; the caller still gets every rejection. */
@@ -1427,13 +1432,19 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		const url = `${org.remote.base}/api/org/export?org=${encodeURIComponent(org.id)}`;
 		let response;
 		try {
-			response = await fetch(url, { redirect: "manual" });
+			response = await fetch(url, { redirect: "manual", signal: AbortSignal.any([closing.signal, AbortSignal.timeout(PULL_MS)]) });
 		} catch (error) {
 			return { ok: false, code: "fetch_failed", message: error.message };
 		}
 		if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) return { ok: false, code: "redirect" };
 		if (!response.ok) return { ok: false, code: "fetch_failed", message: `status ${response.status}` };
-		const text = await readCapped(response, EXPORT_MAX_BYTES);
+		let text;
+		try {
+			text = await readCapped(response, EXPORT_MAX_BYTES);
+		} catch (error) {
+			// the body stopped coming: the pull's deadline passed or the kernel closed
+			return { ok: false, code: "fetch_failed", message: error.message };
+		}
 		if (text === null) return { ok: false, code: "too_large" };
 		let value;
 		try {
@@ -2852,6 +2863,7 @@ export function createKernel({ home, now, launcher, model, notify, speakable, re
 		/** The end of this kernel's work: a cycle that is still thinking applies nothing, and the promise resolves once every command already queued has finished. */
 		close() {
 			closed = true;
+			closing.abort(new Error("the org kernel is closing"));
 			return chain;
 		},
 		init: (args) => (closed ? refusedClosed() : serial(() => init(args))),

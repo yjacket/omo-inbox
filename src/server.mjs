@@ -1880,7 +1880,7 @@ export function createServer({
 		if (closed) return closed;
 		closing = true;
 		track(org.close());
-		scheduler.cancelPrefix("");
+		scheduler.stop();
 		stall.clear();
 		try {
 			publisher.stop();
@@ -1906,6 +1906,7 @@ export function createServer({
 				clearTimer(cap);
 				if (!all) appendLog(dir.logs, `shutdown: work still running after ${drainMs} ms can no longer write threads`);
 				threads.seal();
+				store.seal();
 				if (httpServer.listening) httpServer.close(() => resolve());
 				else resolve();
 			});

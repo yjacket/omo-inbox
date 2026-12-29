@@ -246,10 +246,18 @@ function updateConfig(env, patch) {
 
 // ---- health polling ------------------------------------------------------------------------------
 
+// Only an answer that names omo-inbox is this server's health: another program can answer 200 on the port too (#73).
+async function namesInbox(response) {
+	const body = await Promise.resolve()
+		.then(() => response.json())
+		.catch(() => null);
+	return body?.name === "omo-inbox";
+}
+
 async function healthOk(fetchImpl, port, probeMs = PROBE_MS) {
 	try {
 		const response = await fetchImpl(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(probeMs) });
-		return Boolean(response && response.ok);
+		return Boolean(response?.ok) && (await namesInbox(response));
 	} catch {
 		return false;
 	}
@@ -280,7 +288,7 @@ async function probeServer(fetchImpl, portOpen, port, ms) {
 	} catch {
 		return (await portOpen(port)) ? "busy" : "free";
 	}
-	if (response?.ok) return "inbox";
+	if (response?.ok) return (await namesInbox(response)) ? "inbox" : "foreign";
 	if (response?.status === 503) {
 		const body = await Promise.resolve()
 			.then(() => response.json())
