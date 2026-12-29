@@ -9,19 +9,19 @@ export function createViews({ file, now = () => new Date() } = {}) {
 		try {
 			const parsed = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
 			if (parsed && parsed.v === 1 && parsed.views && typeof parsed.views === "object" && !Array.isArray(parsed.views)) {
-				const shown = parsed.shown && typeof parsed.shown === "object" && !Array.isArray(parsed.shown) ? parsed.shown : {};
-				return { views: parsed.views, shown };
+				const map = (value) => (value && typeof value === "object" && !Array.isArray(value) ? value : {});
+				return { views: parsed.views, shown: map(parsed.shown), promised: map(parsed.promised) };
 			}
 		} catch {
 			// missing or corrupt file reads as no views
 		}
-		return { views: {}, shown: {} };
+		return { views: {}, shown: {}, promised: {} };
 	}
 
 	function save(data) {
 		fs.mkdirSync(path.dirname(file), { recursive: true });
 		const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-		fs.writeFileSync(tmp, JSON.stringify({ v: 1, views: data.views, shown: data.shown }));
+		fs.writeFileSync(tmp, JSON.stringify({ v: 1, views: data.views, shown: data.shown, promised: data.promised }));
 		fs.renameSync(tmp, file);
 	}
 
@@ -39,8 +39,8 @@ export function createViews({ file, now = () => new Date() } = {}) {
 		lastViewed(proposalId) {
 			return load().views[proposalId] ?? null;
 		},
-		// Records that `rev`'s default was shown at `at` with the proceed time fixed then: the first time for a rev wins, a newer rev
-		// replaces an older one. Returns the stored `{rev, at, source, proceedAt}`.
+		// Records that `rev`'s default was shown at `at` with the proceed time fixed then: the first confirmation of a rev wins, a newer
+		// rev replaces an older one. Returns the stored `{rev, at, source, proceedAt}`.
 		markShown(proposalId, rev, at, source = "page", proceedAt = null) {
 			const data = load();
 			const known = data.shown[proposalId];
@@ -51,6 +51,16 @@ export function createViews({ file, now = () => new Date() } = {}) {
 		},
 		shown(proposalId) {
 			return load().shown[proposalId] ?? null;
+		},
+		// The proceed time a revise push promised for `rev`; no confirmation of that rev stores an earlier one.
+		markPromised(proposalId, rev, proceedAt) {
+			const data = load();
+			data.promised[proposalId] = { rev, proceedAt };
+			save(data);
+		},
+		promised(proposalId, rev) {
+			const known = load().promised[proposalId];
+			return known && known.rev === rev ? known.proceedAt : null;
 		},
 		shownAt(proposalId, rev) {
 			const known = load().shown[proposalId];

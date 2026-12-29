@@ -368,3 +368,37 @@ test("a display receipt never stores a time earlier than the one its push promis
 	const here = await (await fetch(`${ctx.base}/api/here?cwd=${encodeURIComponent(ctx.home)}&session=s1`)).json();
 	assert.equal(here.waiting.find((entry) => entry.id === id).proceedAt, new Date(START + 90 * MINUTE).toISOString());
 });
+
+test("a page that confirms first still never stores or shows a time earlier than the phone push promised", async (t) => {
+	const ctx = await withServer(t);
+	const id = await submitBoard(ctx, "promise-page");
+	const org = path.join(ctx.home, "org");
+	fs.mkdirSync(org, { recursive: true });
+	fs.writeFileSync(path.join(org, "policy.json"), JSON.stringify({ nudge: { vetoMin: 90 } }));
+	await post(ctx, `/api/p/${id}/revise`, { srcDir: path.join(ctx.home, "promise-page"), default: "문구를 짧게 고치기", kind: "plain", session: "s1" });
+	const promised = new Date(START + 90 * MINUTE).toISOString();
+	assert.equal(ctx.pushes.find((entry) => entry.shown?.proposalId === id).shown.proceedAt, promised);
+	fs.writeFileSync(path.join(org, "policy.json"), JSON.stringify({ nudge: { vetoMin: 60 } }));
+	ctx.clock.at = START + MINUTE;
+	const viewed = await post(ctx, `/api/p/${id}/viewed`, { rev: 2 }, TAILNET);
+	assert.equal(viewed.body.offer, promised);
+	const page = await post(ctx, `/api/p/${id}/shown`, { rev: 2, source: "page", proceedAt: viewed.body.offer }, TAILNET);
+	assert.equal(page.body.proceedAt, promised);
+	const phone = await post(ctx, `/api/p/${id}/shown`, { rev: 2, source: "display", proceedAt: promised }, TAILNET);
+	assert.equal(phone.body.proceedAt, promised);
+	const legacy = await post(ctx, `/api/p/${id}/shown`, { rev: 2, source: "display" }, TAILNET);
+	assert.equal(legacy.body.proceedAt, promised);
+});
+
+test("a display receipt without a time, arriving first after the policy was lowered, still stores the promised time", async (t) => {
+	const ctx = await withServer(t);
+	const id = await submitBoard(ctx, "promise-legacy");
+	const org = path.join(ctx.home, "org");
+	fs.mkdirSync(org, { recursive: true });
+	fs.writeFileSync(path.join(org, "policy.json"), JSON.stringify({ nudge: { vetoMin: 90 } }));
+	await post(ctx, `/api/p/${id}/revise`, { srcDir: path.join(ctx.home, "promise-legacy"), default: "문구를 짧게 고치기", kind: "plain", session: "s1" });
+	fs.writeFileSync(path.join(org, "policy.json"), JSON.stringify({ nudge: { vetoMin: 60 } }));
+	ctx.clock.at = START + MINUTE;
+	const receipt = await post(ctx, `/api/p/${id}/shown`, { rev: 2, source: "display" }, TAILNET);
+	assert.equal(receipt.body.proceedAt, new Date(START + 90 * MINUTE).toISOString());
+});

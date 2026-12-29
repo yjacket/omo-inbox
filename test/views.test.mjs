@@ -22,7 +22,7 @@ test("mark stores the view time and all() and lastViewed() read it back", () => 
 		assert.equal(views.lastViewed("260930-abcd"), T1.toISOString());
 		assert.equal(views.lastViewed("missing"), null);
 		assert.deepEqual(views.all(), { "260930-abcd": T1.toISOString() });
-		assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, views: { "260930-abcd": T1.toISOString() }, shown: {} });
+		assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, views: { "260930-abcd": T1.toISOString() }, shown: {}, promised: {} });
 	} finally {
 		cleanup();
 	}
@@ -67,7 +67,7 @@ test("a corrupt file reads as empty and the next mark replaces it", () => {
 		assert.deepEqual(views.all(), {});
 		assert.equal(views.lastViewed("p1"), null);
 		views.mark("p1");
-		assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, views: { p1: T1.toISOString() }, shown: {} });
+		assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, views: { p1: T1.toISOString() }, shown: {}, promised: {} });
 	} finally {
 		cleanup();
 	}
@@ -134,7 +134,7 @@ test("a file without shown reads as empty, and markShown keeps its views", () =>
 		const views = createViews({ file });
 		assert.equal(views.shownAt("p1", 1), null);
 		views.markShown("p1", 1, T2.toISOString());
-		assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, views: { p1: T1.toISOString() }, shown: { p1: { rev: 1, at: T2.toISOString(), source: "page", proceedAt: null } } });
+		assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, views: { p1: T1.toISOString() }, shown: { p1: { rev: 1, at: T2.toISOString(), source: "page", proceedAt: null } }, promised: {} });
 	} finally {
 		cleanup();
 	}
@@ -152,4 +152,14 @@ test("markShown leaves the view times untouched", () => {
 	} finally {
 		cleanup();
 	}
+});
+
+test("a promised proceed time is kept per revision and read only for that revision", (t) => {
+	const tmp = makeTmpHome("views-promised-");
+	t.after(tmp.cleanup);
+	const views = createViews({ file: path.join(tmp.home, "data", "views.json"), now: () => T1 });
+	views.markPromised("p1", 2, T2.toISOString());
+	assert.equal(views.promised("p1", 2), T2.toISOString());
+	assert.equal(views.promised("p1", 1), null);
+	assert.equal(views.promised("p2", 2), null);
 });

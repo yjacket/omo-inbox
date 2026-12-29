@@ -91,6 +91,8 @@ test("over random sequences the Review proceed time follows the shown-default in
 		let newest = 1;
 		let lastEvent = { type: "submitted", withDefault: false };
 		let shown = null;
+		// The proceed time each revise push promised: its send time plus vetoMin then; no confirmation stores an earlier one.
+		let promised = null;
 		for (let step = 0; step < 14; step++) {
 			const op = OPS[Math.floor(rand() * OPS.length)];
 			seen[op] += 1;
@@ -103,6 +105,7 @@ test("over random sequences the Review proceed time follows the shown-default in
 					assert.equal(res.status, 200);
 					newest += 1;
 					lastEvent = { type: "revised", withDefault: op === "revise-default" };
+					promised = op === "revise-default" ? ctx.clock.at + vetoMin * MINUTE : null;
 				}
 			} else if (op === "view-newest" || op === "view-old") {
 				const rev = op === "view-newest" ? newest : Math.max(1, newest - 1);
@@ -111,6 +114,7 @@ test("over random sequences the Review proceed time follows the shown-default in
 				assert.equal(res.body.proceedAt, stored, `seed ${seed} step ${step}: a view reports the stored time only`);
 				const offers = defaultActive && !stored && rev === newest;
 				assert.equal(res.body.offer !== null, offers, `seed ${seed} step ${step}: an offer only for an unshown newest default`);
+				if (offers) assert.equal(res.body.offer, new Date(Math.max(ctx.clock.at + vetoMin * MINUTE, promised)).toISOString(), `seed ${seed} step ${step}: the offer is never earlier than the push promise`);
 			} else if (op === "confirm-page" || op === "confirm-old" || op === "confirm-display") {
 				const rev = op === "confirm-old" ? Math.max(1, newest - 1) : newest;
 				const source = op === "confirm-display" ? "display" : "page";
@@ -121,8 +125,8 @@ test("over random sequences the Review proceed time follows the shown-default in
 					counts.accepted += 1;
 					if (!shown || shown.rev < newest) {
 						const policy = { ...DEFAULT_POLICY, nudge: { ...DEFAULT_POLICY.nudge, vetoMin } };
-						const ms = source === "display" ? proceedTime(ctx.clock.at, { policy, routine: null }).proceedAt : ctx.clock.at + vetoMin * MINUTE;
-						shown = { rev: newest, proceedAt: new Date(ms).toISOString() };
+						const rule = source === "display" ? proceedTime(ctx.clock.at, { policy, routine: null }).proceedAt : ctx.clock.at + vetoMin * MINUTE;
+						shown = { rev: newest, proceedAt: new Date(Math.max(rule, promised)).toISOString() };
 					}
 					assert.equal(res.body.proceedAt, shown.proceedAt, `seed ${seed} step ${step}: the first confirmation wins`);
 				} else counts.refused += 1;

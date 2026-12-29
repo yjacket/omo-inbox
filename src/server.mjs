@@ -555,6 +555,12 @@ export function createServer({
 	}
 
 	// When a shown Review default may proceed: a page confirmation counts at once, a phone display from the end of quiet hours (README "Board wake").
+	// The latest of the given ISO times; values that are not times are skipped.
+	function laterIso(...values) {
+		const times = values.map((value) => (typeof value === "string" ? Date.parse(value) : Number.NaN)).filter(Number.isFinite);
+		return new Date(Math.max(...times)).toISOString();
+	}
+
 	// Fixed when the default is shown and stored with it, so a later policy change never moves it.
 	function proceedAtFor(atMs, source) {
 		const policy = loadPolicy(readJson(orgFiles.policy, {}));
@@ -1821,7 +1827,7 @@ export function createServer({
 				const rev = store.get(id).summary.rev;
 				const known = shownDefault ? views.shown(id) : null;
 				const proceedAt = known && known.rev === rev ? known.proceedAt : null;
-				const offer = shownDefault && !proceedAt && body.rev === rev ? proceedAtFor(nowMs(), "page") : null;
+				const offer = shownDefault && !proceedAt && body.rev === rev ? laterIso(proceedAtFor(nowMs(), "page"), views.promised(id, rev)) : null;
 				return sendJson(res, 200, { ok: true, proceedAt, offer });
 			}
 			if (action === "shown") {
@@ -1832,9 +1838,7 @@ export function createServer({
 				const source = body.source === "page" ? "page" : "display";
 				const at = nowMs();
 				// Never earlier than the time the owner was shown: the line the page drew, or the time the notification promised.
-				const shownMs = typeof body.proceedAt === "string" ? Date.parse(body.proceedAt) : Number.NaN;
-				const ruleMs = Date.parse(proceedAtFor(at, source));
-				const proceedAt = new Date(Number.isFinite(shownMs) ? Math.max(shownMs, ruleMs) : ruleMs).toISOString();
+				const proceedAt = laterIso(proceedAtFor(at, source), typeof body.proceedAt === "string" ? body.proceedAt : null, views.promised(id, body.rev));
 				const shown = views.markShown(id, body.rev, new Date(at).toISOString(), source, proceedAt);
 				return sendJson(res, 200, { ok: true, proceedAt: shown.proceedAt });
 			}
@@ -1936,7 +1940,10 @@ export function createServer({
 			: note || where(summary);
 		const payload = proposalMessage(title, bodyText, summary.id);
 		// The display receipt sends the promised time back, so the stored proceed time is never earlier than this push said.
-		if (defaultText) payload.shown = { proposalId: summary.id, rev: summary.rev, proceedAt: new Date(promisedMs).toISOString() };
+		if (defaultText) {
+			payload.shown = { proposalId: summary.id, rev: summary.rev, proceedAt: new Date(promisedMs).toISOString() };
+			views.markPromised(summary.id, summary.rev, payload.shown.proceedAt);
+		}
 		notifyLater(payload);
 		boardItem(summary, `수정본 ${summary.rev}`, note);
 	}
