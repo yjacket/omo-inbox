@@ -1745,8 +1745,15 @@
 		}
 		if (document.visibilityState !== "visible") return;
 		try {
+			const before = state.latest;
 			const data = await api(`/api/p/${encodeURIComponent(id)}?since=${state.lastSeq}`);
 			const fresh = absorb(data);
+			state.default = data.default ?? null;
+			if (state.latest !== before) {
+				// A newer revision: its page view is told again, and the old revision's line goes until that answer comes.
+				showDefaultLine(null);
+				markViewed();
+			}
 			if (fresh.length) applyFresh(fresh);
 			else renderHeader();
 			syncDraft(data.draft);
@@ -2235,17 +2242,27 @@
 	}
 
 	// Opening the Review is a view: the server keeps the newest one, which a follow-up reads as "viewed" (README "Follow-ups").
-	// Sent once per page load and never retried; a send that fails only leaves this view unrecorded.
+	// Sent once per revision the page absorbs, naming it; never retried, and a send that fails only leaves this view unrecorded.
 	function markViewed() {
-		fetch(`/api/p/${encodeURIComponent(id)}/viewed`, { method: "POST", headers: window.__vbSendHeaders || DEFAULT_HEADERS, body: "{}", keepalive: true })
+		const rev = state.latest;
+		fetch(`/api/p/${encodeURIComponent(id)}/viewed`, { method: "POST", headers: window.__vbSendHeaders || DEFAULT_HEADERS, body: JSON.stringify({ rev }), keepalive: true })
 			.then((res) => res.json())
 			.then((result) => {
-				if (result.proceedAt && state.default?.text) {
-					el.defaultLine.textContent = `답이 없으면 ${localTime(result.proceedAt)}에 ${state.default.text}로 진행해요.`;
-					el.defaultLine.hidden = false;
-				}
+				// An answer for a revision the page has moved past says nothing about the one on screen.
+				if (rev === state.latest) showDefaultLine(result.proceedAt);
 			})
 			.catch((error) => console.error("viewed", error));
+	}
+
+	// The proceed line for the newest revision's default; hidden and cleared when there is no proceed time or no default.
+	function showDefaultLine(proceedAt) {
+		if (proceedAt && state.default?.text) {
+			el.defaultLine.textContent = `답이 없으면 ${localTime(proceedAt)}에 ${state.default.text}로 진행해요.`;
+			el.defaultLine.hidden = false;
+		} else {
+			el.defaultLine.textContent = "";
+			el.defaultLine.hidden = true;
+		}
 	}
 
 	async function init() {
@@ -2261,9 +2278,9 @@
 			showLoadError(error.status === 404 ? "Review를 찾을 수 없습니다." : "Review를 불러오지 못했습니다.");
 			return;
 		}
-		markViewed();
 		state.default = data.default ?? null;
 		absorb(data);
+		markViewed();
 		state.closed = data.summary.status === "closed";
 		const closedEvent = state.events.find((ev) => ev.type === "closed");
 		state.outcome = closedEvent ? closedEvent.summary ?? null : data.summary.outcome;
