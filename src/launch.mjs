@@ -186,7 +186,7 @@ export function claimStart(home, { pid = process.pid, now = Date.now, isAlive = 
 		if (holder) return holder;
 		if (seen) dropStale(home, seen.text);
 	}
-	return startingServer(home, { now, isAlive });
+	return trustBound ? startingServer(home, { now, isAlive }) : holderOf(readStartLock(home), home, now, isAlive);
 }
 
 /**

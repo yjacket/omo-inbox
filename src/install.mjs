@@ -255,13 +255,57 @@ async function healthOk(fetchImpl, port, probeMs = PROBE_MS) {
 	}
 }
 
+/**
+ * Wait until `check(msLeft)` is true: no check starts at or after `timeoutMs`, and a check that ends after it does not
+ * count (#71 review). `msLeft` bounds the requests a check makes.
+ */
 async function waitUntil(check, { timeoutMs, now, sleep }) {
 	const start = now();
 	for (;;) {
-		if (await check()) return true;
-		if (now() - start >= timeoutMs) return false;
+		const left = timeoutMs - (now() - start);
+		if (left <= 0) return false;
+		if (await check(left)) return now() - start <= timeoutMs;
 		await sleep(POLL_MS);
 	}
+}
+
+/**
+ * What holds the configured port, from one health request bounded by `ms`: "inbox" (health answers), "busy" (an
+ * omo-inbox 503 while it starts or shuts down, or no answer while the port accepts a connection), "foreign" (any other
+ * HTTP answer), or "free" (nothing accepts a connection).
+ */
+async function probeServer(fetchImpl, portOpen, port, ms) {
+	let response;
+	try {
+		response = await fetchImpl(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(Math.max(1, ms)) });
+	} catch {
+		return (await portOpen(port)) ? "busy" : "free";
+	}
+	if (response?.ok) return "inbox";
+	if (response?.status === 503) {
+		const body = await Promise.resolve()
+			.then(() => response.json())
+			.catch(() => null);
+		if (body?.error === "starting" || body?.error === "closing") return "busy";
+	}
+	return "foreign";
+}
+
+/** Ask the server on `port` to shut down and wait, up to 30 s in all, until nothing holds the port. */
+async function stopServer({ fetchImpl, portOpen, port, now, sleep, probeMs }) {
+	const start = now();
+	try {
+		await fetchImpl(`http://127.0.0.1:${port}/api/shutdown`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-inbox": "1" },
+			body: "{}",
+			signal: AbortSignal.timeout(Math.min(probeMs, STOP_TIMEOUT_MS)),
+		});
+	} catch {
+		// the wait below is the source of truth
+	}
+	const check = async (left) => (await probeServer(fetchImpl, portOpen, port, Math.min(probeMs, left))) === "free";
+	return waitUntil(check, { timeoutMs: STOP_TIMEOUT_MS - (now() - start), now, sleep });
 }
 
 function fileSize(file) {
@@ -407,32 +451,20 @@ export async function install(opts = {}) {
 
 	// 0. stop - a running server must not serve a half-copied app. A busy server, or one still reading its threads, holds
 	// the port without answering health in time (#71): it is waited for and stopped like any other, never left serving the
-	// old app beside a copy started below. Stopped means the port is free as well.
+	// old app beside a copy started below. Stopped means the port is free as well. A port another program holds is left
+	// alone; the server started below then names it.
 	const port = readConfig(env).port;
-	let answers = await healthOk(fetchImpl, port, probeMs);
-	if (!answers && (await portOpen(port))) {
-		const answered = async () => {
-			answers = await healthOk(fetchImpl, port, probeMs);
-			return answers || !(await portOpen(port));
-		};
-		await waitUntil(answered, { timeoutMs: SERVER_TIMEOUT_MS, now, sleep });
-		if (!answers && (await portOpen(port))) {
-			lines.push(`stop: ${fail(`port ${port} is held but does not answer`)}`);
-			return { ok, lines, appUnchanged: true };
-		}
+	let found = "busy";
+	const answered = async (left) => {
+		found = await probeServer(fetchImpl, portOpen, port, Math.min(probeMs, left));
+		return found !== "busy";
+	};
+	if (!(await waitUntil(answered, { timeoutMs: SERVER_TIMEOUT_MS, now, sleep }))) {
+		lines.push(`stop: ${fail(`port ${port} is held but does not answer`)}`);
+		return { ok, lines, appUnchanged: true };
 	}
-	if (answers) {
-		try {
-			await fetchImpl(`http://127.0.0.1:${port}/api/shutdown`, {
-				method: "POST",
-				headers: { "content-type": "application/json", "x-inbox": "1" },
-				body: "{}",
-				signal: AbortSignal.timeout(probeMs),
-			});
-		} catch {
-			// the wait below is the source of truth
-		}
-		const down = await waitUntil(async () => !(await healthOk(fetchImpl, port, probeMs)) && !(await portOpen(port)), { timeoutMs: STOP_TIMEOUT_MS, now, sleep });
+	if (found === "inbox") {
+		const down = await stopServer({ fetchImpl, portOpen, port, now, sleep, probeMs });
 		lines.push(`stop: ${down ? "stopped" : fail("server did not stop")}`);
 		// a live server still holds <home>/app open - copying over it only produces EPERM noise.
 		if (!down) return { ok, lines, appUnchanged: true };
@@ -598,21 +630,14 @@ export async function uninstall(opts = {}) {
 	};
 	const cfg = readConfig(env);
 
-	// A server that answers 503 while it shuts down, or is busy, still holds the port: it is stopped like one that answers,
-	// so its app is not removed under it (#71 review).
-	if ((await healthOk(fetchImpl, cfg.port, probeMs)) || (await portOpen(cfg.port))) {
-		try {
-			await fetchImpl(`http://127.0.0.1:${cfg.port}/api/shutdown`, {
-				method: "POST",
-				headers: { "content-type": "application/json", "x-inbox": "1" },
-				body: "{}",
-				signal: AbortSignal.timeout(probeMs),
-			});
-		} catch {
-			// the wait below is the source of truth
-		}
-		const down = await waitUntil(async () => !(await healthOk(fetchImpl, cfg.port, probeMs)) && !(await portOpen(cfg.port)), { timeoutMs: STOP_TIMEOUT_MS, now, sleep });
+	// A server that answers 503 while it shuts down, or is busy, still holds the port: it is stopped like one that answers.
+	// One that does not stop in time keeps everything, so its app is never removed under it (#71 review). A port another
+	// program holds means no omo-inbox server runs.
+	const found = await probeServer(fetchImpl, portOpen, cfg.port, probeMs);
+	if (found === "inbox" || found === "busy") {
+		const down = await stopServer({ fetchImpl, portOpen, port: cfg.port, now, sleep, probeMs });
 		lines.push(`server: ${down ? "stopped" : fail("server did not stop")}`);
+		if (!down) return { ok, lines };
 	} else {
 		lines.push("server: not-running");
 	}

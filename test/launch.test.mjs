@@ -220,6 +220,19 @@ test("a server-bound.json whose port is free holds no launch back, even while it
 		const fake = fakeSpawn(() => ({ pid: 999 }));
 		assert.deepEqual(await launchServer({ env, platform: "linux", spawnImpl: fake.impl }), { via: "spawn", pid: 999 });
 		assert.equal(fake.calls.length, 1);
+		// also when a stale start lock cannot be moved aside and the launch falls back to reading who is starting
+		fs.writeFileSync(path.join(tmp.home, START_LOCK), JSON.stringify({ pid: process.pid, startedMs: Date.now() - 11 * 60_000 }));
+		const { renameSync } = fs;
+		fs.renameSync = (from, to) => {
+			if (String(to).endsWith(".stale")) throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+			return renameSync(from, to);
+		};
+		try {
+			assert.deepEqual(await launchServer({ env, platform: "linux", spawnImpl: fake.impl }), { via: "spawn", pid: 999 });
+		} finally {
+			fs.renameSync = renameSync;
+		}
+		assert.equal(fake.calls.length, 2);
 	} finally {
 		tmp.cleanup();
 	}

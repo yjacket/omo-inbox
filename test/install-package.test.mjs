@@ -60,7 +60,12 @@ test("a package setup that stops before it copies the app keeps the installed sh
 		fs.writeFileSync(path.join(s.home, "app", "source.json"), JSON.stringify(old));
 		let held = true;
 		let clock = 0;
-		const opts = { ...s.opts, fromPackage: true, portAccepts: async () => held, now: () => (clock += 10_000) };
+		// the old server holds the port without answering until it is gone
+		const fetch = async (url, init) => {
+			if (held) throw new Error("timeout");
+			return s.opts.fetch(url, init);
+		};
+		const opts = { ...s.opts, fetch, fromPackage: true, portAccepts: async () => held, now: () => (clock += 10_000) };
 		const first = await install(opts);
 		assert.equal(first.ok, false);
 		assert.deepEqual(first.lines, ["stop: failed:port 4387 is held but does not answer"]);
