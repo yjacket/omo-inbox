@@ -332,7 +332,7 @@ test("a new server that exits names its server.log reason and the previous app i
 		let nextPid = 500;
 		const spawn = (cmd, args) => {
 			const pid = nextPid++;
-			if (fs.readFileSync(args.at(-1), "utf8") === oldServer) {
+			if (fs.readFileSync(args.find((arg) => arg.endsWith("server.mjs")), "utf8") === oldServer) {
 				alive.add(pid);
 				s.fetch.state.healthy = true;
 			} else {

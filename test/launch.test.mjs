@@ -48,7 +48,7 @@ test("an OMO_INBOX_ env key keeps the plain detached spawn with the server node 
 		assert.equal(fake.calls.length, 1);
 		const [call] = fake.calls;
 		assert.equal(call.cmd, process.execPath);
-		assert.deepEqual(call.args, [...SERVER_NODE_ARGS, path.join(tmp.home, "app", "src", "server.mjs")]);
+		assert.deepEqual(call.args, [...SERVER_NODE_ARGS, path.join(tmp.home, "app", "src", "server.mjs"), "--launched-by", String(process.pid)]);
 		assert.equal(call.options.detached, true);
 		assert.equal(call.options.stdio, "ignore");
 		assert.equal(call.options.windowsHide, true);
@@ -75,7 +75,7 @@ test("win32 without INBOX_/OMO_INBOX_ env creates the process through WMI", asyn
 		assert.match(call.args[3], /Win32_Process/);
 		assert.match(call.options.env.INBOX_LAUNCH_CMD, /--max-semi-space-size=1/);
 		assert.match(call.options.env.INBOX_LAUNCH_CMD, /--max-old-space-size=1024/);
-		assert.match(call.options.env.INBOX_LAUNCH_CMD, /server\.mjs/);
+		assert.match(call.options.env.INBOX_LAUNCH_CMD, new RegExp(`server\\.mjs"? --launched-by ${process.pid}$`));
 		assert.equal(call.options.env.INBOX_LAUNCH_CWD, tmp.home);
 	} finally {
 		tmp.cleanup();
@@ -138,7 +138,7 @@ test("a non-win32 platform uses the plain spawn without powershell", async () =>
 		assert.equal(result.via, "spawn");
 		assert.equal(fake.calls.length, 1);
 		assert.equal(fake.calls[0].cmd, process.execPath);
-		assert.deepEqual(fake.calls[0].args, [...SERVER_NODE_ARGS, script]);
+		assert.deepEqual(fake.calls[0].args, [...SERVER_NODE_ARGS, script, "--launched-by", String(process.pid)]);
 	} finally {
 		tmp.cleanup();
 	}

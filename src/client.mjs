@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { homeDir, readConfig } from "./paths.mjs";
-import { launchServer } from "./launch.mjs";
+import { launchServer, portAccepts } from "./launch.mjs";
 
 const NAME = "omo-inbox";
 const HEALTH_TIMEOUT_MS = 1500;
@@ -73,7 +73,12 @@ function foreign(env) {
 }
 
 async function start(env, version) {
-	await launchServer({ env });
+	// A server that holds the port but did not answer health in time is busy, not gone, and a second one could not
+	// bind the port anyway (#69): wait for its health instead.
+	const base = new URL(baseUrl(env));
+	const port = Number(base.port) || (base.protocol === "https:" ? 443 : 80);
+	if (await portAccepts(port, { host: base.hostname })) process.stderr.write(`port ${port} is held but does not answer; not starting another server\n`);
+	else await launchServer({ env });
 	const waitMs = Number(env.INBOX_ENSURE_POLL_MS) || 500;
 	for (let attempt = 0; attempt < ENSURE_ATTEMPTS; attempt++) {
 		await sleep(waitMs);

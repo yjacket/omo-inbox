@@ -2,6 +2,8 @@
 // Run: node --test test/extension.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fsp from "node:fs/promises";
 import net from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -447,7 +449,7 @@ test("a spawn 'error' is logged, never thrown into senpi", async () => {
 		fsOverrides: {
 			appendFile: async (file, text) => {
 				await fsp.appendFile(file, text);
-				if (String(text).includes("ensure:")) seen();
+				if (String(text).includes("ensure: spawn node ENOENT")) seen();
 			},
 		},
 	});
@@ -515,6 +517,7 @@ test("an unreachable server shows Inbox 서버 꺼짐 and starts the CLI at most
 	assert.match(spawned.args[0], /app[\\/]bin[\\/]inbox\.mjs$/);
 	assert.deepEqual(spawned.args.slice(1), ["server", "start"]);
 	assert.deepEqual(spawned.opts, { detached: true, stdio: "ignore", windowsHide: true });
+	assert.match(readFileSync(path.join(s.home, "logs", "extension.log"), "utf8"), /ensure: no server answers or is starting; running inbox server start/);
 	await s.tick(30000);
 	assert.equal(s.spawned.length, 1, "still inside the 120 s window");
 	s.advance(120000);
@@ -539,6 +542,27 @@ test("a timed-out server whose server.json pid is alive and whose port accepts c
 		assert.equal(s.spawned.length, 0);
 		assert.deepEqual(s.statuses.at(-1), ["omo-inbox", "Inbox 서버 꺼짐"]);
 		assert.match(readFileSync(path.join(s.home, "logs", "extension.log"), "utf8"), new RegExp(`ensure: server pid ${process.pid} still holds port ${listener.port}`));
+	} finally {
+		s.cleanup();
+		await listener.close();
+	}
+});
+
+// #69: whatever holds the port server.json names, a second server could not bind it.
+test("a timed-out server is not started again while its port accepts connections, even when the pid server.json names is gone", async () => {
+	const listener = await portServer();
+	const gone = spawn(process.execPath, ["-e", ""], { stdio: "ignore", windowsHide: true });
+	await once(gone, "exit");
+	assert.throws(() => process.kill(gone.pid, 0), "the pid server.json names is gone");
+	const s = setup({ fetchThrows: true });
+	try {
+		writeFileSync(path.join(s.home, "server.json"), JSON.stringify({ v: 1, name: "omo-inbox", port: listener.port, pid: gone.pid }));
+		await s.pi.emit("session_start", s.ctx);
+		assert.equal(s.spawned.length, 0);
+		assert.match(
+			readFileSync(path.join(s.home, "logs", "extension.log"), "utf8"),
+			new RegExp(`ensure: port ${listener.port} still accepts connections \\(server pid ${gone.pid} is gone\\); not starting another`),
+		);
 	} finally {
 		s.cleanup();
 		await listener.close();

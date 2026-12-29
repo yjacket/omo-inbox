@@ -146,7 +146,7 @@ test("a package setup whose new server dies keeps the restored app's source.json
 			fromPackage: true,
 			fetch: async (url) => ({ ok: url.endsWith("/api/health") ? up : true }),
 			// only the old app's server comes up
-			runners: { ...s.opts.runners, spawn: (cmd, args) => { up = fs.readFileSync(args.at(-1), "utf8") === "old\n"; return { pid: 77, unref() {} }; } },
+			runners: { ...s.opts.runners, spawn: (cmd, args) => { up = fs.readFileSync(args.find((arg) => arg.endsWith("server.mjs")), "utf8") === "old\n"; return { pid: 77, unref() {} }; } },
 			isAlive: () => up,
 		});
 		assert.equal(result.ok, false);

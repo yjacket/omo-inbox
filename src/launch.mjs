@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { withoutLiveSessionEnv } from "./org-launch.mjs";
 import { homeDir } from "./paths.mjs";
@@ -14,6 +15,24 @@ export const START_LOCK = "server-start.lock";
 export const START_LOCK_MS = 10 * 60_000;
 // A lock with no readable owner this young is another launcher between creating and writing it.
 const START_LOCK_WRITE_MS = 10_000;
+const PORT_PROBE_MS = 1000;
+
+/**
+ * Whether something listens on `host:port`. The OS accepts the connection even while a server's event loop is busy,
+ * so a slow server counts; a refusal or no answer within `timeoutMs` (Windows takes about 2 s to refuse) does not.
+ */
+export function portAccepts(port, { host = "127.0.0.1", timeoutMs = PORT_PROBE_MS } = {}) {
+	return new Promise((resolve) => {
+		const socket = net.connect({ host, port });
+		const done = (open) => {
+			socket.destroy();
+			resolve(open);
+		};
+		socket.setTimeout(timeoutMs, () => done(false));
+		socket.once("connect", () => done(true));
+		socket.once("error", () => done(false));
+	});
+}
 
 export function pidAlive(pid) {
 	try {
@@ -82,10 +101,12 @@ function dropStale(home, staleText) {
 
 /**
  * Take the start lock for `pid`, or return the server that is already starting. A lock whose pid is gone,
- * that is older than 10 minutes, or whose server already listens is stale and taken over. A stale lock that
- * cannot be moved aside after three tries does not hold the start back (null, as if taken).
+ * that is older than 10 minutes, or whose server already listens is stale and taken over. A server passes `adopt`:
+ * its own pid and its launcher's. A live lock that names one of them is its own and is rewritten to `pid`, keeping
+ * its start time; a launcher passes none, so a lock its own earlier launch holds still holds it back. A stale lock that cannot be moved aside after three tries does not hold the start back (null, as
+ * if taken).
  */
-export function claimStart(home, { pid = process.pid, now = Date.now, isAlive = pidAlive } = {}) {
+export function claimStart(home, { pid = process.pid, now = Date.now, isAlive = pidAlive, adopt = [] } = {}) {
 	const file = path.join(home, START_LOCK);
 	fs.mkdirSync(home, { recursive: true });
 	for (let attempt = 0; attempt < 3; attempt++) {
@@ -102,7 +123,11 @@ export function claimStart(home, { pid = process.pid, now = Date.now, isAlive = 
 		}
 		const seen = readStartLock(home);
 		const holder = holderOf(seen, home, now, isAlive);
-		if (holder) return holder;
+		if (holder && !adopt.includes(holder.pid)) return holder;
+		if (holder) {
+			if (holder.pid !== pid) fs.writeFileSync(file, JSON.stringify({ pid, startedMs: holder.startedMs }));
+			return null;
+		}
 		if (seen) dropStale(home, seen.text);
 	}
 	return startingServer(home, { now, isAlive });
@@ -119,6 +144,11 @@ function handOver(home, from, to) {
 	} catch {
 		// a lock that is gone or unreadable is judged by its readers
 	}
+}
+
+/** Remove the start lock when it names one of `pids` (a server leaving before it listens, or its launcher). */
+export function releaseStart(home, pids) {
+	for (const pid of pids) handOver(home, pid, null);
 }
 
 const WMI_TIMEOUT_MS = 30_000;
@@ -185,7 +215,8 @@ export function launchServer({ env: given = process.env, script = path.join(home
 function launchUnlocked({ given, script, execPath, platform, spawnImpl, home }) {
 	// A server started from inside a live organization session must not inherit that session's own variables.
 	const env = withoutLiveSessionEnv(given);
-	const args = [...SERVER_NODE_ARGS, script];
+	// the server takes this launcher's start lock over as its own (claimStart's adopt)
+	const args = [...SERVER_NODE_ARGS, script, "--launched-by", String(process.pid)];
 	const resolveNode = () => (isNodeExe(execPath) ? execPath : findNode(env, platform));
 	const spawnChild = (node, wmiError) => {
 		const child = spawnImpl(node, args, { detached: true, stdio: "ignore", windowsHide: true, cwd: home, env });

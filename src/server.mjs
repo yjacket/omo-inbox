@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
+import net from "node:net";
 import v8 from "node:v8";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -22,7 +23,7 @@ import { createOrgRuntime } from "./org-http.mjs";
 import { computeNext, finalText, planSlugOf, validateProviderActions } from "./next.mjs";
 import { probeFacts } from "./facts.mjs";
 import { buildBrief } from "./brief.mjs";
-import { claimStart, pidAlive } from "./launch.mjs";
+import { claimStart, pidAlive, releaseStart } from "./launch.mjs";
 
 const BODY_LIMIT = 30 * 1024 * 1024;
 const URL_LIMIT = 30000;
@@ -2006,22 +2007,63 @@ export function notePreviousEnd({ home, logsDir, isAlive = pidAlive }) {
 	appendLog(logsDir, `server pid ${last.pid} (listening since ${last.started ?? "?"}) ended without a line: killed, or crashed outside JavaScript`);
 }
 
+/** The pid after `--launched-by`: the launcher that took the start lock for this server (src/launch.mjs). */
+function launcherOf(argv) {
+	const at = argv.indexOf("--launched-by");
+	const pid = at >= 0 ? Number(argv[at + 1]) : Number.NaN;
+	return Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+
+/** Whether this process could listen on `port` now: a bind that fails with EADDRINUSE means another holds it. */
+function portFree(port, host) {
+	return new Promise((resolve) => {
+		const probe = net.createServer();
+		probe.once("error", (error) => resolve(error.code !== "EADDRINUSE"));
+		probe.listen(port, host, () => probe.close(() => resolve(true)));
+	});
+}
+
+/** Who holds `port`, as the exit code and the log line of a copy that leaves because of it. */
+async function holderOfPort(home, port) {
+	let listening = null;
+	try {
+		listening = JSON.parse(fs.readFileSync(path.join(home, "server.json"), "utf8").replace(/^\uFEFF/, ""));
+	} catch {
+		// no server.json: ask the port itself
+	}
+	if (Number.isInteger(listening?.pid) && listening.pid !== process.pid && listening.port === port && pidAlive(listening.pid)) {
+		return [0, `port ${port} is held by server pid ${listening.pid}; this copy exits`];
+	}
+	if (await probeHealth(port)) return [0, `port ${port} already answers as omo-inbox; this copy exits`];
+	return [3, `port ${port} is held by another process`];
+}
+
 async function main() {
 	const l = layout();
 	armDeathLog(l.logs);
 	notePreviousEnd({ home: l.home, logsDir: l.logs });
 	appendLog(l.logs, `server pid ${process.pid} starting (node ${process.version}, ${heapLine()})`);
-	// A server started without a launcher (the Run value at login) holds the start lock itself while it loads.
-	try {
-		claimStart(l.home);
-	} catch (error) {
-		appendLog(l.logs, `start lock: ${error && error.message}`);
-	}
 	// A bug outside a request or timer must still leave a log line. Keep serving.
 	process.on("uncaughtException", (error) => appendLog(l.logs, `uncaught exception: ${error && error.stack ? error.stack : error}`));
 	process.on("unhandledRejection", (error) => appendLog(l.logs, `unhandled rejection: ${error && error.stack ? error.stack : error}`));
 	const config = readConfig();
 	const wanted = config.port ?? 4387;
+	const ours = [process.pid, launcherOf(process.argv)].filter((pid) => pid !== null);
+	const leave = (code, line) => {
+		appendLog(l.logs, line);
+		releaseStart(l.home, ours);
+		process.exit(code);
+	};
+	// #69: a copy that cannot be the server leaves before it reads a single thread, not minutes later at listen.
+	// The start lock first, so this check never binds the port while a server that holds the lock listens on it.
+	// A server started without a launcher (the Run value at login) holds the lock itself while it loads.
+	try {
+		const holder = claimStart(l.home, { adopt: ours });
+		if (holder) return leave(0, `server pid ${holder.pid ?? "?"} is starting; this copy exits`);
+	} catch (error) {
+		appendLog(l.logs, `start lock: ${error && error.message}`);
+	}
+	if (!(await portFree(wanted, "127.0.0.1"))) return leave(...(await holderOfPort(l.home, wanted)));
 	const server = createServer({
 		home: l.home,
 		webDir: path.join(REPO_ROOT, "web"),
@@ -2034,16 +2076,8 @@ async function main() {
 		const orphan = createOrphanWatch({ home: l.home, graceMs: Number(process.env.INBOX_ORPHAN_GRACE_MS) || 20 * 60_000 });
 		setInterval(() => orphan.tick(), 60_000).unref();
 	} catch (error) {
-		if (error && error.code === "EADDRINUSE") {
-			if (await probeHealth(wanted)) {
-				appendLog(l.logs, `port ${wanted} already answers as omo-inbox; this copy exits`);
-				process.exit(0);
-			}
-			appendLog(l.logs, `port ${wanted} is held by another process`);
-			process.exit(3);
-		}
-		appendLog(l.logs, `listen failed: ${error && error.message}`);
-		process.exit(1);
+		if (error && error.code === "EADDRINUSE") return leave(...(await holderOfPort(l.home, wanted)));
+		leave(1, `listen failed: ${error && error.message}`);
 	}
 }
 
