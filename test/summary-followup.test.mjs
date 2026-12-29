@@ -41,16 +41,16 @@ function profileLines(user) {
 	return out;
 }
 
-test("buildFollowupRequest sends every owner preference up to 100, each clipped to 160 characters", () => {
+test("buildFollowupRequest sends every owner preference up to 200, each clipped to 160 characters", () => {
 	const real = Array.from({ length: 60 }, (_, i) => `선호 ${i} ${"가".repeat(200)}`);
 	const all = profileLines(buildFollowupRequest(ITEM, THREAD, { contractText: CONTRACT, profile: real, reason: REASON }).user);
 	assert.equal(all.length, 60);
 	assert.ok(all[55].startsWith("- 선호 55 "), "a preference past the 40th still reaches the model");
 	for (const line of all) assert.ok(line.length <= 2 + 160, `line too long: ${line.length}`);
-	const huge = Array.from({ length: 130 }, (_, i) => `선호 ${i}`);
+	const huge = Array.from({ length: 230 }, (_, i) => `선호 ${i}`);
 	const capped = profileLines(buildFollowupRequest(ITEM, THREAD, { contractText: CONTRACT, profile: huge, reason: REASON }).user);
-	assert.equal(capped.length, 100);
-	assert.ok(!capped.some((line) => line.startsWith("- 선호 100")));
+	assert.equal(capped.length, 200);
+	assert.ok(!capped.some((line) => line.startsWith("- 선호 200")));
 });
 
 test("buildFollowupRequest returns the followup purpose with the summary base user and the reason line", () => {

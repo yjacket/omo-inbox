@@ -716,7 +716,7 @@ export function finalizeLine(text) {
 const FOLLOWUP_SCHEMA_ADDITION = [
 	'추가 필드: "conflict": 권장안이 오너 선호 중 어느 항목을 해치면 그 항목과 이유를 한 문장(120자 이하), 없으면 null. "alternative": 그 선호를 해치지 않는 대안 한 문장(120자 이하), 없으면 null.',
 ].join("\n");
-const PROFILE_MAX = 100;
+const PROFILE_MAX = 200;
 const PROFILE_ITEM = 160;
 
 /** Follow-up request: the summary request plus the rewrite contract, owner profile and the reason for rewriting. */
