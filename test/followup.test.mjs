@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { DEFAULT_POLICY } from "../src/org/policy.mjs";
 import {
 	ASK_BACK_RE, DISAGREE_RE, chooseForm, contract, countToday, decide, guess,
-	autonomyAllowed, ownerLatency, proceedTime, questionExpiry, reasonLine, signalsFor, why,
+	autonomyAllowed, OWNER_ONLY_RE, ownerLatency, proceedTime, questionExpiry, reasonLine, signalsFor, why,
 } from "../src/followup.mjs";
 
 const MINUTE = 60000;
@@ -230,9 +230,8 @@ test("money amounts and purchase wording are refused across generated formats", 
 		const [currency, type] = pick(currencies);
 		const token = type === "code" && random() < 0.5 ? currency.toUpperCase() : currency;
 		const before = random() < 0.5;
-		const text = type === "sign" || type === "code"
-			? before ? `${token}${spacing()}${value}` : `${value}${spacing()}${token}`
-			: before ? `${token}${spacing()}${value}` : `${value}${spacing()}${token}`;
+		// Signs and codes go before or after a number; currency words only after it, as they are written.
+		const text = (type === "sign" || type === "code") && before ? `${token}${spacing()}${value}` : `${value}${spacing()}${token}`;
 		assert.equal(autonomyAllowed({ kind: "plain", text: sentence(text) }), false, text);
 	}
 	for (const text of [
@@ -243,7 +242,17 @@ test("money amounts and purchase wording are refused across generated formats", 
 	for (const text of [
 		"README 3단계로 나누기", "2026년 문구 고치기", "숫자 표기 없이 제목 2줄로",
 		"테스트 5개 추가", "1280px 화면 정리", "v2 레이아웃 문구", "README 문구를 짧게 고치기",
+		"README에 모바일 지원 2줄 추가", "로그 1만 줄 요약하기", "사원 목록 정리", "조원 명단 정리", "원인 3가지 쓰기",
+		"지원 10개 언어", "1만 건 테스트", "원문 보기 2곳 고치기", "회원 3명 화면",
 	]) assert.equal(autonomyAllowed({ kind: "plain", text }), true, text);
+	// Amounts written with Korean numerals.
+	for (const text of ["광고에 만 원 쓰기", "광고에 십만 원 쓰기", "광고에 5백 원 쓰기", "오천원 쓰기", "삼억 원", "백만원 예산", "3억 5천만 원", "천 원짜리", "이십만 원"]) {
+		assert.equal(autonomyAllowed({ kind: "plain", text }), false, text);
+	}
+	// A long number with no currency is judged quickly.
+	const started = performance.now();
+	assert.equal(OWNER_ONLY_RE.test(`${"1 2,3.".repeat(2000)}x`), false);
+	assert.ok(performance.now() - started < 200);
 });
 
 test("a default posted in quiet hours counts as shown when they end and proceeds vetoMin after that", () => {

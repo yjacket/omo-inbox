@@ -149,7 +149,19 @@ export function decide(target, ctx) {
 export const AGENT_KINDS = ["plain"];
 
 // Wording of decisions only the owner makes (README "Board wake"); a match keeps a default from proceeding.
-export const OWNER_ONLY_RE = new RegExp(/\b(?:merge|deploy|release|tag|version|payment|pay|purchase|billing|cost|price|account|password|credential|token|secret|permission|firewall|delete|remove|wipe|reset|restart|reboot|shutdown|publish|spend|transfer|refund|invoice|buy|order|subscribe|subscription|upgrade plan|top up|top-up|recharge|charge|dollar|dollars|buck|bucks|euro|euros|yen|won|pound|pounds|usd|krw|eur|jpy|gbp|cny)\b|force[- ]push|(?:(?:[$₩€£¥]\s*)?\d[\d,.]*(?:\s+\d[\d,.]*)*(?:\s*[천만억조])?\s*(?:[$₩€£¥]|원|달러|불|엔|유로|위안|usd|krw|eur|jpy|gbp|cny|dollars?|bucks?|euros?|yen|won|pounds?)|(?:[$₩€£¥]|원|달러|불|엔|유로|위안|usd|krw|eur|jpy|gbp|cny|dollars?|bucks?|euros?|yen|won|pounds?)\s*\d[\d,.]*(?:\s+\d[\d,.]*)*(?:\s*[천만억조])?)|(?:\d[\d,.]*(?:\s+\d[\d,.]*)*\s*[천만억조])|머지|배포|릴리스|릴리즈|태그|버전|결제|결재|구매|구입|청구|과금|비용|요금|가격|계정|비밀번호|자격 증명|토큰|비밀|권한|방화벽|삭제|지우|제거|초기화|재시작|종료|강제 푸시|공개|지출|송금|이체|환불|계좌|입금|출금|구독|충전|주문|지불/i);
+// Money amounts (README "Board wake"): a sign or code before a number; a number (with Korean magnitudes) before a sign, code
+// or English word; a number with 억; and a number or Korean numeral (십 백 천 만 억) before a Korean currency word. Each part scans linearly.
+const MONEY_RE = new RegExp([
+	String.raw`(?:[$₩€£¥]|(?<![a-z])(?:usd|krw|eur|jpy|gbp|cny))\s*\d`,
+	String.raw`\d[\d,.]*(?:\s*[십백천만억조])*\s*(?:[$₩€£¥]|(?:usd|krw|eur|jpy|gbp|cny|dollars?|bucks?|euros?|yen|won|pounds?)(?![a-z]))`,
+	// Hundreds of millions are money even with no currency word; 만 and 천 alone count lines, cases and items too.
+	String.raw`(?:\d|[일이삼사오육칠팔구십백천])\s*억`,
+	String.raw`(?=원|달러|불|엔|유로|위안)(?<=(?:\d|[십백천만억])[\d,.\s십백천만억조일이삼사오육칠팔구]*)`,
+].join("|"), "i");
+
+const OWNER_WORDS_RE = /\b(?:merge|deploy|release|tag|version|payment|pay|purchase|billing|cost|price|account|password|credential|token|secret|permission|firewall|delete|remove|wipe|reset|restart|reboot|shutdown|publish|spend|transfer|refund|invoice|buy|order|subscribe|subscription|upgrade plan|top up|top-up|recharge|charge|dollar|dollars|buck|bucks|euro|euros|yen|won|pound|pounds|usd|krw|eur|jpy|gbp|cny)\b|force[- ]push|머지|배포|릴리스|릴리즈|태그|버전|결제|결재|구매|구입|청구|과금|비용|요금|가격|계정|비밀번호|자격 증명|토큰|비밀|권한|방화벽|삭제|지우|제거|초기화|재시작|종료|강제 푸시|공개|지출|송금|이체|환불|계좌|입금|출금|구독|충전|주문|지불/i;
+
+export const OWNER_ONLY_RE = new RegExp(`${OWNER_WORDS_RE.source}|${MONEY_RE.source}`, "i");
 
 /** A default may proceed without the owner only for a declared kind the policy leaves to agents, with no owner-only wording. */
 export function autonomyAllowed({ kind, text = "" } = {}, policy = DEFAULT_POLICY) {
