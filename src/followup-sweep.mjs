@@ -1,8 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { buildFollowupRequest } from "./summary.mjs";
-import { ASK_BACK_RE, DISAGREE_RE, contract, countToday, decide, ownerLatency } from "./followup.mjs";
-import { DEFAULT_POLICY, tzOffsetMin } from "./org/policy.mjs";
+import { ASK_BACK_RE, DISAGREE_RE, decide, ownerLatency } from "./followup.mjs";
+import { DEFAULT_POLICY } from "./org/policy.mjs";
 import { orgHome } from "./org/paths.mjs";
 
 const atMs = (value) => typeof value === "number" ? value : Date.parse(value);
@@ -25,7 +24,7 @@ function readLines(file) {
 
 export function createFollowupSweep({
 	home, threads, store, views, live = () => false, loadPolicy = () => DEFAULT_POLICY,
-	loadRoutine = () => null, loadProfile = () => [], nowMs = Date.now, orgHomeDir,
+	loadRoutine = () => null, nowMs = Date.now, orgHomeDir,
 } = {}) {
 	const ownerHome = orgHomeDir ?? orgHome(process.env, undefined, home);
 	const sharedLog = path.join(ownerHome, "office", "owner", "followups.jsonl");
@@ -50,7 +49,7 @@ export function createFollowupSweep({
 		}
 		for (const board of store.waitingOnOwner?.() ?? []) {
 			const summary = store.get(board.id).summary;
-			if (summary.kind !== "decision" || !live(board.owner)) continue;
+			if (summary.kind !== "decision" || threads.list().find((row) => row.session === board.owner)?.hidden || !live(board.owner)) continue;
 			out.push({ ...board, kind: "board", session: board.owner, text: board.title, pushedAt: board.since });
 		}
 		return out;
@@ -101,19 +100,14 @@ export function createFollowupSweep({
 			const answer = history.find((event) => event.type === "feedback" && pushed && event.seq > pushed.seq);
 			if (pushed && answer) samples.push({ pushedAt: atMs(pushed.at), answeredAt: atMs(answer.at) });
 		}
-		return ownerLatency(samples.slice(-60));
+		return ownerLatency(samples.sort((a, b) => a.answeredAt - b.answeredAt).slice(-60));
 	}
 
 	function tick() {
 		const now = nowMs();
 		const policy = loadPolicy() ?? DEFAULT_POLICY;
 		const routine = loadRoutine();
-		const profileValue = loadProfile();
-		const profile = (Array.isArray(profileValue) ? profileValue : profileValue?.items ?? [])
-			.map((entry) => typeof entry === "string" ? entry : entry?.text).filter(Boolean);
 		const lines = readLines(sharedLog);
-		const offset = tzOffsetMin(policy.tz);
-		const count = countToday(lines, now, offset);
 		const records = readJson(boardFile, { v: 1, boards: {} });
 		const ownerEvents = events();
 		const latencyMin = latency();
@@ -121,7 +115,8 @@ export function createFollowupSweep({
 		for (const target of targets()) {
 			const pushedAt = atMs(target.pushedAt ?? target.createdAt);
 			if (!Number.isFinite(pushedAt)) continue;
-			const prior = target.kind === "board" ? (records.boards?.[target.id] ?? []) : (target.followups ?? []);
+			const restated = target.meta?.restates ? threads.getItem(target.meta.restates) : null;
+			const prior = target.kind === "board" ? (records.boards?.[target.id] ?? []) : [...(target.followups ?? []), ...(restated?.followups ?? [])];
 			const relevant = ownerEvents.filter((event) => atMs(event.at) > pushedAt);
 			if (target.kind === "board" && relevant.some((event) => event.kind === "feedback" && event.target === target.id)) continue;
 			const text = relevant.filter((event) => event.session === target.session && event.kind === "answer").map((event) => event.text).join("\n");
@@ -134,6 +129,8 @@ export function createFollowupSweep({
 				(event.session !== target.session || event.target !== target.id) &&
 				["answer", "feedback", "activity", "read", "view"].includes(event.kind),
 			).map((event) => atMs(event.at)).sort((a, b) => a - b)[0];
+			const questionsText = target.raw?.request?.questions?.map((question) => [question?.header, question?.question].filter(Boolean).join(": ")).join("\n");
+			const ownText = target.kind === "question" ? questionsText : target.kind === "final-ask" ? target.raw?.final ?? target.raw?.text : target.title;
 			const result = decide({
 				...target,
 				pushedAt,
@@ -141,22 +138,18 @@ export function createFollowupSweep({
 				elsewhereAt: Number.isFinite(elsewhereAt) ? elsewhereAt : null,
 				askedWhat: ASK_BACK_RE.test(text),
 				saidDisagree: DISAGREE_RE.test(text),
-				long: String(target.text ?? target.summary?.summary?.body ?? "").length > 600,
+				long: String(ownText ?? "").length > 600,
 				open: target.kind === "question",
-				askedAt: atMs(target.createdAt),
+				askedAt: atMs(target.raw?.request?.askedAt ?? target.createdAt),
 				timeoutMs: target.raw?.request?.timeoutMs ?? target.raw?.timeoutMs,
 				followupTimes: prior.map((entry) => entry.at),
 				usedForms: prior.map((entry) => entry.form),
 			}, { nowMs: now, latencyMin, policy, routine, logLines: lines });
 			if (result.action !== "followup") continue;
-			const tier = target.kind === "question" ? "card" : target.kind === "final-ask" ? "both" : "session";
-			const thread = target.kind === "board" ? null : threads.getThread(target.session);
-			const request = tier === "card" ? buildFollowupRequest(threads.getItem(target.id), thread.thread, {
-				contractText: contract(result.form), profile, reason: result.reason,
-			}) : null;
+			const tier = target.kind === "question" ? "card" : "session";
 			const action = {
 				targetId: target.id, kind: target.kind, session: target.session, tier,
-				why: result.why, guess: result.guess, form: result.form, reason: result.reason, request,
+				why: result.why, guess: result.guess, form: result.form, reason: result.reason,
 			};
 			const record = { at: new Date(now).toISOString(), why: result.why, guess: result.guess, form: result.form, reason: result.reason };
 			if (tier === "session") {

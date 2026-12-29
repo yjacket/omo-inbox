@@ -12,7 +12,7 @@ const MINUTE = 60000;
 const NOW = Date.parse("2026-12-29T12:00:00.000Z");
 const policy = { tz: "+00:00", nudge: { minGapMin: 45, maxPerDay: 6, vetoMin: 60, quiet: null } };
 
-function fixture({ items = ["question"], boards = [], logCount = 0, hidden = false, routine = null } = {}) {
+function fixture({ items = ["question"], boards = [], logCount = 0, hidden = false, routine = null, live = () => true } = {}) {
 	const temp = makeTmpHome("followup-sweep-");
 	let at = NOW - 50 * MINUTE;
 	const now = () => new Date(at);
@@ -56,7 +56,7 @@ function fixture({ items = ["question"], boards = [], logCount = 0, hidden = fal
 		return result.summary.id;
 	});
 	const sweep = createFollowupSweep({
-		home: temp.home, threads, store, views, live: () => true,
+		home: temp.home, threads, store, views, live,
 		loadPolicy: () => policy, loadRoutine: () => routine,
 		loadProfile: () => [{ text: "간결하게" }], nowMs: () => NOW,
 		orgHomeDir,
@@ -81,12 +81,12 @@ test("viewed question creates a card action and records it", (t) => {
 	assert.equal(action.kind, "question");
 	assert.equal(action.tier, "card");
 	assert.equal(action.why, "viewed");
-	assert.ok(action.request);
+	assert.equal(action.request, undefined);
 	assert.equal(itemOf(f).followups.length, 1);
 	assert.match(fs.readFileSync(f.log, "utf8"), /"source":"inbox"/);
 });
 
-test("final ask skipped by another answer creates both tiers", (t) => {
+test("final ask skipped by another answer creates a session-only action", (t) => {
 	const f = fixture({ items: ["turn", "question"] });
 	t.after(f.temp.cleanup);
 	const turn = itemOf(f);
@@ -96,7 +96,95 @@ test("final ask skipped by another answer creates both tiers", (t) => {
 	const [action] = f.sweep.tick();
 	assert.equal(action.targetId, turn.itemId);
 	assert.equal(action.kind, "final-ask");
-	assert.equal(action.tier, "both");
+	assert.equal(action.tier, "session");
+	assert.equal(action.request, undefined);
+});
+
+test("a restating item shares its source follow-up count and forms", (t) => {
+	const f = fixture({ items: [] });
+	t.after(f.temp.cleanup);
+	const source = f.threads.createItem("session-a", {
+		kind: "question", policy: "needs-you", raw: { request: { askedAt: NOW - 60 * MINUTE, timeoutMs: 60 * MINUTE } },
+	}).item;
+	f.threads.markPushed(source.itemId, NOW - 50 * MINUTE);
+	f.threads.addFollowup(source.itemId, { at: new Date(NOW - 50 * MINUTE).toISOString(), why: "late", guess: "too_long", form: "short", reason: "첫째", tier: "card" });
+	f.threads.close(source.itemId, "resolved");
+	const restated = f.threads.createItem("session-a", {
+		kind: "question", policy: "needs-you", raw: { request: { askedAt: NOW - 60 * MINUTE, timeoutMs: 60 * MINUTE } },
+		meta: { restates: source.itemId },
+	}).item;
+	f.threads.markPushed(restated.itemId, NOW - 50 * MINUTE);
+	f.setTime(NOW - 6 * MINUTE);
+	f.threads.markRead("session-a", 99);
+	f.setTime(NOW);
+	const actions = f.sweep.tick();
+	const action = actions.find((entry) => entry.targetId === restated.itemId);
+	assert.equal(action.targetId, restated.itemId);
+	assert.equal(action.form, "split");
+	assert.equal(f.threads.getItem(restated.itemId).followups.length, 1);
+	assert.equal(actions.filter((entry) => entry.targetId === restated.itemId).length, 1);
+	assert.equal(f.sweep.tick().some((entry) => entry.targetId === restated.itemId), false);
+});
+
+test("latency uses the newest 60 answers by answer time", (t) => {
+	const f = fixture({ items: [] });
+	t.after(f.temp.cleanup);
+	for (let i = 0; i < 60; i++) {
+		const item = f.threads.createItem("session-a", { kind: "question", policy: "needs-you", raw: {} }).item;
+		f.threads.markPushed(item.itemId, NOW - 20 * MINUTE);
+		f.setTime(NOW);
+		f.threads.answer(item.itemId, { text: "ok" }, { text: "ok" });
+	}
+	const fReviews = fixture({ items: [], boards: Array.from({ length: 60 }, () => ({})) });
+	t.after(fReviews.temp.cleanup);
+	for (const id of fReviews.boardIds) {
+		fReviews.setTime(NOW - 90 * MINUTE);
+		fReviews.store.revise(id, { srcDir: path.join(fReviews.temp.home, `board-src-${fReviews.boardIds.indexOf(id)}`), files: ["board.json", "screen.svg"], session: { id: "session-a" } });
+		fReviews.setTime(NOW - 75 * MINUTE);
+		fReviews.store.feedback(id, { rev: 2, verdict: "approve" });
+	}
+	const mixedLatency = createFollowupSweep({
+		home: f.temp.home, threads: f.threads, store: fReviews.store, views: f.views,
+		live: () => true, loadPolicy: () => policy, nowMs: () => NOW, orgHomeDir: f.orgHomeDir,
+	});
+	assert.equal(mixedLatency.latency(), 20);
+});
+
+test("question length and captured askedAt use the original request", (t) => {
+	const f = fixture({ items: [] });
+	t.after(f.temp.cleanup);
+	const item = f.threads.createItem("session-a", {
+		kind: "question", policy: "needs-you",
+		raw: { request: { askedAt: NOW - 61 * MINUTE, timeoutMs: 60 * MINUTE, questions: [{ id: "q1", header: "Header", question: "q".repeat(602), options: [{ label: "A" }, { label: "B" }], multiSelect: false }] } },
+	}).item;
+	f.threads.markPushed(item.itemId, NOW - 10 * MINUTE);
+	f.setTime(NOW - 6 * MINUTE);
+	f.threads.markRead("session-a", 99);
+	f.setTime(NOW);
+	const [action] = f.sweep.tick();
+	assert.equal(action.guess, "too_long");
+	assert.equal(action.form, "short");
+	assert.equal(action.targetId, item.itemId);
+	const late = fixture({ items: [] });
+	t.after(late.temp.cleanup);
+	const lateItem = late.threads.createItem("session-a", {
+		kind: "question", policy: "needs-you",
+		raw: { request: { askedAt: NOW - 61 * MINUTE, timeoutMs: 60 * MINUTE } },
+	}).item;
+	late.threads.markPushed(lateItem.itemId, NOW - 10 * MINUTE);
+	late.setTime(NOW);
+	assert.equal(late.sweep.tick().find((entry) => entry.targetId === lateItem.itemId)?.why, "late");
+});
+
+test("a viewed decision Review with a hidden owner thread is excluded", (t) => {
+	const f = fixture({ items: [], boards: [{}], live: (session) => session === "session-a" });
+	t.after(f.temp.cleanup);
+	const id = f.boardIds[0];
+	f.setTime(NOW - 6 * MINUTE);
+	f.views.mark(id);
+	f.threads.setMeta("session-a", { hidden: true });
+	f.setTime(NOW);
+	assert.deepEqual(f.sweep.tick(), []);
 });
 
 test("viewed mine board creates a session action", (t) => {
