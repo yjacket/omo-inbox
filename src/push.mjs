@@ -8,7 +8,7 @@ const VAPID_SUBJECT = "mailto:omo-inbox@example.invalid";
 const SEND_TIMEOUT_MS = 15000;
 const TTL_S = 86400;
 const TOPIC_RE = /^[A-Za-z0-9_-]{1,32}$/;
-const PAYLOAD_FIELDS = ["title", "body", "url", "tag", "renotify", "actions", "itemId", "rec"];
+const PAYLOAD_FIELDS = ["title", "body", "url", "tag", "renotify", "actions", "itemId", "rec", "shown"];
 
 /** RFC 8030 section 5.4: a Topic is at most 32 base64url characters; anything else is dropped. */
 function normalizeTopic(topic) {

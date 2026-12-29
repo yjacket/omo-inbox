@@ -101,8 +101,14 @@ init();`, {
 }
 
 const answer = (status, body = {}) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
-const REVIEW = { summary: { id: "p1", status: "mine", outcome: null }, draft: null };
+const REVIEW = { summary: { id: "p1", status: "mine", outcome: null }, default: null, draft: null };
 const VIEWED = "/api/p/p1/viewed";
+
+test("a default Review has a hidden proceed line above the board", () => {
+	assert.match(source, /el\.defaultLine = document\.createElement\("p"\);[\s\S]*el\.lead\.after\(el\.defaultLine\);/);
+	assert.match(source, /el\.defaultLine\.hidden = true/);
+	assert.match(source, /답이 없으면 \$\{localTime\(result\.proceedAt\)\}에 \$\{state\.default\.text\}로 진행해요/);
+});
 
 test("opening a Review tells the server once that it was viewed, after the Review loaded", async () => {
 	const page = await load(async (url) => answer(200, url === VIEWED ? { ok: true } : REVIEW));

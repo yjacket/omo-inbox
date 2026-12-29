@@ -107,6 +107,10 @@
 		vNote: $("vNote"),
 		vDel: $("vDel"),
 	};
+	el.defaultLine = document.createElement("p");
+	el.defaultLine.className = "lead";
+	el.defaultLine.hidden = true;
+	el.lead.after(el.defaultLine);
 	const theme = getComputedStyle(document.documentElement);
 	const MARK_COLOR = theme.getPropertyValue("--mark").trim() || "#1463ff";
 	const MARK_FILL = theme.getPropertyValue("--mark-fill").trim() || "rgba(20,99,255,0.10)";
@@ -2226,10 +2230,22 @@
 		el.fab.hidden = true;
 	}
 
+	function localTime(iso) {
+		return new Intl.DateTimeFormat("ko-KR", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Seoul" }).format(new Date(iso));
+	}
+
 	// Opening the Review is a view: the server keeps the newest one, which a follow-up reads as "viewed" (README "Follow-ups").
 	// Sent once per page load and never retried; a send that fails only leaves this view unrecorded.
 	function markViewed() {
-		fetch(`/api/p/${encodeURIComponent(id)}/viewed`, { method: "POST", headers: window.__vbSendHeaders || DEFAULT_HEADERS, body: "{}", keepalive: true }).catch((error) => console.error("viewed", error));
+		fetch(`/api/p/${encodeURIComponent(id)}/viewed`, { method: "POST", headers: window.__vbSendHeaders || DEFAULT_HEADERS, body: "{}", keepalive: true })
+			.then((res) => res.json())
+			.then((result) => {
+				if (result.proceedAt && state.default?.text) {
+					el.defaultLine.textContent = `답이 없으면 ${localTime(result.proceedAt)}에 ${state.default.text}로 진행해요.`;
+					el.defaultLine.hidden = false;
+				}
+			})
+			.catch((error) => console.error("viewed", error));
 	}
 
 	async function init() {
@@ -2246,6 +2262,7 @@
 			return;
 		}
 		markViewed();
+		state.default = data.default ?? null;
 		absorb(data);
 		state.closed = data.summary.status === "closed";
 		const closedEvent = state.events.find((ev) => ev.type === "closed");

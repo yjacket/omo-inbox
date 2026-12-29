@@ -40,13 +40,16 @@ export function createViews({ file, now = () => new Date() } = {}) {
 			return load().views[proposalId] ?? null;
 		},
 		// Records that `rev`'s default was shown at `at`: the first time for a rev wins, a newer rev replaces an older one. Returns the stored `{rev, at}`.
-		markShown(proposalId, rev, at) {
+		markShown(proposalId, rev, at, source = "view") {
 			const data = load();
 			const known = data.shown[proposalId];
 			if (known && known.rev >= rev) return known;
-			data.shown[proposalId] = { rev, at };
+			data.shown[proposalId] = { rev, at, source };
 			save(data);
 			return data.shown[proposalId];
+		},
+		shown(proposalId) {
+			return load().shown[proposalId] ?? null;
 		},
 		shownAt(proposalId, rev) {
 			const known = load().shown[proposalId];

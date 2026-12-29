@@ -294,3 +294,15 @@ test("notifyOne sends to that subscription only", async (t) => {
 	assert.equal(result.delivered, true);
 	assert.deepEqual(hits, ["https://push.example/target"]);
 });
+
+test("a Review default's shown receipt info reaches the phone payload", async (t) => {
+	const tmp = makeTmpHome("push-shown-");
+	t.after(tmp.cleanup);
+	const dir = path.join(tmp.home, "push");
+	const sink = path.join(tmp.home, "sink.jsonl");
+	const pusher = createPusher({ dir, sink, now: () => NOW });
+	pusher.subscribe({ endpoint: "https://push.invalid/phone", keys: { p256dh: "x", auth: "y" } });
+	await pusher.notify({ title: "수정본 2 · 문구", body: "답이 없으면 10:00에 문구 고치기로 진행해요", url: "/p/p1", tag: "inbox-p1", shown: { proposalId: "p1", rev: 2 } });
+	const [line] = fs.readFileSync(sink, "utf8").trim().split("\n").map((text) => JSON.parse(text));
+	assert.deepEqual(line.payload.shown, { proposalId: "p1", rev: 2 });
+});

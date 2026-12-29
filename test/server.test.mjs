@@ -726,6 +726,8 @@ test("here lists the session's decision boards waiting on the owner", async (t) 
 		since: submittedAt,
 		seq: null,
 		url: `${ctx.base}/p/${a.body.summary.id}`,
+		defaultText: null,
+		proceedAt: null,
 	}]);
 
 	await postJson(ctx.base, `/api/p/${a.body.summary.id}/reply`, { text: "ack", session: { id: "sA" } });
