@@ -733,13 +733,7 @@ export function createServer({
 		if (!sent) return sendJson(res, 409, { error: "no_followup" });
 		const validated = validateFollowup(body.text, item);
 		if (!validated) {
-			const repairRequest = buildFollowupRequest(item, summaryThread(item.session), {
-				contractText: `${contract(sent.form)}\n앞선 초안은 원문의 권장 선택지와 다른 선택지를 권했으므로 이를 고치세요. 헤드라인과 물음에서 원래 권장 선택지를 유지하고, 더 나은 선택지는 alternative에만 두세요.`,
-				profile: ownerProfile(),
-				reason: sent.reason,
-				episodeOptions: episodeOptions(item.session, item),
-			});
-			return sendJson(res, 200, { ok: false, repairRequest });
+			return sendJson(res, 200, { ok: false });
 		}
 		const owed = owedFollowup(item) !== null;
 		const { form, why, guess, reason } = sent;
@@ -792,10 +786,10 @@ export function createServer({
 
 	function boardFollowupReason(id, revisedAt) {
 		const records = usableRecord(path.join(dir.data, "board-followups.json"), (value) => Array.isArray(value.boards?.[id]));
-		const last = records?.boards[id].at(-1);
-		if (!last || typeof last.reason !== "string" || !last.reason) return null;
-		const elapsed = Date.parse(revisedAt) - Date.parse(last.at);
-		return elapsed >= 0 && elapsed <= FOLLOWUP_REVISE_MS ? last.reason : null;
+		// The follow-up this revision answered: the newest one recorded before it, within 30 minutes; a later demand does not hide it.
+		const answered = records?.boards[id].findLast((record) => Date.parse(record.at) <= Date.parse(revisedAt));
+		if (!answered || typeof answered.reason !== "string" || !answered.reason) return null;
+		return Date.parse(revisedAt) - Date.parse(answered.at) <= FOLLOWUP_REVISE_MS ? answered.reason : null;
 	}
 
 	// Board items push through the desk create/revise/reply notifications, never through the scheduler.

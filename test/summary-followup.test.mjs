@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildFollowupRequest, validateFollowup } from "../src/summary.mjs";
+import { buildFollowupRequest, finalizeSummary, validateFollowup } from "../src/summary.mjs";
 
 const THREAD = {
 	title: "요약 모듈",
@@ -66,21 +66,20 @@ test("buildFollowupRequest returns the followup purpose with the summary base us
 	assert.match(request.system, /alternative/);
 });
 
-test("question follow-ups preserve the session recommendation and reject a contradictory rewrite", () => {
+test("question follow-ups accept their own recommendation and omit the session recommendation line", () => {
 	const item = {
 		kind: "question",
 		raw: { request: { questions: [{ options: [{ label: "A안 (권장)" }, { label: "B안" }] }] } },
 	};
 	const request = buildFollowupRequest(item, THREAD);
-	assert.match(request.system, /원문의 선택지 label에 "\(권장\)"/);
+	assert.doesNotMatch(request.system, /원문의 선택지 label에 "\(권장\)"/);
 	assert.match(request.system, /alternative/);
 
-	assert.equal(
-		validateFollowup(summaryJson({ headline: "B안을 권합니다", ask: "권장: B안" }), item),
-		null,
-	);
-	const kept = validateFollowup(summaryJson({ headline: "A안을 권합니다", ask: "A안으로 할까요? B안은 alternative입니다" }), item);
-	assert.equal(kept.headline, "A안을 권합니다");
+	const rewritten = validateFollowup(summaryJson({ headline: "B안을 권합니다", ask: "권장: B안" }), item);
+	assert.equal(rewritten.headline, "B안을 권합니다");
+	assert.equal(finalizeSummary(rewritten, { ...item, meta: { followup: { form: "split" } } }).body, "본문입니다");
+	const original = finalizeSummary(rewritten, item);
+	assert.match(original.body, /^권장: A안\./);
 
 	const noRecommendation = { kind: "question", raw: { request: { questions: [{ options: [{ label: "A안" }, { label: "B안" }] }] } } };
 	assert.ok(validateFollowup(summaryJson({ headline: "B안을 권합니다", ask: "권장: B안" }), noRecommendation));

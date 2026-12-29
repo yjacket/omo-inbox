@@ -3,8 +3,7 @@ import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
-// The thread page's agent bubble (web/thread.js): a follow-up rewrite says why the card changed above its headline, and names the
-// preference its recommendation breaks (주의) and the option that keeps it (대안) under its body.
+// The thread page's agent bubble (web/thread.js): a follow-up rewrite shows its own recommendation and preserves conflict/alternative.
 const source = fs.readFileSync(new URL("../web/thread.js", import.meta.url), "utf8");
 const take = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
 
@@ -85,4 +84,31 @@ test("주의 and 대안 sit under the body and above the ask, each only when the
 
 	assert.deepEqual(classes(final({ conflict: null, alternative: ALTERNATIVE }, FOLLOWUP)), ["head", "reason", "headline", "context", "body", "alternative", "ask", "foot", "raw"]);
 	assert.deepEqual(classes(final({ conflict: null, alternative: null }, FOLLOWUP)), ["head", "reason", "headline", "context", "body", "ask", "foot", "raw"]);
+});
+
+test("follow-up question options hide the session recommendation while original options keep it", () => {
+	const question = (followup) => ({
+		...final({}),
+		kind: "question",
+		raw: { request: { questions: [{ id: "q1", question: "어느 쪽?", options: [{ label: "A안 (권장)" }, { label: "B안" }] }] } },
+		summary: { summary: { headline: "어느 쪽?", body: "설명", options: [] }, followup },
+	});
+	const labels = (item) => {
+		const [bubble] = page.agentBubble(item, false).children;
+		const question = bubble.children.find((node) => node.attrs.class === "question");
+		const opts = question.children.find((node) => node.attrs.class === "opts");
+		return opts.children.map((node) => node.textContent);
+	};
+	const answers = (item) => {
+		const [bubble] = page.agentBubble(item, false).children;
+		const question = bubble.children.find((node) => node.attrs.class === "question");
+		return question.children.find((node) => node.attrs.class === "opts").children.map((node) => node.attrs["data-label"]);
+	};
+	// What a tap answers stays the session's own option label.
+	assert.deepEqual(answers(question(FOLLOWUP)), ["A안 (권장)", "B안"]);
+	const followupLabels = labels(question(FOLLOWUP));
+	assert.deepEqual(followupLabels, ["A안", "B안"]);
+	assert.ok(!followupLabels.some((label) => label.includes("★") || label.includes("(권장)")));
+	const originalLabels = labels(question(null));
+	assert.ok(originalLabels.includes("★권장A안 (권장)"));
 });

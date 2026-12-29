@@ -155,30 +155,20 @@ test("a viewed question gets one mailbox file, then one push for its follow-up s
 
 	const invalid = await post(ctx, `/api/items/${itemId}/summary`, { text: "not json", followup: true });
 	assert.equal(invalid.body.ok, false);
-	assert.ok(invalid.body.repairRequest);
-	const contradictory = await post(ctx, `/api/items/${itemId}/summary`, {
+	assert.equal("repairRequest" in invalid.body, false);
+	const rewrite = await post(ctx, `/api/items/${itemId}/summary`, {
 		text: modelText({ headline: "B안을 권합니다", ask: "권장: B안", conflict: "A안은 원복 원칙을 해칩니다", alternative: "B안" }),
 		model: "m",
 		followup: true,
 	});
-	assert.equal(contradictory.body.ok, false);
-	assert.ok(contradictory.body.repairRequest.system.includes("원래 권장 선택지"));
-	assert.deepEqual(ctx.pushes, []);
-	assert.equal((await getItem(ctx, itemId)).summary.followup, null);
-	const text = modelText({ headline: "저장 방식을 정해 주세요", ask: "A안으로 할까요?", conflict: "A안은 원복 원칙을 해칩니다", alternative: "B안으로 일부를 먼저 적용" });
-	const first = await post(ctx, `/api/items/${itemId}/summary`, { text, model: "m", followup: true });
-	assert.equal(first.body.ok, true);
-	assert.equal(first.body.summary.conflict, "A안은 원복 원칙을 해칩니다");
-	assert.equal(first.body.summary.alternative, "B안으로 일부를 먼저 적용");
-	await post(ctx, `/api/items/${itemId}/summary`, { text, model: "m", followup: true });
-
+	assert.equal(rewrite.body.ok, true);
+	assert.equal(rewrite.body.summary.headline, "B안을 권합니다");
+	const rewritten = (await getItem(ctx, itemId)).summary.summary;
+	assert.doesNotMatch(rewritten.body, /권장:\s*A안/);
 	assert.equal(ctx.pushes.length, 1);
-	assert.equal(ctx.pushes[0].title, `${PREFIX}저장 방식`);
-	assert.equal(ctx.pushes[0].body, `${VIEWED} 저장 방식을 정해 주세요 A안으로 할까요?`);
-	assert.doesNotMatch((await getItem(ctx, itemId)).summary.summary.body, /권장:\s*B안/);
+	assert.deepEqual((await getItem(ctx, itemId)).summary.followup, { form: "split", why: "viewed", guess: "unclear", reason: VIEWED });
+	assert.equal(ctx.pushes[0].body, `${VIEWED} B안을 권합니다 권장: B안`);
 	assert.equal(ctx.pushes[0].itemId, itemId);
-	const item = await getItem(ctx, itemId);
-	assert.deepEqual(item.summary.followup, { form: "split", why: "viewed", guess: "unclear", reason: VIEWED });
 });
 
 test("a question without a session recommendation accepts a newly recommended option", async (t) => {
@@ -460,4 +450,23 @@ test("a Review follow-up reason precedes its default line and location in the pu
 	const revised = await post(ctx, `/api/p/${id}/revise`, { srcDir, default: "문구를 짧게 고치기", kind: "plain", session: "s1" });
 	assert.equal(revised.status, 200);
 	assert.equal(ctx.pushes.at(-1).body, `${VIEWED} 답이 없으면 12:10에 문구를 짧게 고치기로 진행해요 followup-default · -`);
+});
+
+test("a later follow-up demand does not hide the reason of the Review revision that answered the earlier one", async (t) => {
+	const ctx = await withServer(t);
+	const id = await submitBoard(ctx, "reason-kept");
+	ctx.clock.at = START + MINUTE;
+	await post(ctx, `/api/p/${id}/viewed`, { rev: 1 }, TAILNET);
+	await ctx.tickAt(7);
+	ctx.clock.at = START + 10 * MINUTE;
+	await post(ctx, `/api/p/${id}/revise`, { srcDir: makeBoard(ctx, "reason-kept-r2"), note: "짧게 고쳤습니다", session: "s1" });
+	ctx.clock.at = START + 11 * MINUTE;
+	await post(ctx, `/api/p/${id}/viewed`, { rev: 2 }, TAILNET);
+	const records = path.join(ctx.home, "data", "board-followups.json");
+	const data = JSON.parse(fs.readFileSync(records, "utf8"));
+	data.boards[id].push({ at: new Date(START + 52 * MINUTE).toISOString(), why: "viewed", guess: "unclear", form: "short", reason: "길어서 답하기 어려워 보여 짧게 줄였어요" });
+	fs.writeFileSync(records, JSON.stringify(data));
+	ctx.clock.at = START + 53 * MINUTE;
+	const latest = await (await fetch(`${ctx.base}/api/p/${id}`)).json();
+	assert.equal(latest.followupReason, VIEWED);
 });

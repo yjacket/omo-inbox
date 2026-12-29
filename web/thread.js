@@ -475,6 +475,7 @@
 	// ★권장: a summary option marked rec whose label is one of the raw options, else the first raw option
 	// whose label or description carries a marker (the same rule as src/summary.mjs recommendedOption).
 	function recommendedOf(item, question) {
+		if (followupOf(item)) return null;
 		const options = optionsOf(question);
 		const summary = summaryOf(item);
 		const fromSummary = (summary && Array.isArray(summary.options) ? summary.options : []).find(
@@ -572,21 +573,23 @@
 
 	function optionNode(item, question, option, rec, live, chosen) {
 		const qid = String(question.id ?? "");
-		const label = optionLabel(option);
-		const isRec = rec !== null && rec.label === label;
+		const rawLabel = optionLabel(option);
+		const label = followupOf(item) ? rawLabel.replace(/\s*\((권장|추천)\)\s*/gi, "").trim() : rawLabel;
+		const isRec = rec !== null && rec.label === rawLabel;
 		const why = isRec && rec.why ? rec.why : option.description || null;
 		const star = isRec ? h("span", { class: "star" }, "★권장") : null;
 		const text = h("span", { class: "label" }, label);
 		const whyNode = why ? h("span", { class: "why" }, why) : null;
+		const marked = isRec && !followupOf(item);
 		if (question.multiSelect === true) {
-			const input = h("input", { type: "checkbox", "data-qid": qid, "data-label": label, "data-key": `check:${qid}:${label}`, disabled: !live || null });
+			const input = h("input", { type: "checkbox", "data-qid": qid, "data-label": rawLabel, "data-key": `check:${qid}:${rawLabel}`, disabled: !live || null });
 			input.checked = chosen;
-			return h("label", { class: `opt check${isRec ? " rec" : ""}` }, input, star, text, whyNode);
+			return h("label", { class: `opt check${marked ? " rec" : ""}` }, input, marked ? star : null, text, whyNode);
 		}
 		return h(
 			"button",
-			{ type: "button", class: `opt${isRec ? " rec" : ""}`, "data-action": "pick", "data-qid": qid, "data-label": label, "aria-pressed": chosen ? "true" : "false", disabled: !live || null },
-			star,
+			{ type: "button", class: `opt${marked ? " rec" : ""}`, "data-action": "pick", "data-qid": qid, "data-label": rawLabel, "aria-pressed": chosen ? "true" : "false", disabled: !live || null },
+			marked ? star : null,
 			text,
 			whyNode,
 		);
