@@ -19,7 +19,9 @@ import { buildPushPayload, cacheReminderAt, createScheduler, pushPlan, summaryWa
 import { isExpired, noticeItemInput, validateNotice } from "./notices.mjs";
 import { createReopener, uuidv7 } from "./reopen.mjs";
 import { createOrgRuntime } from "./org-http.mjs";
+import { autonomyAllowed, proceedTime } from "./followup.mjs";
 import { computeNext, finalText, planSlugOf, validateProviderActions } from "./next.mjs";
+import { tzOffsetMin } from "./org/policy.mjs";
 import { probeFacts } from "./facts.mjs";
 import { buildBrief } from "./brief.mjs";
 import { holdStart, markBound, pidAlive, releaseStart, startingServer } from "./launch.mjs";
@@ -545,6 +547,22 @@ export function createServer({
 		return profile ? [...profile.preferences, ...profile.corrections].map(({ text }) => text) : [];
 	}
 
+	function proposalDefault(id) {
+		const events = store.get(id).events;
+		const latest = [...events].reverse().find((event) => ["submitted", "revised", "feedback"].includes(event.type));
+		return latest?.type === "revised" ? latest.default ?? null : null;
+	}
+
+	// When a shown Review default may proceed: a page view counts at once, a phone display from the end of quiet hours (README "Board wake").
+	function proceedAtOf(shown) {
+		const policy = loadPolicy(readJson(orgFiles.policy, {}));
+		const at = Date.parse(shown.at);
+		const ms = shown.source === "display"
+			? proceedTime(at, { policy, routine: usableRecord(orgFiles.routine, usableRoutine) }).proceedAt
+			: at + policy.nudge.vetoMin * 60_000;
+		return new Date(ms).toISOString();
+	}
+
 	function proposalMessage(title, body, id) {
 		return { title, body, url: `/p/${id}`, tag: `inbox-${id}` };
 	}
@@ -669,8 +687,10 @@ export function createServer({
 		}
 		for (const { targetId, tier, form, why, guess, reason } of actions) {
 			try {
-				if (tier === "session") store.writeFollowupMailbox(targetId, { tier, form, why, guess, reason });
-				else threads.writeAnswerMailbox(targetId, null, { type: "followup", tier, form, why, guess, reason });
+				// The rewrite rules travel with the follow-up, so the session gets the same text the summary model does.
+				const rules = contract(form);
+				if (tier === "session") store.writeFollowupMailbox(targetId, { tier, form, why, guess, reason, contract: rules });
+				else threads.writeAnswerMailbox(targetId, null, { type: "followup", tier, form, why, guess, reason, contract: rules });
 			} catch (error) {
 				appendLog(dir.logs, `follow-up mailbox failed for ${targetId}: ${error && error.stack ? error.stack : error}`);
 			}
@@ -1549,7 +1569,7 @@ export function createServer({
 				const id = decodeOnce(parts[3]);
 				const since = Number.parseInt(query.get("since") || "0", 10) || 0;
 				const data = store.get(id, { since });
-				return sendJson(res, 200, { ...data, draft: store.draft(id), url: url(id) });
+				return sendJson(res, 200, { ...data, default: proposalDefault(id), draft: store.draft(id), url: url(id) });
 			}
 		}
 		return sendJson(res, 404, { error: "not_found" });
@@ -1631,7 +1651,12 @@ export function createServer({
 				latest: feedback ? { seq: feedback.seq, delivery: feedback.delivery } : null,
 			};
 		});
-		const waiting = session ? store.waitingFor(session) : [];
+		const waiting = session ? store.waitingFor(session).map((item) => {
+			const shown = views.shown(item.id);
+			const proceedAt = shown && shown.rev === item.defaultRev ? proceedAtOf(shown) : null;
+			const { defaultKind, defaultRev, ...visible } = item;
+			return { ...visible, defaultText: item.defaultText ?? null, proceedAt };
+		}) : [];
 		expireAll();
 		const noticed = pending.filter((item) => {
 			if (start && item.owner === session) return true;
@@ -1760,7 +1785,19 @@ export function createServer({
 			}
 			if (action === "viewed") {
 				if (!guard(res, access, "feedback")) return;
-				return sendJson(res, 200, { at: views.mark(id) });
+				// An unknown Review is 404 before anything is written.
+				const shownDefault = proposalDefault(id);
+				const at = views.mark(id);
+				const shown = shownDefault ? views.markShown(id, store.get(id).summary.rev, at, "view") : null;
+				return sendJson(res, 200, { ok: true, proceedAt: shown ? proceedAtOf(shown) : null });
+			}
+			if (action === "shown") {
+				if (!guard(res, access, "feedback")) return;
+				if (!Number.isInteger(body.rev) || body.rev < 1) return sendJson(res, 400, { error: "bad_input" });
+				const data = store.get(id);
+				if (!proposalDefault(id) || data.summary.rev !== body.rev) return sendJson(res, 400, { error: "bad_input" });
+				const shown = views.markShown(id, body.rev, now().toISOString(), "display");
+				return sendJson(res, 200, { ok: true, proceedAt: proceedAtOf(shown) });
 			}
 			if (action === "revise") {
 				if (!guard(res, access, "session")) return;
@@ -1837,17 +1874,29 @@ export function createServer({
 	function handleRevise(res, id, body) {
 		const validated = validateBoard(body.srcDir);
 		if (!validated.ok) return sendJson(res, 400, { error: "invalid_board", details: validated.errors });
+		const defaultText = typeof body.default === "string" ? body.default.trim() : "";
+		if (defaultText && !autonomyAllowed({ kind: body.kind, text: `${defaultText} ${validated.board.title} ${body.note ?? ""}` })) {
+			return sendJson(res, 400, { error: "owner_only" });
+		}
 		const summary = store.revise(id, {
 			srcDir: body.srcDir,
 			files: validated.files,
 			note: body.note ?? null,
 			session: body.session ?? null,
 			kind: validated.board.kind ?? "decision",
+			...(defaultText ? { defaultText, defaultKind: body.kind } : {}),
 		});
 		sendJson(res, 200, { summary, url: url(summary.id) });
 		const note = typeof body.note === "string" ? body.note.trim().slice(0, REPLY_BODY_LIMIT) : "";
 		const title = boardFollowedUp(id) ? followupTitle(summary.title) : `수정본 ${summary.rev} · ${summary.title}`;
-		notifyLater(proposalMessage(title, note || where(summary), summary.id));
+		const policy = loadPolicy(readJson(orgFiles.policy, {}));
+		const sentAt = nowMs();
+		const bodyText = defaultText
+			? `답이 없으면 ${new Date(sentAt + (policy.nudge?.vetoMin ?? 60) * 60_000 + tzOffsetMin(policy.tz) * 60_000).toISOString().slice(11, 16)}에 ${defaultText}로 진행해요 ${note || where(summary)}`
+			: note || where(summary);
+		const payload = proposalMessage(title, bodyText, summary.id);
+		if (defaultText) payload.shown = { proposalId: summary.id, rev: summary.rev };
+		notifyLater(payload);
 		boardItem(summary, `수정본 ${summary.rev}`, note);
 	}
 

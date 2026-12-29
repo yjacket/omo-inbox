@@ -113,7 +113,7 @@ test("writeFollowupMailbox writes the payload into the owner's mailbox folder", 
 	const { home, cleanup, inboxDir, store, src } = setup();
 	try {
 		const id = store.create({ identity: identity(home), title: "B", srcDir: src, files: ["board.json"] }).summary.id;
-		const payload = { tier: "board", form: "short", why: "late", guess: "unknown", reason: "답이 늦어져 결론부터 다시 정리했어요" };
+		const payload = { tier: "board", form: "short", why: "late", guess: "unknown", reason: "답이 늦어져 결론부터 다시 정리했어요", contract: "결론 한 줄 먼저.\n세 문장 이내." };
 		assert.equal(store.writeFollowupMailbox(id, payload), true);
 		const file = path.join(inboxDir, safeSegment("s1"), `${id}-000002.json`);
 		assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, type: "followup", proposalId: id, ...payload });

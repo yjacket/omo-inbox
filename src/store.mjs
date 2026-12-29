@@ -596,11 +596,11 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 	}
 
 	// A follow-up goes to the board owner's folder under the name a feedback at the next seq would take; no owner, no file.
-	function writeFollowupMailbox(proposalId, { tier, form, why, guess, reason } = {}) {
+	function writeFollowupMailbox(proposalId, { tier, form, why, guess, reason, contract } = {}) {
 		const entry = getEntry(proposalId);
 		const owner = ownerOf(entry);
 		if (owner == null) return false;
-		writeJson(inboxPath(owner, proposalId, entry.nextSeq), { v: 1, type: "followup", proposalId, tier, form, why, guess, reason });
+		writeJson(inboxPath(owner, proposalId, entry.nextSeq), { v: 1, type: "followup", proposalId, tier, form, why, guess, reason, contract });
 		return true;
 	}
 

@@ -215,17 +215,17 @@ export function createInbox(pi, deps = {}) {
 	 * summarizer once more with it and post that text with `repair: true`. At most one repair per
 	 * request: a repairRequest in the repair response is ignored.
 	 */
-	function runSummary(itemId, request, simpler) {
+	function runSummary(itemId, request, simpler, followup = false) {
 		if (!summaryEnabled || !request) return;
 		void (async () => {
 			const out = await summaryQueue.run(request);
 			if (!out) return;
-			const first = await postJson(`/api/items/${encodeURIComponent(itemId)}/summary`, { text: out.text, model: out.model, simpler });
+			const first = await postJson(`/api/items/${encodeURIComponent(itemId)}/summary`, { text: out.text, model: out.model, simpler, ...(followup ? { followup: true } : {}) });
 			const repair = first?.repairRequest;
 			if (!repair || typeof repair !== "object") return;
 			const repaired = await summaryQueue.run(repair);
 			if (!repaired) return;
-			await postJson(`/api/items/${encodeURIComponent(itemId)}/summary`, { text: repaired.text, model: repaired.model, simpler, repair: true });
+			await postJson(`/api/items/${encodeURIComponent(itemId)}/summary`, { text: repaired.text, model: repaired.model, simpler, repair: true, ...(followup ? { followup: true } : {}) });
 		})().catch((error) => log(`summary: ${String((error && error.message) || error)}`));
 	}
 
@@ -314,6 +314,27 @@ export function createInbox(pi, deps = {}) {
 		const item = await getItem(itemId);
 		if (!item) return;
 		runSummary(itemId, item.summaryRequestSimpler ?? simplerRequest(item), true);
+	};
+
+	const followup = async (itemId) => {
+		const item = await getItem(itemId);
+		if (!item) return;
+		runSummary(itemId, item.followupRequest, false, true);
+	};
+
+	const demand = async (payload) => {
+		if (ctx?.mode !== "tui" || !sessionId || ctx?.sessionManager?.getParentSessionId?.()) return;
+		const id = payload.proposalId ?? payload.itemId;
+		const item = waitingSnapshot.find((waiting) => waiting.id === id);
+		const title = item?.title ?? id;
+		const boardLine = payload.proposalId
+			? `\nReview는 node "${path.join(home, "app", "bin", "inbox.mjs").replace(/\\/g, "/")}" revise ${id} <boardDir> 로 고치세요. 되돌릴 수 있고 오너 전용이 아니면 --default "<안>" --kind <종류> 를 붙이세요. 진행 시각은 omo-inbox가 정해 보여 줍니다.`
+			: "";
+		const content = `[omo-inbox] 다시 정리할 결정: ${title} (${id}) - ${payload.reason}\n형태: ${payload.form}\n${payload.contract}\n오너 선호: ~/.omo-org/office/owner/profile.json\n처리: 같은 질문을 되풀이하지 말고 이 형태와 규칙대로 다시 정리하세요. 최종 보고는 다시 정리한 보고로 답하고 진행 시각을 쓰지 마세요.${boardLine}`;
+		pi?.sendMessage?.(
+			{ customType: "omo-inbox", content, display: true, details: { followup: true, ...(payload.itemId ? { itemId: payload.itemId } : {}), ...(payload.proposalId ? { proposalId: payload.proposalId } : {}) } },
+			{ deliverAs: "followUp", triggerTurn: true },
+		);
 	};
 
 	async function readGoal(target) {
@@ -426,6 +447,8 @@ export function createInbox(pi, deps = {}) {
 		pi,
 		getCtx: () => ctx,
 		explain,
+		followup,
+		demand,
 		boardDeliver: deliverBoardFeedback,
 		log,
 		now,
@@ -660,14 +683,28 @@ export function createInbox(pi, deps = {}) {
 		for (const item of waitingSnapshot) {
 			if (item.status !== "mine") continue;
 			const since = Date.parse(item.since);
-			if (isNaN(since) || currentTime - since < windowMs) continue;
-			const key = `${item.id}@${item.since}`;
-			if (timedOut.has(key)) continue;
+			if (isNaN(since)) continue;
+			const proceedAt = item.proceedAt ? Date.parse(item.proceedAt) : null;
+			const atWindow = currentTime - since >= windowMs;
+			let key;
+			let content;
+			if (item.defaultText && (!item.proceedAt || !Number.isFinite(proceedAt))) {
+				if (atWindow) {
+					key = `${item.id}@default@${item.since}`;
+					content = `[omo-inbox] 기본값이 아직 전달되지 않았습니다: ${item.title} (${item.id})\n처리: 진행하지 말고 오너의 답을 기다리세요.`;
+				}
+			} else if (item.proceedAt && Number.isFinite(proceedAt)) {
+				key = `${item.id}@proceed@${item.proceedAt}`;
+				if (currentTime >= proceedAt) content = `[omo-inbox] 진행 시각입니다: ${item.title} (${item.id})\n처리: 보여 준 기본값(${item.defaultText})으로 진행하고 node "${home.replace(/\\/g, "/")}/app/bin/inbox.mjs" reply ${item.id} 로 알리세요. 되돌릴 수 없는 일로 드러나면 멈추세요.`;
+			} else if (atWindow) {
+				key = `${item.id}@${item.since}`;
+				const minutes = Math.floor((currentTime - since) / 60_000);
+				content = `[omo-inbox] 답이 없습니다: ${item.title} (${item.id}), ${minutes}분\n처리: 아직 진행하지 마세요. 되돌릴 수 있고 권장안이 있으면 결론부터 다시 정리해 기본값으로 보여 주세요: node "${home.replace(/\\/g, "/")}/app/bin/inbox.mjs" revise ${item.id} <boardDir> --default "<text>" --kind <kind>. 오너 전용 결정이면 기본값 없이 멈추세요. 되돌릴 수 없거나 권장안이 없으면 멈추세요. 나중에 온 답은 node "${home.replace(/\\/g, "/")}/app/bin/inbox.mjs" reply ${item.id} 로 알리세요.`;
+			}
+			if (!key || !content || timedOut.has(key)) continue;
 			timedOut.add(key);
-			const minutes = Math.floor((currentTime - since) / 60_000);
-			const content = `[omo-inbox] 답이 없습니다: ${item.title} (${item.id}), ${minutes}분\n처리: 되돌릴 수 있으면 권장안으로 진행하고 node "${home.replace(/\\/g, "/")}/app/bin/inbox.mjs" reply ${item.id} 로 알리세요. 되돌릴 수 없으면 멈추세요. 나중에 온 답도 전달됩니다.`;
 			pi?.sendMessage?.(
-				{ customType: "omo-inbox", content, display: true, details: { proposalId: item.id, timedOut: true } },
+				{ customType: "omo-inbox", content, display: true, details: { proposalId: item.id, timedOut: true, ...(key.includes("@proceed@") ? { proceedAt: item.proceedAt } : {}) } },
 				{ deliverAs: "followUp", triggerTurn: true },
 			);
 		}
@@ -676,6 +713,7 @@ export function createInbox(pi, deps = {}) {
 			if (item.status === "mine") {
 				const since = Date.parse(item.since);
 				if (isNaN(since)) return false;
+				if (item.proceedAt) return currentTime < Date.parse(item.proceedAt);
 				return currentTime - since < windowMs;
 			}
 			return false;
@@ -726,7 +764,14 @@ export function createInbox(pi, deps = {}) {
 		if (!initializedSession) {
 			for (const item of waitingSnapshot) {
 				const since = Date.parse(item.since);
-				if (item.status === "mine" && !isNaN(since) && now() - since >= answerWindowMs()) timedOut.add(`${item.id}@${item.since}`);
+				if (item.status !== "mine" || isNaN(since)) continue;
+				const currentTime = now();
+				const proceedAt = item.proceedAt ? Date.parse(item.proceedAt) : null;
+				if (item.proceedAt && Number.isFinite(proceedAt) && currentTime >= proceedAt) timedOut.add(`${item.id}@proceed@${item.proceedAt}`);
+				else if (currentTime - since >= answerWindowMs()) {
+					if (item.defaultText) timedOut.add(`${item.id}@default@${item.since}`);
+					else timedOut.add(`${item.id}@${item.since}`);
+				}
 			}
 			initializedSession = true;
 		}

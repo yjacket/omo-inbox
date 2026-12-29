@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { contract } from "../src/followup.mjs";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 import { createServer } from "../src/server.mjs";
 import { identityFor } from "../src/identity.mjs";
@@ -148,7 +149,7 @@ test("a viewed question gets one mailbox file, then one push for its follow-up s
 	assert.deepEqual(mailbox(ctx), []);
 	await ctx.tickAt(7);
 	await ctx.tickAt(8);
-	assert.deepEqual(mailbox(ctx), [{ v: 1, type: "followup", itemId, tier: "card", form: "split", why: "viewed", guess: "unclear", reason: VIEWED }]);
+	assert.deepEqual(mailbox(ctx), [{ v: 1, type: "followup", itemId, tier: "card", form: "split", why: "viewed", guess: "unclear", reason: VIEWED, contract: contract("split") }]);
 	assert.deepEqual(ctx.pushes, []);
 
 	const text = modelText({ conflict: "빠른 답 선호를 해칩니다", alternative: "B안" });
@@ -238,7 +239,7 @@ test("a Review revised within 30 minutes of its session follow-up uses the follo
 	ctx.clock.at = START + MINUTE;
 	await post(ctx, `/api/p/${id}/viewed`, {}, TAILNET);
 	await ctx.tickAt(7);
-	assert.deepEqual(mailbox(ctx), [{ v: 1, type: "followup", proposalId: id, tier: "session", form: "split", why: "viewed", guess: "unclear", reason: VIEWED }]);
+	assert.deepEqual(mailbox(ctx), [{ v: 1, type: "followup", proposalId: id, tier: "session", form: "split", why: "viewed", guess: "unclear", reason: VIEWED, contract: contract("split") }]);
 	ctx.pushes.length = 0;
 	ctx.clock.at = START + 37 * MINUTE;
 	await post(ctx, `/api/p/${id}/revise`, { srcDir: makeBoard(ctx, "one-r2"), note: "짧게 고쳤습니다" });

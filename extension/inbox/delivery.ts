@@ -93,7 +93,7 @@ function idsFromEntries(entries) {
 }
 
 export function createDelivery(deps = {}) {
-	const { home, getItem, post, bridge, pi, getCtx, explain, boardDeliver, capture, log, sessionId, onControl } = deps;
+	const { home, getItem, post, bridge, pi, getCtx, explain, followup, demand, boardDeliver, capture, log, sessionId, onControl } = deps;
 	const fsImpl = deps.fs ?? fsDefault;
 	const nowMs = () => {
 		const value = typeof deps.now === "function" ? deps.now() : deps.now;
@@ -401,6 +401,28 @@ export function createDelivery(deps = {}) {
 				return "kept";
 			}
 			await explain(payload.itemId);
+			await removeQuietly(file);
+			return "handled";
+		}
+		if (type === "followup") {
+			if (!payload.itemId && !payload.proposalId) {
+				await note(`delivery: unparsable ${file}: missing itemId/proposalId`);
+				await removeQuietly(file);
+				return "removed";
+			}
+			try {
+				if (payload.tier === "card" || payload.tier === "both") {
+					if (typeof followup !== "function") throw new Error("no followup callback");
+					await followup(payload.itemId ?? payload.proposalId);
+				}
+				if (payload.tier === "session" || payload.tier === "both") {
+					if (typeof demand !== "function") throw new Error("no demand callback");
+					await demand(payload);
+				}
+			} catch (error) {
+				await note(`delivery: follow-up failed: ${messageOf(error)}`);
+				return "kept";
+			}
 			await removeQuietly(file);
 			return "handled";
 		}

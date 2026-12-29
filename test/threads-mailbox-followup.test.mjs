@@ -8,7 +8,7 @@ import { safeSegment } from "../src/paths.mjs";
 
 const SID = "s1";
 const QUESTION = { kind: "question", policy: "needs-you" };
-const FOLLOW = { tier: "card", form: "split", why: "viewed", guess: "unclear", reason: "열어 보시고 답하기 어려워 보여서 쉽게 다시 정리했어요" };
+const FOLLOW = { tier: "card", form: "split", why: "viewed", guess: "unclear", reason: "열어 보시고 답하기 어려워 보여서 쉽게 다시 정리했어요", contract: "결론 한 줄 먼저.\n선택지별 영향과 선호 관계." };
 
 function clock(startMs = Date.parse("2026-10-04T12:00:00.000Z")) {
 	let step = 0;
@@ -56,6 +56,8 @@ test("a follow-up with an unknown tier, form, why, guess or an empty reason thro
 	assert.throws(write({ guess: "maybe" }), { code: "bad_input" });
 	assert.throws(write({ reason: "" }), { code: "bad_input" });
 	assert.throws(write({ reason: "가".repeat(301) }), { code: "bad_input" });
+	assert.throws(write({ contract: "" }), { code: "bad_input" });
+	assert.throws(write({ contract: undefined }), { code: "bad_input" });
 	assert.deepEqual(mailboxFiles(env.home, item.itemId), []);
 });
 
