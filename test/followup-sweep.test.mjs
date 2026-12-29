@@ -55,14 +55,17 @@ function fixture({ items = ["question"], boards = [], logCount = 0, hidden = fal
 		});
 		return result.summary.id;
 	});
+	const lockClock = { at: 0, pauses: 0 };
 	const sweep = createFollowupSweep({
 		home: temp.home, threads, store, views, live,
 		loadPolicy: () => policy, loadRoutine: () => routine,
-		loadProfile: () => [{ text: "간결하게" }], nowMs: () => at,
+		nowMs: () => at,
 		orgHomeDir,
+		// The shared-log lock waits on this clock, never on real time.
+		lockWait: { waitMs: 100, clock: () => lockClock.at, pause: (ms) => { lockClock.at += ms; lockClock.pauses += 1; } },
 	});
 	return {
-		temp, threads, store, views, sweep, created, boardIds, orgHomeDir, log,
+		temp, threads, store, views, sweep, created, boardIds, orgHomeDir, log, lockClock,
 		setTime(value) { at = value; },
 	};
 }
@@ -292,10 +295,12 @@ test("a held fresh shared-log lock prevents recording and returning an action", 
 	f.setTime(NOW);
 	const lock = path.join(path.dirname(f.log), "followups.lock");
 	fs.mkdirSync(lock, { recursive: true });
-	const clock = Date.now();
-	fs.utimesSync(lock, new Date(clock), new Date(clock));
+	fs.utimesSync(lock, new Date(NOW), new Date(NOW));
+	f.lockClock.at = NOW;
 	assert.deepEqual(f.sweep.tick(), []);
 	assert.equal(itemOf(f).followups?.length ?? 0, 0);
+	assert.ok(f.lockClock.pauses >= 4, "the sweep waited for the lock before giving up");
+	assert.equal(fs.existsSync(f.log) && fs.readFileSync(f.log, "utf8").trim() !== "", false);
 });
 
 test("a thread read from before the item was shown is not a view of it", (t) => {

@@ -25,7 +25,7 @@ function readLines(file) {
 
 export function createFollowupSweep({
 	home, threads, store, views, live = () => false, loadPolicy = () => DEFAULT_POLICY,
-	loadRoutine = () => null, nowMs = Date.now, orgHomeDir,
+	loadRoutine = () => null, nowMs = Date.now, orgHomeDir, lockWait = {},
 } = {}) {
 	const ownerHome = orgHomeDir ?? orgHome(process.env, undefined, home);
 	const sharedLog = path.join(ownerHome, "office", "owner", "followups.jsonl");
@@ -160,7 +160,7 @@ export function createFollowupSweep({
 			if (result.action !== "followup") continue;
 			const record = { at: new Date(now).toISOString(), why: result.why, guess: result.guess, form: result.form, reason: result.reason };
 			if (!reserveFollowup(sharedLog, { at: record.at, source: "inbox", target: target.id }, {
-				max: policy.nudge.maxPerDay, nowMs: now, tzOffsetMin: tzOffsetMin(policy.tz),
+				max: policy.nudge.maxPerDay, nowMs: now, tzOffsetMin: tzOffsetMin(policy.tz), ...lockWait,
 			})) continue;
 			const tier = target.kind === "question" ? "card" : "session";
 			const action = {
