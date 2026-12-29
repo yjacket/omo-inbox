@@ -295,6 +295,34 @@ test("a server shutting down keeps its port until a next-action computation it s
 	await bindOnce(port);
 });
 
+// #71 review: work that never ends (a remote fetch with no deadline) must not hold the port past drainMs; it can no
+// longer write a thread once the port is free.
+test("a server shutting down gives up its port after drainMs when work never settles, and that work can no longer write", async (t) => {
+	const tmp = makeTmpHome("inbox-close-cap-");
+	const reached = deferred();
+	const timers = manualTimers();
+	const { server, port, base } = await closingServer(t, tmp, {
+		setTimer: timers.setTimer,
+		clearTimer: timers.clearTimer,
+		drainMs: 5000,
+		onNextComputed: () => {
+			reached.resolve();
+			return new Promise(() => {});
+		},
+	});
+	const res = await post(base, "/api/threads/s1/items", { kind: "turn", policy: "needs-you", raw: { text: "끝났습니다" } });
+	assert.equal(res.status, 200);
+	await reached.promise;
+	const closed = server.close();
+	await assert.rejects(bindOnce(port), { code: "EADDRINUSE" }, "the port went before drainMs");
+	// the drain cap is the only timer of that length: firing it ends the wait
+	assert.ok(timers.run(5000) >= 1);
+	await closed;
+	await bindOnce(port);
+	assert.throws(() => server.threads.activity("s1", "agent-start"), { code: "closing" });
+	assert.match(fs.readFileSync(path.join(tmp.home, "logs", "server.log"), "utf8"), /shutdown: work still running after 5000 ms can no longer write threads/);
+});
+
 // #71 (gate review 4 of #70 checked this by hand): a complete request still being handled holds the port; new ones get 503.
 test("a server shutting down answers a new request 503 and keeps its port until a complete request it is handling has answered", async (t) => {
 	const tmp = makeTmpHome("inbox-close-held-");

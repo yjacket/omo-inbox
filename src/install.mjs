@@ -24,6 +24,8 @@ const STOP_TIMEOUT_MS = 30_000;
 // The server reads every thread event file before it listens; with ~100k files that takes a minute.
 const SERVER_TIMEOUT_MS = 180_000;
 const POLL_MS = 100;
+// One health check or shutdown request: a busy server can hold a request for minutes (undici waits 300 s for headers).
+const PROBE_MS = 2_000;
 
 // ---- injectable defaults (never touched by tests, which pass fakes) -------------------------------
 
@@ -56,6 +58,7 @@ function resolve(opts) {
 		sleep: opts.sleep ?? defaultSleep,
 		isAlive: opts.isAlive ?? defaultIsAlive,
 		portOpen: opts.portAccepts ?? ((port) => portAccepts(port)),
+		probeMs: opts.probeMs ?? PROBE_MS,
 		runners: {
 			reg: opts.runners?.reg ?? defaultReg,
 			tailscale: opts.runners?.tailscale ?? defaultTailscale,
@@ -243,9 +246,9 @@ function updateConfig(env, patch) {
 
 // ---- health polling ------------------------------------------------------------------------------
 
-async function healthOk(fetchImpl, port) {
+async function healthOk(fetchImpl, port, probeMs = PROBE_MS) {
 	try {
-		const response = await fetchImpl(`http://127.0.0.1:${port}/api/health`);
+		const response = await fetchImpl(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(probeMs) });
 		return Boolean(response && response.ok);
 	} catch {
 		return false;
@@ -326,7 +329,7 @@ async function startServer({ env, l, port, fetchImpl, now, sleep, isAlive, runne
 
 export async function install(opts = {}) {
 	const resolved = resolve(opts);
-	const { env, userHome, execPath, fetchImpl, now, sleep, isAlive, portOpen, runners } = resolved;
+	const { env, userHome, execPath, fetchImpl, now, sleep, isAlive, portOpen, probeMs, runners } = resolved;
 	const repoRoot = opts.repoRoot ?? resolved.repoRoot;
 	const l = layout(env);
 	if (opts.fromPackage) {
@@ -376,8 +379,9 @@ export async function install(opts = {}) {
 				version: readJsonSafe(path.join(repoRoot, "package.json"))?.version ?? null,
 				installedMs: now(),
 			};
-			// A restored previous app keeps its own source.json, so the next tick still sees the new sha as not installed.
-			if (!result.restored) writeIfChanged(sourceFile, `${JSON.stringify(metadata, null, 2)}\n`);
+			// A restored previous app keeps its own source.json, and a setup that stopped before it copied the app leaves it
+			// untouched, so the next tick still sees the new sha as not installed (#71 review).
+			if (!result.restored && !result.appUnchanged) writeIfChanged(sourceFile, `${JSON.stringify(metadata, null, 2)}\n`);
 			fs.rmSync(path.join(l.home, "disabled"), { force: true });
 			fs.mkdirSync(l.logs, { recursive: true });
 			fs.appendFileSync(path.join(l.logs, "install.log"), `${now()} ${result.ok ? "done" : "failed"} ${sha ?? ""}\n`);
@@ -405,16 +409,16 @@ export async function install(opts = {}) {
 	// the port without answering health in time (#71): it is waited for and stopped like any other, never left serving the
 	// old app beside a copy started below. Stopped means the port is free as well.
 	const port = readConfig(env).port;
-	let answers = await healthOk(fetchImpl, port);
+	let answers = await healthOk(fetchImpl, port, probeMs);
 	if (!answers && (await portOpen(port))) {
 		const answered = async () => {
-			answers = await healthOk(fetchImpl, port);
+			answers = await healthOk(fetchImpl, port, probeMs);
 			return answers || !(await portOpen(port));
 		};
 		await waitUntil(answered, { timeoutMs: SERVER_TIMEOUT_MS, now, sleep });
 		if (!answers && (await portOpen(port))) {
 			lines.push(`stop: ${fail(`port ${port} is held but does not answer`)}`);
-			return { ok, lines };
+			return { ok, lines, appUnchanged: true };
 		}
 	}
 	if (answers) {
@@ -423,14 +427,15 @@ export async function install(opts = {}) {
 				method: "POST",
 				headers: { "content-type": "application/json", "x-inbox": "1" },
 				body: "{}",
+				signal: AbortSignal.timeout(probeMs),
 			});
 		} catch {
 			// the wait below is the source of truth
 		}
-		const down = await waitUntil(async () => !(await healthOk(fetchImpl, port)) && !(await portOpen(port)), { timeoutMs: STOP_TIMEOUT_MS, now, sleep });
+		const down = await waitUntil(async () => !(await healthOk(fetchImpl, port, probeMs)) && !(await portOpen(port)), { timeoutMs: STOP_TIMEOUT_MS, now, sleep });
 		lines.push(`stop: ${down ? "stopped" : fail("server did not stop")}`);
 		// a live server still holds <home>/app open - copying over it only produces EPERM noise.
-		if (!down) return { ok, lines };
+		if (!down) return { ok, lines, appUnchanged: true };
 	} else {
 		lines.push("stop: skipped");
 	}
@@ -575,7 +580,7 @@ export async function install(opts = {}) {
 // ---- uninstall -----------------------------------------------------------------------------------
 
 export async function uninstall(opts = {}) {
-	const { env, userHome, fetchImpl, now, sleep, portOpen, runners } = resolve(opts);
+	const { env, userHome, fetchImpl, now, sleep, portOpen, probeMs, runners } = resolve(opts);
 	const l = layout(env);
 	const priorSource = readJsonSafe(path.join(l.app, "source.json"));
 	const cwd = process.cwd();
@@ -593,17 +598,20 @@ export async function uninstall(opts = {}) {
 	};
 	const cfg = readConfig(env);
 
-	if (await healthOk(fetchImpl, cfg.port)) {
+	// A server that answers 503 while it shuts down, or is busy, still holds the port: it is stopped like one that answers,
+	// so its app is not removed under it (#71 review).
+	if ((await healthOk(fetchImpl, cfg.port, probeMs)) || (await portOpen(cfg.port))) {
 		try {
 			await fetchImpl(`http://127.0.0.1:${cfg.port}/api/shutdown`, {
 				method: "POST",
 				headers: { "content-type": "application/json", "x-inbox": "1" },
 				body: "{}",
+				signal: AbortSignal.timeout(probeMs),
 			});
 		} catch {
 			// the wait below is the source of truth
 		}
-		const down = await waitUntil(async () => !(await healthOk(fetchImpl, cfg.port)) && !(await portOpen(cfg.port)), { timeoutMs: STOP_TIMEOUT_MS, now, sleep });
+		const down = await waitUntil(async () => !(await healthOk(fetchImpl, cfg.port, probeMs)) && !(await portOpen(cfg.port)), { timeoutMs: STOP_TIMEOUT_MS, now, sleep });
 		lines.push(`server: ${down ? "stopped" : fail("server did not stop")}`);
 	} else {
 		lines.push("server: not-running");

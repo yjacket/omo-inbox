@@ -27,6 +27,9 @@ import { holdStart, markBound, pidAlive, releaseStart, startingServer } from "./
 const BODY_LIMIT = 30 * 1024 * 1024;
 const URL_LIMIT = 30000;
 const IDENTITY_TTL_MS = 60_000;
+// How long a server shutting down waits for its requests and the work they started before it stops writing threads and
+// gives up the port (#71). The CLI's restart polls health for 10 s, so the next server must be able to start well before.
+const DRAIN_MS = 5_000;
 const LIVE_WINDOW_MS = 90_000;
 const PROBE_TIMEOUT_MS = 3000;
 const NEXT_STALE_MS = 30_000;
@@ -303,6 +306,7 @@ export function createServer({
 	env = process.env,
 	fetchImpl = fetch,
 	httpServer: bound = null,
+	drainMs = DRAIN_MS,
 } = {}) {
 	if (!home) throw fail("bad_input", "home is required");
 	const cfg = { v: 1, port, publicBase: null, pcTailnetIps: [], owner: null, ...config };
@@ -1870,7 +1874,10 @@ export function createServer({
 		while (pending.size) await Promise.allSettled([...pending]);
 	}
 
+	let closed = null;
 	function close() {
+		// one shutdown: a second call gets the same promise
+		if (closed) return closed;
 		closing = true;
 		track(org.close());
 		scheduler.cancelPrefix("");
@@ -1880,23 +1887,30 @@ export function createServer({
 		} catch {
 			// a publisher already stopped is not an error at shutdown
 		}
-		return new Promise((resolve) => {
+		closed = new Promise((resolve) => {
 			// The port goes last, so a server started next never writes beside this one: a request whose body is still
 			// coming is dropped (it never gets to write); the requests being handled and the work they or a timer started
-			// are waited for, then the threads take no more writes.
+			// are waited for, up to drainMs, then the threads take no more writes. Work still running then (a fetch that
+			// never ends) cannot write a thread any more, and the next server can start.
 			const handling = [];
 			for (const [req, done] of inflight) {
 				if (req.complete) handling.push(done);
 				else req.socket.destroy();
 			}
-			Promise.allSettled(handling)
-				.then(drain)
-				.then(() => {
-					threads.seal();
-					if (httpServer.listening) httpServer.close(() => resolve());
-					else resolve();
-				});
+			let cap = null;
+			const settled = Promise.allSettled(handling).then(drain).then(() => true);
+			const timedOut = new Promise((done) => {
+				cap = setTimer(() => done(false), drainMs);
+			});
+			Promise.race([settled, timedOut]).then((all) => {
+				clearTimer(cap);
+				if (!all) appendLog(dir.logs, `shutdown: work still running after ${drainMs} ms can no longer write threads`);
+				threads.seal();
+				if (httpServer.listening) httpServer.close(() => resolve());
+				else resolve();
+			});
 		});
+		return closed;
 	}
 
 	return { listen, close, drain, store, threads, scheduler };

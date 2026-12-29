@@ -79,14 +79,17 @@ function listeningPid(home) {
 	}
 }
 
-/** The server that holds the port and is still reading its threads, from `<home>/server-bound.json`. */
-function boundServer(home, now, isAlive) {
-	let bound = null;
+function readBound(home) {
 	try {
-		bound = JSON.parse(fs.readFileSync(path.join(home, BOUND), "utf8"));
+		return JSON.parse(fs.readFileSync(path.join(home, BOUND), "utf8"));
 	} catch {
 		return null;
 	}
+}
+
+/** The server that holds the port and is still reading its threads, from `<home>/server-bound.json`. */
+function boundServer(home, now, isAlive) {
+	const bound = readBound(home);
 	if (!Number.isInteger(bound?.pid) || bound.pid <= 0 || !Number.isFinite(bound?.boundMs)) return null;
 	if (now() - bound.boundMs >= START_LOCK_MS || !isAlive(bound.pid)) return null;
 	return listeningPid(home) === bound.pid ? null : { pid: bound.pid, startedMs: bound.boundMs };
@@ -170,11 +173,11 @@ function dropStale(home, staleText) {
  * cannot be moved aside after three tries does not hold the start back (null, as if taken). The lock only keeps
  * launchers from starting copies that would leave at once: the port decides which server runs (src/server.mjs).
  */
-export function claimStart(home, { pid = process.pid, now = Date.now, isAlive = pidAlive } = {}) {
+export function claimStart(home, { pid = process.pid, now = Date.now, isAlive = pidAlive, trustBound = true } = {}) {
 	const file = path.join(home, START_LOCK);
 	fs.mkdirSync(home, { recursive: true });
 	// a server that already holds the port is starting, whatever happened to the lock
-	const bound = boundServer(home, now, isAlive);
+	const bound = trustBound ? boundServer(home, now, isAlive) : null;
 	if (bound) return bound;
 	for (let attempt = 0; attempt < 3; attempt++) {
 		if (createLock(file, JSON.stringify({ pid, startedMs: now() }))) return null;
@@ -265,15 +268,18 @@ function findNode(env, platform) {
  * Launch the server unless one is already starting: then `{ via: "starting", pid }` and nothing is launched.
  * Several sessions find the server down at once while it loads its threads; only the first one starts it.
  */
-export function launchServer({ env: given = process.env, script = path.join(homeDir(given), "app", "src", "server.mjs"), execPath = process.execPath, platform = process.platform, spawnImpl = spawn, home = homeDir(given), now = Date.now, isAlive = pidAlive } = {}) {
+export async function launchServer({ env: given = process.env, script = path.join(homeDir(given), "app", "src", "server.mjs"), execPath = process.execPath, platform = process.platform, spawnImpl = spawn, home = homeDir(given), now = Date.now, isAlive = pidAlive } = {}) {
+	// server-bound.json counts only while its port is held: a pid can outlive its server and be reused (#71 review)
+	const bound = boundServer(home, now, isAlive) ? readBound(home) : null;
+	const trustBound = bound ? await portAccepts(bound.port) : true;
 	let holder = null;
 	try {
-		holder = claimStart(home, { now, isAlive });
+		holder = claimStart(home, { now, isAlive, trustBound });
 	} catch (error) {
 		// an unwritable lock must not stop the launch
 		logLaunchError(error, home);
 	}
-	if (holder) return Promise.resolve({ via: "starting", pid: holder.pid });
+	if (holder) return { via: "starting", pid: holder.pid };
 	return launchUnlocked({ given, script, execPath, platform, spawnImpl, home }).then(
 		(result) => {
 			handOver(home, process.pid, result.pid);

@@ -50,6 +50,32 @@ function fixture() {
 	return { tmp, home, userHome, agent, repo, env, calls, opts };
 }
 
+// #71 review: a setup that stops before it copies the app must not record the new sha, or the next tick says app: current
+test("a package setup that stops before it copies the app keeps the installed sha, so the next one installs", async () => {
+	const s = fixture();
+	try {
+		const old = { channel: "package", source: s.repo, sha: "0".repeat(40) };
+		fs.mkdirSync(path.join(s.home, "app", "src"), { recursive: true });
+		fs.writeFileSync(path.join(s.home, "app", "src", "server.mjs"), "old");
+		fs.writeFileSync(path.join(s.home, "app", "source.json"), JSON.stringify(old));
+		let held = true;
+		let clock = 0;
+		const opts = { ...s.opts, fromPackage: true, portAccepts: async () => held, now: () => (clock += 10_000) };
+		const first = await install(opts);
+		assert.equal(first.ok, false);
+		assert.deepEqual(first.lines, ["stop: failed:port 4387 is held but does not answer"]);
+		assert.equal(JSON.parse(fs.readFileSync(path.join(s.home, "app", "source.json"), "utf8")).sha, old.sha);
+		assert.equal(fs.readFileSync(path.join(s.home, "app", "src", "server.mjs"), "utf8"), "old");
+		held = false;
+		const second = await install(opts);
+		assert.equal(second.ok, true, second.lines.join("\n"));
+		assert.ok(second.lines.includes("app: written"), second.lines.join("\n"));
+		assert.equal(JSON.parse(fs.readFileSync(path.join(s.home, "app", "source.json"), "utf8")).sha, "a".repeat(40));
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
 test("package install writes package source, removes legacy and disabled marker", async () => {
 	const s = fixture();
 	try {

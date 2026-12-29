@@ -316,6 +316,42 @@ test("a server that holds the port but does not answer health yet is waited for 
 	}
 });
 
+// #71 review: a busy server can hold a health request for minutes (undici waits 300 s for headers)
+test("setup bounds each health check, so a server that holds the request does not hold setup past its limit", { timeout: 30000 }, async () => {
+	const s = setup();
+	try {
+		let clock = 0;
+		const holding = (url, init) => new Promise((resolve, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal.reason)));
+		const { ok, lines } = await install({ ...s.opts, fetch: holding, portAccepts: async () => true, probeMs: 1, now: () => (clock += 10_000), sleep: async () => {} });
+		assert.equal(ok, false);
+		assert.equal(lineFor(lines, "stop"), "stop: failed:port 4387 is held but does not answer");
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
+// #71 review: a server shutting down answers 503 and keeps its port until its work has settled
+test("uninstall stops a server that holds the port without answering health before it removes the app", async () => {
+	const s = setup();
+	try {
+		await install(s.opts);
+		let clock = 0;
+		let shutdowns = 0;
+		const fetch = async (url) => {
+			if (url.endsWith("/api/shutdown")) shutdowns++;
+			return { ok: false, status: 503, json: async () => ({ error: "closing" }) };
+		};
+		const { ok, lines } = await uninstall({ ...s.opts, fetch, portAccepts: async () => clock < 3000, now: () => clock, sleep: async (ms) => { clock += ms; } });
+		assert.equal(ok, true, lines.join("\n"));
+		assert.equal(lineFor(lines, "server"), "server: stopped");
+		assert.equal(shutdowns, 1);
+		assert.ok(clock >= 3000, "the app was removed while the server still held the port");
+		assert.equal(fs.existsSync(path.join(s.home, "app")), false);
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
 test("a port that stays held without a health answer fails the stop and touches nothing", async () => {
 	const s = setup();
 	try {
