@@ -244,10 +244,10 @@ test("money amounts and purchase wording are refused across generated formats", 
 		"테스트 5개 추가", "1280px 화면 정리", "v2 레이아웃 문구", "README 문구를 짧게 고치기",
 		"README에 모바일 지원 2줄 추가", "로그 1만 줄 요약하기", "사원 목록 정리", "조원 명단 정리", "원인 3가지 쓰기",
 		"지원 10개 언어", "1만 건 테스트", "원문 보기 2곳 고치기", "회원 3명 화면",
-		"제목만 원래대로 되돌리기", "필요한 파일만 불러오기", "이것만 원하는 대로 두기", "준비 단계 정리", "원본 파일만 보기", "10만 원본 줄 정리",
+		"제목만 원래대로 되돌리기", "필요한 파일만 불러오기", "제목만 바꾸고 나머지는 유지", "나머지 문구 정리", "이것만 원하는 대로 두기", "준비 단계 정리", "원본 파일만 보기", "10만 원본 줄 정리",
 	]) assert.equal(autonomyAllowed({ kind: "plain", text }), true, text);
 	// Amounts written with Korean numerals.
-	for (const text of ["광고비 10만 집행", "광고비 쓰기", "예산 늘리기", "raise the budget", "서버비 줄이기", "만 원짜리", "10만 원에 맞추기", "광고에 만 원 쓰기", "광고에 십만 원 쓰기", "광고에 5백 원 쓰기", "오천원 쓰기", "삼억 원", "백만원 예산", "3억 5천만 원", "천 원짜리", "이십만 원"]) {
+	for (const text of ["유료 플랜으로 전환", "광고에 5만 원치 쓰기", "main에 머지하기", "광고비 10만 집행", "광고비 쓰기", "예산 늘리기", "raise the budget", "서버비 줄이기", "만 원짜리", "10만 원에 맞추기", "광고에 만 원 쓰기", "광고에 십만 원 쓰기", "광고에 5백 원 쓰기", "오천원 쓰기", "삼억 원", "백만원 예산", "3억 5천만 원", "천 원짜리", "이십만 원"]) {
 		assert.equal(autonomyAllowed({ kind: "plain", text }), false, text);
 	}
 	// A long number with no currency is judged quickly.
