@@ -78,7 +78,7 @@ checkout 에서:
 | 6 | `rule` | `rules/visual-board.md` 를 `~/.claude/rules/visual-board.md` 로 복사. trial이면 건너뜀. |
 | 7 | `config` | `tailscale status --json` 에서 `publicBase`, `pcTailnetIps`, `owner` 를 읽음. tailscale이 없거나 Running이 아니면 `null`, `[]`, `null`. |
 | 8 | `tailscale` | 443 보호 장치와 함께 4388 serve 핸들러 추가(Tailnet 참고). |
-| 9 | `server` | `launchServer()` 로 시작하고 띄운 프로세스가 살아 있는 동안 `/api/health` 를 기다림(최대 180초. 서버는 listen 전에 스레드 이벤트 파일을 모두 읽음). 다른 실행기가 이미 시작 중인 서버는 대신 기다림: 시작 잠금이 가리키는 pid를 따라가고(다른 실행기는 잠금을 자기 서버에 넘기고 끝남), 시작 중인 서버가 더 없으면 직접 서버를 시작함. `started:<pid>` 는 그 서버를 가리킴. `started:<pid>` 이면 `app.prev` 를 지움. 설치가 띄운 서버가 먼저 끝나면 `failed:exited (<server.log에 새로 남은 마지막 줄>)` 이고, `app.prev` 가 있으면 그 사본을 되돌려 같은 방법으로 시작함(`; previous app restored, started:<pid>`). 패키지 설치는 이때 `source.json` 을 그대로 두어 새 sha를 다시 시도함. 끝까지 응답이 없으면 `failed:health timeout after 180 s (pid <pid> still starting)`. |
+| 9 | `server` | `launchServer()` 로 시작하고 띄운 프로세스가 살아 있는 동안 `/api/health` 를 기다림(최대 180초. 서버는 listen 전에 스레드를 모두 읽음). 다른 실행기가 이미 시작 중인 서버는 대신 기다림: 시작 잠금이 가리키는 pid를 따라가고(다른 실행기는 잠금을 자기 서버에 넘기고 끝남), 시작 중인 서버가 더 없으면 직접 서버를 시작함. `started:<pid>` 는 그 서버를 가리킴. `started:<pid>` 이면 `app.prev` 를 지움. 설치가 띄운 서버가 먼저 끝나면 `failed:exited (<server.log에 새로 남은 마지막 줄>)` 이고, `app.prev` 가 있으면 그 사본을 되돌려 같은 방법으로 시작함(`; previous app restored, started:<pid>`). 패키지 설치는 이때 `source.json` 을 그대로 두어 새 sha를 다시 시도함. 끝까지 응답이 없으면 `failed:health timeout after 180 s (pid <pid> still starting)`. |
 
 패키지 설치가 `<home>/app` 에 같은 sha가 이미 있으면 아무것도 하지 않고 `app: current` 를 출력합니다. 서버가 꺼져 있으면 확장이 시작합니다.
 
@@ -326,6 +326,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
   data/threads/<sid>/  세션 대화마다 폴더 하나
     thread.json        { v: 1, session, cwd, product, feature, worktree, branch, title, titleSource, firstRequest, created, ended, sessionFile, hidden }
     events/<seq6>-<type>.json   item, summary, answer, delivered, bridge, state, pushed, closed, activity, cache, read, next, actions, handoff, deferred, undeferred
+    events.pack.json   { v: 1, upTo, events }: seq upTo까지의 이벤트를 한 파일에(대화 참고)
   data/live.json       세션 -> 마지막 /api/here 시각(epoch ms). 서버를 다시 시작해도 살아 있음을 되살림
   mailbox/<session>/<file>.json   확장을 기다리는 답과 보드 의견. 전달 후 지움
   ledger/<session>.json   확장이 이미 처리한 전달 id
@@ -341,6 +342,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
 대화:
 
 - 항목 id는 `i-YYMMDD-xxxxxx`. 종류 `question permission turn blocked done progress board notice`, 정책 `needs-you progress quiet fyi`. `_notices` 대화는 세션 없는 공지를 담습니다.
+- 묶음. 대화는 `events.pack.json` 과, 이름이 묶음의 `upTo` 보다 큰 seq로 시작하는 이벤트 파일만 읽습니다. Windows에서 이벤트 128,000개를 파일마다 읽으면 85-134초 걸렸고, 묶음은 약 1초입니다. 이벤트 파일이 원본이고 고쳐 쓰지 않으므로, 묶음이 없거나 읽을 수 없거나 `v: 1` 이 아니거나 마지막 이벤트가 `upTo` 가 아니면 없는 것으로 보고 파일을 읽습니다. 서버는 listen 한 뒤 이벤트가 있는데 묶음이 없는 대화와, 묶음에 없는 이벤트가 50개 이상인 대화를(그래서 시작할 때 대화마다 이벤트 파일을 49개까지만 읽음) 메모리의 이벤트로, 이벤트 루프 한 번에 대화 하나씩, 임시 파일에 쓴 뒤 이름을 바꿔 묶습니다(쓰다 죽으면 아무도 읽지 않는 임시 파일만 남음). `packed <n> threads in <ms> ms` 를, 쓰기가 실패하면 `pack <sid> failed: <why>` 를 남기고 이전 묶음은 그대로 둡니다.
 - 에피소드 항목에는 `meta.episode` 가 있습니다. 줄(`progress`)은 `{key, seq, opener, openedAt}`, 마지막 메시지는 `{key, opener, openedAt, closedAt, closeReason, lines, turns, interjections, questions}`. 키는 `e:<sid>:<에피소드가 열릴 때 세션 기록 마지막 항목의 시각>` 이라 확장 사본마다 같은 키가 나옵니다.
 - `state` 이벤트 `{state: "waiting"|"resumed", reasons, boards}` 는 줄이 기다리는 이유를 적고, 항목은 가장 최근 것을 `item.state` 로 보입니다. `pushed` 이벤트는 항목의 푸시를 보냈다는 기록이라, 서버를 다시 시작해도 다시 보내지 않습니다.
 - `activity` 이벤트는 `cause`(`owner` 나 `system`, 없으면 `owner`)를 담습니다.

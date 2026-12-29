@@ -18,6 +18,10 @@ const FINAL_KINDS = new Set(["turn", "done", "blocked"]);
 const ASK_KINDS = new Set(["question", "permission"]);
 const DEFER_TEXT_LIMIT = 300;
 const UNDEFER_BY = new Set(["owner", "session"]);
+const PACK = "events.pack.json";
+// After it listens the server packs a thread that has no pack, and a packed one with this many events its pack does
+// not cover, so a start reads at most PACK_AFTER - 1 event files per thread (#68).
+const PACK_AFTER = 50;
 
 function fail(code, message, extra) {
 	const error = new Error(message);
@@ -115,20 +119,35 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 	const handoffIndex = new Map();
 	const deferIndex = new Map();
 
+	/**
+	 * `<thread>/events.pack.json` `{ v: 1, upTo, events }` holds the thread's events up to seq `upTo` in one file: one
+	 * read instead of one per event (#68). The event files stay the record, so a pack that is missing, unreadable or
+	 * whose last event is not `upTo` counts as none.
+	 */
+	function readPack(dir) {
+		const stored = readJson(path.join(dir, PACK));
+		if (!stored || stored.v !== 1 || !Number.isInteger(stored.upTo) || !Array.isArray(stored.events)) return null;
+		const events = stored.events.filter((event) => event && typeof event.seq === "number" && event.seq <= stored.upTo);
+		return events.at(-1)?.seq === stored.upTo ? { upTo: stored.upTo, events } : null;
+	}
+
+	/** A thread's events, sorted: its pack, then the event files after the pack's `upTo` (by the seq a name starts with). */
 	function readEvents(dir) {
 		let names;
 		try {
 			names = fs.readdirSync(path.join(dir, "events"));
 		} catch {
-			return [];
+			return { events: [], packedUpTo: 0 };
 		}
-		const events = [];
+		const stored = readPack(dir);
+		const packedUpTo = stored?.upTo ?? 0;
+		const events = stored?.events ?? [];
 		for (const name of names) {
-			if (name.includes(".tmp-") || !name.endsWith(".json")) continue;
+			if (name.includes(".tmp-") || !name.endsWith(".json") || Number.parseInt(name, 10) <= packedUpTo) continue;
 			const event = readJson(path.join(dir, "events", name));
 			if (event && typeof event.seq === "number") events.push(event);
 		}
-		return events.sort((a, b) => a.seq - b.seq);
+		return { events: events.sort((a, b) => a.seq - b.seq), packedUpTo };
 	}
 
 	// Per-item index of a thread's events, kept alongside entry.events: /api/here builds every item of every
@@ -144,8 +163,8 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 		if (event.type === "item" && !entry.itemIds.has(event.itemId)) entry.itemIds.add(event.itemId);
 	}
 
-	function makeEntry(sid, dir, thread, events, nextSeq) {
-		const entry = { sid, dir, thread, events, nextSeq, byItem: new Map(), itemIds: new Set() };
+	function makeEntry(sid, dir, thread, events, nextSeq, packedUpTo = 0) {
+		const entry = { sid, dir, thread, events, nextSeq, packedUpTo, byItem: new Map(), itemIds: new Set() };
 		for (const event of events) indexEvent(entry, event);
 		return entry;
 	}
@@ -169,9 +188,9 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 			thread.sessionFile ??= null;
 			thread.hidden ??= false;
 			thread.executes ??= null;
-			const events = readEvents(dir);
+			const { events, packedUpTo } = readEvents(dir);
 			const nextSeq = events.length ? events[events.length - 1].seq + 1 : 1;
-			threads.set(thread.session, makeEntry(thread.session, dir, thread, events, nextSeq));
+			threads.set(thread.session, makeEntry(thread.session, dir, thread, events, nextSeq, packedUpTo));
 			for (const event of events) {
 				if (event.type === "item" && typeof event.itemId === "string") itemIndex.set(event.itemId, thread.session);
 				if (event.type === "handoff" && typeof event.to === "string") {
@@ -180,6 +199,31 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 				if (event.type === "deferred" && typeof event.deferId === "string") deferIndex.set(event.deferId, thread.session);
 			}
 		}
+	}
+
+	/**
+	 * Write events.pack.json for every thread with events and no pack, and for every packed thread with PACK_AFTER or
+	 * more events its pack does not cover, from the events in memory (each is exactly what its file holds), through a temporary file and a rename. One thread per `pause()`, so
+	 * a server keeps answering while it packs. Resolves to the number of threads packed; a failed write is logged and
+	 * leaves the previous pack in place.
+	 */
+	async function pack({ pause = () => new Promise((resolve) => setImmediate(resolve)), log = () => {} } = {}) {
+		let packed = 0;
+		for (const entry of [...threads.values()]) {
+			const uncovered = entry.events.filter((event) => event.seq > entry.packedUpTo).length;
+			if (uncovered === 0 || (entry.packedUpTo > 0 && uncovered < PACK_AFTER)) continue;
+			const events = entry.events.slice();
+			const upTo = events[events.length - 1].seq;
+			try {
+				writeJson(path.join(entry.dir, PACK), { v: 1, upTo, events });
+				entry.packedUpTo = upTo;
+				packed++;
+			} catch (error) {
+				log(`pack ${entry.sid} failed: ${error.message}`);
+			}
+			await pause();
+		}
+		return packed;
 	}
 
 	function writeEvent(entry, event) {
@@ -911,5 +955,6 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 		briefFacts,
 		writeAnswerMailbox,
 		statusOfItem,
+		pack,
 	};
 }

@@ -2073,6 +2073,12 @@ async function main() {
 	try {
 		const { port } = await server.listen();
 		appendLog(l.logs, `server pid ${process.pid} listening on ${port} after ${Math.round(process.uptime() * 1000)} ms (${heapLine()})`);
+		// #68: the next start reads one pack per thread instead of one file per event.
+		const packStarted = Date.now();
+		server.threads
+			.pack({ log: (line) => appendLog(l.logs, line) })
+			.then((packed) => packed && appendLog(l.logs, `packed ${packed} threads in ${Date.now() - packStarted} ms`))
+			.catch((error) => appendLog(l.logs, `pack failed: ${error && error.stack ? error.stack : error}`));
 		const orphan = createOrphanWatch({ home: l.home, graceMs: Number(process.env.INBOX_ORPHAN_GRACE_MS) || 20 * 60_000 });
 		setInterval(() => orphan.tick(), 60_000).unref();
 	} catch (error) {

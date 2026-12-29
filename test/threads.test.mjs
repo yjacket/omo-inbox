@@ -488,6 +488,82 @@ test("a corrupt event file is skipped by the rebuild with no throw", () => {
 	}
 });
 
+// #68: one read per thread instead of one per event file.
+function askMany(threads, n, from = 0) {
+	for (let i = from; i < from + n; i++) threads.createItem(SID, { kind: "question", policy: "needs-you", dedupeKey: `q:${i}` });
+}
+
+const noPause = async () => {};
+
+test("a restart reads a packed thread from its pack and the event files after it, as the files alone give it", async () => {
+	const { home, cleanup, threads, restart } = setup();
+	try {
+		askMany(threads, 60);
+		assert.equal(await threads.pack({ pause: noPause }), 1);
+		const dir = path.join(home, "data", "threads", safeSegment(SID));
+		const packed = JSON.parse(fs.readFileSync(path.join(dir, "events.pack.json"), "utf8"));
+		assert.equal(packed.upTo, 60);
+		assert.equal(packed.events.length, 60);
+		askMany(threads, 3, 60);
+		const fromPack = restart().getThread(SID, 0);
+		fs.renameSync(path.join(dir, "events.pack.json"), path.join(dir, "aside.json"));
+		const fromFiles = restart().getThread(SID, 0);
+		assert.equal(fromFiles.events.length, 63);
+		assert.deepEqual(fromPack.events, fromFiles.events);
+		assert.deepEqual(fromPack.items, fromFiles.items);
+		// a packed event's own file is not read again
+		fs.renameSync(path.join(dir, "aside.json"), path.join(dir, "events.pack.json"));
+		const first = fs.readdirSync(path.join(dir, "events")).sort()[0];
+		fs.writeFileSync(path.join(dir, "events", first), "{ not json");
+		assert.deepEqual(restart().getThread(SID, 0).events, fromFiles.events);
+	} finally {
+		cleanup();
+	}
+});
+
+test("a pack cut short, unreadable or not ending at upTo counts as none and the event files are read", async () => {
+	const { home, cleanup, threads, restart } = setup();
+	try {
+		askMany(threads, 55);
+		const expected = restart().getThread(SID, 0).events;
+		assert.equal(await threads.pack({ pause: noPause }), 1);
+		const file = path.join(home, "data", "threads", safeSegment(SID), "events.pack.json");
+		const whole = fs.readFileSync(file, "utf8");
+		// a write that died: the temporary file is left and the pack itself is cut short
+		fs.writeFileSync(`${file}.tmp-1-abcd`, whole);
+		fs.writeFileSync(file, whole.slice(0, Math.floor(whole.length / 2)));
+		assert.deepEqual(restart().getThread(SID, 0).events, expected);
+		const stored = JSON.parse(whole);
+		fs.writeFileSync(file, JSON.stringify({ ...stored, upTo: stored.upTo + 5 }));
+		assert.deepEqual(restart().getThread(SID, 0).events, expected);
+		fs.writeFileSync(file, JSON.stringify({ ...stored, v: 2 }));
+		assert.deepEqual(restart().getThread(SID, 0).events, expected);
+	} finally {
+		cleanup();
+	}
+});
+
+test("two servers packing one thread leave a pack a restart reads, a thread without a pack is packed at its first event and a packed one again only after 50 new events", async () => {
+	const { cleanup, threads, restart } = setup();
+	try {
+		assert.equal(await threads.pack({ pause: noPause }), 0, "no thread has events");
+		askMany(threads, 1);
+		threads.createItem(SID2, { kind: "question", policy: "needs-you", dedupeKey: "q:other" });
+		assert.equal(await threads.pack({ pause: noPause }), 2, "a thread with no pack is packed whatever its size");
+		assert.equal(await threads.pack({ pause: noPause }), 0, "nothing new to pack");
+		askMany(threads, 49, 1);
+		assert.equal(await threads.pack({ pause: noPause }), 0, "49 events the pack does not cover");
+		askMany(threads, 1, 50);
+		const other = restart();
+		const [a, b] = await Promise.all([threads.pack({ pause: noPause }), other.pack({ pause: noPause })]);
+		assert.deepEqual([a, b], [1, 1], "both instances pack the 50 events the pack does not cover");
+		assert.equal(restart().getThread(SID, 0).events.length, 51);
+		assert.equal(await threads.pack({ pause: noPause }), 0, "the pack covers every event again");
+	} finally {
+		cleanup();
+	}
+});
+
 test("notice dedupe supersedes the previous open notice and keeps the new one open", () => {
 	const { cleanup, threads } = setup();
 	try {
