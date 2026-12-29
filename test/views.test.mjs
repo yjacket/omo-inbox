@@ -22,7 +22,7 @@ test("mark stores the view time and all() and lastViewed() read it back", () => 
 		assert.equal(views.lastViewed("260930-abcd"), T1.toISOString());
 		assert.equal(views.lastViewed("missing"), null);
 		assert.deepEqual(views.all(), { "260930-abcd": T1.toISOString() });
-		assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, views: { "260930-abcd": T1.toISOString() } });
+		assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, views: { "260930-abcd": T1.toISOString() }, shown: {} });
 	} finally {
 		cleanup();
 	}
@@ -67,7 +67,7 @@ test("a corrupt file reads as empty and the next mark replaces it", () => {
 		assert.deepEqual(views.all(), {});
 		assert.equal(views.lastViewed("p1"), null);
 		views.mark("p1");
-		assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, views: { p1: T1.toISOString() } });
+		assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, views: { p1: T1.toISOString() }, shown: {} });
 	} finally {
 		cleanup();
 	}
@@ -93,6 +93,62 @@ test("a write leaves no temp file behind and survives a new instance", () => {
 		createViews({ file, now: c.now }).mark("p1");
 		assert.deepEqual(fs.readdirSync(path.dirname(file)), ["views.json"]);
 		assert.equal(createViews({ file }).lastViewed("p1"), T1.toISOString());
+	} finally {
+		cleanup();
+	}
+});
+
+test("the first shown time for a rev wins and a newer rev replaces it", () => {
+	const { home, cleanup } = makeTmpHome();
+	try {
+		const views = createViews({ file: path.join(home, "data", "views.json") });
+		assert.deepEqual(views.markShown("p1", 1, T1.toISOString()), { rev: 1, at: T1.toISOString() });
+		assert.deepEqual(views.markShown("p1", 1, T2.toISOString()), { rev: 1, at: T1.toISOString() });
+		assert.equal(views.shownAt("p1", 1), T1.toISOString());
+		assert.deepEqual(views.markShown("p1", 2, T2.toISOString()), { rev: 2, at: T2.toISOString() });
+		assert.equal(views.shownAt("p1", 1), null);
+		assert.equal(views.shownAt("p1", 2), T2.toISOString());
+	} finally {
+		cleanup();
+	}
+});
+
+test("an older rev never replaces a newer shown record", () => {
+	const { home, cleanup } = makeTmpHome();
+	try {
+		const views = createViews({ file: path.join(home, "data", "views.json") });
+		views.markShown("p1", 2, T2.toISOString());
+		assert.deepEqual(views.markShown("p1", 1, T1.toISOString()), { rev: 2, at: T2.toISOString() });
+		assert.equal(views.shownAt("p1", 2), T2.toISOString());
+	} finally {
+		cleanup();
+	}
+});
+
+test("a file without shown reads as empty, and markShown keeps its views", () => {
+	const { home, cleanup } = makeTmpHome();
+	try {
+		const file = path.join(home, "data", "views.json");
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, JSON.stringify({ v: 1, views: { p1: T1.toISOString() } }));
+		const views = createViews({ file });
+		assert.equal(views.shownAt("p1", 1), null);
+		views.markShown("p1", 1, T2.toISOString());
+		assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, views: { p1: T1.toISOString() }, shown: { p1: { rev: 1, at: T2.toISOString() } } });
+	} finally {
+		cleanup();
+	}
+});
+
+test("markShown leaves the view times untouched", () => {
+	const { home, cleanup } = makeTmpHome();
+	try {
+		const c = clock(T1);
+		const views = createViews({ file: path.join(home, "data", "views.json"), now: c.now });
+		views.mark("p1");
+		views.markShown("p1", 1, T2.toISOString());
+		assert.deepEqual(views.all(), { p1: T1.toISOString() });
+		assert.equal(views.lastViewed("p1"), T1.toISOString());
 	} finally {
 		cleanup();
 	}
