@@ -382,6 +382,7 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 				at: event.at,
 			})),
 			deliveredIds: events.filter((event) => event.type === "delivered").map((event) => event.deliveryId),
+			followups: events.filter((event) => event.type === "followup"),
 			...(events.some((event) => event.type === "pushed" && event.suppressed === true) ? { pushSuppressed: true } : {}),
 		};
 	}
@@ -565,12 +566,23 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 		return { item: buildItem(sid, itemId), created: true };
 	}
 
-	function addSummary(itemId, summary, source = "model", model = null, simpler = false) {
+	function addSummary(itemId, summary, source = "model", model = null, simpler = false, followup = null) {
 		const ref = requireItem(itemId);
 		const entry = threads.get(ref.sid);
-		writeEvent(entry, { type: "summary", itemId, summary, source, model, simpler });
+		writeEvent(entry, { type: "summary", itemId, summary, source, model, simpler, ...(followup ? { followup } : {}) });
 		if (summary?.title && (!entry.thread.title || (entry.thread.titleSource === "session-name" && !/[가-힣]/.test(entry.thread.title)))) setMeta(ref.sid, { title: summary.title, titleSource: "summary" });
 		return buildItem(ref.sid, itemId);
+	}
+
+	/** Records a follow-up on a waiting item: the second message the owner gets about it (README "## Follow-ups"). */
+	function addFollowup(itemId, { why, guess, form, reason, tier }) {
+		const ref = requireItem(itemId);
+		writeEvent(threads.get(ref.sid), { type: "followup", itemId, why, guess, form, reason, tier });
+		return buildItem(ref.sid, itemId);
+	}
+
+	function followupsOf(itemId) {
+		return getItem(itemId).followups;
 	}
 
 	function mailboxFile(sid, itemId, seq) {
@@ -959,6 +971,8 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 		seal,
 		createItem,
 		addSummary,
+		addFollowup,
+		followupsOf,
 		answer,
 		delivered,
 		close,
