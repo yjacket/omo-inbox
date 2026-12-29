@@ -1,0 +1,88 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import test from "node:test";
+import vm from "node:vm";
+
+// The thread page's agent bubble (web/thread.js): a follow-up rewrite says why the card changed above its headline, and names the
+// preference its recommendation breaks (주의) and the option that keeps it (대안) under its body.
+const source = fs.readFileSync(new URL("../web/thread.js", import.meta.url), "utf8");
+const take = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
+
+// What h() uses of the DOM: an element keeps its attributes and its children in order.
+class Element {
+	constructor(tag) {
+		this.tag = tag;
+		this.attrs = {};
+		this.children = [];
+	}
+
+	setAttribute(name, value) {
+		this.attrs[name] = String(value);
+	}
+
+	append(child) {
+		this.children.push(child);
+	}
+
+	get textContent() {
+		return this.children.map((child) => (typeof child === "string" ? child : child.textContent)).join("");
+	}
+}
+
+const page = vm.runInNewContext(`${take("const POLL_MS", "function answerText(")}
+({ agentBubble });`, {
+	Node: Element,
+	document: { createElement: (tag) => new Element(tag), getElementById: () => null },
+	location: { pathname: "/s/s1" },
+	window: {},
+});
+
+const REASON = "열어 보시고 답하기 어려워 보여서 쉽게 다시 정리했어요";
+const FOLLOWUP = { form: "split", why: "viewed", guess: "unclear", reason: REASON };
+const CONFLICT = "아침 접속 속도가 우선이라는 선호를 해칩니다.";
+const ALTERNATIVE = "7일 지난 것만 지우면 아침 속도는 그대로입니다.";
+
+// A waiting final as GET /api/threads/<sid> lists it: followup sits beside the summary and is null unless it is a follow-up rewrite.
+function final(fields = {}, followup = null) {
+	const summary = { headline: "캐시를 어떻게 지울지 정해 주세요", context: "이미지 캐시 용량 줄이기", body: "매일 새벽에 전부 지우면 가장 간단합니다.", ask: "어느 쪽으로 진행할까요?", ...fields };
+	return {
+		itemId: "i-1",
+		kind: "turn",
+		policy: "needs-you",
+		status: "open",
+		createdAt: "2026-10-04T12:00:00.000Z",
+		raw: { text: "캐시 정리 방식 두 가지를 비교했습니다." },
+		summary: { summary, source: "model", model: null, simpler: false, followup },
+		answers: [],
+	};
+}
+
+// The bubble's parts in order, each as [class, text].
+function parts(item) {
+	const [bubble] = page.agentBubble(item, false).children;
+	return bubble.children.map((node) => [node.attrs.class, node.textContent]);
+}
+
+const classes = (item) => parts(item).map(([name]) => name);
+const textOf = (item, name) => parts(item).find(([part]) => part === name)[1];
+
+test("a follow-up summary says why the card changed above the headline, and no other summary shows a reason", () => {
+	const rewritten = final({}, FOLLOWUP);
+	assert.deepEqual(classes(rewritten), ["head", "reason", "headline", "context", "body", "ask", "foot", "raw"]);
+	assert.equal(textOf(rewritten, "reason"), REASON);
+
+	// the first summary, or a 더 쉽게 summary that replaced a follow-up one: the same card without the line
+	assert.deepEqual(classes(final()), ["head", "headline", "context", "body", "ask", "foot", "raw"]);
+	// an item whose summary has not arrived yet
+	assert.deepEqual(classes({ ...final(), summary: null }), ["head", "headline", "foot", "raw"]);
+});
+
+test("주의 and 대안 sit under the body and above the ask, each only when the summary has it", () => {
+	const both = final({ conflict: CONFLICT, alternative: ALTERNATIVE }, FOLLOWUP);
+	assert.deepEqual(classes(both), ["head", "reason", "headline", "context", "body", "conflict", "alternative", "ask", "foot", "raw"]);
+	assert.equal(textOf(both, "conflict"), `주의: ${CONFLICT}`);
+	assert.equal(textOf(both, "alternative"), `대안: ${ALTERNATIVE}`);
+
+	assert.deepEqual(classes(final({ conflict: null, alternative: ALTERNATIVE }, FOLLOWUP)), ["head", "reason", "headline", "context", "body", "alternative", "ask", "foot", "raw"]);
+	assert.deepEqual(classes(final({ conflict: null, alternative: null }, FOLLOWUP)), ["head", "reason", "headline", "context", "body", "ask", "foot", "raw"]);
+});

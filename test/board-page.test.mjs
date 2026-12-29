@@ -62,3 +62,66 @@ test("a send carries a picked 직접 입력 with its trimmed text, and names a b
 	assert.equal(blank.empty, "q2");
 	assert.equal(JSON.stringify(blank.answers), JSON.stringify({ q1: "a" }));
 });
+
+// The page's load: init() with the real api() and markViewed(). Boards, drawing and the draft are left out; every request it
+// makes is listed, and respond(url) answers each one as fetch would.
+async function load(respond) {
+	const requests = [];
+	const seen = { loadError: null, polling: false };
+	const noop = () => {};
+	await vm.runInNewContext(`${take("const DEFAULT_HEADERS", "const EVENT_LABELS")}
+${take("async function api(", "async function fetchText(")}
+${take("function markViewed(", "el.sendBtn.addEventListener")}
+init();`, {
+		id: "p1",
+		window: {},
+		location: { search: "" },
+		URLSearchParams,
+		console: { error() {} },
+		state: { revs: [], events: [], latest: 1 },
+		fetch(url, init = {}) {
+			requests.push({ line: `${init.method ?? "GET"} ${url}`, headers: { ...init.headers }, body: init.body });
+			return respond(url);
+		},
+		absorb: noop,
+		loadBoard: noop,
+		renderHeader: noop,
+		renderThread: noop,
+		selectRev: noop,
+		restoreDraft: noop,
+		loadCaps: noop,
+		schedule: () => {
+			seen.polling = true;
+		},
+		showLoadError: (message) => {
+			seen.loadError = message;
+		},
+	});
+	return { requests, ...seen };
+}
+
+const answer = (status, body = {}) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+const REVIEW = { summary: { id: "p1", status: "mine", outcome: null }, draft: null };
+const VIEWED = "/api/p/p1/viewed";
+
+test("opening a Review tells the server once that it was viewed, after the Review loaded", async () => {
+	const page = await load(async (url) => answer(200, url === VIEWED ? { ok: true } : REVIEW));
+	assert.deepEqual(page.requests.map((request) => request.line), ["GET /api/p/p1", `POST ${VIEWED}`]);
+	assert.deepEqual(page.requests[1].headers, { "content-type": "application/json", "x-inbox": "1" });
+	assert.equal(page.requests[1].body, "{}");
+});
+
+test("a Review that does not load is not marked viewed, and a viewed POST that fails leaves the page as loaded", async () => {
+	const missing = await load(async () => answer(404));
+	assert.deepEqual(missing.requests.map((request) => request.line), ["GET /api/p/p1"]);
+	assert.equal(missing.polling, false);
+
+	const refused = async (url) => answer(url === VIEWED ? 404 : 200, REVIEW);
+	const offline = (url) => (url === VIEWED ? Promise.reject(new Error("offline")) : Promise.resolve(answer(200, REVIEW)));
+	for (const respond of [refused, offline]) {
+		const page = await load(respond);
+		assert.equal(page.requests.length, 2);
+		assert.equal(page.loadError, null);
+		assert.equal(page.polling, true);
+	}
+});

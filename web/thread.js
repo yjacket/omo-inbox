@@ -346,6 +346,12 @@
 		return wrap && wrap.summary && typeof wrap.summary === "object" ? wrap.summary : null;
 	}
 
+	// {form, why, guess, reason} kept beside the item's summary when that summary is a follow-up rewrite (README "Follow-ups"), else null.
+	function followupOf(item) {
+		const wrap = item.summary;
+		return wrap && wrap.followup && typeof wrap.followup === "object" ? wrap.followup : null;
+	}
+
 	function questionsOf(item) {
 		const list = item.raw && item.raw.request && Array.isArray(item.raw.request.questions) ? item.raw.request.questions : [];
 		return list.filter((q) => q && typeof q === "object");
@@ -714,6 +720,12 @@
 		const showBody = body && body !== headline && !(questionText && questionText.includes(body.replace(/…$/, "")));
 		const askText = summary && summary.ask ? String(summary.ask) : "";
 		const ask = askText && item.kind !== "question" && item.kind !== "permission" && askText !== headline && !body.includes(askText) ? askText : "";
+		// A follow-up rewrite: why the card changed goes above the headline; the preference its recommendation breaks (주의) and
+		// the option that keeps it (대안) go under the body.
+		const followup = followupOf(item);
+		const reason = followup && followup.reason ? String(followup.reason) : "";
+		const conflict = summary && summary.conflict ? String(summary.conflict) : "";
+		const alternative = summary && summary.alternative ? String(summary.alternative) : "";
 		const listening = ui.listening === itemId;
 		// The heuristic strings already read "...답이 없으면..."; only a model's bare consequence gets the label.
 		const noAnswer = summary && summary.ifNoAnswer ? String(summary.ifNoAnswer) : "";
@@ -758,9 +770,12 @@
 			"div",
 			{ class: "bubble" },
 			h("div", { class: "head" }, kindChip(item)),
+			reason ? h("p", { class: "reason" }, reason) : null,
 			termField(headline, "headline"),
 			summary && summary.context ? termField(summary.context, "context", "하던 일 · ") : null,
 			showBody ? termField(body, "body") : null,
+			conflict ? h("p", { class: "conflict" }, `주의: ${conflict}`) : null,
+			alternative ? h("p", { class: "alternative" }, `대안: ${alternative}`) : null,
 			ask ? termField(ask, "ask") : null,
 			nextLine ? h("p", { class: "next" }, nextLine) : null,
 			popover ? h("div", { class: "term-pop", id: popId }, h("b", null, String(popover.term)), h("span", null, String(popover.meaning || ""))) : null,

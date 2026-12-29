@@ -2226,6 +2226,12 @@
 		el.fab.hidden = true;
 	}
 
+	// Opening the Review is a view: the server keeps the newest one, which a follow-up reads as "viewed" (README "Follow-ups").
+	// Sent once per page load and never retried; a send that fails only leaves this view unrecorded.
+	function markViewed() {
+		fetch(`/api/p/${encodeURIComponent(id)}/viewed`, { method: "POST", headers: window.__vbSendHeaders || DEFAULT_HEADERS, body: "{}", keepalive: true }).catch((error) => console.error("viewed", error));
+	}
+
 	async function init() {
 		if (!id) {
 			showLoadError("Review를 찾을 수 없습니다.");
@@ -2239,6 +2245,7 @@
 			showLoadError(error.status === 404 ? "Review를 찾을 수 없습니다." : "Review를 불러오지 못했습니다.");
 			return;
 		}
+		markViewed();
 		absorb(data);
 		state.closed = data.summary.status === "closed";
 		const closedEvent = state.events.find((ev) => ev.type === "closed");

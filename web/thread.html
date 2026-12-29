@@ -353,7 +353,10 @@
 		.kind[data-kind="done"] { background: rgb(var(--ok-rgb) / 0.14); color: var(--ok); }
 		.head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin-bottom: var(--s1); }
 		.headline { margin: 0; font-size: var(--fs-row); font-weight: 700; line-height: 1.35; }
-		.context, .noanswer, .hint { margin: var(--s1) 0 0; font-size: var(--fs-cap); color: var(--ink-2); }
+		/* the card's muted lines; a follow-up rewrite adds .reason (why the card changed), .conflict (주의) and .alternative (대안) */
+		.reason, .context, .conflict, .alternative, .noanswer, .hint { margin: var(--s1) 0 0; font-size: var(--fs-cap); color: var(--ink-2); }
+		/* .reason sits above the headline, so its gap is below it */
+		.reason { margin: 0 0 var(--s1); }
 		.noanswer, .hint { color: var(--ink-3); }
 		.body { margin: var(--s2) 0 0; white-space: pre-wrap; }
 		.ask { margin: var(--s2) 0 0; font-weight: 600; }
