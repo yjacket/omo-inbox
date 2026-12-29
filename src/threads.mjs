@@ -3,6 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { safeSegment } from "./paths.mjs";
 import { detectQuestion, detectTodo } from "./summary.mjs";
+import { FORMS } from "./org/proposals.mjs";
 
 const SEQ_WIDTH = 6;
 const ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789";
@@ -17,6 +18,10 @@ const ROW_NEXT_LABELS = { done: "할 일 없음", plan: "실행 대기", ship: "
 const FINAL_KINDS = new Set(["turn", "done", "blocked"]);
 const ASK_KINDS = new Set(["question", "permission"]);
 const DEFER_TEXT_LIMIT = 300;
+const FOLLOWUP_TIERS = new Set(["card", "session", "both"]);
+const FOLLOWUP_WHY = new Set(["viewed", "elsewhere", "late"]);
+const FOLLOWUP_GUESS = new Set(["unclear", "too_long", "disagree", "unknown"]);
+const FOLLOWUP_REASON_LIMIT = 300;
 const UNDEFER_BY = new Set(["owner", "session"]);
 const PACK = "events.pack.json";
 // After it listens the server packs a thread that has no pack, and a packed one once this many of its event files are
@@ -370,7 +375,7 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 			pushedAt: pushedEvent ? (pushedEvent.pushedAt ?? pushedEvent.at ?? null) : null,
 			next: nextEvent ? nextEvent.next : null,
 			summary: summaryEvent
-				? { summary: summaryEvent.summary, source: summaryEvent.source, model: summaryEvent.model ?? null, simpler: summaryEvent.simpler ?? false }
+				? { summary: summaryEvent.summary, source: summaryEvent.source, model: summaryEvent.model ?? null, simpler: summaryEvent.simpler ?? false, followup: summaryEvent.followup ?? null }
 				: null,
 			answers: events.filter((event) => event.type === "answer").map((event) => ({
 				answerId: event.answerId,
@@ -595,6 +600,15 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 		const item = buildItem(ref.sid, itemId);
 		const type = meta.type ?? "item-answer";
 		const seq = meta.seq ?? entry.nextSeq;
+		if (type === "followup") {
+			// Same file rule as item answers: two quick writes for one item share the seq-named file and replace each other.
+			const { tier, form, why, guess, reason } = meta;
+			if (!FOLLOWUP_TIERS.has(tier) || !FORMS.includes(form) || !FOLLOWUP_WHY.has(why) || !FOLLOWUP_GUESS.has(guess)) throw fail("bad_input", "follow-up has an unknown tier, form, why or guess");
+			if (typeof reason !== "string" || reason.length === 0 || reason.length > FOLLOWUP_REASON_LIMIT) throw fail("bad_input", `reason must be 1 to ${FOLLOWUP_REASON_LIMIT} characters`);
+			const file = mailboxFile(ref.sid, itemId, seq);
+			save(file, { v: 1, type, itemId, tier, form, why, guess, reason });
+			return file;
+		}
 		if (type === "explain") {
 			// An explain writes no event, so nextSeq alone would let two quick taps overwrite
 			// the same file. Keep the C5 path shape and add a unique suffix.
