@@ -201,6 +201,51 @@ test("autonomy needs a declared kind the policy leaves to agents and no owner-on
 	assert.equal(autonomyAllowed({ kind: "plain", text: "README 문구 고치기" }, strict), false);
 });
 
+test("money amounts and purchase wording are refused across generated formats", () => {
+	const mulberry32 = (seed) => () => {
+		let value = seed += 0x6D2B79F5;
+		value = Math.imul(value ^ value >>> 15, value | 1);
+		value ^= value + Math.imul(value ^ value >>> 7, value | 61);
+		return ((value ^ value >>> 14) >>> 0) / 4294967296;
+	};
+	const random = mulberry32(0x51A7E);
+	const pick = (items) => items[Math.floor(random() * items.length)];
+	const number = () => pick(["5", "100", "1,000", "10.5", "1 000"]);
+	const spacing = () => " ".repeat(Math.floor(random() * 3));
+	const unit = () => pick(["", "천", "만", "억", "조", "5천만"]);
+	const amount = () => {
+		const magnitude = unit();
+		return `${number()}${magnitude ? spacing() + magnitude : ""}`;
+	};
+	const currencies = [
+		["$", "sign"], ["₩", "sign"], ["€", "sign"], ["£", "sign"], ["¥", "sign"],
+		["usd", "code"], ["krw", "code"], ["eur", "code"], ["jpy", "code"], ["gbp", "code"], ["cny", "code"],
+		["원", "word"], ["달러", "word"], ["불", "word"], ["엔", "word"], ["유로", "word"], ["위안", "word"],
+		["dollar", "word"], ["dollars", "word"], ["buck", "word"], ["bucks", "word"], ["euro", "word"], ["euros", "word"],
+		["yen", "word"], ["won", "word"], ["pound", "word"], ["pounds", "word"],
+	];
+	const sentence = (text) => pick([`광고에 ${text} 쓰기`, `spend ${text} on ads`, `${text}로 맞추기`, `for ${text}`]);
+	for (let i = 0; i < 2400; i++) {
+		const value = amount();
+		const [currency, type] = pick(currencies);
+		const token = type === "code" && random() < 0.5 ? currency.toUpperCase() : currency;
+		const before = random() < 0.5;
+		const text = type === "sign" || type === "code"
+			? before ? `${token}${spacing()}${value}` : `${value}${spacing()}${token}`
+			: before ? `${token}${spacing()}${value}` : `${value}${spacing()}${token}`;
+		assert.equal(autonomyAllowed({ kind: "plain", text: sentence(text) }), false, text);
+	}
+	for (const text of [
+		"buy credits", "purchase a plan", "order a service", "subscribe now", "subscription renewal",
+		"upgrade plan", "top up balance", "top-up balance", "recharge balance", "charge the card",
+		"구매하기", "구입하기", "결제하기", "결재하기", "구독하기", "충전하기", "주문하기", "지불하기",
+	]) assert.equal(autonomyAllowed({ kind: "plain", text }), false, text);
+	for (const text of [
+		"README 3단계로 나누기", "2026년 문구 고치기", "숫자 표기 없이 제목 2줄로",
+		"테스트 5개 추가", "1280px 화면 정리", "v2 레이아웃 문구", "README 문구를 짧게 고치기",
+	]) assert.equal(autonomyAllowed({ kind: "plain", text }), true, text);
+});
+
 test("a default posted in quiet hours counts as shown when they end and proceeds vetoMin after that", () => {
 	const kst = (h, m = 0) => Date.UTC(2026, 0, 5, h - 9, m);
 	assert.deepEqual(proceedTime(kst(14)), { shownAt: kst(14), proceedAt: kst(15) });
