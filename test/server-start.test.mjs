@@ -1,6 +1,7 @@
 // #69: the port decides which copy is the server; one that cannot bind it leaves before it reads a single thread.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import test from "node:test";
@@ -8,10 +9,13 @@ import assert from "node:assert/strict";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 import { START_LOCK } from "../src/launch.mjs";
+import { safeSegment } from "../src/paths.mjs";
+import { createServer } from "../src/server.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SERVER = path.join(HERE, "..", "src", "server.mjs");
 const WITNESS = pathToFileURL(path.join(HERE, "helpers", "thread-read-witness.mjs")).href;
+const WEB = path.join(HERE, "..", "web");
 
 async function listening(server) {
 	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -131,6 +135,65 @@ test("a server that binds the port names itself in the start lock its launcher t
 	assert.equal(await run.outcome, "listened");
 	assert.deepEqual([...readThreads(tmp.home)], [run.child.pid], "the witness sees the server read its threads");
 	assert.equal(JSON.parse(fs.readFileSync(path.join(tmp.home, START_LOCK), "utf8")).pid, run.child.pid);
+});
+
+// #69 review 3: a port freed while a request it took can still write lets the next server write the same seq.
+test("a server shutting down keeps its port until no request it took can still write, and a body that comes after writes nothing", async (t) => {
+	const tmp = makeTmpHome("inbox-close-");
+	const bound = http.createServer();
+	const port = await listening(bound);
+	const server = createServer({ home: tmp.home, webDir: WEB, port, config: { v: 1, port, publicBase: null, pcTailnetIps: [], owner: null }, httpServer: bound });
+	await server.listen();
+	const socket = net.connect(port, "127.0.0.1");
+	socket.on("error", () => {});
+	t.after(async () => {
+		socket.destroy();
+		await server.close();
+		tmp.cleanup();
+	});
+	// the server has the request once its headers are in; its body is not complete yet
+	const taken = new Promise((resolve) => bound.once("request", resolve));
+	const body = JSON.stringify({ source: "terminal-input" });
+	socket.write(`POST /api/threads/s1/activity HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nx-inbox: 1\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body.slice(0, 5)}`);
+	await taken;
+	const closed = server.close();
+	socket.write(body.slice(5));
+	await closed;
+	const events = path.join(tmp.home, "data", "threads", safeSegment("s1"), "events");
+	assert.deepEqual(fs.existsSync(events) ? fs.readdirSync(events) : [], [], "the request wrote an event while or after the port was given up");
+	const again = net.createServer();
+	await new Promise((resolve, reject) => again.once("error", reject).listen(port, "127.0.0.1", resolve));
+	await new Promise((resolve) => again.close(resolve));
+});
+
+test("a server whose config port is 0 leaves without reading threads: every copy would get a port of its own", async (t) => {
+	const tmp = makeTmpHome("inbox-start-zero-");
+	writeConfig(tmp.home, 0);
+	const run = startServer(tmp.home);
+	t.after(async () => {
+		await run.stop();
+		tmp.cleanup();
+	});
+	assert.equal(await run.outcome, 1);
+	assert.match(logOf(tmp.home), /config port 0 is not a fixed port 1-65535; this copy exits/);
+	assert.equal(readThreads(tmp.home).size, 0, "it read no thread");
+});
+
+test("a copy beside a foreign process on the port exits 3 even while its own launcher holds the start lock", async (t) => {
+	const tmp = makeTmpHome("inbox-start-foreign-");
+	const foreign = http.createServer((req, res) => res.end(JSON.stringify({ ok: true, name: "other" })));
+	const port = await listening(foreign);
+	t.after(() => new Promise((resolve) => foreign.close(resolve)));
+	writeConfig(tmp.home, port);
+	fs.writeFileSync(path.join(tmp.home, START_LOCK), JSON.stringify({ pid: process.pid, startedMs: Date.now() }));
+	const run = startServer(tmp.home, ["--launched-by", String(process.pid)]);
+	t.after(async () => {
+		await run.stop();
+		tmp.cleanup();
+	});
+	assert.equal(await run.outcome, 3);
+	assert.match(logOf(tmp.home), new RegExp(`port ${port} is held by another process`));
+	assert.equal(fs.existsSync(path.join(tmp.home, START_LOCK)), false, "the lock its launcher took for it is gone");
 });
 
 test("of three servers started at once on one home, one reads its threads and listens and the other two leave without reading", async (t) => {

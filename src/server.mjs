@@ -1812,9 +1812,14 @@ export function createServer({
 
 	// main binds the port before anything is read and hands that server in (#69); its placeholder answer goes.
 	const httpServer = bound ?? http.createServer();
+	// the requests being handled: close() gives up the port only once none of them can still write (#69 review 3)
+	const inflight = new Map();
 	httpServer.removeAllListeners("request");
 	httpServer.on("request", (req, res) => {
-		handle(req, res).catch((error) => sendError(res, error));
+		if (closing) return sendJson(res, 503, { error: "closing" });
+		const done = handle(req, res).catch((error) => sendError(res, error));
+		inflight.set(req, done);
+		done.then(() => inflight.delete(req));
 	});
 
 	function ready() {
@@ -1872,7 +1877,14 @@ export function createServer({
 				finish();
 				return;
 			}
-			httpServer.close(finish);
+			// The port goes last, so a server started next never writes beside this one: a request whose body is still
+			// coming is dropped (it never gets to write), the others are waited for.
+			const handling = [];
+			for (const [req, done] of inflight) {
+				if (req.complete) handling.push(done);
+				else req.socket.destroy();
+			}
+			Promise.allSettled(handling).then(() => httpServer.close(finish));
 		});
 	}
 
@@ -2042,8 +2054,11 @@ function bindPort(port, host) {
 	});
 }
 
-/** Who holds `port`, as the exit code and the log line of a copy that leaves because it could not bind it. */
-async function holderOfPort(home, port) {
+/**
+ * Who holds `port`, as the exit code and the log line of a copy that leaves because it could not bind it. `ours` are
+ * this copy and its launcher: a start lock naming one of them says nothing about who holds the port.
+ */
+async function holderOfPort(home, port, ours) {
 	let listening = null;
 	try {
 		listening = JSON.parse(fs.readFileSync(path.join(home, "server.json"), "utf8").replace(/^\uFEFF/, ""));
@@ -2055,7 +2070,7 @@ async function holderOfPort(home, port) {
 	}
 	const loading = () => {
 		const holder = startingServer(home);
-		return holder && holder.pid !== process.pid ? [0, `port ${port} is held by server pid ${holder.pid ?? "?"}, still starting; this copy exits`] : null;
+		return holder && !ours.includes(holder.pid) ? [0, `port ${port} is held by server pid ${holder.pid ?? "?"}, still starting; this copy exits`] : null;
 	};
 	const early = loading();
 	if (early) return early;
@@ -2081,11 +2096,13 @@ async function main() {
 		process.exit(code);
 	};
 	// #69: the port decides which copy is the server, before a single thread is read; one that cannot bind it leaves.
+	// Port 0 would give every copy a port of its own.
+	if (!Number.isInteger(wanted) || wanted < 1 || wanted > 65535) return leave(1, `config port ${wanted} is not a fixed port 1-65535; this copy exits`);
 	let bound;
 	try {
 		bound = await bindPort(wanted, "127.0.0.1");
 	} catch (error) {
-		if (error && error.code === "EADDRINUSE") return leave(...(await holderOfPort(l.home, wanted)));
+		if (error && error.code === "EADDRINUSE") return leave(...(await holderOfPort(l.home, wanted, ours)));
 		return leave(1, `listen failed: ${error && error.message}`);
 	}
 	// Launchers read the start lock while this server reads its threads: from now on it names this server.
