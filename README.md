@@ -325,9 +325,11 @@ The brief answers three things in a few short lines, written to be read on the p
     draft.json         { v, rev, at, comment, answers, answerTexts, marks: [{ rev, tool, frame, x, y, w, h | x2, y2 | text, comment }] }, the unsent draft; deleted on close
   data/threads/<sid>/  one folder per session thread
     thread.json        { v: 1, session, cwd, product, feature, worktree, branch, title, titleSource, firstRequest, created, ended, sessionFile, hidden }
-    events/<seq6>-<type>.json   item, summary, answer, delivered, bridge, state, pushed, closed, activity, cache, read, next, actions, handoff, deferred, undeferred
+    events/<seq6>-<type>.json   item, summary, answer, delivered, bridge, state, pushed, closed, activity, cache, read, next, actions, handoff, deferred, undeferred, followup
     events.pack.json   { v: 2, names, events }: the events of the event files it names, in one file (see Threads)
   data/live.json       session -> last /api/here time (epoch ms), restores liveness after a server restart
+  data/views.json      { v: 1, views: { <proposal id>: <ISO time> } }: the newest owner view of each Review page (see Follow-ups)
+  data/board-followups.json   { v: 1, boards: { <proposal id>: [{ at, why, guess, form, reason }] } }: follow-ups sent for Reviews
   mailbox/<session>/<file>.json   answers and board feedback waiting for the extension, deleted after delivery
   ledger/<session>.json   delivery ids the extension already handled
   control/<session>/<deliveryId>.json   session-control files (close, run) waiting for the extension
@@ -354,7 +356,7 @@ Threads:
 - Close reasons add `closed-by-owner` (`닫음`) and `handed-off` (`새 세션으로 넘어감`) to `session-closed` (`세션 닫힘`).
 - Thread status. A session is live when it called `/api/here` within 90 s, or sent a plain bye (`/reload`) within 90 s. `needs-you` when an open needs-you item exists and the session is live, or when the session is off and an open item still asks (see What it does); else `working` when live; else `ended`. Rows and the thread view carry `live`, `off` (needs-you while not live, never for `_notices`) and `hidden`.
 - `delivered.how` is `bridge`, `message`, `late-message`, `dropped` (the terminal answered first), `refused` or `control` (a session-control file was applied). A message with the engine's `held` verdict is already admitted and is acked without resending. The detail is `held:refused` when the model refused the conversation twice in a row (a `blocked_by_history` hold, released by terminal input or a model switch) without Stop or an inherited hold, `held:interrupted` when `ctx.getPauseState()` identifies an `interrupted-run` hold without any of those, and `held:stop` otherwise. Older engines that report a hold only through `ctx.getPauseState()` use the same details.
-- Mailbox files are `{v:1, type, ...}`: `item-answer` (itemId, kind, deliveryId, payload, text), `explain` (itemId), or `board-feedback` (desk's payload; a file without `type` is board feedback).
+- Mailbox files are `{v:1, type, ...}`: `item-answer` (itemId, kind, deliveryId, payload, text), `explain` (itemId), `followup` (itemId or proposalId, tier, form, why, guess, reason; see Follow-ups), or `board-feedback` (desk's payload; a file without `type` is board feedback).
 
 Proposals:
 
@@ -424,6 +426,7 @@ Server on `127.0.0.1:4387`. All POSTs need `content-type: application/json` and 
 | GET | `/api/proposals?product=&feature=&status=` | read | `{ items, facets, counts }` (counts = unfiltered `{ mine, theirs, closed, reports }`; `reports` = open report boards) |
 | GET | `/api/p/<id>?since=<seq>` | read | `{ proposal, summary, url, revs, events, draft }`; `draft` is `{ v: 0 }` before the first save |
 | POST | `/api/p/<id>/feedback` | feedback | `{ ok, seq, status, routed, delivery, draft }`; verdict `change`, `approve` or `ack` (see Data layout); body `draftBase` is the draft version the page sent from, and `draft` is `cleared` or `kept` |
+| POST | `/api/p/<id>/viewed` | feedback | `{}` -> `{ ok }`; records the newest owner view of the Review page in `data/views.json` (see Follow-ups); the page sends it once on load |
 | POST | `/api/p/<id>/draft` | feedback | body `{ base, rev, comment, answers, answerTexts, marks: [{ rev, frame, x, y, w, h, comment }] }` → `{ v, at }`; a `base` other than the saved `v` is 409 `{ error: "conflict", draft }`; at most 100 answers, ids up to 200 and values up to 1000 characters; `answerTexts` the same ids with texts up to 2000 characters |
 | GET | `/api/push/key` | read | `{ publicKey }` (VAPID, base64url) |
 | POST | `/api/push/subscribe` | feedback | `{ ok }`, then a welcome push to that browser |
@@ -438,7 +441,7 @@ Server on `127.0.0.1:4387`. All POSTs need `content-type: application/json` and 
 | POST | `/api/bye` | session | `{session, closed?}` -> `{ ok }`; `closed: true` closes the thread's open items as `session-closed` |
 | POST | `/api/shutdown` | session | `{ ok }`, then exit |
 | POST | `/api/threads/<sid>/items` | session | `{kind, policy, dedupeKey, raw, meta}` -> `{item, created, summaryRequest\|null, summaryConfig}` |
-| POST | `/api/items/<itemId>/summary` | session | `{text, model, simpler}` -> `{ok, summary}`; an invalid summary keeps the heuristic one and answers `{ok: false}` |
+| POST | `/api/items/<itemId>/summary` | session | `{text, model, simpler, followup?}` -> `{ok, summary}`; an invalid summary keeps the heuristic one and answers `{ok: false}`; `followup: true` marks a follow-up rewrite (see Follow-ups) |
 | POST | `/api/items/<itemId>/close` | session | `{reason, resolvedBy}` |
 | POST | `/api/threads/<sid>/activity` | session | `{source, cause}`; `cause` `owner` (default) or `system` |
 | POST | `/api/items/<itemId>/state` | session | `{state: "waiting"\|"resumed", reasons (<= 10, each <= 40 chars), boards (<= 5 `{id, title <= 80, url}` with an http(s) url)}` -> `{ok}`; anything else 400 |
@@ -633,6 +636,22 @@ The server builds the summary request and checks the result; the extension only 
 - Context: the session's folder is labeled `세션 폴더`, not the product; the summary names the product the episode actually worked on.
 - Privacy: everything put into the request goes through `src/redact.mjs` first (tokens, keys and similar secrets are masked). Long text is cut to its first 4000 and last 2000 characters. Summaries stay on this PC.
 
+## Follow-ups
+When you don't answer a waiting decision in your usual time, the server doesn't send the same reminder again. It reads how the wait looks, guesses why it's slow, and has the decision rewritten in another form. The rules live in `src/followup.mjs` (pure: no files, no clock reads) and reuse the organization's guess names, forms and nudge limits (`src/org/proposals.mjs`, `src/org/schedule.mjs`, `src/org/policy.mjs`).
+
+- Targets: a `question` item that is open, or that closed as `timed-out` less than 24 hours ago with no answer (a late phone answer still reaches the session, see Answer delivery); an open `turn`, `blocked` or `done` final whose stored next verdict is `ask`; a decision Review with status `mine`. Never a permission prompt, a progress line, a notice, a report Review, a hidden thread or the `_notices` thread. Only targets whose session is live (see Thread status).
+- Signals, all counted after the target was pushed (its `pushed` event, else its creation): `viewedAt`, your newest view of it (a thread `read` event whose `readSeq` reaches the item's seq, or the Review page's view in `data/views.json`); `elsewhereAt`, your first action on any other target or thread (an answer, Review feedback, an owner `activity`, a `read`, a Review view); `askedWhat`, a text of yours in the same thread that asks what something means (`무슨`, `뭔`, `뭐지`, `뭐야`, `뭐냐`, `무엇`, `모르겠`, `헷갈`, `이해가 안`, `이해 안`, `설명해`, `쉽게`, `다시 정리`, `무슨 뜻`, `그게 뭐`, `이게 뭐`); `saidDisagree`, one that pushes back (`아니`, `아니야`, `아니라`, `그게 아니`, `왜 이렇게`, `이러면 어떻게`, `그렇게 하면 어떻게`, `말이 안`, `틀렸`); `long`, a target text over 600 characters.
+- Why, the first that holds: `viewed` (5 minutes after your view), `elsewhere` (10 minutes after your first other action), `late` (your usual answer time after the push; for an open question, the earlier of that and 10 minutes before the question expires, but never sooner than 5 minutes after the push). An open question expires at `askedAt` plus its `timeoutMs`, or 30 minutes. Your usual answer time is the 75th percentile of push-to-answer times over your last 60 answered questions and decision Reviews, kept between 15 and 120 minutes; 30 minutes with fewer than 5 samples.
+- Guess: `askedWhat` gives `unclear`, `saidDisagree` gives `disagree`; `viewed` and `elsewhere` give `too_long` for a long target, else `unclear`; `late` gives `unknown`.
+- Form: `too_long` -> `short`, `unclear` -> `split`, `disagree` -> `split` (the organization's table); `unknown` -> the first of `short`, `default-veto`, `medium` not used yet for this target. A form already used for this target moves to the next of `short`, `split`, `full`, `medium`, `default-veto`. `default-veto` is used only for a reversible target with a default and a real proceed time: an open question that isn't `answerRequired`, has a recommended option and has at least 10 minutes left (the time shown is its expiry, when the session goes on with its own judgment); or a decision Review whose session states a reversible default in its rewrite (the time shown is the revise time plus the answer window, when the board's no-answer notice tells the session to go ahead; see Board wake). Finals never get `default-veto`: nothing proceeds on them without you. The shown time is never earlier than the moment the session can act.
+- Limits: at most 2 follow-ups per target, at least `nudge.minGapMin` (45) minutes apart; at most `nudge.maxPerDay` (6) a day for all targets together, counted in the shared log `<org home>/office/owner/followups.jsonl` (one line `{at, source, target}` per follow-up; the Dori thread watcher writes the same file, so both together stay within the limit); none in your quiet hours (the organization's routine, else 23:00-08:00 in `policy.tz`); none while you viewed the target in the last 2 minutes. The organization's `policy.json` values are used when it exists.
+- Card rewrite (questions and finals): the server writes a `followup` mailbox file, and the extension runs the summary models on the follow-up request: the usual summary request, the rewrite rules for the form, your preferences from the organization's `office/owner/profile.json` (at most 40, 160 characters each) and the reason. The rules are: the conclusion first; a word you may not know explained next to it (at most 3); for each option, what changes for you; the preferences this decision touches, and when the recommendation breaks a more important one, that preference and why (`conflict`) and an option that doesn't (`alternative`); one question whose answer changes what happens; no new facts. `short` stays within three sentences; `split` gives each option's effect and how it sits with your preferences; `full` says in two lines what is decided and why now, then what was done so far, then each option's effect; `medium` gives the conclusion, one line of background and each option's effect; `default-veto` gives the conclusion and `답이 없으면 HH:MM에 <default>로 진행합니다(되돌릴 수 있음)` with what to say to change it.
+- Session rewrite (finals and decision Reviews): the session gets one follow-up message `[omo-inbox] 다시 정리할 결정: <title> (<id>) - <reason>` with the form, the same rules and the profile path, and is told to revise the Review (`inbox revise`) or answer with a restated final, never to repeat the same question. For a decision Review whose default is reversible, the message gives the proceed time to write, `HH:MM` = the time the message is sent plus the answer window; the board's no-answer notice comes at the revise time plus that window, so it never comes before the shown time. A waiting question tool call is never steered.
+- Reason line, shown above the card's headline and leading the push body: `열어 보시고 답하기 어려워 보여서 쉽게 다시 정리했어요` (viewed, unclear), `길어서 답하기 어려워 보여 짧게 줄였어요` (viewed, too long), `다른 일은 보시는데 이건 답이 없어서 쉽게 다시 정리했어요` (elsewhere, unclear), `다른 일은 보시는데 이건 길어서 짧게 줄였어요` (elsewhere, too long), `물어보신 부분을 풀어서 다시 정리했어요` (asked what), `권장안이 맞지 않아 보여 선택지를 나눠 다시 정리했어요` (disagree), `답이 늦어져 결론부터 다시 정리했어요` (late); `default-veto` adds ` 답이 없으면 HH:MM에 <default>로 진행해요.`. The card shows `conflict` as `주의: <text>` and `alternative` as `대안: <text>` under the body.
+- Push: a follow-up summary is pushed once, title `🙋 다시 정리했어요: <thread title>`, body the reason, headline and ask (redacted, 120 characters). A Review revised within 30 minutes after a session follow-up is pushed with the same title prefix and its title.
+- Records: each follow-up writes a thread `followup` event `{itemId, why, guess, form, reason, tier}` (Reviews: `data/board-followups.json`), and the follow-up summary keeps `{form, why, guess, reason}` on its summary event, so the item shows `followups` and why its card changed.
+- Cost: detection reads only stored events; a model runs only for a card rewrite, on the summary models.
+
 ## Notifications
 Pushes follow the item kind and policy. A push is held for the hold time and cancelled when the item is closed or answered, or when activity arrived after it was created (you're at the terminal).
 
@@ -646,6 +665,7 @@ Pushes follow the item kind and policy. A push is held for the hold time and can
 | done | yes | 30 s | `세션 닫기` when the next is done without warnings, then open |
 | progress | no | - | - |
 | board (primary) | yes | 0 | open (new proposal, revise, reply) |
+| follow-up rewrite | yes | 0 | open |
 | notice now / soon | yes | 0 | open |
 | notice fyi | no | - | - |
 | cache reminder | yes | `config.json` `cacheLeadMinutes` (default 5) before the cache cools | open |
