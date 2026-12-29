@@ -1,0 +1,183 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { DEFAULT_POLICY } from "../src/org/policy.mjs";
+import {
+	ASK_BACK_RE, DISAGREE_RE, chooseForm, contract, countToday, decide, guess,
+	ownerLatency, questionExpiry, reasonLine, signalsFor, why,
+} from "../src/followup.mjs";
+
+const MINUTE = 60000;
+const NOW = Date.UTC(2026, 0, 5, 12);
+const target = (extra = {}) => ({
+	id: "q1", kind: "question", pushedAt: NOW - 30 * MINUTE, askedAt: NOW - 30 * MINUTE,
+	text: "A question", open: true, answerRequired: false, recommended: "keep", reversible: true,
+	usedForms: [], followupTimes: [], ...extra,
+});
+const ctx = (extra = {}) => ({ nowMs: NOW, events: [], latencyMin: 30, policy: { ...DEFAULT_POLICY, nudge: { ...DEFAULT_POLICY.nudge, quiet: null } }, logLines: [], viewingGuardMin: 2, ...extra });
+
+test("signal phrases identify questions and disagreement", () => {
+	assert.match("무슨 뜻인지 설명해", ASK_BACK_RE);
+	assert.match("그게 아니야", DISAGREE_RE);
+});
+
+test("signals are scoped to actions after push and find latest view", () => {
+	const item = target({ seq: 4 });
+	const signals = signalsFor(item, [
+		{ at: NOW - 40 * MINUTE, kind: "view", target: "q1" },
+		{ at: NOW - 9 * MINUTE, kind: "read", target: "q1", readSeq: 3 },
+		{ at: NOW - 8 * MINUTE, kind: "read", target: "q1", readSeq: 4 },
+		{ at: NOW - 20 * MINUTE, kind: "activity", target: "other" },
+		{ at: NOW - 7 * MINUTE, kind: "text", target: "q1", text: "무슨 뜻이야?" },
+	], NOW);
+	assert.equal(signals.viewedAt, NOW - 8 * MINUTE);
+	assert.equal(signals.elsewhereAt, NOW - 20 * MINUTE);
+	assert.equal(signals.askedWhat, true);
+});
+
+test("why order is viewed, elsewhere, then late", () => {
+	assert.equal(why({ pushedAt: NOW - 40 * MINUTE, viewedAt: NOW - 5 * MINUTE + 1, elsewhereAt: NOW - 10 * MINUTE }, NOW, 15), "elsewhere");
+	assert.equal(why({ pushedAt: NOW - 40 * MINUTE, viewedAt: NOW - 5 * MINUTE, elsewhereAt: NOW - 10 * MINUTE }, NOW, 15), "viewed");
+	assert.equal(why({ pushedAt: NOW - 40 * MINUTE, elsewhereAt: NOW - 10 * MINUTE }, NOW, 15), "elsewhere");
+	assert.equal(why({ pushedAt: NOW - 30 * MINUTE }, NOW, 30), "late");
+});
+
+test("open question late time is capped ten minutes before expiry, never under five", () => {
+	const q = target({ pushedAt: NOW - 20 * MINUTE, askedAt: NOW - 20 * MINUTE, timeoutMs: 30 * MINUTE });
+	assert.equal(why(q, NOW, 30), "late");
+	assert.equal(why({ ...q, pushedAt: NOW - 4 * MINUTE }, NOW, 30), null);
+});
+
+test("guess table gives direct text signals precedence", () => {
+	assert.equal(guess({ askedWhat: true, saidDisagree: true, long: true }, "viewed"), "unclear");
+	assert.equal(guess({ saidDisagree: true }, "late"), "disagree");
+	assert.equal(guess({ long: true }, "elsewhere"), "too_long");
+	assert.equal(guess({}, "late"), "unknown");
+});
+
+test("form table rotates used forms and allows default-veto only for reversible threads with defaults", () => {
+	assert.equal(chooseForm("too_long"), "short");
+	assert.equal(chooseForm("unclear", ["split"]), "short");
+	const thread = { kind: "thread", reversible: true, defaultText: "keep" };
+	assert.equal(chooseForm("unknown", ["short"], thread), "default-veto");
+	assert.equal(chooseForm("unknown", ["short"], { ...thread, reversible: false }), "medium");
+	assert.equal(chooseForm("unknown", ["short"], { ...thread, defaultText: "  " }), "medium");
+	for (const kind of ["question", "final-ask", "board"]) {
+		assert.equal(chooseForm("unknown", ["short"], { kind, reversible: true, defaultText: "keep" }), "medium", kind);
+	}
+});
+
+test("owner latency uses p75, clamps, and falls back under five samples", () => {
+	assert.equal(ownerLatency([]), 30);
+	assert.equal(ownerLatency([10, 20, 30, 40].map((v) => ({ pushedAt: 0, answeredAt: v * MINUTE }))), 30);
+	assert.equal(ownerLatency([10, 20, 30, 40, 50].map((v) => ({ pushedAt: 0, answeredAt: v * MINUTE }))), 40);
+	assert.equal(ownerLatency([1, 2, 3, 4, 500, 600, 700].map((v) => ({ pushedAt: 0, answeredAt: v * MINUTE }))), 120);
+});
+
+test("decide applies target and daily caps", () => {
+	assert.equal(decide(target({ followupTimes: [NOW - 100 * MINUTE, NOW - 50 * MINUTE] }), ctx()).action, "none");
+	assert.equal(decide(target({ followupTimes: [NOW - 50 * MINUTE] }), ctx()).action, "followup");
+	assert.equal(decide(target(), ctx({ logLines: Array.from({ length: 6 }, (_, i) => JSON.stringify({ at: NOW - i, source: "dori" })) })).action, "wait");
+});
+
+test("quiet hours delay a due follow-up", () => {
+	const policy = { ...DEFAULT_POLICY, nudge: { ...DEFAULT_POLICY.nudge, quiet: { from: "21:00", to: "22:00" } } };
+	assert.equal(decide(target(), ctx({ policy })).action, "wait");
+	assert.ok(decide(target(), ctx({ policy })).at > NOW);
+});
+
+test("viewing guard waits for two minutes after a view", () => {
+	const item = target({ pushedAt: NOW - 10 * MINUTE });
+	const result = decide(item, ctx({ events: [{ at: NOW - MINUTE, kind: "view", target: item.id }] }));
+	assert.equal(result.action, "wait");
+	assert.equal(result.at, NOW);
+});
+
+test("questions, finals and boards never use default-veto", () => {
+	const q = target({ askedAt: NOW - 21 * MINUTE, timeoutMs: 30 * MINUTE, usedForms: ["short"] });
+	assert.notEqual(decide(q, ctx()).form, "default-veto");
+	const final = target({ kind: "final-ask", usedForms: ["short", "split", "full", "medium"] });
+	assert.notEqual(decide(final, ctx()).form, "default-veto");
+	const board = target({ kind: "board", usedForms: ["short", "split", "full", "medium"], reversible: true, defaultText: "keep" });
+	assert.notEqual(decide(board, ctx()).form, "default-veto");
+});
+
+test("an old board without another signal is not due", () => {
+	const board = target({ kind: "board", pushedAt: NOW - 2 * 60 * MINUTE });
+	assert.equal(decide(board, ctx()).action, "none");
+});
+
+test("an eligible reversible thread gets default-veto for an unknown guess", () => {
+	const thread = target({
+		kind: "thread", pushedAt: NOW - 30 * MINUTE, reversible: true, defaultText: "keep",
+		usedForms: ["short"],
+	});
+	assert.equal(decide(thread, ctx()).form, "default-veto");
+});
+
+test("shared log counts inbox and dori lines on the +09 owner day", () => {
+	const offset = 9 * 60;
+	const yesterday = NOW - 24 * 60 * MINUTE;
+	const lines = [
+		...Array.from({ length: 5 }, (_, i) => JSON.stringify({ at: NOW - i, source: "inbox" })),
+		JSON.stringify({ at: yesterday, source: "dori" }),
+	];
+	assert.equal(countToday(lines, NOW, offset), 5);
+	assert.equal(decide(target(), ctx({ logLines: lines })).action, "followup");
+	assert.equal(decide(target(), ctx({ logLines: [...lines, JSON.stringify({ at: NOW, source: "dori" })] })).action, "wait");
+});
+
+test("question expiry uses its timeout or thirty-minute default", () => {
+	assert.equal(questionExpiry(target()), NOW);
+	assert.equal(questionExpiry(target({ timeoutMs: 60 * MINUTE })), NOW + 30 * MINUTE);
+});
+
+test("every reason line and default-veto suffix is exact", () => {
+	const cases = [
+		["unclear", "viewed", "split", "열어 보시고 답하기 어려워 보여서 쉽게 다시 정리했어요"],
+		["too_long", "viewed", "short", "길어서 답하기 어려워 보여 짧게 줄였어요"],
+		["unclear", "elsewhere", "split", "다른 일은 보시는데 이건 답이 없어서 쉽게 다시 정리했어요"],
+		["too_long", "elsewhere", "short", "다른 일은 보시는데 이건 길어서 짧게 줄였어요"],
+		["unclear", "askedWhat", "split", "물어보신 부분을 풀어서 다시 정리했어요"],
+		["disagree", "disagree", "split", "권장안이 맞지 않아 보여 선택지를 나눠 다시 정리했어요"],
+		["unknown", "late", "short", "답이 늦어져 결론부터 다시 정리했어요"],
+	];
+	for (const [g, w, form, expected] of cases) assert.equal(reasonLine(g, w, { form }), expected);
+	assert.equal(reasonLine("unknown", "late", { form: "default-veto", defaultAt: NOW, defaultText: "유지" }), "답이 늦어져 결론부터 다시 정리했어요 답이 없으면 21:00에 유지로 진행해요.");
+});
+
+test("rewrite contracts include shared rules and each form instruction", () => {
+	for (const form of ["short", "split", "full", "medium", "default-veto"]) {
+		assert.match(contract(form, { defaultAt: NOW, defaultText: "유지" }), /결론 한 줄 먼저/);
+	}
+	assert.match(contract("short"), /세 문장 이내/);
+	assert.match(contract("split"), /선택지별 영향과 선호 관계/);
+	assert.match(contract("full"), /무엇을 왜 지금 정하는지 두 줄/);
+	assert.match(contract("medium"), /결론, 배경 한 줄, 선택지별 영향/);
+	assert.match(contract("default-veto", { defaultAt: NOW, defaultText: "유지" }), /답이 없으면 21:00에 유지로 진행합니다/);
+});
+
+test("an asked-back text gives the asked-what reason line", () => {
+	const item = target({ kind: "final-ask", open: true });
+	const result = decide(item, ctx({ events: [
+		{ at: NOW - 20 * MINUTE, kind: "read", target: "q1", readSeq: 0 },
+		{ at: NOW - 19 * MINUTE, kind: "text", target: "q1", text: "이게 뭐지?" },
+	] }));
+	assert.equal(result.action, "followup");
+	assert.equal(result.guess, "unclear");
+	assert.equal(result.reason, "물어보신 부분을 풀어서 다시 정리했어요");
+});
+
+test("an open question without askedAt counts its expiry from the push", () => {
+	const item = target({ askedAt: undefined, pushedAt: NOW - 20 * MINUTE });
+	assert.equal(why({ ...item, viewedAt: null, elsewhereAt: null }, NOW, 30), "late");
+	assert.equal(why({ ...item, viewedAt: null, elsewhereAt: null }, NOW - MINUTE, 30), null);
+});
+
+test("shared log lines with ISO times count like epoch times", () => {
+	const lines = [
+		JSON.stringify({ at: new Date(NOW - 60 * MINUTE).toISOString(), source: "dori", target: "t1" }),
+		JSON.stringify({ at: NOW - 30 * MINUTE, source: "inbox", target: "q2" }),
+		"not json",
+	];
+	assert.equal(countToday(lines, NOW, 540), 2);
+});
