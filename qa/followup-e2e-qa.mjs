@@ -229,47 +229,45 @@ try {
 	check("a follow-up comes after the 5-minute viewed rule, as viewed/split for a short final", first.why === "viewed" && first.form === "split" && Date.parse(first.at) - readAt >= 5 * 60000, JSON.stringify(first));
 	check("the reason line is the viewed one", first.reason === "열어 보시고 답하기 어려워 보여서 쉽게 다시 정리했어요", first.reason);
 
-	const rewritten = await until("the rewritten card", async () => {
-		const item = await itemOf();
-		return item?.summary?.followup ? item : null;
-	}, { timeoutMs: 180000, everyMs: 2000 });
-	const card = rewritten.summary.summary;
-	check("the card is the model's rewrite with 주의 and 대안", card.conflict === FOLLOWUP.conflict && card.alternative === FOLLOWUP.alternative && card.headline === FOLLOWUP.headline, JSON.stringify(card));
-	const request = seen.followupRequests[0];
-	const preference = realProfile.preferences[0].text;
-	const correction = realProfile.corrections?.at(-1)?.text;
-	check("the rewrite request carries the reason, the rules and the owner's preferences and corrections", Boolean(request && request.user.includes(`다시 정리하는 이유: ${first.reason}`) && request.system.includes("결론 한 줄 먼저") && request.user.includes(preference.slice(0, 40)) && (!correction || request.user.includes(correction.slice(0, 40)))));
-
-	const pushed = await until("the follow-up push", () => {
-		const lines = fs.existsSync(sink) ? fs.readFileSync(sink, "utf8").split(/\r?\n/).filter(Boolean).map(json) : [];
-		const hits = lines.filter((line) => String(line?.payload?.title ?? "").includes("다시 정리했어요"));
-		return hits.length ? hits : null;
-	}, { timeoutMs: 120000, everyMs: 2000 });
-	check("the phone gets one 🙋 다시 정리했어요 push whose body starts with the reason", pushed.length === 1 && pushed[0].payload.title.startsWith("🙋 다시 정리했어요") && pushed[0].payload.body.startsWith(first.reason), JSON.stringify(pushed[0].payload));
-	fs.writeFileSync(path.join(evidence, "push-sink.jsonl"), fs.readFileSync(sink, "utf8"));
-
-	const restated = until("the session's restatement", async () => {
+	// The session restates the final: its next final is linked to it and carries the follow-up summary and push.
+	const restated = await until("the session's restatement", async () => {
 		if (!seen.demands.length) return null;
-		// The thread view trims item text; read each final in full.
 		const view = (await api("GET", `/api/threads/${encodeURIComponent(sid)}`)).body;
-		for (const entry of view?.items ?? []) {
-			if (!["turn", "done"].includes(entry.kind) || entry.itemId === found.item.itemId) continue;
-			const full = (await api("GET", `/api/items/${encodeURIComponent(entry.itemId)}`)).body;
-			if (String(full?.raw?.final ?? full?.raw?.text ?? "").includes("다시 정리한 결정")) return full;
-		}
-		return null;
-	}, { timeoutMs: 180000, everyMs: 2000 });
-	await restated.catch((error) => {
+		const entry = view?.items?.find((candidate) => candidate.meta?.restates === found.item.itemId);
+		if (!entry?.summary?.followup) return null;
+		return (await api("GET", `/api/items/${encodeURIComponent(entry.itemId)}`)).body;
+	}, { timeoutMs: 180000, everyMs: 2000 }).catch((error) => {
 		const ext = path.join(inbox, "logs", "extension.log");
 		fs.writeFileSync(path.join(evidence, "restatement-timeout.txt"), `session turns:\n${seen.turns.join("\n---\n")}\n\nextension log:\n${fs.existsSync(ext) ? fs.readFileSync(ext, "utf8").split(/\r?\n/).slice(-80).join("\n") : "(none)"}`);
 		throw error;
 	});
 	const demand = seen.demands[0];
-	// The card rewrite and the request run together, so the title is the headline before or after the rewrite.
-	check("the session's request is titled with the card's headline", [SUMMARY.headline, FOLLOWUP.headline].some((headline) => demand.includes(`[omo-inbox] 다시 정리할 결정: ${headline} (`)), demand.split("\n")[0]);
-	check("the session is told to restate it (form, rules, no proceed time) and answers with a restated final",
-		demand.includes(`[omo-inbox] 다시 정리할 결정:`) && demand.includes(first.reason) && demand.includes("결론 한 줄 먼저") && !/HH:MM에/.test(demand.replace(/진행 시각을 쓰지 마세요/, "")));
 	fs.writeFileSync(path.join(evidence, "demand.txt"), demand);
+	check("the session's request is titled with the card's headline", demand.includes(`[omo-inbox] 다시 정리할 결정: ${SUMMARY.headline} (`), demand.split("\n")[0]);
+	check("the session is told to restate it (form, rules, no proceed time)", demand.includes(first.reason) && demand.includes("형태: split") && demand.includes("결론 한 줄 먼저") && demand.includes("진행 시각을 쓰지 마세요"));
+	check("the session's next final is linked as the restatement with the follow-up reason", restated.meta?.restates === found.item.itemId && restated.meta?.followup?.reason === first.reason, JSON.stringify(restated.meta));
+	const card = restated.summary.summary;
+	check("the restatement's card is the follow-up rewrite with 주의 and 대안", restated.summary.followup?.reason === first.reason && card.conflict === FOLLOWUP.conflict && card.alternative === FOLLOWUP.alternative && card.headline === FOLLOWUP.headline, JSON.stringify(card));
+	const request = seen.followupRequests[0];
+	const preference = realProfile.preferences[0].text;
+	const correction = realProfile.corrections?.at(-1)?.text;
+	check("the rewrite request carries the reason, the rules and the owner's preferences and corrections", Boolean(request && request.user.includes(`다시 정리하는 이유: ${first.reason}`) && request.system.includes("결론 한 줄 먼저") && request.user.includes(preference.slice(0, 40)) && (!correction || request.user.includes(correction.slice(0, 40)))));
+
+	// After the follow-up the phone gets exactly one push for this thread: the follow-up push for the restatement.
+	const sinkLines = () => (fs.existsSync(sink) ? fs.readFileSync(sink, "utf8").split(/\r?\n/).filter(Boolean).map(json) : []).filter((line) => Date.parse(line?.at) >= Date.parse(first.at));
+	const pushed = await until("the follow-up push", () => {
+		const hits = sinkLines().filter((line) => line?.payload?.itemId === restated.itemId);
+		return hits.length ? hits : null;
+	}, { timeoutMs: 120000, everyMs: 2000 });
+	const payload = pushed[0].payload;
+	check("the phone gets one 🙋 다시 정리했어요 push whose body starts with the reason, opening the card only", pushed.length === 1 && payload.title.startsWith("🙋 다시 정리했어요") && payload.body.startsWith(first.reason) && payload.rec === undefined && JSON.stringify(payload.actions) === JSON.stringify([{ action: "open", title: "열기" }]), JSON.stringify(payload));
+	// Absence has no event to wait for: watch one turn hold (30 s) plus margin, the window in which a later ordinary push
+	// for this thread would replace the follow-up push on its tag (gate finding B12).
+	await Bun.sleep(35000);
+	const after = sinkLines().filter((line) => line?.payload?.tag === payload.tag);
+	check("no ordinary push replaced it on the same tag", after.length === 1, JSON.stringify(after.map((line) => line.payload.title)));
+	fs.writeFileSync(path.join(evidence, "push-sink.jsonl"), fs.readFileSync(sink, "utf8"));
+
 
 	// The card on the phone page, at phone and desktop widths.
 	for (const width of [390, 1280]) {
@@ -302,7 +300,7 @@ try {
 	const unseen = await waitingOf();
 	check("before it is shown the Review has its default but no proceed time", unseen?.defaultText === "README 문구를 짧게 고치기" && unseen?.proceedAt === null, JSON.stringify(unseen));
 	const viewedAt = Date.now();
-	const viewed = await api("POST", `/api/p/${encodeURIComponent(id)}/viewed`, {});
+	const viewed = await api("POST", `/api/p/${encodeURIComponent(id)}/viewed`, { rev: 2 });
 	const proceedMs = Date.parse(viewed.body?.proceedAt);
 	check("a page view sets the proceed time to the view plus 60 minutes", Math.abs(proceedMs - (viewedAt + 60 * 60000)) < 60000, JSON.stringify(viewed.body));
 	check("the wait list carries the same proceed time", (await waitingOf())?.proceedAt === viewed.body?.proceedAt);

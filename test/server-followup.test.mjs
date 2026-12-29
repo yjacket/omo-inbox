@@ -314,3 +314,21 @@ test("a Review view marks a default shown only for the newest revision the page 
 	const shown = (await post(ctx, `/api/p/${id}/viewed`, { rev: 2 }, TAILNET)).body.proceedAt;
 	assert.equal(Date.parse(shown), START + 60 * MINUTE);
 });
+
+test("a viewed final that asks gets a session follow-up on the item, through the sweep, and its next final is the restatement", async (t) => {
+	const ctx = await withServer(t);
+	await post(ctx, "/api/threads/s1/meta", { title: "배포 방식", cwd: ctx.home });
+	const first = (await post(ctx, "/api/threads/s1/items", { kind: "turn", policy: "needs-you", dedupeKey: "turn:s1:m1", raw: { final: "A안과 B안 중 어느 쪽으로 할까요?" }, meta: null })).body.item.itemId;
+	ctx.server.threads.markPushed(first);
+	ctx.server.threads.setNext(first, { state: "ask" });
+	ctx.clock.at = START + MINUTE;
+	await post(ctx, "/api/threads/s1/read", { seq: 99 }, TAILNET);
+	await ctx.tickAt(7);
+	const item = await getItem(ctx, first);
+	assert.equal(item.followups.length, 1);
+	assert.equal(item.followups[0].tier, "session");
+	assert.deepEqual(mailbox(ctx).map((entry) => [entry.type, entry.itemId, entry.tier]), [["followup", first, "session"]]);
+	assert.equal(fs.existsSync(path.join(ctx.home, "data", "board-followups.json")), false);
+	const restated = (await post(ctx, "/api/threads/s1/items", { kind: "turn", policy: "needs-you", dedupeKey: "turn:s1:m2", raw: { final: "다시 정리한 결정입니다." }, meta: null })).body.item;
+	assert.equal(restated.meta.restates, first);
+});

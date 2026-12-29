@@ -152,7 +152,8 @@ export function createFollowupSweep({
 				why: result.why, guess: result.guess, form: result.form, reason: result.reason,
 			};
 			const record = { at: new Date(now).toISOString(), why: result.why, guess: result.guess, form: result.form, reason: result.reason };
-			if (tier === "session") {
+			// A Review's follow-ups live beside its proposal; an item's (a question or a final) on the item.
+			if (target.kind === "board") {
 				records.boards[target.id] = [...(records.boards[target.id] ?? []), record];
 				fs.mkdirSync(path.dirname(boardFile), { recursive: true });
 				const temp = `${boardFile}.${process.pid}.tmp`;

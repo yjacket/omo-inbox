@@ -688,11 +688,11 @@ export function createServer({
 			appendLog(dir.logs, `follow-up sweep failed: ${error && error.stack ? error.stack : error}`);
 			return;
 		}
-		for (const { targetId, tier, form, why, guess, reason } of actions) {
+		for (const { targetId, kind, tier, form, why, guess, reason } of actions) {
 			try {
 				// The rewrite rules travel with the follow-up, so the session gets the same text the summary model does.
 				const rules = contract(form);
-				if (tier === "session") store.writeFollowupMailbox(targetId, { tier, form, why, guess, reason, contract: rules });
+				if (kind === "board") store.writeFollowupMailbox(targetId, { tier, form, why, guess, reason, contract: rules });
 				else threads.writeAnswerMailbox(targetId, null, { type: "followup", tier, form, why, guess, reason, contract: rules });
 			} catch (error) {
 				appendLog(dir.logs, `follow-up mailbox failed for ${targetId}: ${error && error.stack ? error.stack : error}`);
