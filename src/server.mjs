@@ -12,10 +12,10 @@ import { feedbackMessage, pendingNotice, footerText } from "./message.mjs";
 import { createStore } from "./store.mjs";
 import { createPusher } from "./push.mjs";
 import { createThreads, writeJson } from "./threads.mjs";
-import { buildLineRequest, buildRepairRequest, buildSummaryRequest, finalizeLine, finalizeSummary, heuristicSummary, lintSummary, validateSummary } from "./summary.mjs";
+import { buildFollowupRequest, buildLineRequest, buildRepairRequest, buildSummaryRequest, clip, finalizeLine, finalizeSummary, heuristicSummary, lintSummary, validateFollowup, validateSummary } from "./summary.mjs";
 import { createStallWatch, stallMsFrom } from "./stall.mjs";
 import { redact } from "./redact.mjs";
-import { buildPushPayload, cacheReminderAt, createScheduler, pushPlan, summaryWaitDeadline, topicFor, CACHE_LEAD_MINUTES } from "./policy.mjs";
+import { buildPushPayload, cacheReminderAt, createScheduler, pushPlan, summaryWaitDeadline, topicFor, CACHE_LEAD_MINUTES, MAX_BODY, MAX_TITLE, TITLE_PREFIX } from "./policy.mjs";
 import { isExpired, noticeItemInput, validateNotice } from "./notices.mjs";
 import { createReopener, uuidv7 } from "./reopen.mjs";
 import { createOrgRuntime } from "./org-http.mjs";
@@ -24,6 +24,12 @@ import { probeFacts } from "./facts.mjs";
 import { buildBrief } from "./brief.mjs";
 import { holdStart, markBound, pidAlive, releaseStart, startingServer } from "./launch.mjs";
 import { createViews } from "./views.mjs";
+import { contract } from "./followup.mjs";
+import { createFollowupSweep } from "./followup-sweep.mjs";
+import { orgHome, orgPaths } from "./org/paths.mjs";
+import { usableRoutine, validateProfile } from "./org/owner.mjs";
+import { loadPolicy } from "./org/policy.mjs";
+import { OrgError, readJson } from "./org/store.mjs";
 
 const BODY_LIMIT = 30 * 1024 * 1024;
 const URL_LIMIT = 30000;
@@ -71,6 +77,10 @@ const OVERDUE_LIMIT_MS = 60 * 60_000;
 const DEFAULT_SUMMARY = { enabled: true, models: ["anthropic-subscription/claude-sonnet-5", "chatgpt-subscription/gpt-6-luna-fast", "anthropic-subscription/claude-haiku-4-5"] };
 const THREAD_EXTRA_KEYS = ["sessionName", "lastRequest", "model", "sessionFile"];
 const THREAD_META_KEYS = ["cwd", "firstRequest", "ended", "title", "product", "feature", "worktree", "branch", "sessionFile", "executes"];
+
+const FOLLOWUP_TICK_MS = 60_000;
+// A Review revised this soon after a session follow-up is that follow-up's rewrite.
+const FOLLOWUP_REVISE_MS = 30 * 60_000;
 
 const nonBlank = (value) => typeof value === "string" && value.trim() !== "";
 const HANGUL_RE = /[가-힣]/;
@@ -301,6 +311,8 @@ export function createServer({
 	pusher = null,
 	setTimer = setTimeout,
 	clearTimer = clearTimeout,
+	setEvery = setInterval,
+	clearEvery = clearInterval,
 	onIdle = () => {},
 	reopener = null,
 	onNextComputed = () => {},
@@ -501,6 +513,38 @@ export function createServer({
 		log: (line) => appendLog(dir.logs, `org: ${line}`),
 	});
 
+	const orgDir = orgHome(env, undefined, home);
+	const orgFiles = orgPaths(orgDir);
+	const followupSweep = createFollowupSweep({
+		home,
+		threads,
+		store,
+		views,
+		live: isLive,
+		loadPolicy: () => loadPolicy(readJson(orgFiles.policy, {})),
+		loadRoutine: () => usableRecord(orgFiles.routine, usableRoutine),
+		loadProfile: ownerProfile,
+		nowMs,
+		orgHomeDir: orgDir,
+	});
+	let followupTimer = null;
+
+	// A record that is missing, broken or refused by `usable` counts as absent.
+	function usableRecord(file, usable) {
+		try {
+			const value = readJson(file, null);
+			return value !== null && usable(value) ? value : null;
+		} catch (error) {
+			if (!(error instanceof OrgError)) throw error;
+			return null;
+		}
+	}
+
+	function ownerProfile() {
+		const profile = usableRecord(orgFiles.profile, (value) => validateProfile(value).length === 0);
+		return profile ? [...profile.preferences, ...profile.corrections].map(({ text }) => text) : [];
+	}
+
 	function proposalMessage(title, body, id) {
 		return { title, body, url: `/p/${id}`, tag: `inbox-${id}` };
 	}
@@ -610,6 +654,90 @@ export function createServer({
 				})
 				.catch((error) => appendLog(dir.logs, `push notify failed: ${error && error.stack ? error.stack : error}`)),
 		);
+	}
+
+	// --- follow-ups (README "Follow-ups") ---------------------------------------
+
+	function runFollowups() {
+		if (closing) return;
+		let actions;
+		try {
+			actions = followupSweep.tick();
+		} catch (error) {
+			appendLog(dir.logs, `follow-up sweep failed: ${error && error.stack ? error.stack : error}`);
+			return;
+		}
+		for (const { targetId, tier, form, why, guess, reason } of actions) {
+			try {
+				if (tier === "session") store.writeFollowupMailbox(targetId, { tier, form, why, guess, reason });
+				else threads.writeAnswerMailbox(targetId, null, { type: "followup", tier, form, why, guess, reason });
+			} catch (error) {
+				appendLog(dir.logs, `follow-up mailbox failed for ${targetId}: ${error && error.stack ? error.stack : error}`);
+			}
+		}
+	}
+
+	// The item's newest follow-up while its rewrite is still owed. An item never repeats a form, so the form names the
+	// follow-up; read from the stored events, so a restart neither loses the request nor pushes a rewrite twice.
+	function owedFollowup(item) {
+		const sent = item.followups.at(-1);
+		if (!sent) return null;
+		const { events } = threads.getThread(item.session);
+		return events.some((event) => event.type === "summary" && event.itemId === item.itemId && event.followup?.form === sent.form) ? null : sent;
+	}
+
+	function followupRequestOf(item) {
+		const sent = item.status === "open" ? owedFollowup(item) : null;
+		if (!sent) return null;
+		return buildFollowupRequest(item, summaryThread(item.session), {
+			contractText: contract(sent.form),
+			profile: ownerProfile(),
+			reason: sent.reason,
+			episodeOptions: episodeOptions(item.session, item),
+		});
+	}
+
+	const followupTitle = (title) => clip(`${TITLE_PREFIX}다시 정리했어요: ${redact(title)}`, MAX_TITLE);
+
+	function handleFollowupSummary(res, item, body) {
+		const sent = item.followups.at(-1);
+		if (!sent) return sendJson(res, 409, { error: "no_followup" });
+		const validated = validateFollowup(body.text, item);
+		if (!validated) return sendJson(res, 200, { ok: false });
+		const owed = owedFollowup(item) !== null;
+		const { form, why, guess, reason } = sent;
+		const summary = finalizeSummary(validated, item, summaryThread(item.session));
+		threads.addSummary(item.itemId, summary, "model", typeof body.model === "string" ? body.model : null, false, { form, why, guess, reason });
+		const refresh = isFinal(item) ? track(refreshNext(item.session, item.itemId)) : Promise.resolve();
+		if (owed) refresh.finally(() => pushFollowup(item.itemId, summary, reason));
+		return sendJson(res, 200, { ok: true, summary });
+	}
+
+	function pushFollowup(itemId, summary, reason) {
+		const item = threads.getItem(itemId);
+		const view = threads.getThread(item.session);
+		if (view.thread.hidden || item.pushSuppressed || org.personaSession(item.session)) return;
+		const options = { mode, now: nowMs(), activityAt: lastActivityAt(view.events) };
+		if (!pushPlan(item, view.thread, mode, options).push) return;
+		// A first push that is still held is replaced by this one, not sent after it.
+		if (!item.pushedAt) {
+			cancelPushes(itemId);
+			threads.markPushed(itemId);
+		}
+		notifyLater(
+			{
+				...buildPushPayload(item, view.thread, summary, options),
+				title: followupTitle(view.thread.title ?? item.session),
+				body: clip(redact([reason, summary.headline, summary.ask].filter(Boolean).join(" ")), MAX_BODY),
+			},
+			{ topic: topicFor(item.session) },
+		);
+	}
+
+	function boardFollowedUp(id) {
+		const records = usableRecord(path.join(dir.data, "board-followups.json"), (value) => Array.isArray(value.boards?.[id]));
+		const last = records?.boards[id].at(-1);
+		return last !== undefined && nowMs() - Date.parse(last.at) <= FOLLOWUP_REVISE_MS;
 	}
 
 	// Board items push through the desk create/revise/reply notifications, never through the scheduler.
@@ -1217,6 +1345,7 @@ export function createServer({
 		if (!guard(res, access, "session")) return;
 		if (action === "summary") {
 			const item = threads.getItem(itemId);
+			if (body.followup === true) return handleFollowupSummary(res, item, body);
 			// A progress line answer is one headline only: no schema, lint or repair.
 			if (item.kind === "progress") {
 				const headline = finalizeLine(body.text);
@@ -1399,7 +1528,10 @@ export function createServer({
 				if (!guard(res, access, "read")) return;
 				const itemId = decodeOnce(parts[3]);
 				expireNotices(threads.getItem(itemId).session);
-				return sendJson(res, 200, itemView(threads.getItem(itemId)));
+				const item = threads.getItem(itemId);
+				// The request carries the owner's preferences: only the session's own extension gets it.
+				const followupRequest = hasAccess(access, "session") ? followupRequestOf(item) : null;
+				return sendJson(res, 200, { ...itemView(item), ...(followupRequest ? { followupRequest } : {}) });
 			}
 			if (parts[2] === "here" && parts.length === 3) {
 				if (!guard(res, access, "session")) return;
@@ -1714,7 +1846,8 @@ export function createServer({
 		});
 		sendJson(res, 200, { summary, url: url(summary.id) });
 		const note = typeof body.note === "string" ? body.note.trim().slice(0, REPLY_BODY_LIMIT) : "";
-		notifyLater(proposalMessage(`수정본 ${summary.rev} · ${summary.title}`, note || where(summary), summary.id));
+		const title = boardFollowedUp(id) ? followupTitle(summary.title) : `수정본 ${summary.rev} · ${summary.title}`;
+		notifyLater(proposalMessage(title, note || where(summary), summary.id));
 		boardItem(summary, `수정본 ${summary.rev}`, note);
 	}
 
@@ -1854,6 +1987,8 @@ export function createServer({
 			appendLog(dir.logs, `stall rebuild failed: ${error && error.stack ? error.stack : error}`);
 		}
 		track(refreshStoredNexts());
+		followupTimer = setEvery(runFollowups, FOLLOWUP_TICK_MS);
+		followupTimer?.unref?.();
 		return { port: actualPort };
 	}
 
@@ -1887,6 +2022,7 @@ export function createServer({
 		closing = true;
 		track(org.close());
 		scheduler.stop();
+		clearEvery(followupTimer);
 		stall.clear();
 		try {
 			publisher.stop();

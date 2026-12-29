@@ -1,0 +1,250 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { makeTmpHome } from "./helpers/tmp-home.mjs";
+import { createServer } from "../src/server.mjs";
+import { identityFor } from "../src/identity.mjs";
+import { safeSegment } from "../src/paths.mjs";
+
+// 11:00 in the owner's time zone, outside the quiet hours.
+const START = Date.parse("2026-10-17T02:00:00Z");
+const MINUTE = 60_000;
+const TAILNET = { "x-forwarded-for": "100.64.0.50", "tailscale-user-login": "owner@example.com" };
+const PREFIX = "🙋 다시 정리했어요: ";
+const VIEWED = "열어 보시고 답하기 어려워 보여서 쉽게 다시 정리했어요";
+
+async function withServer(t, { tmp = makeTmpHome("inbox-followup-"), clock = { at: START }, cleanup = true } = {}) {
+	const pushes = [];
+	const intervals = [];
+	const server = createServer({
+		home: tmp.home,
+		webDir: path.join(tmp.home, "web"),
+		port: 0,
+		config: { v: 1, port: 0, publicBase: null, pcTailnetIps: [] },
+		env: { ...process.env, OMO_ORG_HOME: path.join(tmp.home, "org") },
+		now: () => new Date(clock.at),
+		setTimer: () => 0,
+		clearTimer: () => {},
+		setEvery(fn, ms) {
+			const handle = { fn, ms, cleared: false, unrefed: false, unref: () => (handle.unrefed = true) };
+			intervals.push(handle);
+			return handle;
+		},
+		clearEvery: (handle) => (handle.cleared = true),
+		pusher: { publicKey: "k", subscribe() {}, unsubscribe() {}, notifyOne: async () => {}, notify: async (payload) => pushes.push(payload) },
+	});
+	const { port } = await server.listen();
+	t.after(async () => {
+		await server.close();
+		if (cleanup) tmp.cleanup();
+	});
+	const ctx = { tmp, home: tmp.home, server, clock, pushes, intervals, base: `http://127.0.0.1:${port}` };
+	// One sweep `minutes` after START, with the session live at that moment.
+	ctx.tickAt = async (minutes, session = "s1") => {
+		clock.at = START + minutes * MINUTE;
+		await fetch(`${ctx.base}/api/here?cwd=${encodeURIComponent(tmp.home)}&session=${session}`);
+		intervals[0].fn();
+	};
+	return ctx;
+}
+
+async function post(ctx, p, body, headers = {}) {
+	const res = await fetch(ctx.base + p, {
+		method: "POST",
+		headers: { "content-type": "application/json", "x-inbox": "1", ...headers },
+		body: JSON.stringify(body),
+	});
+	const out = { status: res.status, body: await res.json() };
+	await ctx.server.drain();
+	return out;
+}
+
+async function getItem(ctx, itemId, headers = {}) {
+	return (await fetch(`${ctx.base}/api/items/${itemId}`, { headers })).json();
+}
+
+const modelText = (extra = {}) =>
+	JSON.stringify({
+		kind: "question",
+		headline: "저장 방식을 정해 주세요",
+		context: "저장 작업 중",
+		body: "A안은 빠르고 B안은 느립니다",
+		ask: "A안으로 할까요?",
+		options: [],
+		ifNoAnswer: null,
+		terms: [],
+		title: null,
+		next: null,
+		...extra,
+	});
+
+/** An open question the phone was told about at START and the owner viewed a minute later. */
+async function viewedQuestion(ctx) {
+	await post(ctx, "/api/threads/s1/meta", { title: "저장 방식", cwd: ctx.home });
+	const { body } = await post(ctx, "/api/threads/s1/items", {
+		kind: "question",
+		policy: "needs-you",
+		dedupeKey: "q:r1",
+		raw: {
+			request: {
+				requestId: "r1",
+				questions: [{ id: "q1", header: "방식", question: "어느 쪽으로 할까요?", options: [{ label: "A안 (권장)", description: "빠름" }, { label: "B안", description: "느림" }], multiSelect: false }],
+				waitForAnswer: true,
+				required: false,
+				timeoutMs: 60 * MINUTE,
+				askedAt: START,
+			},
+		},
+		meta: null,
+	});
+	const itemId = body.item.itemId;
+	ctx.server.threads.markPushed(itemId);
+	ctx.clock.at = START + MINUTE;
+	await post(ctx, "/api/threads/s1/read", { seq: 99 }, TAILNET);
+	return itemId;
+}
+
+function mailbox(ctx, session = "s1") {
+	const dir = path.join(ctx.home, "mailbox", safeSegment(session));
+	return fs.existsSync(dir) ? fs.readdirSync(dir).map((name) => JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"))) : [];
+}
+
+function makeBoard(ctx, name) {
+	const dir = path.join(ctx.home, name);
+	fs.mkdirSync(dir, { recursive: true });
+	fs.writeFileSync(
+		path.join(dir, "board.json"),
+		JSON.stringify({
+			title: "테스트 보드",
+			sections: [{ title: "화면", cards: [{ title: name, frames: [["로그인 화면", "screen.svg"]] }] }],
+			questions: [{ id: "q1", text: "어떻게?", options: [{ value: "a", label: "A안" }, { value: "b", label: "B안" }] }],
+		}),
+	);
+	fs.writeFileSync(path.join(dir, "screen.svg"), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+	return dir;
+}
+
+async function submitBoard(ctx, name) {
+	const srcDir = makeBoard(ctx, name);
+	const identity = await identityFor(srcDir, {});
+	const { body } = await post(ctx, "/api/proposals", { identity: { ...identity, session: { id: "s1", file: null } }, title: `보드 ${name}`, srcDir, force: true });
+	return body.summary.id;
+}
+
+test("the sweep runs on one unref'd 60 s interval that close clears", async (t) => {
+	const ctx = await withServer(t);
+	assert.equal(ctx.intervals.length, 1);
+	assert.equal(ctx.intervals[0].ms, 60_000);
+	assert.equal(ctx.intervals[0].unrefed, true);
+	await ctx.server.close();
+	assert.equal(ctx.intervals[0].cleared, true);
+});
+
+test("a viewed question gets one mailbox file, then one push for its follow-up summary", async (t) => {
+	const ctx = await withServer(t);
+	const itemId = await viewedQuestion(ctx);
+	await ctx.tickAt(4);
+	assert.deepEqual(mailbox(ctx), []);
+	await ctx.tickAt(7);
+	await ctx.tickAt(8);
+	assert.deepEqual(mailbox(ctx), [{ v: 1, type: "followup", itemId, tier: "card", form: "split", why: "viewed", guess: "unclear", reason: VIEWED }]);
+	assert.deepEqual(ctx.pushes, []);
+
+	const text = modelText({ conflict: "빠른 답 선호를 해칩니다", alternative: "B안" });
+	const invalid = await post(ctx, `/api/items/${itemId}/summary`, { text: "not json", followup: true });
+	assert.deepEqual(invalid.body, { ok: false });
+	const first = await post(ctx, `/api/items/${itemId}/summary`, { text, model: "m", followup: true });
+	assert.equal(first.body.ok, true);
+	assert.equal(first.body.summary.conflict, "빠른 답 선호를 해칩니다");
+	await post(ctx, `/api/items/${itemId}/summary`, { text, model: "m", followup: true });
+
+	assert.equal(ctx.pushes.length, 1);
+	assert.equal(ctx.pushes[0].title, `${PREFIX}저장 방식`);
+	assert.equal(ctx.pushes[0].body, `${VIEWED} 저장 방식을 정해 주세요 A안으로 할까요?`);
+	assert.equal(ctx.pushes[0].itemId, itemId);
+	const item = await getItem(ctx, itemId);
+	assert.deepEqual(item.summary.followup, { form: "split", why: "viewed", guess: "unclear", reason: VIEWED });
+});
+
+test("the item carries its follow-up request for the session only, until the rewrite is stored", async (t) => {
+	const ctx = await withServer(t);
+	const owner = path.join(ctx.home, "org", "office", "owner");
+	fs.mkdirSync(owner, { recursive: true });
+	fs.writeFileSync(
+		path.join(owner, "profile.json"),
+		JSON.stringify({ v: 1, updatedAt: START, preferences: [{ text: "간결한 답을 좋아함", evidence: ["e1"] }], corrections: [{ text: "표는 싫어함", evidence: ["e2"] }] }),
+	);
+	const itemId = await viewedQuestion(ctx);
+	assert.equal("followupRequest" in (await getItem(ctx, itemId)), false);
+	await ctx.tickAt(7);
+	const { followupRequest } = await getItem(ctx, itemId);
+	assert.equal(followupRequest.purpose, "followup");
+	assert.ok(followupRequest.user.includes("- 간결한 답을 좋아함\n- 표는 싫어함"));
+	assert.ok(followupRequest.user.includes(VIEWED));
+	assert.equal("followupRequest" in (await getItem(ctx, itemId, TAILNET)), false);
+	await post(ctx, `/api/items/${itemId}/summary`, { text: modelText(), followup: true });
+	assert.equal("followupRequest" in (await getItem(ctx, itemId)), false);
+});
+
+test("a restarted server still has the request and never pushes a stored rewrite again", async (t) => {
+	const tmp = makeTmpHome("inbox-followup-");
+	const clock = { at: START };
+	const first = await withServer(t, { tmp, clock, cleanup: false });
+	const itemId = await viewedQuestion(first);
+	await first.tickAt(7);
+	await first.server.close();
+	const second = await withServer(t, { tmp, clock, cleanup: false });
+	assert.equal((await getItem(second, itemId)).followupRequest.purpose, "followup");
+	await post(second, `/api/items/${itemId}/summary`, { text: modelText(), followup: true });
+	assert.equal(second.pushes.length, 1);
+	await second.server.close();
+	const third = await withServer(t, { tmp, clock });
+	await post(third, `/api/items/${itemId}/summary`, { text: modelText(), followup: true });
+	assert.deepEqual(third.pushes, []);
+});
+
+test("a plain summary never uses the follow-up title, and a follow-up post without a follow-up is refused", async (t) => {
+	const ctx = await withServer(t);
+	const itemId = await viewedQuestion(ctx);
+	const refused = await post(ctx, `/api/items/${itemId}/summary`, { text: modelText(), followup: true });
+	assert.equal(refused.status, 409);
+	assert.equal(refused.body.error, "no_followup");
+	await ctx.tickAt(7);
+	const plain = await post(ctx, `/api/items/${itemId}/summary`, { text: modelText(), simpler: true });
+	assert.equal(plain.body.ok, true);
+	assert.deepEqual(ctx.pushes, []);
+});
+
+test("an answered question or a hidden thread gets no follow-up push", async (t) => {
+	for (const settle of [
+		(ctx, itemId) => post(ctx, `/api/items/${itemId}/close`, { reason: "answered" }),
+		(ctx) => post(ctx, "/api/threads/s1/hide", { hidden: true }, TAILNET),
+	]) {
+		const ctx = await withServer(t);
+		const itemId = await viewedQuestion(ctx);
+		await ctx.tickAt(7);
+		assert.equal(mailbox(ctx).length, 1);
+		assert.equal((await settle(ctx, itemId)).status, 200);
+		assert.equal((await post(ctx, `/api/items/${itemId}/summary`, { text: modelText(), followup: true })).body.ok, true);
+		assert.deepEqual(ctx.pushes, []);
+	}
+});
+
+test("a Review revised within 30 minutes of its session follow-up uses the follow-up title, others keep theirs", async (t) => {
+	const ctx = await withServer(t);
+	const id = await submitBoard(ctx, "one");
+	const other = await submitBoard(ctx, "two");
+	ctx.clock.at = START + MINUTE;
+	await post(ctx, `/api/p/${id}/viewed`, {}, TAILNET);
+	await ctx.tickAt(7);
+	assert.deepEqual(mailbox(ctx), [{ v: 1, type: "followup", proposalId: id, tier: "session", form: "split", why: "viewed", guess: "unclear", reason: VIEWED }]);
+	ctx.pushes.length = 0;
+	ctx.clock.at = START + 37 * MINUTE;
+	await post(ctx, `/api/p/${id}/revise`, { srcDir: makeBoard(ctx, "one-r2"), note: "짧게 고쳤습니다" });
+	await post(ctx, `/api/p/${other}/revise`, { srcDir: makeBoard(ctx, "two-r2") });
+	ctx.clock.at += MINUTE;
+	await post(ctx, `/api/p/${id}/revise`, { srcDir: makeBoard(ctx, "one-r3") });
+	assert.deepEqual(ctx.pushes.map(({ title }) => title), [`${PREFIX}보드 one`, "수정본 2 · 보드 two", "수정본 3 · 보드 one"]);
+	assert.equal(ctx.pushes[0].body, "짧게 고쳤습니다");
+});
