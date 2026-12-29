@@ -112,3 +112,17 @@ test("follow-up question options hide the session recommendation while original 
 	const originalLabels = labels(question(null));
 	assert.ok(originalLabels.includes("★권장A안 (권장)"));
 });
+
+test("a rewritten question card shows the rewrite's ask, where its recommendation is", () => {
+	const item = {
+		...final({}),
+		kind: "question",
+		raw: { request: { questions: [{ id: "q1", question: "어느 쪽?", options: [{ label: "A안 (권장)" }, { label: "B안" }] }] } },
+		summary: { summary: { headline: "결론: 되돌리기 쉬운 쪽", body: "A안은 빠르고 B안은 되돌리기 쉽습니다.", ask: "A안과 B안 중 어느 쪽으로 할까요? 권장: B안, 되돌리기 쉬움", options: [] }, followup: FOLLOWUP },
+	};
+	const [bubble] = page.agentBubble(item, false).children;
+	assert.ok(bubble.children.some((node) => node && node.attrs && node.attrs.class === "ask" && node.textContent.includes("권장: B안")));
+	const original = { ...item, summary: { ...item.summary, followup: null } };
+	const [plain] = page.agentBubble(original, false).children;
+	assert.equal(plain.children.some((node) => node && node.attrs && node.attrs.class === "ask"), false);
+});

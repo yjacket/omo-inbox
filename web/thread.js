@@ -721,11 +721,11 @@
 		const head = headline.replace(/…$/, "");
 		if (head && body.startsWith(head)) body = body.slice(head.length).replace(/^[\s.!?。]+/, "");
 		const showBody = body && body !== headline && !(questionText && questionText.includes(body.replace(/…$/, "")));
-		const askText = summary && summary.ask ? String(summary.ask) : "";
-		const ask = askText && item.kind !== "question" && item.kind !== "permission" && askText !== headline && !body.includes(askText) ? askText : "";
 		// A follow-up rewrite: why the card changed goes above the headline; the preference its recommendation breaks (주의) and
-		// the option that keeps it (대안) go under the body.
+		// the option that keeps it (대안) go under the body. A rewritten question shows its ask, where its recommendation is.
 		const followup = followupOf(item);
+		const askText = summary && summary.ask ? String(summary.ask) : "";
+		const ask = askText && (followup || (item.kind !== "question" && item.kind !== "permission")) && askText !== headline && !body.includes(askText) ? askText : "";
 		const reason = followup && followup.reason ? String(followup.reason) : "";
 		const conflict = summary && summary.conflict ? String(summary.conflict) : "";
 		const alternative = summary && summary.alternative ? String(summary.alternative) : "";

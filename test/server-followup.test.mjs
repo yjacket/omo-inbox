@@ -470,3 +470,14 @@ test("a later follow-up demand does not hide the reason of the Review revision t
 	const latest = await (await fetch(`${ctx.base}/api/p/${id}`)).json();
 	assert.equal(latest.followupReason, VIEWED);
 });
+
+test("the first rewrite of a question with a marked recommendation stores only the rewrite's recommendation", async (t) => {
+	const ctx = await withServer(t);
+	const itemId = await viewedQuestion(ctx);
+	await ctx.tickAt(7);
+	const posted = await post(ctx, `/api/items/${itemId}/summary`, { text: modelText({ headline: "B안을 권합니다", body: "B안을 권합니다.", ask: "B안으로 할까요? 권장: B안", conflict: "A안은 원복 원칙을 해칩니다", alternative: "A안은 나중에" }), model: "m", followup: true });
+	assert.equal(posted.body.ok, true);
+	const item = await getItem(ctx, itemId);
+	assert.ok(item.summary.followup);
+	assert.equal(item.summary.summary.body.includes("권장: A안"), false, item.summary.summary.body);
+});

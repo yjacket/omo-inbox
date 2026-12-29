@@ -737,7 +737,7 @@ export function createServer({
 		}
 		const owed = owedFollowup(item) !== null;
 		const { form, why, guess, reason } = sent;
-		const summary = finalizeSummary(validated, item, summaryThread(item.session));
+		const summary = finalizeSummary(validated, item, summaryThread(item.session), { followup: true });
 		threads.addSummary(item.itemId, summary, "model", typeof body.model === "string" ? body.model : null, false, { form, why, guess, reason });
 		const refresh = isFinal(item) ? track(refreshNext(item.session, item.itemId)) : Promise.resolve();
 		if (owed) refresh.finally(() => pushFollowup(item.itemId, summary, reason));
@@ -1417,7 +1417,7 @@ export function createServer({
 			const restating = item.meta?.restates ? item.meta.followup ?? null : null;
 			const validated = restating ? validateFollowup(body.text, item) : validateSummary(body.text, item);
 			if (!validated) return sendJson(res, 200, { ok: false });
-			const summary = finalizeSummary(validated, item, summaryThread(item.session));
+			const summary = finalizeSummary(validated, item, summaryThread(item.session), { followup: Boolean(restating) });
 			threads.addSummary(itemId, summary, "model", typeof body.model === "string" ? body.model : null, body.simpler === true, restating);
 			summaryAsked.delete(itemId);
 			const refresh = isFinal(item) ? track(refreshNext(item.session, itemId)) : Promise.resolve();

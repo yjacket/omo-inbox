@@ -642,9 +642,10 @@ function missingRecommendation(summary, item) {
 	return label;
 }
 
-export function finalizeSummary(summary, item, _thread = {}) {
+/** `followup`: this summary is a follow-up rewrite or restatement, which states its own recommendation; nothing is inserted. */
+export function finalizeSummary(summary, item, _thread = {}, { followup = false } = {}) {
 	if (!summary || typeof summary !== "object") return summary;
-	if (item?.meta?.followup || item?.summary?.followup) return { ...summary, ifNoAnswer: ifNoAnswerFor(item) };
+	if (followup || item?.meta?.followup) return { ...summary, ifNoAnswer: ifNoAnswerFor(item) };
 	const label = missingRecommendation(summary, item);
 	const body = label ? clip(`권장: ${label}. ${summary.body ?? ""}`.trim(), LIMITS.body) : summary.body;
 	return { ...summary, body, ifNoAnswer: ifNoAnswerFor(item) };
