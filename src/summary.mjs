@@ -713,6 +713,34 @@ export function finalizeLine(text) {
 	return clip(value, LIMITS.headline);
 }
 
+const FOLLOWUP_SCHEMA_ADDITION = [
+	'추가 필드: "conflict": 권장안이 오너 선호 중 어느 항목을 해치면 그 항목과 이유를 한 문장(120자 이하), 없으면 null. "alternative": 그 선호를 해치지 않는 대안 한 문장(120자 이하), 없으면 null.',
+].join("\n");
+const PROFILE_MAX = 40;
+const PROFILE_ITEM = 160;
+
+/** Follow-up request: the summary request plus the rewrite contract, owner profile and the reason for rewriting. */
+export function buildFollowupRequest(item, thread = {}, { contractText = "", profile = [], reason = "", episodeOptions } = {}) {
+	const base = buildSummaryRequest(item, thread, episodeOptions);
+	const system = redact([SUMMARY_SYSTEM_PROMPT, contractText, FOLLOWUP_SCHEMA_ADDITION].join("\n"));
+	const user = [
+		base.user,
+		"",
+		"오너 선호:",
+		...profile.slice(0, PROFILE_MAX).map((text) => `- ${clip(text, PROFILE_ITEM)}`),
+		`다시 정리하는 이유: ${reason}`,
+	].join("\n");
+	return { purpose: "followup", system, user: redact(user), maxTokens: MAX_TOKENS };
+}
+
+/** A summary answer plus the optional conflict and alternative fields of a follow-up. */
+export function validateFollowup(text, item = {}) {
+	const summary = validateSummary(text, item);
+	if (!summary) return null;
+	const draft = parseDraft(text);
+	return { ...summary, conflict: textOrNull(draft.conflict, LIMITS.ask), alternative: textOrNull(draft.alternative, LIMITS.ask) };
+}
+
 export function recommendedOption(request) {
 	const questions = Array.isArray(request?.questions) ? request.questions : [];
 	for (const question of questions) {
