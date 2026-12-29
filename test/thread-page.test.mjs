@@ -153,3 +153,15 @@ test("a rewritten question card strips recommendation markers in any bracket or 
 	assert.deepEqual(opts.children.map((node) => node.textContent), ["A안", "B안", "C안"]);
 	assert.deepEqual(opts.children.map((node) => node.attrs["data-label"]), ["A안 [추천]", "B안 - 권장", "C안【권장】"]);
 });
+
+test("a rewritten card keeps option words that only contain a marker, like 추천순 or a lone 추천", () => {
+	const item = {
+		...final({}),
+		kind: "question",
+		raw: { request: { questions: [{ id: "q1", question: "정렬은?", options: [{ label: "추천순" }, { label: "추천" }, { label: "최신순 (권장)" }] }] } },
+		summary: { summary: { headline: "최신순이 나아요", body: "최신 글이 먼저 보입니다.", ask: "어느 정렬로 할까요? 권장: 최신순", options: [] }, followup: FOLLOWUP },
+	};
+	const [bubble] = page.agentBubble(item, false).children;
+	const opts = bubble.children.find((node) => node.attrs && node.attrs.class === "question").children.find((node) => node.attrs.class === "opts");
+	assert.deepEqual(opts.children.map((node) => node.textContent), ["추천순", "추천", "최신순"]);
+});
