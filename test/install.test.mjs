@@ -112,6 +112,9 @@ function fakeTailscale({ running = true, breakAfter = null } = {}) {
 	return { runner, calls, state };
 }
 
+/** The health answer of a running omo-inbox server. */
+const healthy = () => ({ ok: true, status: 200, json: async () => ({ ok: true, name: "omo-inbox" }) });
+
 /** A child_process.spawn fake for launchServer's detached path. */
 function fakeSpawn(onSpawn) {
 	const calls = [];
@@ -131,7 +134,7 @@ function fakeFetch({ stubborn = false } = {}) {
 		calls.push({ url, init });
 		if (url.endsWith("/api/health")) {
 			if (!state.healthy) throw new Error("ECONNREFUSED");
-			return { ok: true, json: async () => ({ ok: true }) };
+			return healthy();
 		}
 		if (url.endsWith("/api/shutdown")) {
 			const headers = init?.headers ?? {};
@@ -283,7 +286,7 @@ test("a server that holds the port but does not answer health yet is waited for 
 		let shutdownAt = null;
 		const fetch = async (url, init) => {
 			// the old server answers once it has read its threads (60 s), and keeps its port 3 s after a shutdown
-			if (url.endsWith("/api/health") && shutdownAt === null) return clock >= 60_000 ? { ok: true } : Promise.reject(new Error("timeout"));
+			if (url.endsWith("/api/health") && shutdownAt === null) return clock >= 60_000 ? healthy() : Promise.reject(new Error("timeout"));
 			if (url.endsWith("/api/shutdown")) shutdownAt = clock;
 			return s.fetch.impl(url, init);
 		};
@@ -404,7 +407,7 @@ test("setup counts no health answer that comes after its 180 s limit and starts 
 			starts.push(clock);
 			// every check takes 1.99 s; the server would answer only after the limit
 			clock += 1990;
-			if (clock > 180_000) return { ok: true };
+			if (clock > 180_000) return healthy();
 			throw new Error("timeout");
 		};
 		const { ok, lines } = await install({ ...s.opts, fetch, portAccepts: async () => true, now: () => clock, sleep: async (ms) => { clock += ms; } });
@@ -444,15 +447,15 @@ test("uninstall counts the time around its shutdown request against the 30 s it 
 				pause = true;
 				return { ok: true };
 			}
-			if (!posted) return { ok: true };
+			if (!posted) return healthy();
 			checks += 1;
 			if (checks <= 13) {
 				clock += 1990;
-				return { ok: true };
+				return healthy();
 			}
 			if (checks === 14) {
 				clock += 730;
-				return { ok: true };
+				return healthy();
 			}
 			// the port would be free only after the limit
 			clock += 1;
@@ -464,6 +467,28 @@ test("uninstall counts the time around its shutdown request against the 30 s it 
 		assert.equal(lineFor(lines, "server"), "server: failed:server did not stop");
 		assert.equal(checks, 14, "a check started after the limit");
 		assert.ok(fs.existsSync(path.join(s.home, "app")));
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
+// #73: health counted any 2xx, so setup and uninstall sent shutdown to another program that answers 200 on the port
+test("setup and uninstall send no shutdown to another program that answers health 200 with its own name", async () => {
+	const s = setup();
+	try {
+		await install(s.opts);
+		let shutdowns = 0;
+		const fetch = async (url) => {
+			if (url.endsWith("/api/shutdown")) shutdowns++;
+			return { ok: true, status: 200, json: async () => ({ ok: true, name: "other-service" }) };
+		};
+		let clock = 0;
+		const opts = { ...s.opts, fetch, portAccepts: async () => true, now: () => clock, sleep: async (ms) => { clock += ms; }, runners: { ...s.opts.runners, spawn: () => ({ pid: 4321, unref() {} }) } };
+		const setupResult = await install(opts);
+		assert.equal(lineFor(setupResult.lines, "stop"), "stop: skipped");
+		const removed = await uninstall(opts);
+		assert.equal(lineFor(removed.lines, "server"), "server: not-running");
+		assert.equal(shutdowns, 0);
 	} finally {
 		s.tmp.cleanup();
 	}
@@ -498,7 +523,7 @@ test("a server still loading after 10 s is waited for while its process lives", 
 		let clock = 0;
 		let launchedAt = null;
 		const fetch = async (url, init) => {
-			if (url.endsWith("/api/health") && launchedAt !== null && clock - launchedAt >= 60_000) return { ok: true };
+			if (url.endsWith("/api/health") && launchedAt !== null && clock - launchedAt >= 60_000) return healthy();
 			return s.fetch.impl(url, init);
 		};
 		const spawn = (cmd, args, options) => {

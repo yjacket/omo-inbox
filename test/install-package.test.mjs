@@ -44,7 +44,11 @@ function fixture() {
 		},
 	};
 	// The fake server answers health only after install spawned it.
-	const fetch = async (url) => ({ ok: url.endsWith("/api/health") ? serverUp : true });
+	const fetch = async (url) => {
+		if (!url.endsWith("/api/health")) return { ok: true };
+		if (!serverUp) throw new Error("ECONNREFUSED");
+		return { ok: true, status: 200, json: async () => ({ ok: true, name: "omo-inbox" }) };
+	};
 	// nothing holds the configured port: the real check would reach whatever listens on this machine's 4387
 	const opts = { env, repoRoot: repo, userHome, fetch, runners, now: () => 123456, sleep: async () => {}, portAccepts: async () => false };
 	return { tmp, home, userHome, agent, repo, env, calls, opts };
@@ -176,7 +180,11 @@ test("a package setup whose new server dies keeps the restored app's source.json
 		const result = await install({
 			...s.opts,
 			fromPackage: true,
-			fetch: async (url) => ({ ok: url.endsWith("/api/health") ? up : true }),
+			fetch: async (url) => {
+				if (!url.endsWith("/api/health")) return { ok: true };
+				if (!up) throw new Error("ECONNREFUSED");
+				return { ok: true, status: 200, json: async () => ({ ok: true, name: "omo-inbox" }) };
+			},
 			// only the old app's server comes up
 			runners: { ...s.opts.runners, spawn: (cmd, args) => { up = fs.readFileSync(args.find((arg) => arg.endsWith("server.mjs")), "utf8") === "old\n"; return { pid: 77, unref() {} }; } },
 			isAlive: () => up,

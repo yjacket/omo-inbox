@@ -68,7 +68,7 @@ checkout 에서:
 
 | # | 단계 | 동작 |
 | --- | --- | --- |
-| 0 | `stop` | `/api/health` 가 응답하면 `/api/shutdown` 을 보내고 health가 실패하고 포트가 빌 때까지 기다림(최대 30초. 끄는 서버는 할 일이 끝날 때까지 포트를 쥠). health 확인과 종료 요청은 각각 2초나 제한 시각 중 먼저 오는 때에 포기함. 제한 시각이 지나면 확인을 새로 시작하지 않고, 그 뒤에 온 응답은 세지 않음. 다른 프로그램이 쥔 포트(health도 omo-inbox의 503 `starting`/`closing` 도 아닌 HTTP 응답)는 건드리지 않음: `stop: skipped`. 포트는 연결을 받는데 health에 아직 답하지 않는 서버(바쁘거나 아직 스레드를 읽는 중)는 먼저 기다림: 답하거나 포트가 빌 때까지 최대 180초. 끝까지 포트를 쥔 채 답이 없으면 `failed:port <port> is held but does not answer` 이고 다른 것은 건드리지 않음. 여기서나 `failed:server did not stop` 에서 멈춘 패키지 설치는 `source.json` 을 그대로 두므로 다음 설치가 설치함. |
+| 0 | `stop` | `/api/health` 가 omo-inbox로 응답하면(본문의 이름이 `omo-inbox`) `/api/shutdown` 을 보내고 health가 실패하고 포트가 빌 때까지 기다림(최대 30초. 끄는 서버는 할 일이 끝날 때까지 포트를 쥠). health 확인과 종료 요청은 각각 2초나 제한 시각 중 먼저 오는 때에 포기함. 제한 시각이 지나면 확인을 새로 시작하지 않고, 그 뒤에 온 응답은 세지 않음. 다른 프로그램이 쥔 포트(omo-inbox의 health 응답도, omo-inbox의 503 `starting`/`closing` 도 아닌 HTTP 응답. 다른 이름을 대는 200도 포함)는 건드리지 않음: `stop: skipped`. 포트는 연결을 받는데 health에 아직 답하지 않는 서버(바쁘거나 아직 스레드를 읽는 중)는 먼저 기다림: 답하거나 포트가 빌 때까지 최대 180초. 끝까지 포트를 쥔 채 답이 없으면 `failed:port <port> is held but does not answer` 이고 다른 것은 건드리지 않음. 여기서나 `failed:server did not stop` 에서 멈춘 패키지 설치는 `source.json` 을 그대로 두므로 다음 설치가 설치함. |
 | 1 | `app` | `<home>/app` 을 `<home>/app.prev` 로 옮기고(옮기지 못하면 지움) 새 `<home>/app` 에 `bin src web extension skill rules org-skills package.json` 을 복사. |
 | 2 | `launcher` | `<home>/launch-hidden.vbs` 작성. node를 `--max-semi-space-size=1 --max-old-space-size=1024 --report-exclude-env --report-exclude-network` 로 `<home>\app\src\server.mjs` 에 대해 숨김 실행. |
 | 3 | `autostart` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 값 `omo-inbox` = `wscript.exe "<home>\launch-hidden.vbs"`. |
