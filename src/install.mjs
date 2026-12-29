@@ -256,15 +256,14 @@ async function healthOk(fetchImpl, port, probeMs = PROBE_MS) {
 }
 
 /**
- * Wait until `check(msLeft)` is true: no check starts at or after `timeoutMs`, and a check that ends after it does not
- * count (#71 review). `msLeft` bounds the requests a check makes.
+ * Wait until `check(msLeft)` is true: no check starts at or after the deadline (`deadline`, or `timeoutMs` from now), and
+ * a check that ends after it does not count (#71 review). `msLeft` bounds the requests a check makes.
  */
-async function waitUntil(check, { timeoutMs, now, sleep }) {
-	const start = now();
+async function waitUntil(check, { timeoutMs, now, sleep, deadline = now() + timeoutMs }) {
 	for (;;) {
-		const left = timeoutMs - (now() - start);
+		const left = deadline - now();
 		if (left <= 0) return false;
-		if (await check(left)) return now() - start <= timeoutMs;
+		if (await check(left)) return now() <= deadline;
 		await sleep(POLL_MS);
 	}
 }
@@ -293,7 +292,8 @@ async function probeServer(fetchImpl, portOpen, port, ms) {
 
 /** Ask the server on `port` to shut down and wait, up to 30 s in all, until nothing holds the port. */
 async function stopServer({ fetchImpl, portOpen, port, now, sleep, probeMs }) {
-	const start = now();
+	// one deadline for the request and the wait after it
+	const deadline = now() + STOP_TIMEOUT_MS;
 	try {
 		await fetchImpl(`http://127.0.0.1:${port}/api/shutdown`, {
 			method: "POST",
@@ -305,7 +305,7 @@ async function stopServer({ fetchImpl, portOpen, port, now, sleep, probeMs }) {
 		// the wait below is the source of truth
 	}
 	const check = async (left) => (await probeServer(fetchImpl, portOpen, port, Math.min(probeMs, left))) === "free";
-	return waitUntil(check, { timeoutMs: STOP_TIMEOUT_MS - (now() - start), now, sleep });
+	return waitUntil(check, { deadline, now, sleep });
 }
 
 function fileSize(file) {

@@ -418,6 +418,57 @@ test("setup counts no health answer that comes after its 180 s limit and starts 
 	}
 });
 
+// #71 review 3: time that passes between the shutdown request and the wait after it still counts against the 30 s
+test("uninstall counts the time around its shutdown request against the 30 s it waits, and keeps everything after it", async () => {
+	const s = setup();
+	try {
+		await install(s.opts);
+		let clock = 0;
+		let held = true;
+		let posted = false;
+		let pause = false;
+		let checks = 0;
+		// a 20 ms gap right after the first clock reading that follows the shutdown request
+		const now = () => {
+			const at = clock;
+			if (pause) {
+				clock += 20;
+				pause = false;
+			}
+			return at;
+		};
+		const fetch = async (url, init) => {
+			if (init?.method === "POST") {
+				posted = true;
+				clock += 1990;
+				pause = true;
+				return { ok: true };
+			}
+			if (!posted) return { ok: true };
+			checks += 1;
+			if (checks <= 13) {
+				clock += 1990;
+				return { ok: true };
+			}
+			if (checks === 14) {
+				clock += 730;
+				return { ok: true };
+			}
+			// the port would be free only after the limit
+			clock += 1;
+			held = false;
+			throw new Error("ECONNREFUSED");
+		};
+		const { ok, lines } = await uninstall({ ...s.opts, fetch, now, portAccepts: async () => held, sleep: async (ms) => { clock += ms; } });
+		assert.equal(ok, false, lines.join("\n"));
+		assert.equal(lineFor(lines, "server"), "server: failed:server did not stop");
+		assert.equal(checks, 14, "a check started after the limit");
+		assert.ok(fs.existsSync(path.join(s.home, "app")));
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
 test("a port that stays held without a health answer fails the stop and touches nothing", async () => {
 	const s = setup();
 	try {
