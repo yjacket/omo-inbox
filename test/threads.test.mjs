@@ -489,109 +489,193 @@ test("a corrupt event file is skipped by the rebuild with no throw", () => {
 });
 
 // #68: one read per thread instead of one per event file.
-function askMany(threads, n, from = 0) {
-	for (let i = from; i < from + n; i++) threads.createItem(SID, { kind: "question", policy: "needs-you", dedupeKey: `q:${i}` });
+function askMany(threads, n, from = 0, sid = SID) {
+	for (let i = from; i < from + n; i++) threads.createItem(sid, { kind: "question", policy: "needs-you", dedupeKey: `q:${sid}:${i}` });
 }
 
 const noPause = async () => {};
+const threadDir = (home, sid = SID) => path.join(home, "data", "threads", safeSegment(sid));
+const packFile = (home, sid = SID) => path.join(threadDir(home, sid), "events.pack.json");
 
-test("a restart reads a packed thread from its pack and the event files after it, as the files alone give it", async () => {
+/** The record itself: every event file of the thread, sorted by seq, then name. */
+function fromFiles(home, sid = SID) {
+	const dir = path.join(threadDir(home, sid), "events");
+	const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => name.endsWith(".json") && !name.includes(".tmp-")) : [];
+	return names
+		.map((name) => [name, JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"))])
+		.sort(([nameA, x], [nameB, y]) => x.seq - y.seq || (nameA < nameB ? -1 : 1))
+		.map(([, event]) => event);
+}
+
+/** Run `fn` while reads of the event files in `failing` throw EBUSY, as a file a scanner holds open. */
+function withReadsFailing(failing, fn) {
+	const { readFileSync } = fs;
+	fs.readFileSync = (file, ...rest) => {
+		if (failing.has(path.basename(String(file)))) throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+		return readFileSync(file, ...rest);
+	};
+	try {
+		return fn();
+	} finally {
+		fs.readFileSync = readFileSync;
+	}
+}
+
+test("a restart reads a packed thread from its pack and the event files it does not name, as the files alone give it", async () => {
 	const { home, cleanup, threads, restart } = setup();
 	try {
 		askMany(threads, 60);
 		assert.equal(await threads.pack({ pause: noPause }), 1);
-		const dir = path.join(home, "data", "threads", safeSegment(SID));
-		const packed = JSON.parse(fs.readFileSync(path.join(dir, "events.pack.json"), "utf8"));
-		assert.equal(packed.upTo, 60);
-		assert.equal(packed.events.length, 60);
+		const packed = JSON.parse(fs.readFileSync(packFile(home), "utf8"));
+		assert.equal(packed.v, 2);
+		assert.equal(packed.names.length, 60);
 		askMany(threads, 3, 60);
-		const fromPack = restart().getThread(SID, 0);
-		fs.renameSync(path.join(dir, "events.pack.json"), path.join(dir, "aside.json"));
-		const fromFiles = restart().getThread(SID, 0);
-		assert.equal(fromFiles.events.length, 63);
-		assert.deepEqual(fromPack.events, fromFiles.events);
-		assert.deepEqual(fromPack.items, fromFiles.items);
-		// a packed event's own file is not read again
-		fs.renameSync(path.join(dir, "aside.json"), path.join(dir, "events.pack.json"));
-		const first = fs.readdirSync(path.join(dir, "events")).sort()[0];
-		fs.writeFileSync(path.join(dir, "events", first), "{ not json");
-		assert.deepEqual(restart().getThread(SID, 0).events, fromFiles.events);
+		assert.deepEqual(restart().getThread(SID, 0).events, fromFiles(home));
+		assert.equal(fromFiles(home).length, 63);
+		// a file the pack names is not read again: the pack is its copy
+		const named = path.join(threadDir(home), "events", packed.names[0]);
+		const original = fs.readFileSync(named, "utf8");
+		fs.writeFileSync(named, "{ not json");
+		assert.equal(restart().getThread(SID, 0).events.length, 63);
+		fs.writeFileSync(named, original);
 	} finally {
 		cleanup();
 	}
 });
 
-test("a pack cut short, unreadable or not ending at upTo counts as none and the event files are read", async () => {
+test("a pack cut short, of another version, naming a file that is gone or twice, or whose event and name disagree counts as none", async () => {
 	const { home, cleanup, threads, restart } = setup();
 	try {
 		askMany(threads, 55);
-		const expected = restart().getThread(SID, 0).events;
 		assert.equal(await threads.pack({ pause: noPause }), 1);
-		const file = path.join(home, "data", "threads", safeSegment(SID), "events.pack.json");
+		const file = packFile(home);
 		const whole = fs.readFileSync(file, "utf8");
-		// a write that died: the temporary file is left and the pack itself is cut short
-		fs.writeFileSync(`${file}.tmp-1-abcd`, whole);
-		fs.writeFileSync(file, whole.slice(0, Math.floor(whole.length / 2)));
-		assert.deepEqual(restart().getThread(SID, 0).events, expected);
 		const stored = JSON.parse(whole);
-		fs.writeFileSync(file, JSON.stringify({ ...stored, upTo: stored.upTo + 5 }));
-		assert.deepEqual(restart().getThread(SID, 0).events, expected);
-		fs.writeFileSync(file, JSON.stringify({ ...stored, v: 2 }));
-		assert.deepEqual(restart().getThread(SID, 0).events, expected);
-		// #69 review: a pack missing an event in the middle, or holding one past upTo, is no pack either
-		fs.writeFileSync(file, JSON.stringify({ ...stored, events: stored.events.map((event, at) => (at === 1 ? null : event)) }));
-		assert.deepEqual(restart().getThread(SID, 0).events, expected);
-		fs.writeFileSync(file, JSON.stringify({ ...stored, upTo: stored.upTo - 1 }));
-		const reread = restart();
-		assert.deepEqual(reread.getThread(SID, 0).events, expected);
-		assert.equal(await reread.pack({ pause: noPause }), 1, "a thread whose pack is no pack is packed again");
-		assert.deepEqual(restart().getThread(SID, 0).events, expected);
+		const expected = fromFiles(home);
+		const bad = {
+			"cut short by a write that died": whole.slice(0, Math.floor(whole.length / 2)),
+			"another version": JSON.stringify({ ...stored, v: 1 }),
+			"a name with no event": JSON.stringify({ ...stored, names: [...stored.names, "000099-item.json"] }),
+			"a file that is gone": JSON.stringify({ ...stored, names: stored.names.map((name, at) => (at === 1 ? "000002-gone.json" : name)) }),
+			"one file twice": JSON.stringify({ ...stored, names: stored.names.map((name, at) => (at === 1 ? stored.names[0] : name)) }),
+			"an event that is not its file's": JSON.stringify({ ...stored, events: stored.events.map((event, at) => (at === 1 ? { ...event, seq: 7 } : event)) }),
+			"a hole": JSON.stringify({ ...stored, events: stored.events.map((event, at) => (at === 1 ? null : event)) }),
+		};
+		// a write that died leaves its temporary file too, which nothing reads
+		fs.writeFileSync(`${file}.tmp-1-abcd`, whole);
+		for (const [why, text] of Object.entries(bad)) {
+			fs.writeFileSync(file, text);
+			const reread = restart();
+			assert.deepEqual(reread.getThread(SID, 0).events, expected, why);
+			assert.equal(await reread.pack({ pause: noPause }), 1, `${why}: a thread whose pack is no pack is packed again`);
+			assert.deepEqual(restart().getThread(SID, 0).events, expected, `${why}: packed again`);
+		}
 	} finally {
 		cleanup();
 	}
 });
 
-// #69 review: a pack written after a read that failed must not hide that event from every later start.
-test("an event file that could not be read at a start stays outside the pack written then, and is read at the next start", async () => {
+// #69 review: a start that could not read an event file must neither pack over it nor give its seq to a new event.
+test("an event file a start could not read stays outside the pack, is read at the next start, and its seq is not given again", async () => {
 	const { home, cleanup, threads, restart } = setup();
-	const { readFileSync } = fs;
 	try {
 		askMany(threads, 4);
-		const expected = restart().getThread(SID, 0).events;
-		const events = path.join(home, "data", "threads", safeSegment(SID), "events");
-		const second = fs.readdirSync(events).find((name) => name.startsWith("000002-"));
-		fs.readFileSync = (file, ...rest) => {
-			if (path.basename(String(file)) === second) throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
-			return readFileSync(file, ...rest);
-		};
-		const partial = restart();
-		fs.readFileSync = readFileSync;
-		assert.deepEqual(partial.getThread(SID, 0).events.map((event) => event.seq), [1, 3, 4]);
-		assert.equal(await partial.pack({ pause: noPause }), 1);
-		assert.equal(JSON.parse(fs.readFileSync(path.join(path.dirname(events), "events.pack.json"), "utf8")).upTo, 1, "the pack stops before the event it did not read");
-		assert.deepEqual(restart().getThread(SID, 0).events, expected);
+		for (const pick of [1, -1]) {
+			// every file is read from disk this time: the one picked is the second, then the last
+			fs.rmSync(packFile(home), { force: true });
+			const names = fs.readdirSync(path.join(threadDir(home), "events")).sort();
+			const failing = names.at(pick);
+			const partial = withReadsFailing(new Set([failing]), () => restart());
+			assert.equal(partial.getThread(SID, 0).events.length, fromFiles(home).length - 1, `${failing} was not read`);
+			askMany(partial, 1, 100 + fromFiles(home).length);
+			assert.equal(await partial.pack({ pause: noPause }), 1);
+			assert.ok(!JSON.parse(fs.readFileSync(packFile(home), "utf8")).names.includes(failing), `the pack names ${failing}, which it never read`);
+			const seqs = fromFiles(home).map((event) => event.seq);
+			assert.equal(new Set(seqs).size, seqs.length, `a seq was given twice: ${seqs}`);
+			assert.deepEqual(restart().getThread(SID, 0).events, fromFiles(home));
+		}
 	} finally {
-		fs.readFileSync = readFileSync;
 		cleanup();
 	}
 });
 
-test("two instances packing one thread in turn leave a pack a restart reads, a thread without a pack is packed at its first event and a packed one again only after 50 new events", async () => {
-	const { cleanup, threads, restart } = setup();
+test("two instances packing one thread in turn leave a pack a restart reads, and a packed thread is packed again once 50 of its events are outside it", async () => {
+	const { home, cleanup, threads, restart } = setup();
 	try {
 		assert.equal(await threads.pack({ pause: noPause }), 0, "no thread has events");
 		askMany(threads, 1);
-		threads.createItem(SID2, { kind: "question", policy: "needs-you", dedupeKey: "q:other" });
+		askMany(threads, 1, 0, SID2);
 		assert.equal(await threads.pack({ pause: noPause }), 2, "a thread with no pack is packed whatever its size");
 		assert.equal(await threads.pack({ pause: noPause }), 0, "nothing new to pack");
 		askMany(threads, 49, 1);
-		assert.equal(await threads.pack({ pause: noPause }), 0, "49 events the pack does not cover");
+		assert.equal(await threads.pack({ pause: noPause }), 0, "49 events outside the pack");
 		askMany(threads, 1, 50);
 		const other = restart();
 		const [a, b] = await Promise.all([threads.pack({ pause: noPause }), other.pack({ pause: noPause })]);
-		assert.deepEqual([a, b], [1, 1], "both instances pack the 50 events the pack does not cover");
-		assert.equal(restart().getThread(SID, 0).events.length, 51);
-		assert.equal(await threads.pack({ pause: noPause }), 0, "the pack covers every event again");
+		assert.deepEqual([a, b], [1, 1], "both instances pack the 50 events outside the pack");
+		assert.deepEqual(restart().getThread(SID, 0).events, fromFiles(home));
+		assert.equal(await threads.pack({ pause: noPause }), 0, "the pack holds every event again");
+	} finally {
+		cleanup();
+	}
+});
+
+// The invariant behind both: whatever was packed, and whichever event files a start could not read, a start that reads
+// them all gives exactly the event files' events, and no two event files share a seq.
+test("seeded runs of writes, packs and starts that miss event files always restart to exactly the event files", async () => {
+	const SIDS = ["p", "q", "r"];
+	// mulberry32, seeded: the same run every time
+	let state = 0x2c1;
+	const rand = (n) => {
+		state = (state + 0x6d2b79f5) | 0;
+		let t = Math.imul(state ^ (state >>> 15), 1 | state);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) % n;
+	};
+	const seen = { compared: 0, packsAfterMissedRead: 0, missedReads: 0, repacks: 0 };
+	const { home, cleanup } = setup();
+	let key = 0;
+	// one clock and one id source across starts, as one machine has
+	const now = clock();
+	const randomId = counter();
+	try {
+		let live = createThreads({ home, now, randomId });
+		for (let round = 0; round < 60; round++) {
+			for (const sid of SIDS) {
+				const n = rand(40);
+				for (let i = 0; i < n; i++) {
+					if (rand(4) === 0) live.activity(sid, "agent-start");
+					else live.createItem(sid, { kind: "question", policy: "needs-you", dedupeKey: `k${key++}` });
+				}
+			}
+			const failing = new Set();
+			if (rand(2) === 0) {
+				for (const sid of SIDS) {
+					const dir = path.join(threadDir(home, sid), "events");
+					const names = fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [];
+					if (names.length && rand(2) === 0) failing.add(names[rand(3) === 0 ? names.length - 1 : rand(names.length)]);
+				}
+			}
+			live = withReadsFailing(failing, () => createThreads({ home, now, randomId }));
+			seen.missedReads += failing.size;
+			if (rand(3) !== 0) {
+				const packed = await live.pack({ pause: noPause });
+				if (failing.size && packed) seen.packsAfterMissedRead++;
+				if (packed && round > 0) seen.repacks++;
+			}
+			if (failing.size === 0) {
+				for (const sid of SIDS) assert.deepEqual(live.getThread(sid, 0)?.events ?? [], fromFiles(home, sid), `round ${round} ${sid}`);
+				seen.compared++;
+			}
+			for (const sid of SIDS) {
+				const seqs = fromFiles(home, sid).map((event) => event.seq);
+				assert.equal(new Set(seqs).size, seqs.length, `round ${round} ${sid}: a seq was given twice`);
+			}
+		}
+		const final = createThreads({ home, now, randomId });
+		for (const sid of SIDS) assert.deepEqual(final.getThread(sid, 0).events, fromFiles(home, sid));
+		// the run must have reached the states the invariant is about
+		assert.ok(seen.compared >= 10 && seen.packsAfterMissedRead >= 5 && seen.missedReads >= 10 && seen.repacks >= 5, JSON.stringify(seen));
 	} finally {
 		cleanup();
 	}

@@ -188,9 +188,9 @@ checkout 에서:
 
 Windows에서는 서버를 `Win32_Process.Create`(PowerShell, 숨김)로 만들어 호출한 터미널이 닫혀도 살아남게 합니다. WMI가 실패하거나 env 키 중 `OMO_INBOX_` 또는 `INBOX_` 로 시작하는 것이 있으면 분리된 `spawn` 으로 대신합니다.
 
-서버 시작. 다른 서버가 아직 읽는 중이면 실행은 서버를 새로 띄우지 않습니다. `launchServer()`(`ensure`, `inbox server start`, 설치가 씀)는 `<home>/server-start.lock` `{ pid, startedMs }` 를 배타적으로 만들고, 띄운 서버의 pid로 바꿔 둡니다. 잠금의 pid가 살아 있고 10분이 안 됐고 `server.json` 이 아직 그 pid를 가리키지 않으면(서버가 아직 스레드를 읽는 중), 다른 실행은 아무것도 띄우지 않고 `{ via: "starting", pid }` 로 답합니다. CLI는 그때 health만 기다립니다. pid가 없어졌거나, 10분이 됐거나, 서버가 이미 listen 한 잠금은 넘겨받습니다. 주인을 읽을 수 없는 잠금은 마지막으로 쓴 때부터 10초 동안 잡힌 것으로 봅니다. 잠금은 쓸 때마다 통째로 한 번에 놓입니다(만들 때는 하드 링크, 바꿀 때는 이름 바꾸기). 그래서 읽는 쪽은 비었거나 반만 쓴 잠금을 보지 않습니다. 오래된 잠금은 한 쪽만 바꿉니다. `<home>/server-start.lock.<오래된 잠금의 해시>.<n>.take` 표식을 먼저 만든 쪽입니다. 그 표식이 10초가 안 됐고 오래된 잠금이 아직 있으면 다른 쪽은 잠금이 잡힌 것으로(pid 없음) 보고, 10초가 된 표식은 잠금을 바꾸기 전에 죽은 것이므로 표식 n + 1이 정합니다. 표식은 10분이 되면 지웁니다. 실행기는 띄우는 서버에 자기 pid를 넘기고(`--launched-by <pid>`), 그 서버는 실행기의 잠금을 자기 것으로 넘겨받습니다. 실행기 없이 시작한 서버(로그인 때 Run 값)는 잠금을 직접 잡으므로 그 뒤의 실행은 기다립니다. 서버는 스레드를 하나도 읽기 전에 잠금을 잡고, 이어서 포트를 잠깐 잡아 봅니다. 잠금이 아직 시작 중인 다른 서버나 실행기를 가리키거나(위 규칙대로) 포트가 이미 잡혀 있으면 이유를 로그에 남기고, 잠금이 자기나 자기 실행기를 가리키면 지우고, 바로 끝납니다. 설치는 기다리던 실행기가 잠금을 넘기고 끝났으면 잠금이 가리키는 pid를 따라가고, 시작 중인 서버가 더 없으면 직접 서버를 시작합니다.
+서버 시작. 어느 서버가 돌지는 포트가 정하고, 다른 서버가 아직 읽는 중이면 실행은 서버를 새로 띄우지 않습니다. 서버는 스레드를 하나도 읽기 전에 포트를 잡고 그 소켓으로 서비스합니다. 포트를 잡지 못한 사본은 누가 포트를 쥐었는지 로그에 남기고 바로 끝나며(아래 참고), 잠금이 그 사본이나 그 실행기를 가리키면 지웁니다(실행기는 `--launched-by <pid>` 를 넘김). 그래서 두 서버가 함께 스레드를 읽는 일은 없습니다. 서버가 스레드를 읽는 동안 온 요청은 기다리고, 처리기가 붙기 전에 답한 요청은 503 `{ error: "starting" }` 을 받습니다. `launchServer()`(`ensure`, `inbox server start`, 설치가 씀)는 `<home>/server-start.lock` `{ pid, startedMs }` 를 배타적으로 만들고, 띄운 서버의 pid로 바꿔 둡니다. 포트를 잡은 서버는 누가 쥐고 있었든 잠금에 자기를 적습니다. 잠금의 pid가 살아 있고 10분이 안 됐고 `server.json` 이 아직 그 pid를 가리키지 않으면(서버가 아직 스레드를 읽는 중), 다른 실행은 아무것도 띄우지 않고 `{ via: "starting", pid }` 로 답합니다. CLI는 그때 health만 기다립니다. pid가 없어졌거나, 10분이 됐거나, 서버가 이미 listen 한 잠금은 넘겨받습니다. 주인을 읽을 수 없는 잠금은 마지막으로 쓴 때부터 10초 동안 잡힌 것으로 봅니다. 잠금은 임시 파일의 하드 링크로 만들고 이름 바꾸기로 바꾸므로 읽는 쪽은 반만 쓴 잠금을 보지 않습니다(하드 링크가 없는 파일 시스템에서는 제자리에 만듦). 잠금은 곧 끝날 사본을 띄우지 않게 할 뿐입니다. 두 실행이 오래된 잠금 하나를 함께 넘겨받으면 사본 둘이 뜨고, 포트를 잡지 못한 쪽이 끝납니다. 설치는 기다리던 실행기가 잠금을 넘기고 끝났으면 잠금이 가리키는 pid를 따라가고, 시작 중인 서버가 더 없으면 직접 서버를 시작합니다.
 
-서버는 `--max-semi-space-size=1 --max-old-space-size=1024 --report-exclude-env --report-exclude-network` 로 돕니다. 스레드 이벤트를 모두 메모리에 두며, 이벤트 하나에 힙 약 1 KB입니다(이벤트 121,000개에 125 MB. 예전 128 MB 한도는 큰 스레드를 보여 주다 바닥났음). `<home>/logs/server.log` 에 `server pid <pid> starting (node <v>, heap <used> MB of <limit> MB)`, `server pid <pid> listening on <port> after <ms> ms (heap ...)`, `shutdown requested (<access>)`, `port <port> is held by server pid <pid>; this copy exits`, `port <port> already answers as omo-inbox; this copy exits`, `port <port> is held by another process`, `server pid <pid> is starting; this copy exits`, `server pid <pid> exit code <code>` 를 씁니다. stderr는 어디에도 남지 않으므로(WMI와 Run 값이 숨김으로 띄움), 자바스크립트가 돌기 전에 프로세스를 끝내는 치명적 오류(힙 부족 등)는 Node 진단 보고서를 `<home>/logs/fatal-report.json` 에 씁니다(compact. `--report-exclude-*` 두 인자가 환경 변수와 네트워크 인터페이스를 뺌). 다음에 시작하는 서버가 이를 `server pid <pid> died at <time>: <event> (heap <used> MB of <limit> MB; logs/fatal-report.prev.json)` 로 남기고 보고서는 `fatal-report.prev.json` 으로 둡니다. `server.json` 의 이전 서버가 종료나 died 줄 없이 사라졌으면 `server pid <pid> (listening since <time>) ended without a line: killed, or crashed outside JavaScript` 를 남깁니다.
+서버는 `--max-semi-space-size=1 --max-old-space-size=1024 --report-exclude-env --report-exclude-network` 로 돕니다. 스레드 이벤트를 모두 메모리에 두며, 이벤트 하나에 힙 약 1 KB입니다(이벤트 121,000개에 125 MB. 예전 128 MB 한도는 큰 스레드를 보여 주다 바닥났음). `<home>/logs/server.log` 에 `server pid <pid> starting (node <v>, heap <used> MB of <limit> MB)`, `server pid <pid> listening on <port> after <ms> ms (heap ...)`, `shutdown requested (<access>)`, `port <port> is held by server pid <pid>; this copy exits`, `port <port> already answers as omo-inbox; this copy exits`, `port <port> is held by another process`, `port <port> is held by server pid <pid>, still starting; this copy exits`, `server pid <pid> exit code <code>` 를 씁니다. stderr는 어디에도 남지 않으므로(WMI와 Run 값이 숨김으로 띄움), 자바스크립트가 돌기 전에 프로세스를 끝내는 치명적 오류(힙 부족 등)는 Node 진단 보고서를 `<home>/logs/fatal-report.json` 에 씁니다(compact. `--report-exclude-*` 두 인자가 환경 변수와 네트워크 인터페이스를 뺌). 다음에 시작하는 서버가 이를 `server pid <pid> died at <time>: <event> (heap <used> MB of <limit> MB; logs/fatal-report.prev.json)` 로 남기고 보고서는 `fatal-report.prev.json` 으로 둡니다. `server.json` 의 이전 서버가 종료나 died 줄 없이 사라졌으면 `server pid <pid> (listening since <time>) ended without a line: killed, or crashed outside JavaScript` 를 남깁니다.
 
 ## 보드 형식
 보드는 `board.json`(스키마 `visual-board/1`)과 그것이 참조하는 파일이 담긴 폴더입니다.
@@ -326,7 +326,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
   data/threads/<sid>/  세션 대화마다 폴더 하나
     thread.json        { v: 1, session, cwd, product, feature, worktree, branch, title, titleSource, firstRequest, created, ended, sessionFile, hidden }
     events/<seq6>-<type>.json   item, summary, answer, delivered, bridge, state, pushed, closed, activity, cache, read, next, actions, handoff, deferred, undeferred
-    events.pack.json   { v: 1, upTo, events }: seq upTo까지의 이벤트를 한 파일에(대화 참고)
+    events.pack.json   { v: 2, names, events }: 이름을 적은 이벤트 파일들의 이벤트를 한 파일에(대화 참고)
   data/live.json       세션 -> 마지막 /api/here 시각(epoch ms). 서버를 다시 시작해도 살아 있음을 되살림
   mailbox/<session>/<file>.json   확장을 기다리는 답과 보드 의견. 전달 후 지움
   ledger/<session>.json   확장이 이미 처리한 전달 id
@@ -335,7 +335,6 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
   push/vapid.json      서버의 VAPID 키 쌍. 한 번만 만듦
   push/subscriptions.json   알림을 켠 브라우저들
   server-start.lock    { pid, startedMs }: 시작 중인 서버(서버 시작 참고)
-  server-start.lock.<hash>.<n>.take   오래된 잠금 하나를 넘겨받는 표식(서버 시작 참고)
   logs/server.log  logs/fatal-report.json   서버 기록과 치명적 오류 보고서(서버 시작 참고)
   logs/  config.json  server.json  launch-hidden.vbs
 ```
@@ -343,7 +342,7 @@ Review 목록은 `/boards` 에 있습니다(제목과 머리말 `Review`, 탭 �
 대화:
 
 - 항목 id는 `i-YYMMDD-xxxxxx`. 종류 `question permission turn blocked done progress board notice`, 정책 `needs-you progress quiet fyi`. `_notices` 대화는 세션 없는 공지를 담습니다.
-- 묶음. 대화는 `events.pack.json` 과, 이름이 묶음의 `upTo` 보다 큰 seq로 시작하는 이벤트 파일만 읽습니다. Windows에서 이벤트 128,000개를 파일마다 읽으면 85-134초 걸렸고, 묶음은 약 1초입니다. 이벤트 파일이 원본이고 고쳐 쓰지 않으므로, 묶음은 `v: 1` 이고 이벤트가 정확히 seq 1부터 `upTo` 까지 차례대로일 때만 유효합니다. 없거나 읽을 수 없거나 그 밖의 묶음은 없는 것으로 보고 파일을 읽습니다. 묶음은 seq 1부터 빠진 seq도 거듭된 seq도 없이 이어진 이벤트만 담으므로, 시작할 때 읽지 못한 이벤트 파일은 묶음 밖에 남아 다음 시작에 다시 읽힙니다(`pack <sid> stops at seq <n>: the next event read is seq <m>`). 서버는 listen 한 뒤 묶음이 없고 그런 이벤트가 있는 대화와, 그런 이벤트가 묶음보다 50개 이상 더 있는 대화를 묶습니다. 그래서 시작할 때는 마지막 묶음 뒤에 쓴 이벤트 파일만 읽고, 한 번 시작한 동안 그만큼 쓰지 않았다면 대화마다 50개가 안 됩니다. 묶음은 메모리의 이벤트로, 이벤트 루프 한 번에 대화 하나씩, 임시 파일에 쓴 뒤 이름을 바꿔 만듭니다(쓰다 죽으면 아무도 읽지 않는 임시 파일만 남음). `packed <n> threads in <ms> ms` 를, 쓰기가 실패하면 `pack <sid> failed: <why>` 를 남기고 이전 묶음은 그대로 둡니다.
+- 묶음. 대화는 `events.pack.json` `{ v: 2, names, events }` 과, 묶음이 이름을 적지 않은 이벤트 파일을 모두 읽습니다. Windows에서 이벤트 128,000개를 파일마다 읽으면 85-134초 걸렸고, 묶음은 약 1초입니다. 이벤트 파일은 한 번 쓰고 고치지 않으므로 묶음은 그 사본이며 파일과 맞춰 보지 않습니다. 묶음은 `v` 가 2이고, 이름마다 아직 있는 서로 다른 이벤트 파일이며, 그 옆의 이벤트 seq가 그 이름이 시작하는 seq일 때만 유효합니다. 그 밖의 묶음은 없는 것으로 보고 이벤트 파일을 모두 읽습니다. 이벤트는 seq, 다음은 파일 이름 순으로 정렬하고, 새 이벤트의 seq는 읽었든 못 읽었든 이벤트 파일 이름이 시작하는 가장 큰 seq 다음입니다. 서버는 listen 한 뒤 이벤트가 있는데 묶음이 없는 대화와, 묶음 밖의 이벤트가 50개 이상인 대화를 메모리의 이벤트로, 이벤트마다 읽거나 쓴 파일과 함께 묶습니다. 시작할 때 읽지 못한 이벤트 파일은 메모리에 없으므로 어느 묶음도 그 이름을 적지 않고, 다음 시작이 그 파일을 읽습니다. 그래서 시작할 때는 그 대화의 마지막 묶음 뒤에 쓴 이벤트 파일만 읽습니다. 묶음은 이벤트 루프 한 번에 대화 하나씩, 임시 파일에 쓴 뒤 이름을 바꿔 만들고(쓰다 죽으면 아무도 읽지 않는 임시 파일만 남음), `packed <n> threads in <ms> ms` 를, 쓰기가 실패하면 `pack <sid> failed: <why>` 를 남기고 이전 묶음은 그대로 둡니다.
 - 에피소드 항목에는 `meta.episode` 가 있습니다. 줄(`progress`)은 `{key, seq, opener, openedAt}`, 마지막 메시지는 `{key, opener, openedAt, closedAt, closeReason, lines, turns, interjections, questions}`. 키는 `e:<sid>:<에피소드가 열릴 때 세션 기록 마지막 항목의 시각>` 이라 확장 사본마다 같은 키가 나옵니다.
 - `state` 이벤트 `{state: "waiting"|"resumed", reasons, boards}` 는 줄이 기다리는 이유를 적고, 항목은 가장 최근 것을 `item.state` 로 보입니다. `pushed` 이벤트는 항목의 푸시를 보냈다는 기록이라, 서버를 다시 시작해도 다시 보내지 않습니다.
 - `activity` 이벤트는 `cause`(`owner` 나 `system`, 없으면 `owner`)를 담습니다.
@@ -502,7 +501,7 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 
 질문에 대한 답은 질문과 맞춰 봅니다. 비어 있지 않은 의견은 `comment-submitted`, 아니면 질문 하나 이상에 답해야 하고(아니면 400 `question_incomplete`), 라벨은 선택지 라벨과 정확히 같아야 하며 하나만 고르는 질문에는 하나만 됩니다(아니면 400 `invalid_answer`). 60초가 지나도 `delivered` 가 없는 답은 `deliveryUnconfirmed: true` 로 알립니다.
 
-포트를 이미 omo-inbox 서버가 쓰고 있거나(`server.json` 이 그 포트의 살아 있는 pid를 가리키거나, 포트가 `/api/health` 에 omo-inbox로 답함) 다른 서버가 아직 시작 중이면 `node src/server.mjs` 는 스레드를 읽기 전에 0으로 끝나고, 포트를 다른 프로그램이 잡고 있으면 로그를 남기고 3으로 끝납니다.
+포트가 이미 잡혀 있으면 `node src/server.mjs` 는 스레드를 읽기 전에 끝납니다. 쥔 쪽이 omo-inbox 서버이면(`server.json` 이 그 포트의 살아 있는 pid를 가리키거나, 잠금이 아직 시작 중인 서버를 가리키거나, 포트가 `/api/health` 에 omo-inbox로 답함) 0으로, 아니면 `port <port> is held by another process` 를 남기고 3으로 끝납니다.
 
 ## 접근 권한
 요청마다 `local`, `pc`, `tailnet`, `reject` 중 하나로 분류합니다.

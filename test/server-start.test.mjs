@@ -1,4 +1,4 @@
-// #69: a server that cannot be the server leaves before it reads a single thread, and frees the start lock it took.
+// #69: the port decides which copy is the server; one that cannot bind it leaves before it reads a single thread.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
@@ -69,33 +69,43 @@ function writeConfig(home, port) {
 }
 
 const logOf = (home) => fs.readFileSync(path.join(home, "logs", "server.log"), "utf8");
-// the witness preload records each directory the server reads under data/threads
-const readThreads = (home) => fs.existsSync(path.join(home, "threads-read"));
+// the witness preload records the pid of every server that reads a directory under data/threads
+const readThreads = (home) => {
+	const file = path.join(home, "threads-read");
+	return new Set(fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n").map((line) => Number(line.split(" ")[0])) : []);
+};
 
-test("a server started while a busy server holds the port leaves at once and frees the start lock it took", async (t) => {
-	const tmp = makeTmpHome("inbox-start-port-");
-	// accepts connections, never answers HTTP: the listening server is busy
+// accepts connections, never answers HTTP: a server busy reading its threads
+async function busyPort(t) {
 	const busy = net.createServer((socket) => socket.destroy());
 	const port = await listening(busy);
+	t.after(() => new Promise((resolve) => busy.close(resolve)));
+	return port;
+}
+
+test("a server started while a server holds the port leaves at once, reads no thread and removes its launcher's lock", async (t) => {
+	const tmp = makeTmpHome("inbox-start-port-");
+	const port = await busyPort(t);
 	writeConfig(tmp.home, port);
 	fs.writeFileSync(path.join(tmp.home, "server.json"), JSON.stringify({ v: 1, name: "omo-inbox", port, pid: process.pid }));
-	const run = startServer(tmp.home);
+	// the launcher (this test process) took the lock for the copy it starts
+	fs.writeFileSync(path.join(tmp.home, START_LOCK), JSON.stringify({ pid: process.pid, startedMs: Date.now() }));
+	const run = startServer(tmp.home, ["--launched-by", String(process.pid)]);
 	t.after(async () => {
 		await run.stop();
-		await new Promise((resolve) => busy.close(resolve));
 		tmp.cleanup();
 	});
 	assert.equal(await run.outcome, 0);
 	const log = logOf(tmp.home);
 	assert.match(log, new RegExp(`port ${port} is held by server pid ${process.pid}; this copy exits`));
 	assert.doesNotMatch(log, /listening on/);
-	assert.equal(readThreads(tmp.home), false, "it read no thread");
-	assert.equal(fs.existsSync(path.join(tmp.home, START_LOCK)), false, "the start lock it took is gone");
+	assert.equal(readThreads(tmp.home).size, 0, "it read no thread");
+	assert.equal(fs.existsSync(path.join(tmp.home, START_LOCK)), false, "the lock its launcher took for it is gone");
 });
 
-test("a server started while another one is still starting leaves at once and leaves that one's lock alone", async (t) => {
+test("a server started while another one holds the port and is still reading its threads leaves at once and leaves that one's lock alone", async (t) => {
 	const tmp = makeTmpHome("inbox-start-lock-");
-	writeConfig(tmp.home, await freePort());
+	writeConfig(tmp.home, await busyPort(t));
 	const lock = JSON.stringify({ pid: process.pid, startedMs: Date.now() });
 	fs.writeFileSync(path.join(tmp.home, START_LOCK), lock);
 	const run = startServer(tmp.home);
@@ -104,22 +114,40 @@ test("a server started while another one is still starting leaves at once and le
 		tmp.cleanup();
 	});
 	assert.equal(await run.outcome, 0);
-	assert.match(logOf(tmp.home), new RegExp(`server pid ${process.pid} is starting; this copy exits`));
-	assert.equal(readThreads(tmp.home), false, "it read no thread");
+	assert.match(logOf(tmp.home), new RegExp(`is held by server pid ${process.pid}, still starting; this copy exits`));
+	assert.equal(readThreads(tmp.home).size, 0, "it read no thread");
 	assert.equal(fs.readFileSync(path.join(tmp.home, START_LOCK), "utf8"), lock);
 });
 
-test("a server takes over the start lock of the launcher that started it", async (t) => {
+test("a server that binds the port names itself in the start lock its launcher took, then reads its threads", async (t) => {
 	const tmp = makeTmpHome("inbox-start-adopt-");
 	writeConfig(tmp.home, await freePort());
-	const startedMs = Date.now();
-	fs.writeFileSync(path.join(tmp.home, START_LOCK), JSON.stringify({ pid: process.pid, startedMs }));
+	fs.writeFileSync(path.join(tmp.home, START_LOCK), JSON.stringify({ pid: process.pid, startedMs: Date.now() }));
 	const run = startServer(tmp.home, ["--launched-by", String(process.pid)]);
 	t.after(async () => {
 		await run.stop();
 		tmp.cleanup();
 	});
 	assert.equal(await run.outcome, "listened");
-	assert.equal(readThreads(tmp.home), true, "the witness sees a server that reads its threads");
-	assert.deepEqual(JSON.parse(fs.readFileSync(path.join(tmp.home, START_LOCK), "utf8")), { pid: run.child.pid, startedMs });
+	assert.deepEqual([...readThreads(tmp.home)], [run.child.pid], "the witness sees the server read its threads");
+	assert.equal(JSON.parse(fs.readFileSync(path.join(tmp.home, START_LOCK), "utf8")).pid, run.child.pid);
+});
+
+test("of three servers started at once on one home, one reads its threads and listens and the other two leave without reading", async (t) => {
+	const tmp = makeTmpHome("inbox-start-three-");
+	writeConfig(tmp.home, await freePort());
+	const runs = [startServer(tmp.home), startServer(tmp.home), startServer(tmp.home)];
+	t.after(async () => {
+		for (const run of runs) await run.stop();
+		tmp.cleanup();
+	});
+	const outcomes = await Promise.all(runs.map((run) => run.outcome));
+	const winners = runs.filter((run, at) => outcomes[at] === "listened");
+	assert.equal(winners.length, 1, `outcomes ${outcomes}`);
+	assert.deepEqual(outcomes.filter((outcome) => outcome !== "listened"), [0, 0]);
+	assert.deepEqual([...readThreads(tmp.home)], [winners[0].child.pid], "only the server that listens read threads");
+	const log = logOf(tmp.home);
+	for (const run of runs.filter((run) => run !== winners[0])) assert.match(log, new RegExp(`server pid ${run.child.pid} exit code 0`));
+	assert.equal((log.match(/this copy exits/g) ?? []).length, 2, log);
+	assert.equal(JSON.parse(fs.readFileSync(path.join(tmp.home, START_LOCK), "utf8")).pid, winners[0].child.pid);
 });
