@@ -140,7 +140,8 @@ export function decide(target, ctx) {
 		defaultText: target.defaultText,
 	});
 	if (!form) return { action: "none", at: null, why: whyValue, guess: guessValue, form: null, reason: null };
-	const defaultAt = form === "default-veto" ? ctx.nowMs + nudge.vetoMin * MINUTE : null;
+	// A default already shown with its time keeps that time: a follow-up never promises another (README "Follow-ups").
+	const defaultAt = form === "default-veto" ? (Number.isFinite(target.proceedAt) ? target.proceedAt : ctx.nowMs + nudge.vetoMin * MINUTE) : null;
 	const reason = reasonLine(guessValue, whyValue, { form, askedWhat: signals.askedWhat, defaultAt, defaultText: target.defaultText ?? target.recommended, tzOffset: offset });
 	return { action: "followup", at, why: whyValue, guess: guessValue, form, reason };
 }

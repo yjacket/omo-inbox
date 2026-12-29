@@ -208,3 +208,12 @@ test("a default posted in quiet hours counts as shown when they end and proceeds
 	const short = { ...DEFAULT_POLICY, nudge: { ...DEFAULT_POLICY.nudge, vetoMin: 90 } };
 	assert.equal(proceedTime(kst(14), { policy: short }).proceedAt, kst(15, 30));
 });
+
+test("a default-veto follow-up repeats the proceed time already fixed for the thread, never a new one", () => {
+	const thread = target({ kind: "thread", open: false, text: "draft로 갈까요?", defaultText: "draft", usedForms: ["short"], followupTimes: [NOW - 50 * MINUTE], pushedAt: NOW - 60 * MINUTE, askedAt: undefined });
+	const fixed = decide({ ...thread, proceedAt: NOW + 20 * MINUTE }, ctx());
+	assert.equal(fixed.form, "default-veto");
+	const kst = (ms) => new Date(ms + 9 * 60 * MINUTE).toISOString().slice(11, 16);
+	assert.ok(fixed.reason.endsWith(`답이 없으면 ${kst(NOW + 20 * MINUTE)}에 draft로 진행해요.`), fixed.reason);
+	assert.ok(decide(thread, ctx()).reason.endsWith(`답이 없으면 ${kst(NOW + 60 * MINUTE)}에 draft로 진행해요.`));
+});
