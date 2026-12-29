@@ -105,7 +105,7 @@ const INITIAL = "배포 방식을 정해야 합니다. A안은 지금 바로 모
 const RESTATED = "다시 정리한 결정입니다. 결론: B안(일부에게 먼저 배포)을 권합니다. 문제가 보이면 바로 되돌릴 수 있어 '배포는 원복 가능하게' 원칙에 맞습니다. A안과 B안 중 어느 쪽으로 할까요?";
 const SUMMARY = { kind: "question", headline: "배포 방식을 A안과 B안 중 골라 주세요", context: "시험 제품의 배포 방식을 정하는 중", body: "A안은 바로 모두에게 배포하고 B안은 일부 사용자에게 먼저 배포합니다.", ask: "A안과 B안 중 어느 쪽으로 할까요? 권장: A안, 가장 빠름", options: [], ifNoAnswer: null, terms: [], title: "배포 방식 결정" };
 const FOLLOWUP = { ...SUMMARY, headline: "결론: 되돌리기 쉬운 B안을 권합니다", body: "A안은 한 번에 모두에게 배포하고, B안은 일부에게 먼저 배포해 문제가 보이면 바로 멈출 수 있습니다.", ask: "A안과 B안 중 어느 쪽으로 할까요? 권장: B안, 되돌리기 쉬움", conflict: "A안은 '배포는 원복 가능하게' 원칙을 해칩니다", alternative: "B안: 일부에게 먼저 배포해 바로 되돌릴 수 있게" };
-const seen = { followupRequests: [], demands: [], sessionTurns: 0 };
+const seen = { followupRequests: [], demands: [], sessionTurns: 0, turns: [] };
 function stream(content) {
 	const chunk = (part, finish = null) => ({ id: randomUUID(), object: "chat.completion.chunk", created: 1, model: "fake-1", choices: [{ index: 0, delta: part, finish_reason: finish }] });
 	return new Response([chunk({ role: "assistant" }), chunk({ content }), chunk({}, "stop")].map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n",
@@ -121,7 +121,11 @@ const model = Bun.serve({
 		const system = body.messages.filter((message) => message.role === "system" || message.role === "developer").map(textOf).join("\n");
 		if (Array.isArray(body.tools) && body.tools.length) {
 			seen.sessionTurns += 1;
-			const latest = users.at(-1) ?? "";
+			// Everything after the model's last answer is this turn's input, whatever role the engine gives it.
+			const lastAnswer = body.messages.findLastIndex((message) => message.role === "assistant");
+			const input = body.messages.slice(lastAnswer + 1);
+			seen.turns.push(input.map((message) => `${message.role}: ${textOf(message).slice(0, 300)}`).join("\n"));
+			const latest = input.map(textOf).join("\n");
 			if (latest.includes("[omo-inbox] 다시 정리할 결정")) {
 				seen.demands.push(latest);
 				return stream(RESTATED);
@@ -244,12 +248,25 @@ try {
 	check("the phone gets one 🙋 다시 정리했어요 push whose body starts with the reason", pushed.length === 1 && pushed[0].payload.title.startsWith("🙋 다시 정리했어요") && pushed[0].payload.body.startsWith(first.reason), JSON.stringify(pushed[0].payload));
 	fs.writeFileSync(path.join(evidence, "push-sink.jsonl"), fs.readFileSync(sink, "utf8"));
 
-	await until("the session's restatement", async () => {
+	const restated = until("the session's restatement", async () => {
 		if (!seen.demands.length) return null;
+		// The thread view trims item text; read each final in full.
 		const view = (await api("GET", `/api/threads/${encodeURIComponent(sid)}`)).body;
-		return view?.items?.some((entry) => String(entry.raw?.final ?? entry.raw?.text ?? "").includes("다시 정리한 결정")) ? view : null;
+		for (const entry of view?.items ?? []) {
+			if (!["turn", "done"].includes(entry.kind) || entry.itemId === found.item.itemId) continue;
+			const full = (await api("GET", `/api/items/${encodeURIComponent(entry.itemId)}`)).body;
+			if (String(full?.raw?.final ?? full?.raw?.text ?? "").includes("다시 정리한 결정")) return full;
+		}
+		return null;
 	}, { timeoutMs: 180000, everyMs: 2000 });
+	await restated.catch((error) => {
+		const ext = path.join(inbox, "logs", "extension.log");
+		fs.writeFileSync(path.join(evidence, "restatement-timeout.txt"), `session turns:\n${seen.turns.join("\n---\n")}\n\nextension log:\n${fs.existsSync(ext) ? fs.readFileSync(ext, "utf8").split(/\r?\n/).slice(-80).join("\n") : "(none)"}`);
+		throw error;
+	});
 	const demand = seen.demands[0];
+	// The card rewrite and the request run together, so the title is the headline before or after the rewrite.
+	check("the session's request is titled with the card's headline", [SUMMARY.headline, FOLLOWUP.headline].some((headline) => demand.includes(`[omo-inbox] 다시 정리할 결정: ${headline} (`)), demand.split("\n")[0]);
 	check("the session is told to restate it (form, rules, no proceed time) and answers with a restated final",
 		demand.includes(`[omo-inbox] 다시 정리할 결정:`) && demand.includes(first.reason) && demand.includes("결론 한 줄 먼저") && !/HH:MM에/.test(demand.replace(/진행 시각을 쓰지 마세요/, "")));
 	fs.writeFileSync(path.join(evidence, "demand.txt"), demand);

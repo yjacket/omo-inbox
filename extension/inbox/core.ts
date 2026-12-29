@@ -323,10 +323,15 @@ export function createInbox(pi, deps = {}) {
 	};
 
 	const demand = async (payload) => {
-		if (ctx?.mode !== "tui" || !sessionId || ctx?.sessionManager?.getParentSessionId?.()) return;
 		const id = payload.proposalId ?? payload.itemId;
-		const item = waitingSnapshot.find((waiting) => waiting.id === id);
-		const title = item?.title ?? id;
+		if (ctx?.mode !== "tui" || !sessionId || ctx?.sessionManager?.getParentSessionId?.()) {
+			await log(`follow-up demand skipped for ${id}: not an interactive root session (mode ${ctx?.mode ?? "none"})`);
+			return;
+		}
+		// A Review has its title in the wait list; a card has its headline.
+		const board = waitingSnapshot.find((waiting) => waiting.id === id);
+		const card = payload.itemId ? await getItem(payload.itemId) : null;
+		const title = board?.title ?? card?.summary?.summary?.headline ?? id;
 		const boardLine = payload.proposalId
 			? `\nReview는 node "${path.join(home, "app", "bin", "inbox.mjs").replace(/\\/g, "/")}" revise ${id} <boardDir> 로 고치세요. 되돌릴 수 있고 오너 전용이 아니면 --default "<안>" --kind <종류> 를 붙이세요. 진행 시각은 omo-inbox가 정해 보여 줍니다.`
 			: "";
@@ -335,6 +340,7 @@ export function createInbox(pi, deps = {}) {
 			{ customType: "omo-inbox", content, display: true, details: { followup: true, ...(payload.itemId ? { itemId: payload.itemId } : {}), ...(payload.proposalId ? { proposalId: payload.proposalId } : {}) } },
 			{ deliverAs: "followUp", triggerTurn: true },
 		);
+		await log(`follow-up demand sent for ${id} (${payload.form})`);
 	};
 
 	async function readGoal(target) {
