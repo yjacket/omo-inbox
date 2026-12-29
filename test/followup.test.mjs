@@ -54,16 +54,12 @@ test("guess table gives direct text signals precedence", () => {
 	assert.equal(guess({}, "late"), "unknown");
 });
 
-test("form table rotates used forms and allows default-veto only for reversible threads with defaults", () => {
+test("form table rotates used forms, and no form announces a proceed time", () => {
 	assert.equal(chooseForm("too_long"), "short");
 	assert.equal(chooseForm("unclear", ["split"]), "short");
-	const thread = { kind: "thread", reversible: true, defaultText: "keep" };
-	assert.equal(chooseForm("unknown", ["short"], thread), "default-veto");
-	assert.equal(chooseForm("unknown", ["short"], { ...thread, reversible: false }), "medium");
-	assert.equal(chooseForm("unknown", ["short"], { ...thread, defaultText: "  " }), "medium");
-	for (const kind of ["question", "final-ask", "board"]) {
-		assert.equal(chooseForm("unknown", ["short"], { kind, reversible: true, defaultText: "keep" }), "medium", kind);
-	}
+	assert.equal(chooseForm("unknown", ["short"]), "medium");
+	assert.equal(chooseForm("unknown", ["short", "medium"]), "split");
+	assert.equal(chooseForm("unknown", ["short", "medium", "split", "full"]), null);
 });
 
 test("owner latency uses p75, clamps, and falls back under five samples", () => {
@@ -92,26 +88,9 @@ test("viewing guard waits for two minutes after a view", () => {
 	assert.equal(result.at, NOW);
 });
 
-test("questions, finals and boards never use default-veto", () => {
-	const q = target({ askedAt: NOW - 21 * MINUTE, timeoutMs: 30 * MINUTE, usedForms: ["short"] });
-	assert.notEqual(decide(q, ctx()).form, "default-veto");
-	const final = target({ kind: "final-ask", usedForms: ["short", "split", "full", "medium"] });
-	assert.notEqual(decide(final, ctx()).form, "default-veto");
-	const board = target({ kind: "board", usedForms: ["short", "split", "full", "medium"], reversible: true, defaultText: "keep" });
-	assert.notEqual(decide(board, ctx()).form, "default-veto");
-});
-
 test("an old board without another signal is not due", () => {
 	const board = target({ kind: "board", pushedAt: NOW - 2 * 60 * MINUTE });
 	assert.equal(decide(board, ctx()).action, "none");
-});
-
-test("an eligible reversible thread gets default-veto for an unknown guess", () => {
-	const thread = target({
-		kind: "thread", pushedAt: NOW - 30 * MINUTE, reversible: true, defaultText: "keep",
-		usedForms: ["short"],
-	});
-	assert.equal(decide(thread, ctx()).form, "default-veto");
 });
 
 test("shared log counts inbox and dori lines on the +09 owner day", () => {
@@ -131,7 +110,7 @@ test("question expiry uses its timeout or thirty-minute default", () => {
 	assert.equal(questionExpiry(target({ timeoutMs: 60 * MINUTE })), NOW + 30 * MINUTE);
 });
 
-test("every reason line and default-veto suffix is exact", () => {
+test("every reason line is exact", () => {
 	const cases = [
 		["unclear", "viewed", "split", "열어 보시고 답하기 어려워 보여서 쉽게 다시 정리했어요"],
 		["too_long", "viewed", "short", "길어서 답하기 어려워 보여 짧게 줄였어요"],
@@ -141,19 +120,16 @@ test("every reason line and default-veto suffix is exact", () => {
 		["disagree", "disagree", "split", "권장안이 맞지 않아 보여 선택지를 나눠 다시 정리했어요"],
 		["unknown", "late", "short", "답이 늦어져 결론부터 다시 정리했어요"],
 	];
-	for (const [g, w, form, expected] of cases) assert.equal(reasonLine(g, w, { form }), expected);
-	assert.equal(reasonLine("unknown", "late", { form: "default-veto", defaultAt: NOW, defaultText: "유지" }), "답이 늦어져 결론부터 다시 정리했어요 답이 없으면 21:00에 유지로 진행해요.");
+	for (const [g, w, , expected] of cases) assert.equal(reasonLine(g, w, { askedWhat: w === "askedWhat" }), expected);
 });
 
 test("rewrite contracts include shared rules and each form instruction", () => {
-	for (const form of ["short", "split", "full", "medium", "default-veto"]) {
-		assert.match(contract(form, { defaultAt: NOW, defaultText: "유지" }), /결론 한 줄 먼저/);
-	}
+	for (const form of ["short", "split", "full", "medium"]) assert.match(contract(form), /결론 한 줄 먼저/);
+	assert.doesNotMatch(["short", "split", "full", "medium"].map((form) => contract(form)).join("\n"), /진행합니다|진행해요/);
 	assert.match(contract("short"), /세 문장 이내/);
 	assert.match(contract("split"), /선택지별 영향과 선호 관계/);
 	assert.match(contract("full"), /무엇을 왜 지금 정하는지 두 줄/);
 	assert.match(contract("medium"), /결론, 배경 한 줄, 선택지별 영향/);
-	assert.match(contract("default-veto", { defaultAt: NOW, defaultText: "유지" }), /답이 없으면 21:00에 유지로 진행합니다/);
 });
 
 test("an asked-back text gives the asked-what reason line", () => {
@@ -264,11 +240,3 @@ test("a default posted in quiet hours counts as shown when they end and proceeds
 	assert.equal(proceedTime(kst(14), { policy: short }).proceedAt, kst(15, 30));
 });
 
-test("a default-veto follow-up repeats the proceed time already fixed for the thread, never a new one", () => {
-	const thread = target({ kind: "thread", open: false, text: "draft로 갈까요?", defaultText: "draft", usedForms: ["short"], followupTimes: [NOW - 50 * MINUTE], pushedAt: NOW - 60 * MINUTE, askedAt: undefined });
-	const fixed = decide({ ...thread, proceedAt: NOW + 20 * MINUTE }, ctx());
-	assert.equal(fixed.form, "default-veto");
-	const kst = (ms) => new Date(ms + 9 * 60 * MINUTE).toISOString().slice(11, 16);
-	assert.ok(fixed.reason.endsWith(`답이 없으면 ${kst(NOW + 20 * MINUTE)}에 draft로 진행해요.`), fixed.reason);
-	assert.ok(decide(thread, ctx()).reason.endsWith(`답이 없으면 ${kst(NOW + 60 * MINUTE)}에 draft로 진행해요.`));
-});

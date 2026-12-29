@@ -1,10 +1,10 @@
-import { FORMS, FORM_BY_GUESS } from "./org/proposals.mjs";
+import { FORM_BY_GUESS } from "./org/proposals.mjs";
 import { nextNudgeAt, pushesToday } from "./org/schedule.mjs";
 import { DEFAULT_POLICY, classify, tzOffsetMin } from "./org/policy.mjs";
 
 const MINUTE = 60000;
-const UNKNOWN_FORMS = ["short", "default-veto", "medium"];
-const ROTATION = ["short", "split", "full", "medium", "default-veto"];
+const UNKNOWN_FORMS = ["short", "medium"];
+const ROTATION = ["short", "split", "full", "medium"];
 
 export const ASK_BACK_RE = /(무슨|뭔|뭐지|뭐야|뭐냐|무엇|모르겠|헷갈|이해가 안|이해 안|설명해|쉽게|다시 정리|무슨 뜻|그게 뭐|이게 뭐)/;
 export const DISAGREE_RE = /(아니\b|아니야|아니라|그게 아니|왜 이렇게|이러면 어떻게|그렇게 하면 어떻게|말이 안|틀렸)/;
@@ -54,22 +54,16 @@ export function guess(signals, whyValue) {
 	return whyValue === "late" ? "unknown" : null;
 }
 
-export function chooseForm(guessValue, usedForms = [], { kind, reversible = false, defaultText } = {}) {
-	const hasDefault = kind === "thread" && typeof defaultText === "string" && defaultText.trim() !== "";
-	const eligible = (form) => form !== "default-veto" || (kind === "thread" && reversible === true && hasDefault);
+// A rewrite never announces a proceed time: defaults proceed only through a decision Review (README "Board wake").
+export function chooseForm(guessValue, usedForms = []) {
 	const used = new Set(usedForms);
-	let candidates = guessValue === "unknown" ? UNKNOWN_FORMS : [FORM_BY_GUESS[guessValue] ?? "short", ...ROTATION];
-	candidates = [...new Set(candidates)];
-	for (const form of candidates) if (eligible(form) && !used.has(form)) return form;
-	for (const form of ROTATION) if (eligible(form) && !used.has(form)) return form;
+	const candidates = [...new Set(guessValue === "unknown" ? UNKNOWN_FORMS : [FORM_BY_GUESS[guessValue] ?? "short", ...ROTATION])].filter((form) => ROTATION.includes(form));
+	for (const form of candidates) if (!used.has(form)) return form;
+	for (const form of ROTATION) if (!used.has(form)) return form;
 	return null;
 }
 
-function hhmm(at, offset) {
-	return new Date(at + offset * MINUTE).toISOString().slice(11, 16);
-}
-
-export function reasonLine(guessValue, whyValue, { form, askedWhat = false, defaultAt, defaultText, tzOffset = 540 } = {}) {
+export function reasonLine(guessValue, whyValue, { askedWhat = false } = {}) {
 	const lines = {
 		"viewed:unclear": "열어 보시고 답하기 어려워 보여서 쉽게 다시 정리했어요",
 		"viewed:too_long": "길어서 답하기 어려워 보여 짧게 줄였어요",
@@ -80,12 +74,10 @@ export function reasonLine(guessValue, whyValue, { form, askedWhat = false, defa
 		"late:unknown": "답이 늦어져 결론부터 다시 정리했어요",
 	};
 	const signalWhy = guessValue === "disagree" ? "disagree" : guessValue === "unclear" && askedWhat ? "askedWhat" : whyValue;
-	let line = lines[`${signalWhy}:${guessValue}`] ?? lines[`${whyValue}:${guessValue}`] ?? lines["late:unknown"];
-	if (form === "default-veto" && defaultAt != null) line += ` 답이 없으면 ${hhmm(defaultAt, tzOffset)}에 ${defaultText}로 진행해요.`;
-	return line;
+	return lines[`${signalWhy}:${guessValue}`] ?? lines[`${whyValue}:${guessValue}`] ?? lines["late:unknown"];
 }
 
-export function contract(form, { defaultAt, defaultText, tzOffset = 540 } = {}) {
+export function contract(form) {
 	const common = [
 		"결론 한 줄 먼저.",
 		"오너가 모를 말은 바로 옆에 풀이(최대 3개).",
@@ -99,7 +91,6 @@ export function contract(form, { defaultAt, defaultText, tzOffset = 540 } = {}) 
 		split: ["선택지별 영향과 선호 관계."],
 		full: ["무엇을 왜 지금 정하는지 두 줄.", "지금까지 한 일 한 줄.", "선택지별 영향."],
 		medium: ["결론, 배경 한 줄, 선택지별 영향."],
-		"default-veto": [`답이 없으면 ${defaultAt == null ? "정해진 시각" : hhmm(defaultAt, tzOffset)}에 ${defaultText ?? "정해진 기본값"}로 진행합니다(되돌릴 수 있음).`, "다르면 무엇을 말하면 되는지."],
 	};
 	return [...common, ...(specific[form] ?? [])].join("\n");
 }
@@ -134,15 +125,9 @@ export function decide(target, ctx) {
 	let at = nextNudgeAt({ nowMs: ctx.nowMs, lastNudgeAt: lastAt, minGapMin: nudge.minGapMin, quiet: nudge.quiet ?? "auto", routine: ctx.routine, tzOffsetMin: offset });
 	const viewedRecently = signals.viewedAt != null && ctx.nowMs - signals.viewedAt < (ctx.viewingGuardMin ?? 2) * MINUTE;
 	if (viewedRecently || dayCount >= nudge.maxPerDay || at > ctx.nowMs) return { action: "wait", at, why: whyValue, guess: guessValue, form: null, reason: null };
-	const form = chooseForm(guessValue, target.usedForms, {
-		kind: target.kind,
-		reversible: target.reversible === true,
-		defaultText: target.defaultText,
-	});
+	const form = chooseForm(guessValue, target.usedForms);
 	if (!form) return { action: "none", at: null, why: whyValue, guess: guessValue, form: null, reason: null };
-	// A default already shown with its time keeps that time: a follow-up never promises another (README "Follow-ups").
-	const defaultAt = form === "default-veto" ? (Number.isFinite(target.proceedAt) ? target.proceedAt : ctx.nowMs + nudge.vetoMin * MINUTE) : null;
-	const reason = reasonLine(guessValue, whyValue, { form, askedWhat: signals.askedWhat, defaultAt, defaultText: target.defaultText ?? target.recommended, tzOffset: offset });
+	const reason = reasonLine(guessValue, whyValue, { askedWhat: signals.askedWhat });
 	return { action: "followup", at, why: whyValue, guess: guessValue, form, reason };
 }
 
