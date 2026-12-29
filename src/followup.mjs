@@ -156,10 +156,11 @@ const MONEY_RE = new RegExp([
 	String.raw`\d[\d,.]*(?:\s*[십백천만억조])*\s*(?:[$₩€£¥]|(?:usd|krw|eur|jpy|gbp|cny|dollars?|bucks?|euros?|yen|won|pounds?)(?![a-z]))`,
 	// Hundreds of millions are money even with no currency word; 만 and 천 alone count lines, cases and items too.
 	String.raw`(?:\d|[일이삼사오육칠팔구십백천])\s*억`,
-	String.raw`(?=원|달러|불|엔|유로|위안)(?<=(?:\d|[십백천만억])[\d,.\s십백천만억조일이삼사오육칠팔구]*)`,
+	// The currency word must end there or take a particle (원에, 원짜리, 원대), so 원래, 원하는, 원본 are not money.
+	String.raw`(?=원|달러|엔|유로|위안)(?<=(?:\d|[십백천만억])[\d,.\s십백천만억조일이삼사오육칠팔구]*)(?:원|달러|엔|유로|위안)(?=$|[^가-힣]|[은는이가을를에의도만과와로대씩쯤선]|으로|짜리|어치|정도|까지|부터|이하|이상|가량)`,
 ].join("|"), "i");
 
-const OWNER_WORDS_RE = /\b(?:merge|deploy|release|tag|version|payment|pay|purchase|billing|cost|price|account|password|credential|token|secret|permission|firewall|delete|remove|wipe|reset|restart|reboot|shutdown|publish|spend|transfer|refund|invoice|buy|order|subscribe|subscription|upgrade plan|top up|top-up|recharge|charge|dollar|dollars|buck|bucks|euro|euros|yen|won|pound|pounds|usd|krw|eur|jpy|gbp|cny)\b|force[- ]push|머지|배포|릴리스|릴리즈|태그|버전|결제|결재|구매|구입|청구|과금|비용|요금|가격|계정|비밀번호|자격 증명|토큰|비밀|권한|방화벽|삭제|지우|제거|초기화|재시작|종료|강제 푸시|공개|지출|송금|이체|환불|계좌|입금|출금|구독|충전|주문|지불/i;
+const OWNER_WORDS_RE = /\b(?:merge|deploy|release|tag|version|payment|pay|purchase|billing|cost|price|account|password|credential|token|secret|permission|firewall|delete|remove|wipe|reset|restart|reboot|shutdown|publish|spend|transfer|refund|invoice|buy|order|subscribe|subscription|upgrade plan|top up|top-up|recharge|charge|dollar|dollars|buck|bucks|euro|euros|yen|won|pound|pounds|usd|krw|eur|jpy|gbp|cny)\b|budget|force[- ]push|(?:광고|운영|인건|서버|교통|숙박|관리|유지|구독|사용|이용|개발|외주|마케팅|홍보|수수|통신|임대)비|회비|식비|예산|집행|머지|배포|릴리스|릴리즈|태그|버전|결제|결재|구매|구입|청구|과금|비용|요금|가격|계정|비밀번호|자격 증명|토큰|비밀|권한|방화벽|삭제|지우|제거|초기화|재시작|종료|강제 푸시|공개|지출|송금|이체|환불|계좌|입금|출금|구독|충전|주문|지불/i;
 
 export const OWNER_ONLY_RE = new RegExp(`${OWNER_WORDS_RE.source}|${MONEY_RE.source}`, "i");
 
