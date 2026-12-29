@@ -28,6 +28,7 @@ export function createStallWatch({ setTimer = setTimeout, clearTimer = clearTime
 	if (typeof onFire !== "function") throw new Error("onFire is required");
 
 	const sessions = new Map();
+	let cleared = false;
 	const clock = () => {
 		const value = now();
 		return value instanceof Date ? value.getTime() : Number(value);
@@ -69,6 +70,7 @@ export function createStallWatch({ setTimer = setTimeout, clearTimer = clearTime
 
 	/** Register or refresh one episode line. `lastLineAt` may be epoch ms, Date or ISO text. */
 	function arm(sid, key, lastLineAt) {
+		if (cleared) return null;
 		if (typeof key !== "string" || !key) throw new Error("key is required");
 		const last = timeOf(lastLineAt);
 		if (last == null) throw new Error("lastLineAt must be a time");
@@ -83,6 +85,7 @@ export function createStallWatch({ setTimer = setTimeout, clearTimer = clearTime
 
 	/** Feed the session's idle status. Busy clears timers; idle starts a fresh deadline. */
 	function idle(sid, isIdle) {
+		if (cleared) return;
 		const state = ensure(sid);
 		const next = Boolean(isIdle);
 		if (next === state.idle) {
@@ -115,6 +118,7 @@ export function createStallWatch({ setTimer = setTimeout, clearTimer = clearTime
 	 * at once; older ones are dropped, matching server.mjs's OVERDUE_LIMIT_MS rebuild rule.
 	 */
 	function rebuild(list) {
+		if (cleared) return;
 		const at = clock();
 		for (const row of Array.isArray(list) ? list : []) {
 			const last = timeOf(row?.lastLineAt);
@@ -150,8 +154,9 @@ export function createStallWatch({ setTimer = setTimeout, clearTimer = clearTime
 		return out.sort((a, b) => a.atMs - b.atMs || (a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 	}
 
-	/** Drop every timer: a server shutting down must not write a stall after its port is free (#71). */
+	/** Drop every timer and arm none again: a server shutting down must not write a stall after its port is free (#71, #73). */
 	function clear() {
+		cleared = true;
 		for (const state of sessions.values()) {
 			for (const entry of state.entries.values()) disarm(entry);
 		}

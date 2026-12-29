@@ -149,3 +149,18 @@ test("stallMsFrom clamps minutes and lets the env override win unclamped", () =>
 	assert.equal(stallMsFrom({ episode: { stallMinutes: 10 } }, { INBOX_EPISODE_STALL_MS: "abc" }), 10 * MINUTE);
 	assert.equal(stallMsFrom({ episode: { stallMinutes: "not-a-number" } }, { INBOX_EPISODE_STALL_MS: "" }), 60 * MINUTE);
 });
+
+// #73: a server shutting down clears the watch; a line a request it is still handling posts must not arm a stall again.
+test("after clear() nothing arms again, so a cleared watch never fires", () => {
+	const w = watch(100);
+	w.idle(SID, true);
+	w.arm(SID, "e:1", 0);
+	w.clear();
+	w.arm(SID, "e:2", 0);
+	w.idle(SID, true);
+	w.rebuild([{ sid: SID, key: "e:3", lastLineAt: 0 }]);
+	assert.deepEqual(w.clock.armed(), []);
+	assert.deepEqual(w.pending(), []);
+	w.clock.advance(10 * MINUTE);
+	assert.deepEqual(w.fired, []);
+});

@@ -759,15 +759,25 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		return newest;
 	}
 
+	// A server shutting down seals its proposals with its threads: a write after that would land beside the next server (#73).
+	let isSealed = false;
+	const writing = (fn) => (...args) => {
+		if (isSealed) throw fail("closing", "the server is shutting down");
+		return fn(...args);
+	};
+
 	return {
-		create,
-		revise,
-		reply,
-		feedback,
-		close,
+		seal() {
+			isSealed = true;
+		},
+		create: writing(create),
+		revise: writing(revise),
+		reply: writing(reply),
+		feedback: writing(feedback),
+		close: writing(close),
 		draft,
-		saveDraft,
-		writeInbox,
+		saveDraft: writing(saveDraft),
+		writeInbox: writing(writeInbox),
 		get,
 		board,
 		list,
