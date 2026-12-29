@@ -12,6 +12,8 @@ import { homeDir } from "./paths.mjs";
 export const SERVER_NODE_ARGS = ["--max-semi-space-size=1", "--max-old-space-size=1024", "--report-exclude-env", "--report-exclude-network"];
 
 export const START_LOCK = "server-start.lock";
+// Written only by the server that holds the port (#71): no launcher or other copy can change or remove it.
+export const BOUND = "server-bound.json";
 export const START_LOCK_MS = 10 * 60_000;
 // A lock with no readable owner this young is another launcher between creating and writing it.
 const START_LOCK_WRITE_MS = 10_000;
@@ -65,21 +67,40 @@ function holderOf(seen, home, now, isAlive) {
 		return now() - seen.mtimeMs < START_LOCK_WRITE_MS ? { pid: null, startedMs: seen.mtimeMs } : null;
 	}
 	if (now() - lock.startedMs >= START_LOCK_MS || !isAlive(lock.pid)) return null;
-	let listening = null;
+	return listeningPid(home) === lock.pid ? null : { pid: lock.pid, startedMs: lock.startedMs };
+}
+
+function listeningPid(home) {
 	try {
-		listening = JSON.parse(fs.readFileSync(path.join(home, "server.json"), "utf8").replace(/^\uFEFF/, ""));
+		return JSON.parse(fs.readFileSync(path.join(home, "server.json"), "utf8").replace(/^\uFEFF/, ""))?.pid ?? null;
 	} catch {
 		// no server.json: nothing has listened yet
+		return null;
 	}
-	return listening?.pid === lock.pid ? null : { pid: lock.pid, startedMs: lock.startedMs };
+}
+
+function readBound(home) {
+	try {
+		return JSON.parse(fs.readFileSync(path.join(home, BOUND), "utf8"));
+	} catch {
+		return null;
+	}
+}
+
+/** The server that holds the port and is still reading its threads, from `<home>/server-bound.json`. */
+function boundServer(home, now, isAlive) {
+	const bound = readBound(home);
+	if (!Number.isInteger(bound?.pid) || bound.pid <= 0 || !Number.isFinite(bound?.boundMs)) return null;
+	if (now() - bound.boundMs >= START_LOCK_MS || !isAlive(bound.pid)) return null;
+	return listeningPid(home) === bound.pid ? null : { pid: bound.pid, startedMs: bound.boundMs };
 }
 
 /**
- * The server that is starting now: `<home>/server-start.lock` names a live pid, is under 10 minutes old, and
- * server.json does not name that pid yet (it has not listened). Null when no server is starting.
+ * The server that is starting now: `<home>/server-bound.json` or else `<home>/server-start.lock` names a live pid,
+ * under 10 minutes old, that server.json does not name yet (it has not listened). Null when no server is starting.
  */
 export function startingServer(home, { now = Date.now, isAlive = pidAlive } = {}) {
-	return holderOf(readStartLock(home), home, now, isAlive);
+	return boundServer(home, now, isAlive) ?? holderOf(readStartLock(home), home, now, isAlive);
 }
 
 // A lock's text goes to a temporary file first, so a reader never sees a lock half written (#69 review).
@@ -152,9 +173,12 @@ function dropStale(home, staleText) {
  * cannot be moved aside after three tries does not hold the start back (null, as if taken). The lock only keeps
  * launchers from starting copies that would leave at once: the port decides which server runs (src/server.mjs).
  */
-export function claimStart(home, { pid = process.pid, now = Date.now, isAlive = pidAlive } = {}) {
+export function claimStart(home, { pid = process.pid, now = Date.now, isAlive = pidAlive, trustBound = true } = {}) {
 	const file = path.join(home, START_LOCK);
 	fs.mkdirSync(home, { recursive: true });
+	// a server that already holds the port is starting, whatever happened to the lock
+	const bound = trustBound ? boundServer(home, now, isAlive) : null;
+	if (bound) return bound;
 	for (let attempt = 0; attempt < 3; attempt++) {
 		if (createLock(file, JSON.stringify({ pid, startedMs: now() }))) return null;
 		const seen = readStartLock(home);
@@ -162,10 +186,22 @@ export function claimStart(home, { pid = process.pid, now = Date.now, isAlive = 
 		if (holder) return holder;
 		if (seen) dropStale(home, seen.text);
 	}
-	return startingServer(home, { now, isAlive });
+	return trustBound ? startingServer(home, { now, isAlive }) : holderOf(readStartLock(home), home, now, isAlive);
 }
 
-/** The server that bound the port names itself in the start lock while it reads its threads, whoever held it. */
+/**
+ * The server that bound `port` records it in server-bound.json before it reads a thread. Only the port's holder writes
+ * this file, so it names that server whatever launchers do to the start lock (#71).
+ */
+export function markBound(home, port, { pid = process.pid, now = Date.now } = {}) {
+	fs.mkdirSync(home, { recursive: true });
+	replaceLock(path.join(home, BOUND), JSON.stringify({ pid, port, boundMs: now() }));
+}
+
+/**
+ * The server that bound the port also names itself in the start lock while it reads its threads, whoever held it, so the
+ * lock no longer counts once that server listens. Launchers may still remove it; server-bound.json is the record.
+ */
 export function holdStart(home, { pid = process.pid, now = Date.now } = {}) {
 	fs.mkdirSync(home, { recursive: true });
 	replaceLock(path.join(home, START_LOCK), JSON.stringify({ pid, startedMs: now() }));
@@ -208,8 +244,11 @@ function logLaunchError(error, home) {
 	}
 }
 
+// One argument of a Windows command line as CommandLineToArgvW reads it back: backslashes are literal except before a
+// quote, so the ones before a quote (and before the closing quote) are doubled and the quote itself is escaped.
 function quoteArg(arg) {
-	return /[\s"]/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg;
+	if (!/[\s"]/.test(arg)) return arg;
+	return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
 }
 
 function isNodeExe(execPath) {
@@ -229,15 +268,18 @@ function findNode(env, platform) {
  * Launch the server unless one is already starting: then `{ via: "starting", pid }` and nothing is launched.
  * Several sessions find the server down at once while it loads its threads; only the first one starts it.
  */
-export function launchServer({ env: given = process.env, script = path.join(homeDir(given), "app", "src", "server.mjs"), execPath = process.execPath, platform = process.platform, spawnImpl = spawn, home = homeDir(given), now = Date.now, isAlive = pidAlive } = {}) {
+export async function launchServer({ env: given = process.env, script = path.join(homeDir(given), "app", "src", "server.mjs"), execPath = process.execPath, platform = process.platform, spawnImpl = spawn, home = homeDir(given), now = Date.now, isAlive = pidAlive } = {}) {
+	// server-bound.json counts only while its port is held: a pid can outlive its server and be reused (#71 review)
+	const bound = boundServer(home, now, isAlive) ? readBound(home) : null;
+	const trustBound = bound ? await portAccepts(bound.port) : true;
 	let holder = null;
 	try {
-		holder = claimStart(home, { now, isAlive });
+		holder = claimStart(home, { now, isAlive, trustBound });
 	} catch (error) {
 		// an unwritable lock must not stop the launch
 		logLaunchError(error, home);
 	}
-	if (holder) return Promise.resolve({ via: "starting", pid: holder.pid });
+	if (holder) return { via: "starting", pid: holder.pid };
 	return launchUnlocked({ given, script, execPath, platform, spawnImpl, home }).then(
 		(result) => {
 			handOver(home, process.pid, result.pid);

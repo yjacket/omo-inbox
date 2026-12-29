@@ -443,11 +443,19 @@ function waitForExit(pid) {
 	});
 }
 
-async function ensureCtx(t, appVersion = null) {
+// `answer(req, res, closeOld)` replaces the old server's answers; closeOld gives up its port and writes "old-closed".
+async function ensureCtx(t, appVersion = null, { answer = null } = {}) {
 	const tmp = makeTmpHome("inbox-cli-ensure-");
 	let shuttingDown = false;
 	let oldClosing = false;
+	const closeOld = () => {
+		if (oldClosing) return;
+		oldClosing = true;
+		old.close(() => fs.writeFileSync(path.join(tmp.home, "old-closed"), ""));
+		old.closeAllConnections();
+	};
 	const old = http.createServer((req, res) => {
+		if (answer) return answer(req, res, closeOld);
 		res.setHeader("content-type", "application/json");
 		if (req.url === "/api/shutdown") {
 			fs.appendFileSync(path.join(tmp.home, "old-shutdowns"), "x");
@@ -460,10 +468,7 @@ async function ensureCtx(t, appVersion = null) {
 			// health check after it, then close: that is the window ensure must not mistake for success.
 			const closeAfter = shuttingDown;
 			res.end(JSON.stringify({ ok: true, name: "omo-inbox", version: "0.0.0-installed" }), () => {
-				if (!closeAfter || oldClosing) return;
-				oldClosing = true;
-				old.close(() => fs.writeFileSync(path.join(tmp.home, "old-closed"), ""));
-				old.closeAllConnections();
+				if (closeAfter) closeOld();
 			});
 			return;
 		}
@@ -508,6 +513,26 @@ async function ensureCtx(t, appVersion = null) {
 	});
 	return { home: tmp.home, base: `http://127.0.0.1:${port}`, repo };
 }
+
+// #71: a server shutting down keeps its port until its work has settled and answers 503 { error: "closing" } meanwhile.
+// ensure took that answer for a foreign process, and started no server while the port was held.
+test("ensure waits out a server that answers 503 while it shuts down and starts the server once its port is free", { timeout: 30000 }, async (t) => {
+	let answered = 0;
+	const ctx = await ensureCtx(t, REPO_VERSION, {
+		answer: (req, res, closeOld) => {
+			res.writeHead(503, { "content-type": "application/json" });
+			// its work settles after the second 503: then it gives up the port
+			res.end(JSON.stringify({ error: "closing" }), () => {
+				answered += 1;
+				if (answered === 2) closeOld();
+			});
+		},
+	});
+	const result = await runCli(ctx, ["list"], { env: { INBOX_NO_ENSURE: undefined, INBOX_FAKE_VERSION: REPO_VERSION } });
+	assert.equal(result.code, 0, result.stdout + result.stderr);
+	assert.equal(answered, 2);
+	assert.ok(fs.existsSync(path.join(ctx.home, "fake-served")), "the server started once the port was free served the list");
+});
 
 test("ensure shuts down a stale server when the installed app matches the cli", { timeout: 30000 }, async (t) => {
 	const ctx = await ensureCtx(t, REPO_VERSION);

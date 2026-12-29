@@ -47,8 +47,7 @@ function fail(code, message, extra) {
 	return error;
 }
 
-function toBytes(value, n) {
-	if (value == null) return crypto.randomBytes(n);
+function toBytes(value) {
 	if (Buffer.isBuffer(value)) return value;
 	if (value instanceof Uint8Array) return Buffer.from(value);
 	if (Array.isArray(value)) return Buffer.from(value);
@@ -56,6 +55,14 @@ function toBytes(value, n) {
 	throw fail("bad_input", "rand must return bytes");
 }
 
+// randomInt draws each character evenly; a byte modulo 36 made the first 4 characters likelier
+function randomChars(n) {
+	let out = "";
+	for (let i = 0; i < n; i++) out += ID_CHARS[crypto.randomInt(ID_CHARS.length)];
+	return out;
+}
+
+// The bytes an injected `rand` returned, as characters (tests pin ids this way).
 function charsFromBytes(bytes, n) {
 	if (!bytes.length) throw fail("bad_input", "rand returned no bytes");
 	let out = "";
@@ -132,7 +139,7 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 
 	function pickChars(n) {
 		const value = rand ? rand(n) : null;
-		return charsFromBytes(toBytes(value, n), n);
+		return value == null ? randomChars(n) : charsFromBytes(toBytes(value), n);
 	}
 
 	function makeId() {

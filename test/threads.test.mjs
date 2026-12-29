@@ -507,11 +507,14 @@ function fromFiles(home, sid = SID) {
 		.map(([, event]) => event);
 }
 
-/** Run `fn` while reads of the event files in `failing` throw EBUSY, as a file a scanner holds open. */
-function withReadsFailing(failing, fn) {
+/** Run `fn` while reads of the event files in `failing` throw EBUSY, as a file a scanner holds open; `missed.reads` counts them. */
+function withReadsFailing(failing, fn, missed = { reads: 0 }) {
 	const { readFileSync } = fs;
 	fs.readFileSync = (file, ...rest) => {
-		if (failing.has(path.basename(String(file)))) throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+		if (failing.has(path.basename(String(file)))) {
+			missed.reads++;
+			throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+		}
 		return readFileSync(file, ...rest);
 	};
 	try {
@@ -656,14 +659,16 @@ test("seeded runs of writes, packs and starts that miss event files always resta
 					if (names.length && rand(2) === 0) failing.add(names[rand(3) === 0 ? names.length - 1 : rand(names.length)]);
 				}
 			}
-			live = withReadsFailing(failing, () => createThreads({ home, now, randomId }));
-			seen.missedReads += failing.size;
+			// a picked file that its thread's pack names is never read, so it is not missed: count the reads that failed
+			const missed = { reads: 0 };
+			live = withReadsFailing(failing, () => createThreads({ home, now, randomId }), missed);
+			seen.missedReads += missed.reads;
 			if (rand(3) !== 0) {
 				const packed = await live.pack({ pause: noPause });
-				if (failing.size && packed) seen.packsAfterMissedRead++;
+				if (missed.reads && packed) seen.packsAfterMissedRead++;
 				if (packed && round > 0) seen.repacks++;
 			}
-			if (failing.size === 0) {
+			if (missed.reads === 0) {
 				for (const sid of SIDS) assert.deepEqual(live.getThread(sid, 0)?.events ?? [], fromFiles(home, sid), `round ${round} ${sid}`);
 				seen.compared++;
 			}

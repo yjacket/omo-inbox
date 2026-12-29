@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -160,6 +161,78 @@ test("launches while a server is starting start nothing and name the starting pi
 		assert.deepEqual(await launchServer({ env, platform: "win32", spawnImpl: fake.impl, isAlive }), { via: "starting", pid: 4321 });
 		assert.equal(fake.calls.length, 1);
 		assert.deepEqual(startingServer(tmp.home, { isAlive }), { pid: 4321, startedMs: lock.startedMs });
+	} finally {
+		tmp.cleanup();
+	}
+});
+
+// #71: any launcher may take over or remove the start lock; only the server that holds the port writes server-bound.json.
+// a port this test holds, as the bound server would: `port` and `close()`
+async function heldPort() {
+	const holder = net.createServer((socket) => socket.destroy());
+	await new Promise((resolve) => holder.listen(0, "127.0.0.1", resolve));
+	return { port: holder.address().port, close: () => new Promise((resolve) => holder.close(resolve)) };
+}
+
+test("a launch starts nothing while server-bound.json names a live server that has not listened yet, even with no start lock", async () => {
+	const tmp = makeTmpHome();
+	const held = await heldPort();
+	try {
+		const env = { OMO_INBOX_HOME: tmp.home };
+		const boundMs = 1_000_000;
+		fs.writeFileSync(path.join(tmp.home, "server-bound.json"), JSON.stringify({ pid: 4321, port: held.port, boundMs }));
+		const fake = fakeSpawn(() => ({ pid: 999 }));
+		let clock = boundMs + 1000;
+		const now = () => clock;
+		const dead = new Set();
+		const isAlive = (pid) => !dead.has(pid);
+		const launch = () => launchServer({ env, platform: "linux", spawnImpl: fake.impl, now, isAlive });
+		assert.deepEqual(await launch(), { via: "starting", pid: 4321 });
+		assert.deepEqual(startingServer(tmp.home, { now, isAlive }), { pid: 4321, startedMs: boundMs });
+		assert.equal(fake.calls.length, 0);
+		assert.equal(fs.existsSync(path.join(tmp.home, START_LOCK)), false, "no lock was taken");
+		// it holds launches back only while it is alive, under 10 minutes and has not listened
+		fs.writeFileSync(path.join(tmp.home, "server.json"), JSON.stringify({ v: 1, name: "omo-inbox", port: 4387, pid: 4321 }));
+		assert.deepEqual(await launch(), { via: "spawn", pid: 999 }, "a bound server that listens holds nothing back");
+		fs.rmSync(path.join(tmp.home, "server.json"));
+		fs.rmSync(path.join(tmp.home, START_LOCK));
+		dead.add(4321);
+		assert.deepEqual(await launch(), { via: "spawn", pid: 999 }, "a gone bound server holds nothing back");
+		fs.rmSync(path.join(tmp.home, START_LOCK));
+		dead.delete(4321);
+		clock = boundMs + 10 * 60_000;
+		assert.deepEqual(await launch(), { via: "spawn", pid: 999 }, "a bound file 10 minutes old holds nothing back");
+		assert.equal(fake.calls.length, 3);
+	} finally {
+		await held.close();
+		tmp.cleanup();
+	}
+});
+
+// #71 review: a pid outlives its server and can be reused; a bound record whose port nothing holds names no server.
+test("a server-bound.json whose port is free holds no launch back, even while its pid is alive", async () => {
+	const tmp = makeTmpHome();
+	try {
+		const env = { OMO_INBOX_HOME: tmp.home };
+		const held = await heldPort();
+		await held.close();
+		fs.writeFileSync(path.join(tmp.home, "server-bound.json"), JSON.stringify({ pid: process.pid, port: held.port, boundMs: Date.now() }));
+		const fake = fakeSpawn(() => ({ pid: 999 }));
+		assert.deepEqual(await launchServer({ env, platform: "linux", spawnImpl: fake.impl }), { via: "spawn", pid: 999 });
+		assert.equal(fake.calls.length, 1);
+		// also when a stale start lock cannot be moved aside and the launch falls back to reading who is starting
+		fs.writeFileSync(path.join(tmp.home, START_LOCK), JSON.stringify({ pid: process.pid, startedMs: Date.now() - 11 * 60_000 }));
+		const { renameSync } = fs;
+		fs.renameSync = (from, to) => {
+			if (String(to).endsWith(".stale")) throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+			return renameSync(from, to);
+		};
+		try {
+			assert.deepEqual(await launchServer({ env, platform: "linux", spawnImpl: fake.impl }), { via: "spawn", pid: 999 });
+		} finally {
+			fs.renameSync = renameSync;
+		}
+		assert.equal(fake.calls.length, 2);
 	} finally {
 		tmp.cleanup();
 	}

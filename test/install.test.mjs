@@ -168,6 +168,8 @@ function setup({ stubborn = false } = {}) {
 		fetch: fetch.impl,
 		// the fake pids (4321) must never be judged by the real process table
 		isAlive: () => false,
+		// nor the configured port by whatever listens on this machine's 4387
+		portAccepts: async () => false,
 	};
 	return { tmp, home, userHome, agent, repo, env, reg, ts, fetch, spawn, opts };
 }
@@ -263,6 +265,224 @@ test("a server that ignores shutdown aborts before the app dir is touched", asyn
 		const { ok, lines } = await install(opts);
 		assert.equal(ok, false);
 		assert.equal(lineFor(lines, "stop"), "stop: failed:server did not stop");
+		assert.equal(lines.some((line) => line.startsWith("app:")), false);
+		assert.equal(fs.existsSync(path.join(s.home, "app")), false);
+		assert.equal(s.spawn.calls.length, 0);
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
+// #71: a busy server, or one still reading its threads, holds the port without answering health in time. Setup skipped
+// stopping it, copied the app under it and started a copy beside it, which left at once, so setup failed.
+test("a server that holds the port but does not answer health yet is waited for and stopped, and stopped means its port is free", async () => {
+	const s = setup();
+	try {
+		let clock = 0;
+		let held = true;
+		let shutdownAt = null;
+		const fetch = async (url, init) => {
+			// the old server answers once it has read its threads (60 s), and keeps its port 3 s after a shutdown
+			if (url.endsWith("/api/health") && shutdownAt === null) return clock >= 60_000 ? { ok: true } : Promise.reject(new Error("timeout"));
+			if (url.endsWith("/api/shutdown")) shutdownAt = clock;
+			return s.fetch.impl(url, init);
+		};
+		const portAccepts = async () => {
+			if (shutdownAt !== null && clock - shutdownAt >= 3000) held = false;
+			return held;
+		};
+		let copiedWhileHeld = null;
+		const spawn = (cmd, args, options) => {
+			copiedWhileHeld = held;
+			return s.spawn.impl(cmd, args, options);
+		};
+		const { ok, lines } = await install({
+			...s.opts,
+			fetch,
+			portAccepts,
+			runners: { ...s.opts.runners, spawn },
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+			},
+		});
+		assert.equal(ok, true, lines.join("\n"));
+		assert.equal(lineFor(lines, "stop"), "stop: stopped");
+		assert.equal(s.spawn.calls.length, 1);
+		assert.equal(copiedWhileHeld, false, "the new server was started while the old one still held the port");
+		assert.equal(lineFor(lines, "server"), "server: started:4321");
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
+// #71 review: a busy server can hold a health request for minutes (undici waits 300 s for headers)
+test("setup bounds each health check, so a server that holds the request does not hold setup past its limit", { timeout: 30000 }, async () => {
+	const s = setup();
+	try {
+		let clock = 0;
+		const holding = (url, init) => new Promise((resolve, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal.reason)));
+		const { ok, lines } = await install({ ...s.opts, fetch: holding, portAccepts: async () => true, probeMs: 1, now: () => (clock += 10_000), sleep: async () => {} });
+		assert.equal(ok, false);
+		assert.equal(lineFor(lines, "stop"), "stop: failed:port 4387 is held but does not answer");
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
+// #71 review: a server shutting down answers 503 and keeps its port until its work has settled
+test("uninstall stops a server that holds the port without answering health before it removes the app", async () => {
+	const s = setup();
+	try {
+		await install(s.opts);
+		let clock = 0;
+		let shutdowns = 0;
+		const fetch = async (url) => {
+			// it answers 503 closing until it has let go of the port, 3 s later
+			if (clock >= 3000) throw new Error("ECONNREFUSED");
+			if (url.endsWith("/api/shutdown")) shutdowns++;
+			return { ok: false, status: 503, json: async () => ({ error: "closing" }) };
+		};
+		const { ok, lines } = await uninstall({ ...s.opts, fetch, portAccepts: async () => clock < 3000, now: () => clock, sleep: async (ms) => { clock += ms; } });
+		assert.equal(ok, true, lines.join("\n"));
+		assert.equal(lineFor(lines, "server"), "server: stopped");
+		assert.equal(shutdowns, 1);
+		assert.ok(clock >= 3000, "the app was removed while the server still held the port");
+		assert.equal(fs.existsSync(path.join(s.home, "app")), false);
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
+test("uninstall leaves everything in place when a server that holds the port does not stop in time", async () => {
+	const s = setup();
+	try {
+		await install(s.opts);
+		let clock = 0;
+		const fetch = async () => ({ ok: false, status: 503, json: async () => ({ error: "starting" }) });
+		const { ok, lines } = await uninstall({ ...s.opts, fetch, portAccepts: async () => true, now: () => clock, sleep: async (ms) => { clock += ms; } });
+		assert.equal(ok, false);
+		assert.equal(lineFor(lines, "server"), "server: failed:server did not stop");
+		assert.equal(lines.length, 1, lines.join("\n"));
+		for (const kept of ["app", "config.json", "launch-hidden.vbs"]) assert.ok(fs.existsSync(path.join(s.home, kept)), `${kept} was removed`);
+		assert.equal(s.reg.values.has(RUN_VALUE), true);
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
+test("uninstall sends no shutdown to another program that holds the port and answers health with its own error", async () => {
+	const s = setup();
+	try {
+		await install(s.opts);
+		let shutdowns = 0;
+		const fetch = async (url) => {
+			if (url.endsWith("/api/shutdown")) shutdowns++;
+			return { ok: false, status: 404, json: async () => ({ name: "other-service" }) };
+		};
+		const { ok, lines } = await uninstall({ ...s.opts, fetch, portAccepts: async () => true });
+		assert.equal(ok, true, lines.join("\n"));
+		assert.equal(lineFor(lines, "server"), "server: not-running");
+		assert.equal(shutdowns, 0);
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
+// #71 review: a check that starts after the limit, or ends after it, must not let setup go on
+test("setup counts no health answer that comes after its 180 s limit and starts no check past it", async () => {
+	const s = setup();
+	try {
+		let clock = 0;
+		const starts = [];
+		let shutdowns = 0;
+		const fetch = async (url) => {
+			if (url.endsWith("/api/shutdown")) {
+				shutdowns++;
+				return { ok: true };
+			}
+			starts.push(clock);
+			// every check takes 1.99 s; the server would answer only after the limit
+			clock += 1990;
+			if (clock > 180_000) return { ok: true };
+			throw new Error("timeout");
+		};
+		const { ok, lines } = await install({ ...s.opts, fetch, portAccepts: async () => true, now: () => clock, sleep: async (ms) => { clock += ms; } });
+		assert.equal(ok, false);
+		assert.equal(lineFor(lines, "stop"), "stop: failed:port 4387 is held but does not answer");
+		assert.equal(shutdowns, 0);
+		assert.ok(starts.every((at) => at < 180_000), `a check started at ${starts.at(-1)}`);
+		assert.equal(fs.existsSync(path.join(s.home, "app")), false);
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
+// #71 review 3: time that passes between the shutdown request and the wait after it still counts against the 30 s
+test("uninstall counts the time around its shutdown request against the 30 s it waits, and keeps everything after it", async () => {
+	const s = setup();
+	try {
+		await install(s.opts);
+		let clock = 0;
+		let held = true;
+		let posted = false;
+		let pause = false;
+		let checks = 0;
+		// a 20 ms gap right after the first clock reading that follows the shutdown request
+		const now = () => {
+			const at = clock;
+			if (pause) {
+				clock += 20;
+				pause = false;
+			}
+			return at;
+		};
+		const fetch = async (url, init) => {
+			if (init?.method === "POST") {
+				posted = true;
+				clock += 1990;
+				pause = true;
+				return { ok: true };
+			}
+			if (!posted) return { ok: true };
+			checks += 1;
+			if (checks <= 13) {
+				clock += 1990;
+				return { ok: true };
+			}
+			if (checks === 14) {
+				clock += 730;
+				return { ok: true };
+			}
+			// the port would be free only after the limit
+			clock += 1;
+			held = false;
+			throw new Error("ECONNREFUSED");
+		};
+		const { ok, lines } = await uninstall({ ...s.opts, fetch, now, portAccepts: async () => held, sleep: async (ms) => { clock += ms; } });
+		assert.equal(ok, false, lines.join("\n"));
+		assert.equal(lineFor(lines, "server"), "server: failed:server did not stop");
+		assert.equal(checks, 14, "a check started after the limit");
+		assert.ok(fs.existsSync(path.join(s.home, "app")));
+	} finally {
+		s.tmp.cleanup();
+	}
+});
+
+test("a port that stays held without a health answer fails the stop and touches nothing", async () => {
+	const s = setup();
+	try {
+		let clock = 0;
+		const { ok, lines } = await install({
+			...s.opts,
+			portAccepts: async () => true,
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+			},
+		});
+		assert.equal(ok, false);
+		assert.equal(lineFor(lines, "stop"), "stop: failed:port 4387 is held but does not answer");
 		assert.equal(lines.some((line) => line.startsWith("app:")), false);
 		assert.equal(fs.existsSync(path.join(s.home, "app")), false);
 		assert.equal(s.spawn.calls.length, 0);
@@ -634,9 +854,11 @@ test("uninstall removes extension, skill, rule and Run value, and keeps data", a
 		fs.mkdirSync(path.join(s.home, "data", "proposals"), { recursive: true });
 		fs.writeFileSync(path.join(s.home, "data", "keep.json"), "{}\n");
 		assert.equal(fs.existsSync(path.join(s.home, "server-start.lock")), true, "the install's launch left its start lock");
+		fs.writeFileSync(path.join(s.home, "server-bound.json"), JSON.stringify({ pid: 4321, port: 4387, boundMs: 1 }));
 		const { ok, lines } = await uninstall(s.opts);
 		assert.equal(ok, true, lines.join("\n"));
 		assert.equal(fs.existsSync(path.join(s.home, "server-start.lock")), false);
+		assert.equal(fs.existsSync(path.join(s.home, "server-bound.json")), false);
 		assert.equal(lineFor(lines, "server"), "server: stopped");
 		assert.equal(lineFor(lines, "autostart"), "autostart: removed");
 		assert.equal(lineFor(lines, "extension"), "extension: removed");

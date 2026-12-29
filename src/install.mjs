@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { SERVER_NODE_ARGS, START_LOCK, launchServer, pidAlive, startingServer } from "./launch.mjs";
+import { BOUND, SERVER_NODE_ARGS, START_LOCK, launchServer, pidAlive, portAccepts, startingServer } from "./launch.mjs";
 import { agentDir, layout, readConfig } from "./paths.mjs";
 import { SERVE_PROXY, guard, parseServe, serveOff, serveOn, status } from "./tailscale.mjs";
 
@@ -19,10 +19,13 @@ const APP_ENTRIES = ["bin", "src", "web", "extension", "skill", "rules", "org-sk
 const EXT_ENTRY = "omo-inbox.ts";
 const EXT_DIR_NAME = "omo-inbox";
 const EXT_INDEX = "index.ts";
-const STOP_TIMEOUT_MS = 5_000;
+// A server shutting down keeps its port until the work it started has settled (src/server.mjs close()).
+const STOP_TIMEOUT_MS = 30_000;
 // The server reads every thread event file before it listens; with ~100k files that takes a minute.
 const SERVER_TIMEOUT_MS = 180_000;
 const POLL_MS = 100;
+// One health check or shutdown request: a busy server can hold a request for minutes (undici waits 300 s for headers).
+const PROBE_MS = 2_000;
 
 // ---- injectable defaults (never touched by tests, which pass fakes) -------------------------------
 
@@ -54,6 +57,8 @@ function resolve(opts) {
 		now: opts.now ?? Date.now,
 		sleep: opts.sleep ?? defaultSleep,
 		isAlive: opts.isAlive ?? defaultIsAlive,
+		portOpen: opts.portAccepts ?? ((port) => portAccepts(port)),
+		probeMs: opts.probeMs ?? PROBE_MS,
 		runners: {
 			reg: opts.runners?.reg ?? defaultReg,
 			tailscale: opts.runners?.tailscale ?? defaultTailscale,
@@ -241,22 +246,66 @@ function updateConfig(env, patch) {
 
 // ---- health polling ------------------------------------------------------------------------------
 
-async function healthOk(fetchImpl, port) {
+async function healthOk(fetchImpl, port, probeMs = PROBE_MS) {
 	try {
-		const response = await fetchImpl(`http://127.0.0.1:${port}/api/health`);
+		const response = await fetchImpl(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(probeMs) });
 		return Boolean(response && response.ok);
 	} catch {
 		return false;
 	}
 }
 
-async function waitUntil(check, { timeoutMs, now, sleep }) {
-	const start = now();
+/**
+ * Wait until `check(msLeft)` is true: no check starts at or after the deadline (`deadline`, or `timeoutMs` from now), and
+ * a check that ends after it does not count (#71 review). `msLeft` bounds the requests a check makes.
+ */
+async function waitUntil(check, { timeoutMs, now, sleep, deadline = now() + timeoutMs }) {
 	for (;;) {
-		if (await check()) return true;
-		if (now() - start >= timeoutMs) return false;
+		const left = deadline - now();
+		if (left <= 0) return false;
+		if (await check(left)) return now() <= deadline;
 		await sleep(POLL_MS);
 	}
+}
+
+/**
+ * What holds the configured port, from one health request bounded by `ms`: "inbox" (health answers), "busy" (an
+ * omo-inbox 503 while it starts or shuts down, or no answer while the port accepts a connection), "foreign" (any other
+ * HTTP answer), or "free" (nothing accepts a connection).
+ */
+async function probeServer(fetchImpl, portOpen, port, ms) {
+	let response;
+	try {
+		response = await fetchImpl(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(Math.max(1, ms)) });
+	} catch {
+		return (await portOpen(port)) ? "busy" : "free";
+	}
+	if (response?.ok) return "inbox";
+	if (response?.status === 503) {
+		const body = await Promise.resolve()
+			.then(() => response.json())
+			.catch(() => null);
+		if (body?.error === "starting" || body?.error === "closing") return "busy";
+	}
+	return "foreign";
+}
+
+/** Ask the server on `port` to shut down and wait, up to 30 s in all, until nothing holds the port. */
+async function stopServer({ fetchImpl, portOpen, port, now, sleep, probeMs }) {
+	// one deadline for the request and the wait after it
+	const deadline = now() + STOP_TIMEOUT_MS;
+	try {
+		await fetchImpl(`http://127.0.0.1:${port}/api/shutdown`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-inbox": "1" },
+			body: "{}",
+			signal: AbortSignal.timeout(Math.min(probeMs, STOP_TIMEOUT_MS)),
+		});
+	} catch {
+		// the wait below is the source of truth
+	}
+	const check = async (left) => (await probeServer(fetchImpl, portOpen, port, Math.min(probeMs, left))) === "free";
+	return waitUntil(check, { deadline, now, sleep });
 }
 
 function fileSize(file) {
@@ -324,7 +373,7 @@ async function startServer({ env, l, port, fetchImpl, now, sleep, isAlive, runne
 
 export async function install(opts = {}) {
 	const resolved = resolve(opts);
-	const { env, userHome, execPath, fetchImpl, now, sleep, isAlive, runners } = resolved;
+	const { env, userHome, execPath, fetchImpl, now, sleep, isAlive, portOpen, probeMs, runners } = resolved;
 	const repoRoot = opts.repoRoot ?? resolved.repoRoot;
 	const l = layout(env);
 	if (opts.fromPackage) {
@@ -374,8 +423,9 @@ export async function install(opts = {}) {
 				version: readJsonSafe(path.join(repoRoot, "package.json"))?.version ?? null,
 				installedMs: now(),
 			};
-			// A restored previous app keeps its own source.json, so the next tick still sees the new sha as not installed.
-			if (!result.restored) writeIfChanged(sourceFile, `${JSON.stringify(metadata, null, 2)}\n`);
+			// A restored previous app keeps its own source.json, and a setup that stopped before it copied the app leaves it
+			// untouched, so the next tick still sees the new sha as not installed (#71 review).
+			if (!result.restored && !result.appUnchanged) writeIfChanged(sourceFile, `${JSON.stringify(metadata, null, 2)}\n`);
 			fs.rmSync(path.join(l.home, "disabled"), { force: true });
 			fs.mkdirSync(l.logs, { recursive: true });
 			fs.appendFileSync(path.join(l.logs, "install.log"), `${now()} ${result.ok ? "done" : "failed"} ${sha ?? ""}\n`);
@@ -399,22 +449,25 @@ export async function install(opts = {}) {
 		return { ok, lines };
 	}
 
-	// 0. stop - a running server must not serve a half-copied app.
+	// 0. stop - a running server must not serve a half-copied app. A busy server, or one still reading its threads, holds
+	// the port without answering health in time (#71): it is waited for and stopped like any other, never left serving the
+	// old app beside a copy started below. Stopped means the port is free as well. A port another program holds is left
+	// alone; the server started below then names it.
 	const port = readConfig(env).port;
-	if (await healthOk(fetchImpl, port)) {
-		try {
-			await fetchImpl(`http://127.0.0.1:${port}/api/shutdown`, {
-				method: "POST",
-				headers: { "content-type": "application/json", "x-inbox": "1" },
-				body: "{}",
-			});
-		} catch {
-			// the wait below is the source of truth
-		}
-		const down = await waitUntil(async () => !(await healthOk(fetchImpl, port)), { timeoutMs: STOP_TIMEOUT_MS, now, sleep });
+	let found = "busy";
+	const answered = async (left) => {
+		found = await probeServer(fetchImpl, portOpen, port, Math.min(probeMs, left));
+		return found !== "busy";
+	};
+	if (!(await waitUntil(answered, { timeoutMs: SERVER_TIMEOUT_MS, now, sleep }))) {
+		lines.push(`stop: ${fail(`port ${port} is held but does not answer`)}`);
+		return { ok, lines, appUnchanged: true };
+	}
+	if (found === "inbox") {
+		const down = await stopServer({ fetchImpl, portOpen, port, now, sleep, probeMs });
 		lines.push(`stop: ${down ? "stopped" : fail("server did not stop")}`);
 		// a live server still holds <home>/app open - copying over it only produces EPERM noise.
-		if (!down) return { ok, lines };
+		if (!down) return { ok, lines, appUnchanged: true };
 	} else {
 		lines.push("stop: skipped");
 	}
@@ -559,7 +612,7 @@ export async function install(opts = {}) {
 // ---- uninstall -----------------------------------------------------------------------------------
 
 export async function uninstall(opts = {}) {
-	const { env, userHome, fetchImpl, now, sleep, runners } = resolve(opts);
+	const { env, userHome, fetchImpl, now, sleep, portOpen, probeMs, runners } = resolve(opts);
 	const l = layout(env);
 	const priorSource = readJsonSafe(path.join(l.app, "source.json"));
 	const cwd = process.cwd();
@@ -577,18 +630,14 @@ export async function uninstall(opts = {}) {
 	};
 	const cfg = readConfig(env);
 
-	if (await healthOk(fetchImpl, cfg.port)) {
-		try {
-			await fetchImpl(`http://127.0.0.1:${cfg.port}/api/shutdown`, {
-				method: "POST",
-				headers: { "content-type": "application/json", "x-inbox": "1" },
-				body: "{}",
-			});
-		} catch {
-			// the wait below is the source of truth
-		}
-		const down = await waitUntil(async () => !(await healthOk(fetchImpl, cfg.port)), { timeoutMs: STOP_TIMEOUT_MS, now, sleep });
+	// A server that answers 503 while it shuts down, or is busy, still holds the port: it is stopped like one that answers.
+	// One that does not stop in time keeps everything, so its app is never removed under it (#71 review). A port another
+	// program holds means no omo-inbox server runs.
+	const found = await probeServer(fetchImpl, portOpen, cfg.port, probeMs);
+	if (found === "inbox" || found === "busy") {
+		const down = await stopServer({ fetchImpl, portOpen, port: cfg.port, now, sleep, probeMs });
 		lines.push(`server: ${down ? "stopped" : fail("server did not stop")}`);
+		if (!down) return { ok, lines };
 	} else {
 		lines.push("server: not-running");
 	}
@@ -628,6 +677,7 @@ export async function uninstall(opts = {}) {
 
 	removePath(`${l.app}.prev`);
 	removePath(path.join(l.home, START_LOCK));
+	removePath(path.join(l.home, BOUND));
 	lines.push(`app: ${removePath(l.app)}`);
 	lines.push(`launcher: ${removePath(l.launcher)}`);
 	lines.push(`config: ${removePath(l.config)}`);
