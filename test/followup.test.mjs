@@ -185,10 +185,14 @@ test("shared log lines with ISO times count like epoch times", () => {
 test("autonomy needs a declared kind the policy leaves to agents and no owner-only wording", () => {
 	assert.equal(autonomyAllowed({ text: "README 문구 고치기" }), false);
 	assert.equal(autonomyAllowed({ kind: "merge", text: "README 문구 고치기" }), false);
+	assert.equal(autonomyAllowed({ kind: "deploy", text: "README 문구 고치기" }), false);
 	assert.equal(autonomyAllowed({ kind: "spend", text: "테스트 더 돌리기" }), false);
 	assert.equal(autonomyAllowed({ kind: "plain", text: "README 문구 고치기" }), true);
 	assert.equal(autonomyAllowed({ kind: "plain", text: "main에 머지하고 배포" }), false);
 	assert.equal(autonomyAllowed({ kind: "plain", text: "Restart the server" }), false);
+	for (const text of ["make payment", "tag v2", "change account", "Remove the old file"]) {
+		assert.equal(autonomyAllowed({ kind: "plain", text }), false, text);
+	}
 	const strict = { ...DEFAULT_POLICY, decision: { ...DEFAULT_POLICY.decision, owner: [...DEFAULT_POLICY.decision.owner, "plain"] } };
 	assert.equal(autonomyAllowed({ kind: "plain", text: "README 문구 고치기" }, strict), false);
 });
