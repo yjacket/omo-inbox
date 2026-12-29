@@ -121,14 +121,15 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 
 	/**
 	 * `<thread>/events.pack.json` `{ v: 1, upTo, events }` holds the thread's events up to seq `upTo` in one file: one
-	 * read instead of one per event (#68). The event files stay the record, so a pack that is missing, unreadable or
-	 * whose last event is not `upTo` counts as none.
+	 * read instead of one per event (#68). The event files stay the record, so a pack counts only when its events are
+	 * exactly seq 1 to `upTo` in order; anything else is no pack, and the event files are read.
 	 */
 	function readPack(dir) {
 		const stored = readJson(path.join(dir, PACK));
-		if (!stored || stored.v !== 1 || !Number.isInteger(stored.upTo) || !Array.isArray(stored.events)) return null;
-		const events = stored.events.filter((event) => event && typeof event.seq === "number" && event.seq <= stored.upTo);
-		return events.at(-1)?.seq === stored.upTo ? { upTo: stored.upTo, events } : null;
+		if (!stored || stored.v !== 1 || !Number.isInteger(stored.upTo) || stored.upTo < 1 || !Array.isArray(stored.events)) return null;
+		const { upTo, events } = stored;
+		if (events.length !== upTo || !events.every((event, at) => event !== null && typeof event === "object" && event.seq === at + 1)) return null;
+		return { upTo, events };
 	}
 
 	/** A thread's events, sorted: its pack, then the event files after the pack's `upTo` (by the seq a name starts with). */
@@ -202,18 +203,21 @@ export function createThreads({ home, now = () => new Date(), randomId = default
 	}
 
 	/**
-	 * Write events.pack.json for every thread with events and no pack, and for every packed thread with PACK_AFTER or
-	 * more events its pack does not cover, from the events in memory (each is exactly what its file holds), through a temporary file and a rename. One thread per `pause()`, so
-	 * a server keeps answering while it packs. Resolves to the number of threads packed; a failed write is logged and
-	 * leaves the previous pack in place.
+	 * Write events.pack.json from the events in memory (each is exactly what its file holds), through a temporary file
+	 * and a rename. A pack covers only the run of events from seq 1 with no seq missing or repeated, so an event file
+	 * that could not be read stays outside every pack and is read again at the next start. A thread is packed when it
+	 * has no pack and such a run, or when the run reaches PACK_AFTER or more events past its pack. One thread per
+	 * `pause()`, so a server keeps answering while it packs. Resolves to the number of threads packed; a failed write
+	 * is logged and leaves the previous pack in place.
 	 */
 	async function pack({ pause = () => new Promise((resolve) => setImmediate(resolve)), log = () => {} } = {}) {
 		let packed = 0;
 		for (const entry of [...threads.values()]) {
-			const uncovered = entry.events.filter((event) => event.seq > entry.packedUpTo).length;
-			if (uncovered === 0 || (entry.packedUpTo > 0 && uncovered < PACK_AFTER)) continue;
-			const events = entry.events.slice();
-			const upTo = events[events.length - 1].seq;
+			let upTo = 0;
+			while (upTo < entry.events.length && entry.events[upTo].seq === upTo + 1) upTo++;
+			if (upTo < entry.events.length) log(`pack ${entry.sid} stops at seq ${upTo}: the next event read is seq ${entry.events[upTo].seq}`);
+			if (upTo === entry.packedUpTo || (entry.packedUpTo > 0 && upTo - entry.packedUpTo < PACK_AFTER)) continue;
+			const events = entry.events.slice(0, upTo);
 			try {
 				writeJson(path.join(entry.dir, PACK), { v: 1, upTo, events });
 				entry.packedUpTo = upTo;

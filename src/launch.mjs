@@ -13,9 +13,10 @@ export const SERVER_NODE_ARGS = ["--max-semi-space-size=1", "--max-old-space-siz
 
 export const START_LOCK = "server-start.lock";
 export const START_LOCK_MS = 10 * 60_000;
-// A lock with no readable owner this young is another launcher between creating and writing it.
+// A lock with no readable owner this young is being written; a takeover guard this young is replacing a stale lock.
 const START_LOCK_WRITE_MS = 10_000;
 const PORT_PROBE_MS = 1000;
+const RENAME_TRIES = 6;
 
 /**
  * Whether something listens on `host:port`. The OS accepts the connection even while a server's event loop is busy,
@@ -81,54 +82,133 @@ export function startingServer(home, { now = Date.now, isAlive = pidAlive } = {}
 	return holderOf(readStartLock(home), home, now, isAlive);
 }
 
-// Move a stale lock aside; one a racing launcher created in its place between our read and the move goes back.
-function dropStale(home, staleText) {
-	const file = path.join(home, START_LOCK);
-	const aside = `${file}.${process.pid}-${crypto.randomBytes(4).toString("hex")}.stale`;
+// A lock's text goes to a temporary file first, so a reader never sees a lock half written (#69 review).
+function staged(file, text) {
+	const tmp = `${file}.${process.pid}-${crypto.randomBytes(4).toString("hex")}.tmp`;
+	fs.writeFileSync(tmp, text);
+	return tmp;
+}
+
+/** Create `file` holding `text` in one step (a hard link), or false when it exists. */
+function createLock(file, text) {
+	const tmp = staged(file, text);
 	try {
-		fs.renameSync(file, aside);
+		fs.linkSync(tmp, file);
+		return true;
+	} catch (error) {
+		if (error.code === "EEXIST") return false;
+		// a file system without hard links: create it in place
+		try {
+			fs.writeFileSync(file, text, { flag: "wx" });
+			return true;
+		} catch (inPlace) {
+			if (inPlace.code === "EEXIST") return false;
+			throw inPlace;
+		}
+	} finally {
+		fs.rmSync(tmp, { force: true });
+	}
+}
+
+/** Replace `file` with `text` in one step (a rename over it): a reader sees the old text or the new one. */
+function replaceLock(file, text) {
+	const tmp = staged(file, text);
+	try {
+		for (let attempt = 1; ; attempt++) {
+			try {
+				fs.renameSync(tmp, file);
+				return;
+			} catch (error) {
+				// Windows refuses a rename while a reader holds the file open for a moment
+				if (attempt >= RENAME_TRIES || !["EPERM", "EBUSY", "EACCES"].includes(error.code)) throw error;
+			}
+		}
+	} finally {
+		fs.rmSync(tmp, { force: true });
+	}
+}
+
+// Guards of stale locks replaced long ago decide nothing any more.
+function pruneGuards(home, now) {
+	let names = [];
+	try {
+		names = fs.readdirSync(home);
 	} catch {
 		return;
 	}
-	try {
-		if (fs.readFileSync(aside, "utf8") !== staleText) fs.linkSync(aside, file);
-	} catch {
-		// another lock is in place again, or the fresh one could not be restored
-	} finally {
-		fs.rmSync(aside, { force: true });
+	for (const name of names) {
+		if (!name.startsWith(`${START_LOCK}.`) || !name.endsWith(".take")) continue;
+		try {
+			if (now() - fs.statSync(path.join(home, name)).mtimeMs >= START_LOCK_MS) fs.rmSync(path.join(home, name), { force: true });
+		} catch {
+			// removed by another claimer
+		}
 	}
 }
 
 /**
- * Take the start lock for `pid`, or return the server that is already starting. A lock whose pid is gone,
- * that is older than 10 minutes, or whose server already listens is stale and taken over. A server passes `adopt`:
- * its own pid and its launcher's. A live lock that names one of them is its own and is rewritten to `pid`, keeping
- * its start time; a launcher passes none, so a lock its own earlier launch holds still holds it back. A stale lock that cannot be moved aside after three tries does not hold the start back (null, as
- * if taken).
+ * Replace the stale lock `seen` with `text`, at most once per stale lock: only the claimer that creates its guard
+ * `<home>/server-start.lock.<hash of the stale lock>.<k>.take` first replaces it. Another claimer's guard under 10 s
+ * old means it is replacing the lock now ("busy" while the stale lock is still there); an older one died before it
+ * did, and guard k + 1 decides. False when the lock is no longer the stale one.
+ */
+function takeOver(home, seen, text, now) {
+	const file = path.join(home, START_LOCK);
+	let named = false;
+	try {
+		named = Number.isInteger(JSON.parse(seen.text)?.pid);
+	} catch {
+		// an unreadable lock is told apart by its time
+	}
+	const id = crypto.createHash("sha256").update(seen.text).update(named ? "" : String(seen.mtimeMs)).digest("hex").slice(0, 16);
+	for (let k = 0; k < 8; k++) {
+		const guard = `${file}.${id}.${k}.take`;
+		try {
+			fs.writeFileSync(guard, String(process.pid), { flag: "wx" });
+		} catch (error) {
+			if (error.code !== "EEXIST") throw error;
+			let mtimeMs = 0;
+			try {
+				mtimeMs = fs.statSync(guard).mtimeMs;
+			} catch {
+				// pruned: as good as dead
+			}
+			if (now() - mtimeMs >= START_LOCK_WRITE_MS) continue;
+			return readStartLock(home)?.text === seen.text ? "busy" : false;
+		}
+		if (readStartLock(home)?.text !== seen.text) return false;
+		replaceLock(file, text);
+		pruneGuards(home, now);
+		return true;
+	}
+	return false;
+}
+
+/**
+ * Take the start lock for `pid`, or return the server that is already starting. A lock whose pid is gone, that is
+ * older than 10 minutes, or whose server already listens is stale and taken over, by one claimer only (takeOver).
+ * A server passes `adopt`: its own pid and its launcher's. A live lock that names one of them is its own and is
+ * rewritten to `pid`, keeping its start time; a launcher passes none, so a lock its own earlier launch holds still
+ * holds it back. Every write replaces the whole lock in one step. A stale lock still there after three tries does not
+ * hold the start back (null, as if taken).
  */
 export function claimStart(home, { pid = process.pid, now = Date.now, isAlive = pidAlive, adopt = [] } = {}) {
 	const file = path.join(home, START_LOCK);
 	fs.mkdirSync(home, { recursive: true });
+	const own = JSON.stringify({ pid, startedMs: now() });
 	for (let attempt = 0; attempt < 3; attempt++) {
-		try {
-			const fd = fs.openSync(file, "wx");
-			try {
-				fs.writeSync(fd, JSON.stringify({ pid, startedMs: now() }));
-			} finally {
-				fs.closeSync(fd);
-			}
-			return null;
-		} catch (error) {
-			if (error.code !== "EEXIST") throw error;
-		}
+		if (createLock(file, own)) return null;
 		const seen = readStartLock(home);
+		if (!seen) continue;
 		const holder = holderOf(seen, home, now, isAlive);
 		if (holder && !adopt.includes(holder.pid)) return holder;
 		if (holder) {
-			if (holder.pid !== pid) fs.writeFileSync(file, JSON.stringify({ pid, startedMs: holder.startedMs }));
+			if (holder.pid !== pid) replaceLock(file, JSON.stringify({ pid, startedMs: holder.startedMs }));
 			return null;
 		}
-		if (seen) dropStale(home, seen.text);
+		const taken = takeOver(home, seen, own, now);
+		if (taken === true) return null;
+		if (taken === "busy") return { pid: null, startedMs: now() };
 	}
 	return startingServer(home, { now, isAlive });
 }
@@ -139,7 +219,7 @@ function handOver(home, from, to) {
 	try {
 		const lock = JSON.parse(fs.readFileSync(file, "utf8"));
 		if (lock?.pid !== from) return;
-		if (Number.isInteger(to) && to > 0) fs.writeFileSync(file, JSON.stringify({ pid: to, startedMs: lock.startedMs }));
+		if (Number.isInteger(to) && to > 0) replaceLock(file, JSON.stringify({ pid: to, startedMs: lock.startedMs }));
 		else fs.rmSync(file, { force: true });
 	} catch {
 		// a lock that is gone or unreadable is judged by its readers

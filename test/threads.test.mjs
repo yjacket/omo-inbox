@@ -538,12 +538,45 @@ test("a pack cut short, unreadable or not ending at upTo counts as none and the 
 		assert.deepEqual(restart().getThread(SID, 0).events, expected);
 		fs.writeFileSync(file, JSON.stringify({ ...stored, v: 2 }));
 		assert.deepEqual(restart().getThread(SID, 0).events, expected);
+		// #69 review: a pack missing an event in the middle, or holding one past upTo, is no pack either
+		fs.writeFileSync(file, JSON.stringify({ ...stored, events: stored.events.map((event, at) => (at === 1 ? null : event)) }));
+		assert.deepEqual(restart().getThread(SID, 0).events, expected);
+		fs.writeFileSync(file, JSON.stringify({ ...stored, upTo: stored.upTo - 1 }));
+		const reread = restart();
+		assert.deepEqual(reread.getThread(SID, 0).events, expected);
+		assert.equal(await reread.pack({ pause: noPause }), 1, "a thread whose pack is no pack is packed again");
+		assert.deepEqual(restart().getThread(SID, 0).events, expected);
 	} finally {
 		cleanup();
 	}
 });
 
-test("two servers packing one thread leave a pack a restart reads, a thread without a pack is packed at its first event and a packed one again only after 50 new events", async () => {
+// #69 review: a pack written after a read that failed must not hide that event from every later start.
+test("an event file that could not be read at a start stays outside the pack written then, and is read at the next start", async () => {
+	const { home, cleanup, threads, restart } = setup();
+	const { readFileSync } = fs;
+	try {
+		askMany(threads, 4);
+		const expected = restart().getThread(SID, 0).events;
+		const events = path.join(home, "data", "threads", safeSegment(SID), "events");
+		const second = fs.readdirSync(events).find((name) => name.startsWith("000002-"));
+		fs.readFileSync = (file, ...rest) => {
+			if (path.basename(String(file)) === second) throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+			return readFileSync(file, ...rest);
+		};
+		const partial = restart();
+		fs.readFileSync = readFileSync;
+		assert.deepEqual(partial.getThread(SID, 0).events.map((event) => event.seq), [1, 3, 4]);
+		assert.equal(await partial.pack({ pause: noPause }), 1);
+		assert.equal(JSON.parse(fs.readFileSync(path.join(path.dirname(events), "events.pack.json"), "utf8")).upTo, 1, "the pack stops before the event it did not read");
+		assert.deepEqual(restart().getThread(SID, 0).events, expected);
+	} finally {
+		fs.readFileSync = readFileSync;
+		cleanup();
+	}
+});
+
+test("two instances packing one thread in turn leave a pack a restart reads, a thread without a pack is packed at its first event and a packed one again only after 50 new events", async () => {
 	const { cleanup, threads, restart } = setup();
 	try {
 		assert.equal(await threads.pack({ pause: noPause }), 0, "no thread has events");

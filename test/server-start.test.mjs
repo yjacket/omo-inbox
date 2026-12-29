@@ -5,11 +5,13 @@ import net from "node:net";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 import { START_LOCK } from "../src/launch.mjs";
 
-const SERVER = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "server.mjs");
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SERVER = path.join(HERE, "..", "src", "server.mjs");
+const WITNESS = pathToFileURL(path.join(HERE, "helpers", "thread-read-witness.mjs")).href;
 
 async function listening(server) {
 	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -43,7 +45,11 @@ function startServer(home, args = []) {
 			watcher.close();
 			resolve("listened");
 		});
-		child = spawn(process.execPath, [SERVER, ...args], { env: { ...process.env, OMO_INBOX_HOME: home }, stdio: "ignore", windowsHide: true });
+		child = spawn(process.execPath, ["--import", WITNESS, SERVER, ...args], {
+			env: { ...process.env, OMO_INBOX_HOME: home, INBOX_TEST_WITNESS: path.join(home, "threads-read") },
+			stdio: "ignore",
+			windowsHide: true,
+		});
 		child.once("exit", (code) => {
 			watcher.close();
 			resolve(code);
@@ -63,6 +69,8 @@ function writeConfig(home, port) {
 }
 
 const logOf = (home) => fs.readFileSync(path.join(home, "logs", "server.log"), "utf8");
+// the witness preload records each directory the server reads under data/threads
+const readThreads = (home) => fs.existsSync(path.join(home, "threads-read"));
 
 test("a server started while a busy server holds the port leaves at once and frees the start lock it took", async (t) => {
 	const tmp = makeTmpHome("inbox-start-port-");
@@ -81,6 +89,7 @@ test("a server started while a busy server holds the port leaves at once and fre
 	const log = logOf(tmp.home);
 	assert.match(log, new RegExp(`port ${port} is held by server pid ${process.pid}; this copy exits`));
 	assert.doesNotMatch(log, /listening on/);
+	assert.equal(readThreads(tmp.home), false, "it read no thread");
 	assert.equal(fs.existsSync(path.join(tmp.home, START_LOCK)), false, "the start lock it took is gone");
 });
 
@@ -96,6 +105,7 @@ test("a server started while another one is still starting leaves at once and le
 	});
 	assert.equal(await run.outcome, 0);
 	assert.match(logOf(tmp.home), new RegExp(`server pid ${process.pid} is starting; this copy exits`));
+	assert.equal(readThreads(tmp.home), false, "it read no thread");
 	assert.equal(fs.readFileSync(path.join(tmp.home, START_LOCK), "utf8"), lock);
 });
 
@@ -110,5 +120,6 @@ test("a server takes over the start lock of the launcher that started it", async
 		tmp.cleanup();
 	});
 	assert.equal(await run.outcome, "listened");
+	assert.equal(readThreads(tmp.home), true, "the witness sees a server that reads its threads");
 	assert.deepEqual(JSON.parse(fs.readFileSync(path.join(tmp.home, START_LOCK), "utf8")), { pid: run.child.pid, startedMs });
 });

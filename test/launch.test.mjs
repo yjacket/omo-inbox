@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { makeTmpHome } from "./helpers/tmp-home.mjs";
 import { homeDir } from "../src/paths.mjs";
-import { SERVER_NODE_ARGS, START_LOCK, launchServer, startingServer } from "../src/launch.mjs";
+import { SERVER_NODE_ARGS, START_LOCK, claimStart, launchServer, startingServer } from "../src/launch.mjs";
 
 function fakeSpawn(plan) {
 	const calls = [];
@@ -209,6 +209,73 @@ test("a start lock with no readable owner holds launches for 10 s, and a launch 
 		await assert.rejects(launchServer({ env: { OMO_INBOX_HOME: tmp.home, PATH: "" }, platform: "win32", execPath: "C:/omo/omo.exe", spawnImpl: fake.impl }), /Node executable not found/);
 		assert.equal(fs.existsSync(lock), false, "a launch that never started a server leaves no lock behind");
 	} finally {
+		tmp.cleanup();
+	}
+});
+
+// #69 review: the started server reads the lock while its launcher hands it over, and must find one of the two.
+test("a reader never finds the start lock empty while the launcher hands it to its server or the server takes it over", async () => {
+	const tmp = makeTmpHome();
+	const lock = path.join(tmp.home, START_LOCK);
+	const { writeFileSync, renameSync } = fs;
+	const seen = [];
+	const look = () => seen.push(startingServer(tmp.home, { isAlive: () => true })?.pid);
+	// every change of the lock is looked at in its worst moment: a write between its truncation and its text
+	fs.writeFileSync = (file, data, ...rest) => {
+		if (file !== lock) return writeFileSync(file, data, ...rest);
+		writeFileSync(file, "");
+		look();
+		return writeFileSync(file, data, ...rest);
+	};
+	fs.renameSync = (from, to) => {
+		if (to !== lock) return renameSync(from, to);
+		look();
+		renameSync(from, to);
+		look();
+	};
+	try {
+		const fake = fakeSpawn(() => ({ pid: 4321 }));
+		assert.deepEqual(await launchServer({ env: { OMO_INBOX_HOME: tmp.home }, platform: "linux", spawnImpl: fake.impl }), { via: "spawn", pid: 4321 });
+		fs.writeFileSync = writeFileSync;
+		writeFileSync(lock, JSON.stringify({ pid: process.pid, startedMs: Date.now() }));
+		fs.writeFileSync = (file, data, ...rest) => {
+			if (file !== lock) return writeFileSync(file, data, ...rest);
+			writeFileSync(file, "");
+			look();
+			return writeFileSync(file, data, ...rest);
+		};
+		assert.equal(claimStart(tmp.home, { pid: 4321, adopt: [4321, process.pid], isAlive: () => true }), null, "the server takes its launcher's lock over");
+	} finally {
+		fs.writeFileSync = writeFileSync;
+		fs.renameSync = renameSync;
+		tmp.cleanup();
+	}
+	for (const pid of seen) assert.ok(pid === process.pid || pid === 4321, `a reader found the lock naming ${pid}`);
+	assert.ok(seen.length >= 2, `the lock was looked at ${seen.length} times`);
+});
+
+// #69 review: claimers that read one stale lock at once; only one may go on to start a server.
+test("a stale start lock is taken over by one claimer only, however their steps interleave", () => {
+	const tmp = makeTmpHome();
+	const lock = path.join(tmp.home, START_LOCK);
+	const claim = (pid) => claimStart(tmp.home, { pid, adopt: [pid], isAlive: (p) => p !== 99 });
+	fs.writeFileSync(lock, JSON.stringify({ pid: 99, startedMs: Date.now() }));
+	const { renameSync } = fs;
+	const results = {};
+	// B claims once A has judged the lock stale and is about to move or replace it; C claims right after
+	fs.renameSync = (from, to) => {
+		fs.renameSync = renameSync;
+		results.B = claim(102);
+		renameSync(from, to);
+		results.C = claim(103);
+	};
+	try {
+		results.A = claim(101);
+		const proceeded = Object.entries(results).filter(([, holder]) => holder === null).map(([name]) => name);
+		assert.equal(proceeded.length, 1, `claimers that may start: ${proceeded.join(", ")}`);
+		assert.equal(JSON.parse(fs.readFileSync(lock, "utf8")).pid, { A: 101, B: 102, C: 103 }[proceeded[0]], "the lock names the one that goes on");
+	} finally {
+		fs.renameSync = renameSync;
 		tmp.cleanup();
 	}
 });
