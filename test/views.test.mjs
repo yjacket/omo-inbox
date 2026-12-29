@@ -1,0 +1,99 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { createViews } from "../src/views.mjs";
+import { makeTmpHome } from "./helpers/tmp-home.mjs";
+
+const T1 = new Date("2026-12-30T01:00:00.000Z");
+const T2 = new Date("2026-12-30T02:00:00.000Z");
+
+function clock(at) {
+	return { set: (next) => (at = next), now: () => at };
+}
+
+test("mark stores the view time and all() and lastViewed() read it back", () => {
+	const { home, cleanup } = makeTmpHome();
+	try {
+		const file = path.join(home, "data", "views.json");
+		const c = clock(T1);
+		const views = createViews({ file, now: c.now });
+		assert.equal(views.mark("260930-abcd"), T1.toISOString());
+		assert.equal(views.lastViewed("260930-abcd"), T1.toISOString());
+		assert.equal(views.lastViewed("missing"), null);
+		assert.deepEqual(views.all(), { "260930-abcd": T1.toISOString() });
+		assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, views: { "260930-abcd": T1.toISOString() } });
+	} finally {
+		cleanup();
+	}
+});
+
+test("a newer view replaces an older one", () => {
+	const { home, cleanup } = makeTmpHome();
+	try {
+		const c = clock(T1);
+		const views = createViews({ file: path.join(home, "data", "views.json"), now: c.now });
+		views.mark("p1");
+		c.set(T2);
+		views.mark("p1");
+		assert.equal(views.lastViewed("p1"), T2.toISOString());
+	} finally {
+		cleanup();
+	}
+});
+
+test("an older view never replaces a newer one", () => {
+	const { home, cleanup } = makeTmpHome();
+	try {
+		const c = clock(T2);
+		const views = createViews({ file: path.join(home, "data", "views.json"), now: c.now });
+		views.mark("p1");
+		c.set(T1);
+		assert.equal(views.mark("p1"), T2.toISOString());
+		assert.equal(views.lastViewed("p1"), T2.toISOString());
+	} finally {
+		cleanup();
+	}
+});
+
+test("a corrupt file reads as empty and the next mark replaces it", () => {
+	const { home, cleanup } = makeTmpHome();
+	try {
+		const file = path.join(home, "data", "views.json");
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, "{not json");
+		const c = clock(T1);
+		const views = createViews({ file, now: c.now });
+		assert.deepEqual(views.all(), {});
+		assert.equal(views.lastViewed("p1"), null);
+		views.mark("p1");
+		assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, views: { p1: T1.toISOString() } });
+	} finally {
+		cleanup();
+	}
+});
+
+test("a file with an unknown version reads as empty", () => {
+	const { home, cleanup } = makeTmpHome();
+	try {
+		const file = path.join(home, "data", "views.json");
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, JSON.stringify({ v: 2, views: { p1: T1.toISOString() } }));
+		assert.deepEqual(createViews({ file }).all(), {});
+	} finally {
+		cleanup();
+	}
+});
+
+test("a write leaves no temp file behind and survives a new instance", () => {
+	const { home, cleanup } = makeTmpHome();
+	try {
+		const file = path.join(home, "data", "views.json");
+		const c = clock(T1);
+		createViews({ file, now: c.now }).mark("p1");
+		assert.deepEqual(fs.readdirSync(path.dirname(file)), ["views.json"]);
+		assert.equal(createViews({ file }).lastViewed("p1"), T1.toISOString());
+	} finally {
+		cleanup();
+	}
+});
