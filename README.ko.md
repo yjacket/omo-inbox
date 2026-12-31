@@ -459,6 +459,8 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 | POST | `/api/threads/<sid>/deferred` | session | `{text}` -> `{ok, deferId}`. 400 `bad_input` |
 | POST | `/api/deferred/<deferId>/done` | feedback | `{by?}`(`owner` 가 기본, 또는 `session`) -> `{ok}`, 이미 닫힌 것도 같음. 다른 `by` 는 400 `bad_input`, 404 `not_found` |
 | POST | `/api/threads/<sid>/hide` | feedback | `{hidden: boolean}` -> `{ok, hidden}`. 400 `bad_input`, 404 `not_found` |
+| GET | `/api/threads/<sid>/followup` | read | `{rewrite, autoProceed}`, 각각 `{on: boolean, source: "session"\|"policy"}`(다시 정리의 스위치 참고) |
+| POST | `/api/threads/<sid>/followup` | feedback 또는 session | `{rewrite?, autoProceed?}`, 각각 `true`, `false`, `null`(정책으로 되돌림) -> GET과 같은 모양. 400 `bad_input` |
 | POST | `/api/threads/<sid>/reopen` | reopen | `{}` -> `{ok, via: "orca"\|"wt"\|"sink", already?}`. 409 `{error: "live"\|"cwd_missing"\|"no_session"}`, 503 `no_launcher`, 502 `launch_failed`, 404 `not_found`, `_notices` 대화는 400 |
 | POST | `/api/items/<itemId>/action` | reopen | `{action, confirm?}` -> `{ok, via: "message"\|"session"\|"offline"\|"orca"\|"wt"\|"sink", deliveryId?, off?, session?}`. 404 `not_found`, 400 `bad_input`(없는 행동 id), 409 `{error: "closed", reason}`, `busy`, `off`, `confirm_required` `{warnings}`, `stale` `{next}`, `plan_missing`, `cwd_missing`, 503 `no_launcher`, 502 `launch_failed`, 403 `forbidden` |
 | POST | `/api/threads/<sid>/actions` | session | `{producer, actions}` -> `{ok}`. 400 `bad_input` 와 `details` |
@@ -654,6 +656,7 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 - 기록: 다시 정리마다 스레드 `followup` 이벤트 `{itemId, why, guess, form, reason, tier}` 를 남기고(Review는 `data/board-followups.json`), 다시 정리한 요약은 요약 이벤트에 `{form, why, guess, reason}` 을 갖습니다. 그래서 항목에 `followups` 와 카드가 바뀐 이유가 남습니다.
 - 비용: 판정은 저장된 이벤트만 읽고, 모델은 다시 쓸 때(질문의 카드, 최종 보고 재진술의 요약)만 요약 모델로 돌립니다. 기록의 `tier` 는 질문이면 `card`, 최종 보고와 Review면 `session` 입니다.
 - 카드 다시 쓰기(질문)의 권장: 다시 쓴 질문 카드에는 다시 쓴 글의 권장안만 표시합니다. 세션의 권장안은 원문 보기에서 원래 문장에 남습니다. `conflict`와 `alternative`는 위 설명대로 표시하고, 원래 카드에는 세션의 권장안을 그대로 표시합니다.
+- 스위치: 이 절의 일부를 두 스위치로 끕니다. `rewrite` 는 모든 다시 정리(질문 카드, 최종 보고 재진술, Review 요청)를, `autoProceed` 는 Review 기본값의 자동 진행(보드 깨우기)을 다룹니다. 각각 조직 `policy.json` 의 `followup.rewrite`, `followup.autoProceed`(둘 다 기본 `true`)를 따르고, 세션이 자기 것만 덮어쓸 수 있습니다. 세션 터미널의 `/followup`(`/followup` 은 둘을 보여 주고, `/followup rewrite on|off|policy`, `/followup proceed on|off|policy`)이나 폰 스레드 화면의 `설정` 에서 바꾸며, 둘 다 `POST /api/threads/<sid>/followup` 을 씁니다. 덮어쓴 값은 `data/followup-switches.json` 에 남아 재시작해도 유지됩니다. `rewrite` 가 꺼지면 훑기는 그 세션의 질문, 최종 보고, Review를 다시 정리하지 않고 아무것도 기록하지 않습니다. `autoProceed` 가 꺼지면 그 세션의 `inbox revise --default` 는 400 `auto_proceed_off` 로 거절되고(CLI는 `이 세션은 자율 진행이 꺼져 있습니다: 기본값 없이 답을 기다리세요` 를 출력하고 2로 끝남), 끄는 순간 그 세션의 열린 Review에 저장된 보인 시각과 약속 시각을 거둬 진행 줄, `proceedAt`, `진행 시각입니다` 가 남지 않습니다. 다시 켜면 기본값은 다음에 다시 보일 때부터 셉니다.
 
 ## 알림
 푸시는 항목 종류와 정책을 따릅니다. 푸시는 보류 시간만큼 기다렸다가, 그 사이 항목이 닫히거나 답을 받았거나 항목이 생긴 뒤 활동이 있으면(터미널에 있음) 취소합니다.
@@ -823,6 +826,8 @@ pi.events.on("inbox:action", (event) => {
 | `nudge.vetoMin` | 60 | 총괄에게만 적용되는 기본 거부 시간(분) |
 | `nudge.laterMin` | 180 | "나중에"가 결정을 세워 두는 분 |
 | `nudge.parkedDays` | 2 | 시각 없이 세워 둔 주제가 돌아오기까지 일 |
+| `followup.rewrite` | true | 대기 중인 결정을 다시 정리하고 재진술함(다시 정리). 세션이 덮어쓸 수 있음 |
+| `followup.autoProceed` | true | Review 기본값이 거부 시간 뒤 진행함(보드 깨우기). 세션이 덮어쓸 수 있음 |
 | `voice.maxSentences` | 2 | 한 턴의 문장 수 |
 | `voice.maxQuestions` | 1 | 한 턴의 질문 수 |
 | `voice.maxChars` | 280 | 한 턴의 글자 수; 더 긴 되읽기는 화면이 필요 |

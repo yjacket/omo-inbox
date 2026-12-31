@@ -459,6 +459,8 @@ Server on `127.0.0.1:4387`. All POSTs need `content-type: application/json` and 
 | POST | `/api/threads/<sid>/deferred` | session | `{text}` -> `{ok, deferId}`; 400 `bad_input` |
 | POST | `/api/deferred/<deferId>/done` | feedback | `{by?}` (`owner`, the default, or `session`) -> `{ok}`, also for one already closed; 400 `bad_input` for another `by`; 404 `not_found` |
 | POST | `/api/threads/<sid>/hide` | feedback | `{hidden: boolean}` -> `{ok, hidden}`; 400 `bad_input`; 404 `not_found` |
+| GET | `/api/threads/<sid>/followup` | read | `{rewrite, autoProceed}`, each `{on: boolean, source: "session"\|"policy"}` (see Follow-ups, Switches) |
+| POST | `/api/threads/<sid>/followup` | feedback or session | `{rewrite?, autoProceed?}`, each `true`, `false` or `null` (back to the policy) -> the same shape as GET; 400 `bad_input` |
 | POST | `/api/threads/<sid>/reopen` | reopen | `{}` -> `{ok, via: "orca"\|"wt"\|"sink", already?}`; 409 `{error: "live"\|"cwd_missing"\|"no_session"}`; 503 `no_launcher`; 502 `launch_failed`; 404 `not_found`; 400 for the `_notices` thread |
 | POST | `/api/items/<itemId>/action` | reopen | `{action, confirm?}` -> `{ok, via: "message"\|"session"\|"offline"\|"orca"\|"wt"\|"sink", deliveryId?, off?, session?}`; 404 `not_found`; 400 `bad_input` (no such action id); 409 `{error: "closed", reason}`, `busy`, `off`, `confirm_required` `{warnings}`, `stale` `{next}`, `plan_missing`, `cwd_missing`; 503 `no_launcher`; 502 `launch_failed`; 403 `forbidden` |
 | POST | `/api/threads/<sid>/actions` | session | `{producer, actions}` -> `{ok}`; 400 `bad_input` with `details` |
@@ -654,6 +656,7 @@ When you don't answer a waiting decision in your usual time, the server doesn't 
 - Records: each follow-up writes a thread `followup` event `{itemId, why, guess, form, reason, tier}` (`tier` is `card` for a question, `session` for a final or a Review; Reviews: `data/board-followups.json`), and the follow-up summary keeps `{form, why, guess, reason}` on its summary event, so the item shows `followups` and why its card changed.
 - Cost: detection reads only stored events; a model runs only for a rewrite (a question's card, or the summary of a final's restatement), on the summary models.
 - Card rewrite (questions), recommendation: a rewritten question card shows the rewrite's recommendation only. The session's recommendation remains in the original text (`원문 보기`); `conflict` and `alternative` appear as described above. The original card keeps the session recommendation.
+- Switches: two switches turn parts of this section off. `rewrite` covers every follow-up (question cards, finals' restatements, Review requests) and `autoProceed` covers Review defaults proceeding (Board wake). Each comes from the organization's `policy.json` (`followup.rewrite`, `followup.autoProceed`, both `true` by default) unless a session overrides it for itself: from its terminal with `/followup` (`/followup` shows both; `/followup rewrite on|off|policy`, `/followup proceed on|off|policy`) or on the phone from the thread page's `설정` sheet; both write `POST /api/threads/<sid>/followup`. The overrides live in `data/followup-switches.json` and outlast restarts. With `rewrite` off, the sweep makes no follow-up for that session's questions, finals or Reviews and records nothing. With `autoProceed` off, `inbox revise --default` from that session is refused with 400 `auto_proceed_off` (the CLI prints `이 세션은 자율 진행이 꺼져 있습니다: 기본값 없이 답을 기다리세요` and exits 2), and turning it off withdraws the shown and promised times of that session's open Reviews, so no proceed line, `proceedAt` or `진행 시각입니다` remains; after it is turned on again a default counts only from its next display.
 
 ## Notifications
 Pushes follow the item kind and policy. A push is held for the hold time and cancelled when the item is closed or answered, or when activity arrived after it was created (you're at the terminal).
@@ -823,6 +826,8 @@ An organization of agent personas that takes the owner's instructions and does t
 | `nudge.vetoMin` | 60 | the window of a chief-only default-veto form, in minutes |
 | `nudge.laterMin` | 180 | minutes a "later" parks a decision |
 | `nudge.parkedDays` | 2 | days before a parked topic without a time comes back |
+| `followup.rewrite` | true | follow-ups rewrite and restate waiting decisions (Follow-ups); a session can override it |
+| `followup.autoProceed` | true | Review defaults proceed after the veto window (Board wake); a session can override it |
 | `voice.maxSentences` | 2 | sentences per turn |
 | `voice.maxQuestions` | 1 | questions per turn |
 | `voice.maxChars` | 280 | characters per turn; a longer read-back needs the screen |
