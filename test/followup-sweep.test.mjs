@@ -89,6 +89,29 @@ test("viewed question creates a card action and records it", (t) => {
 	assert.match(fs.readFileSync(f.log, "utf8"), /"source":"inbox"/);
 });
 
+test("rewrite off skips that session without a follow-up record", (t) => {
+	const f = fixture();
+	t.after(f.temp.cleanup);
+	const second = f.threads.createItem("session-b", {
+		kind: "question",
+		policy: "needs-you",
+		raw: { request: { askedAt: NOW - 50 * MINUTE, timeoutMs: 60 * MINUTE } },
+	}).item;
+	f.threads.markPushed(second.itemId, NOW - 50 * MINUTE);
+	f.threads.markRead("session-a", 99);
+	f.threads.markRead("session-b", 99);
+	f.setTime(NOW);
+	const sweep = createFollowupSweep({
+		home: f.temp.home, threads: f.threads, store: f.store, views: f.views, live: () => true,
+		loadPolicy: () => policy, nowMs: () => NOW, orgHomeDir: f.orgHomeDir,
+		switchLookup: (sid) => ({ rewrite: { on: sid !== "session-a" } }),
+	});
+	const actions = sweep.tick();
+	assert.deepEqual(actions.map((action) => action.session), ["session-b"]);
+	assert.deepEqual(itemOf(f).followups, []);
+	assert.equal(f.threads.getItem(second.itemId).followups.length, 1);
+});
+
 test("final ask skipped by another answer creates a session-only action", (t) => {
 	const f = fixture({ items: ["turn", "question"] });
 	t.after(f.temp.cleanup);

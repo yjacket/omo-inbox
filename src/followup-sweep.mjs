@@ -24,7 +24,7 @@ function readLines(file) {
 }
 
 export function createFollowupSweep({
-	home, threads, store, views, live = () => false, loadPolicy = () => DEFAULT_POLICY,
+	home, threads, store, views, live = () => false, loadPolicy = () => DEFAULT_POLICY, switchLookup = () => ({ rewrite: { on: true }, autoProceed: { on: true } }),
 	loadRoutine = () => null, nowMs = Date.now, orgHomeDir, lockWait = {},
 } = {}) {
 	const ownerHome = orgHomeDir ?? orgHome(process.env, undefined, home);
@@ -114,6 +114,7 @@ export function createFollowupSweep({
 		const latencyMin = latency();
 		const actions = [];
 		for (const target of targets()) {
+			if (!switchLookup(target.session, policy).rewrite.on) continue;
 			const pushedAt = atMs(target.pushedAt ?? target.createdAt);
 			if (!Number.isFinite(pushedAt)) continue;
 			const prior = target.kind === "board" ? (records.boards?.[target.id] ?? []) : (() => {

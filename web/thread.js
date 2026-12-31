@@ -1205,6 +1205,77 @@
 		(sheet.querySelector(".pri") || sheet.querySelector("button")).focus();
 	}
 
+	// ---------- 설정 (README "Switches") ----------
+
+	const SETTING_ROWS = [
+		{ key: "rewrite", label: "다시 정리" },
+		{ key: "autoProceed", label: "자율 진행" },
+	];
+	// The POST value of each segment: 공통 sends null, so the policy applies again.
+	const SETTING_POST = { policy: null, on: true, off: false };
+
+	function settingRow(row, value, pick) {
+		const choice = value.source === "policy" ? "policy" : value.on ? "on" : "off";
+		const common = typeof value.policy === "boolean" ? value.policy : value.source === "policy" ? value.on : null;
+		const policy = common === null ? "공통" : `공통(${common ? "켬" : "끔"})`;
+		const segments = [
+			["policy", policy],
+			["on", "켬"],
+			["off", "끔"],
+		].map(([name, text]) => {
+			const button = h("button", { type: "button", class: "seg", "data-setting": row.key, "data-value": name, "aria-pressed": choice === name ? "true" : "false" }, text);
+			button.addEventListener("click", () => pick(row.key, name));
+			return button;
+		});
+		return h("div", { class: "setting" }, h("span", { class: "setting-label" }, row.label), h("div", { class: "seg-row" }, ...segments));
+	}
+
+	async function openSettings() {
+		const dim = h("div", { class: "sheet-dim", "data-sheet": "dim" });
+		const rows = h("div", { class: "settings" });
+		const status = h("p", { class: "status", role: "status" });
+		const close = h("button", { type: "button", "data-sheet": "close" }, "닫기");
+		const sheet = h("div", { class: "sheet", role: "dialog", "aria-modal": "true", "aria-labelledby": "sheetTitle" }, h("h3", { id: "sheetTitle" }, "설정"), rows, status, h("div", { class: "sheet-row" }, close));
+		const returnFocus = document.activeElement;
+		const onKey = (event) => {
+			if (event.key === "Escape") dismiss();
+		};
+		const dismiss = () => closeSheet(dim, sheet, onKey, returnFocus);
+		dim.addEventListener("click", dismiss);
+		close.addEventListener("click", dismiss);
+		document.body.append(dim, sheet);
+		document.addEventListener("keydown", onKey);
+		close.focus();
+
+		const draw = (value) => rows.replaceChildren(...SETTING_ROWS.map((row) => settingRow(row, value[row.key], pick)));
+		const fail = (text, error) => {
+			console.error("thread: followup setting failed", error);
+			status.textContent = text;
+			status.classList.toggle("error", true);
+		};
+		// A failed POST keeps the rows as they were; a reply redraws both rows from the server's state.
+		const pick = async (key, choice) => {
+			status.textContent = "";
+			status.classList.toggle("error", false);
+			try {
+				const res = await postJson(`${apiThread}/followup`, { [key]: SETTING_POST[choice] });
+				const json = await readJson(res);
+				if (!res.ok) throw new Error(`HTTP ${res.status}`);
+				draw(json);
+			} catch (error) {
+				fail("바꾸지 못했습니다.", error);
+			}
+		};
+		try {
+			const res = await fetch(`${apiThread}/followup`);
+			const json = await readJson(res);
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			draw(json);
+		} catch (error) {
+			fail("설정을 불러오지 못했습니다.", error);
+		}
+	}
+
 	function reopenSession() {
 		setComposeStatus("세션을 여는 중입니다.", false);
 		return postJson(`${apiThread}/reopen`, {}).then(async (res) => {
@@ -1756,6 +1827,7 @@
 	});
 	showProgress(storedProgress());
 	document.getElementById("hideToggle").addEventListener("click", () => void toggleHidden());
+	document.getElementById("settingsToggle").addEventListener("click", () => void openSettings());
 	els.chat.addEventListener("click", onChatClick);
 	els.chat.addEventListener("input", onChatInput);
 	els.chat.addEventListener("change", onChatInput);

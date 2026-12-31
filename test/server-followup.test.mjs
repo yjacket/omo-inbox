@@ -494,3 +494,84 @@ test("asking a rewritten question card to be simpler keeps it a follow-up with n
 	assert.equal(item.summary.summary.body.includes("권장: A안"), false, item.summary.summary.body);
 	assert.equal(item.summary.summary.conflict, "A안은 원복이 어려워요");
 });
+
+test("follow-up API inherits policy and accepts only boolean or null overrides", async (t) => {
+	const ctx = await withServer(t);
+	const route = "/api/threads/s1/followup";
+	const get = async () => (await fetch(ctx.base + route)).json();
+	assert.deepEqual(await get(), {
+		rewrite: { on: true, source: "policy", policy: true },
+		autoProceed: { on: true, source: "policy", policy: true },
+	});
+	const saved = await post(ctx, route, { rewrite: false }, TAILNET);
+	assert.equal(saved.status, 200);
+	assert.deepEqual(saved.body.rewrite, { on: false, source: "session", policy: true });
+	const cleared = await post(ctx, route, { rewrite: null }, TAILNET);
+	assert.deepEqual(cleared.body.rewrite, { on: true, source: "policy", policy: true });
+	assert.equal((await post(ctx, route, { autoProceed: "off" }, TAILNET)).status, 400);
+	assert.equal((await post(ctx, route, { unknown: false }, TAILNET)).body.error, "bad_input");
+	const org = path.join(ctx.home, "org");
+	fs.mkdirSync(org, { recursive: true });
+	fs.writeFileSync(path.join(org, "policy.json"), JSON.stringify({ followup: { rewrite: false } }));
+	assert.deepEqual((await get()).rewrite, { on: false, source: "policy", policy: false });
+});
+
+test("auto-proceed off refuses a default before storing the Review revision", async (t) => {
+	const ctx = await withServer(t);
+	const id = await submitBoard(ctx, "proceed-off-revise");
+	await post(ctx, "/api/threads/s1/followup", { autoProceed: false }, TAILNET);
+	const refused = await post(ctx, `/api/p/${id}/revise`, {
+		srcDir: makeBoard(ctx, "proceed-off-revise-r2"),
+		default: "문구를 짧게 고치기",
+		kind: "plain",
+		session: "s1",
+	});
+	assert.equal(refused.status, 400);
+	assert.deepEqual(refused.body, { error: "auto_proceed_off" });
+	assert.equal((await (await fetch(`${ctx.base}/api/p/${id}`)).json()).summary.rev, 1);
+});
+
+test("turning auto-proceed off clears Review times until a new confirmation", async (t) => {
+	const ctx = await withServer(t);
+	const id = await submitBoard(ctx, "proceed-off-times");
+	const revised = await post(ctx, `/api/p/${id}/revise`, {
+		srcDir: makeBoard(ctx, "proceed-off-times-r2"),
+		default: "문구를 짧게 고치기",
+		kind: "plain",
+		session: "s1",
+	});
+	assert.equal(revised.status, 200);
+	const promised = ctx.pushes.find((entry) => entry.shown?.proposalId === id).shown.proceedAt;
+	const shown = await post(ctx, `/api/p/${id}/shown`, { rev: 2, source: "display", proceedAt: promised }, TAILNET);
+	assert.equal(shown.body.proceedAt, promised);
+	const off = await post(ctx, "/api/threads/s1/followup", { autoProceed: false }, TAILNET);
+	assert.deepEqual(off.body.autoProceed, { on: false, source: "session", policy: true });
+	const viewedOff = await post(ctx, `/api/p/${id}/viewed`, { rev: 2 }, TAILNET);
+	assert.equal(viewedOff.body.proceedAt, null);
+	assert.equal(viewedOff.body.offer, null);
+	const hereOff = await (await fetch(`${ctx.base}/api/here?cwd=${encodeURIComponent(ctx.home)}&session=s1`)).json();
+	assert.equal(hereOff.waiting.find((entry) => entry.id === id)?.proceedAt, null);
+	await post(ctx, "/api/threads/s1/followup", { autoProceed: true }, TAILNET);
+	const viewedOn = await post(ctx, `/api/p/${id}/viewed`, { rev: 2 }, TAILNET);
+	assert.equal(viewedOn.body.proceedAt, null);
+	assert.ok(viewedOn.body.offer);
+	const confirmed = await post(ctx, `/api/p/${id}/shown`, { rev: 2, source: "page", proceedAt: viewedOn.body.offer }, TAILNET);
+	assert.equal(confirmed.body.proceedAt, viewedOn.body.offer);
+});
+
+test("a revise without --session still follows the Review owner's autoProceed switch", async (t) => {
+	const ctx = await withServer(t);
+	const id = await submitBoard(ctx, "switch-owner");
+	assert.equal((await post(ctx, "/api/threads/s1/followup", { autoProceed: false }, TAILNET)).status, 200);
+	const refused = await post(ctx, `/api/p/${id}/revise`, { srcDir: path.join(ctx.home, "switch-owner"), default: "문구를 짧게 고치기", kind: "plain" });
+	assert.deepEqual([refused.status, refused.body.error], [400, "auto_proceed_off"]);
+});
+
+test("the session itself can set its switches from the machine, as the /followup command does", async (t) => {
+	const ctx = await withServer(t);
+	const set = await post(ctx, "/api/threads/s1/followup", { rewrite: false });
+	assert.equal(set.status, 200);
+	assert.deepEqual(set.body.rewrite, { on: false, source: "session", policy: true });
+	const read = await (await fetch(`${ctx.base}/api/threads/s1/followup`)).json();
+	assert.deepEqual(read, { rewrite: { on: false, source: "session", policy: true }, autoProceed: { on: true, source: "policy", policy: true } });
+});

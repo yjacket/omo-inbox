@@ -459,7 +459,7 @@ Server on `127.0.0.1:4387`. All POSTs need `content-type: application/json` and 
 | POST | `/api/threads/<sid>/deferred` | session | `{text}` -> `{ok, deferId}`; 400 `bad_input` |
 | POST | `/api/deferred/<deferId>/done` | feedback | `{by?}` (`owner`, the default, or `session`) -> `{ok}`, also for one already closed; 400 `bad_input` for another `by`; 404 `not_found` |
 | POST | `/api/threads/<sid>/hide` | feedback | `{hidden: boolean}` -> `{ok, hidden}`; 400 `bad_input`; 404 `not_found` |
-| GET | `/api/threads/<sid>/followup` | read | `{rewrite, autoProceed}`, each `{on: boolean, source: "session"\|"policy"}` (see Follow-ups, Switches) |
+| GET | `/api/threads/<sid>/followup` | read | `{rewrite, autoProceed}`, each `{on: boolean, source: "session"\|"policy", policy: boolean}` (`policy` is the organization's value) (see Follow-ups, Switches) |
 | POST | `/api/threads/<sid>/followup` | feedback or session | `{rewrite?, autoProceed?}`, each `true`, `false` or `null` (back to the policy) -> the same shape as GET; 400 `bad_input` |
 | POST | `/api/threads/<sid>/reopen` | reopen | `{}` -> `{ok, via: "orca"\|"wt"\|"sink", already?}`; 409 `{error: "live"\|"cwd_missing"\|"no_session"}`; 503 `no_launcher`; 502 `launch_failed`; 404 `not_found`; 400 for the `_notices` thread |
 | POST | `/api/items/<itemId>/action` | reopen | `{action, confirm?}` -> `{ok, via: "message"\|"session"\|"offline"\|"orca"\|"wt"\|"sink", deliveryId?, off?, session?}`; 404 `not_found`; 400 `bad_input` (no such action id); 409 `{error: "closed", reason}`, `busy`, `off`, `confirm_required` `{warnings}`, `stale` `{next}`, `plan_missing`, `cwd_missing`; 503 `no_launcher`; 502 `launch_failed`; 403 `forbidden` |

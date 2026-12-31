@@ -26,6 +26,7 @@ import { probeFacts } from "./facts.mjs";
 import { buildBrief } from "./brief.mjs";
 import { holdStart, markBound, pidAlive, releaseStart, startingServer } from "./launch.mjs";
 import { createViews } from "./views.mjs";
+import { createFollowupSwitches } from "./followup-switches.mjs";
 import { contract } from "./followup.mjs";
 import { createFollowupSweep } from "./followup-sweep.mjs";
 import { orgHome, orgPaths } from "./org/paths.mjs";
@@ -371,6 +372,7 @@ export function createServer({
 	const cacheLeadMinutes = Number.isFinite(cfg.cacheLeadMinutes) && cfg.cacheLeadMinutes >= 0 ? cfg.cacheLeadMinutes : CACHE_LEAD_MINUTES;
 	const threads = createThreads({ home, now, isLive: (sid) => isLive(sid), isRecent: (sid) => isRecent(sid) });
 	const views = createViews({ file: path.join(dir.data, "views.json"), now });
+	const followupSwitches = createFollowupSwitches({ file: path.join(dir.data, "followup-switches.json") });
 	const scheduler = createScheduler({ now: nowMs, setTimer, clearTimer, log: (line) => appendLog(dir.logs, line) });
 	const stall = createStallWatch({ setTimer, clearTimer, now: nowMs, stallMs: stallMsFrom(cfg, process.env), onFire: (sid, key) => stallFire(sid, key) });
 	// itemId -> when the model summary was asked for; itemIds whose push is parked until it arrives.
@@ -526,6 +528,7 @@ export function createServer({
 		views,
 		live: isLive,
 		loadPolicy: () => loadPolicy(readJson(orgFiles.policy, {})),
+		switchLookup: (sid, policy) => followupSwitches.effective(sid, policy),
 		loadRoutine: () => usableRecord(orgFiles.routine, usableRoutine),
 		nowMs,
 		orgHomeDir: orgDir,
@@ -1143,6 +1146,25 @@ export function createServer({
 	}
 
 	async function handleThreadPost(res, req, sid, action, body, access) {
+		if (action === "followup") {
+			if (!hasAccess(access, "feedback") && !hasAccess(access, "session")) return sendJson(res, 403, { error: "forbidden" });
+			const keys = Object.keys(body);
+			if (keys.some((key) => !["rewrite", "autoProceed"].includes(key)) ||
+				keys.some((key) => body[key] !== true && body[key] !== false && body[key] !== null)) {
+				return sendJson(res, 400, { error: "bad_input" });
+			}
+			const before = followupSwitches.effective(sid, loadPolicy(readJson(orgFiles.policy, {})));
+			followupSwitches.set(sid, body);
+			const after = followupSwitches.effective(sid, loadPolicy(readJson(orgFiles.policy, {})));
+			if (before.autoProceed.on && !after.autoProceed.on) {
+				for (const board of store.waitingOnOwner()) {
+					if (board.owner !== sid) continue;
+					views.clearShown(board.id);
+					views.clearPromised(board.id);
+				}
+			}
+			return sendJson(res, 200, after);
+		}
 		if (action === "deferred") {
 			if (!guard(res, access, "session")) return;
 			const { deferId } = threads.defer(sid, body.text);
@@ -1561,6 +1583,12 @@ export function createServer({
 				if (actionable && actionable.itemId !== openFinal?.itemId && staleNext(actionable)) track(refreshNext(sid, actionable.itemId));
 				return sendJson(res, 200, { thread: threadView(data.thread), items: liteRequests(data.items.map((item) => itemView(item, true))), events: data.events.map(eventView) });
 			}
+			if (parts[2] === "threads" && parts.length === 5 && parts[4] === "followup") {
+				if (!guard(res, access, "read")) return;
+				const sid = decodeOnce(parts[3]);
+				const policy = loadPolicy(readJson(orgFiles.policy, {}));
+				return sendJson(res, 200, followupSwitches.effective(sid, policy));
+			}
 			if (parts[2] === "threads" && parts.length === 6 && parts[4] === "episodes") {
 				if (!guard(res, access, "read")) return;
 				const sid = decodeOnce(parts[3]);
@@ -1695,7 +1723,8 @@ export function createServer({
 		});
 		const waiting = session ? store.waitingFor(session).map((item) => {
 			const shown = views.shown(item.id);
-			const proceedAt = shown && shown.rev === item.defaultRev ? shown.proceedAt : null;
+			const enabled = followupSwitches.effective(session, loadPolicy(readJson(orgFiles.policy, {}))).autoProceed.on;
+			const proceedAt = enabled && shown && shown.rev === item.defaultRev ? shown.proceedAt : null;
 			const { defaultKind, defaultRev, ...visible } = item;
 			return { ...visible, defaultText: item.defaultText ?? null, proceedAt };
 		}) : [];
@@ -1833,8 +1862,9 @@ export function createServer({
 				// A view never marks a default shown: the page confirms through /shown after it drew the line (README "Board wake").
 				const rev = store.get(id).summary.rev;
 				const known = shownDefault ? views.shown(id) : null;
-				const proceedAt = known && known.rev === rev ? known.proceedAt : null;
-				const offer = shownDefault && !proceedAt && body.rev === rev ? laterIso(proceedAtFor(nowMs(), "page"), views.promised(id, rev)) : null;
+				const enabled = store.get(id).summary.owner == null || followupSwitches.effective(store.get(id).summary.owner, loadPolicy(readJson(orgFiles.policy, {}))).autoProceed.on;
+				const proceedAt = enabled && known && known.rev === rev ? known.proceedAt : null;
+				const offer = enabled && shownDefault && !proceedAt && body.rev === rev ? laterIso(proceedAtFor(nowMs(), "page"), views.promised(id, rev)) : null;
 				return sendJson(res, 200, { ok: true, proceedAt, offer });
 			}
 			if (action === "shown") {
@@ -1842,6 +1872,10 @@ export function createServer({
 				if (!Number.isInteger(body.rev) || body.rev < 1) return sendJson(res, 400, { error: "bad_input" });
 				const data = store.get(id);
 				if (!proposalDefault(id) || data.summary.rev !== body.rev) return sendJson(res, 400, { error: "bad_input" });
+				if (data.summary.owner != null && !followupSwitches.effective(data.summary.owner, loadPolicy(readJson(orgFiles.policy, {}))).autoProceed.on) {
+					views.clearShown(id);
+					return sendJson(res, 200, { ok: true, proceedAt: null });
+				}
 				const source = body.source === "page" ? "page" : "display";
 				const at = nowMs();
 				// Never earlier than the time the owner was shown: the line the page drew, or the time the notification promised.
@@ -1925,6 +1959,11 @@ export function createServer({
 		const validated = validateBoard(body.srcDir);
 		if (!validated.ok) return sendJson(res, 400, { error: "invalid_board", details: validated.errors });
 		const defaultText = typeof body.default === "string" ? body.default.trim() : "";
+		// The Review's own session decides: the one that submitted it, else the one revising it.
+		const ownerSession = store.get(id).summary.owner ?? body.session ?? null;
+		if (defaultText && ownerSession && !followupSwitches.effective(ownerSession, loadPolicy(readJson(orgFiles.policy, {}))).autoProceed.on) {
+			return sendJson(res, 400, { error: "auto_proceed_off" });
+		}
 		const shownTitle = store.get(id).summary.title;
 		if (defaultText && !autonomyAllowed({ kind: body.kind, text: `${defaultText} ${shownTitle} ${validated.board.title} ${body.note ?? ""}` }, loadPolicy(readJson(orgFiles.policy, {})))) {
 			return sendJson(res, 400, { error: "owner_only" });

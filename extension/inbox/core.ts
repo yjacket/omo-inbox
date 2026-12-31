@@ -49,6 +49,11 @@ const WAKE_EVENT = "wake_source_state";
 const HOLD_EVENT = "continuation_hold_state";
 const ANSWER_WINDOW_DEFAULT_MIN = 30;
 
+function formatFollowupSwitches(body) {
+	const label = (entry) => `${entry?.on ? "켬" : "끔"}(${entry?.source === "policy" ? "공통" : "이 세션"})`;
+	return `다시 정리: ${label(body?.rewrite)} · 자율 진행: ${label(body?.autoProceed)}`;
+}
+
 export function createInbox(pi, deps = {}) {
 	const env = deps.env ?? process.env;
 	// An organization session opened in Orca quits where `omo -p` would (see askToQuit) and reports its outcome.
@@ -979,6 +984,43 @@ export function createInbox(pi, deps = {}) {
 				const child = spawnImpl(await resolveNode(), [executable, ...cliArgs], { detached: true, stdio: "ignore", windowsHide: true, cwd: home, env });
 				child?.unref?.();
 				commandCtx?.ui?.notify?.(`omo-inbox ${action}을(를) 시작했습니다.`, "info");
+			},
+		});
+		pi?.registerCommand?.("followup", {
+			handler: async (args, commandCtx) => {
+				if (commandCtx?.sessionManager?.getParentSessionId?.()) {
+					commandCtx?.ui?.notify?.("이 세션은 inbox에 올라가지 않습니다", "info");
+					return;
+				}
+				const parts = String(args ?? "").trim().split(/\s+/).filter(Boolean);
+				const usage = "사용법: /followup [rewrite|proceed] [on|off|policy]";
+				if (parts.length === 0) {
+					try {
+						const response = await doFetch(`${await baseUrl()}/api/threads/${encodeURIComponent(sessionId)}/followup`, {
+							headers: { accept: "application/json" },
+							signal: abortAfter(FETCH_TIMEOUT_MS),
+						});
+						if (!response?.ok) throw new Error(`GET followup: ${response.status}`);
+						const body = await response.json();
+						commandCtx?.ui?.notify?.(formatFollowupSwitches(body), "info");
+					} catch {
+						commandCtx?.ui?.notify?.("inbox 서버에 연결하지 못했습니다", "warning");
+					}
+					return;
+				}
+				if (parts.length !== 2 || !["rewrite", "proceed"].includes(parts[0]) || !["on", "off", "policy"].includes(parts[1])) {
+					commandCtx?.ui?.notify?.(usage, "info");
+					return;
+				}
+				const key = parts[0] === "rewrite" ? "rewrite" : "autoProceed";
+				const value = parts[1] === "policy" ? null : parts[1] === "on";
+				try {
+					const body = await postJson(`/api/threads/${encodeURIComponent(sessionId)}/followup`, { [key]: value });
+					if (body?.ok === false) throw new Error(`POST followup: ${body.status}`);
+					commandCtx?.ui?.notify?.(formatFollowupSwitches(body), "info");
+				} catch {
+					commandCtx?.ui?.notify?.("inbox 서버에 연결하지 못했습니다", "warning");
+				}
 			},
 		});
 		pi?.on?.("tool_execution_end", onToolExecutionEnd);

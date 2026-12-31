@@ -24,6 +24,7 @@ export const DEFAULT_POLICY = {
 		parkedDays: 2,
 		quiet: "auto",
 	},
+	followup: { rewrite: true, autoProceed: true },
 	voice: {
 		maxSentences: 2,
 		maxQuestions: 1,

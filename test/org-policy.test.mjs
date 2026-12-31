@@ -43,6 +43,7 @@ test("budget_change is the owner's but not a tap", () => {
 });
 
 test("loadPolicy fills missing keys from the defaults", () => {
+	assert.deepEqual(DEFAULT_POLICY.followup, { rewrite: true, autoProceed: true });
 	assert.deepEqual(loadPolicy({}), DEFAULT_POLICY);
 	assert.deepEqual(loadPolicy(() => ({})), DEFAULT_POLICY);
 	const partial = loadPolicy(() => ({ nudge: { minGapMin: 60 }, voice: { allowed: [] } }));

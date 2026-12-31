@@ -459,7 +459,7 @@ git은 정의 파일(`registry.json`, `policy.json`, `voice.md`, 모든 `AGENTS.
 | POST | `/api/threads/<sid>/deferred` | session | `{text}` -> `{ok, deferId}`. 400 `bad_input` |
 | POST | `/api/deferred/<deferId>/done` | feedback | `{by?}`(`owner` 가 기본, 또는 `session`) -> `{ok}`, 이미 닫힌 것도 같음. 다른 `by` 는 400 `bad_input`, 404 `not_found` |
 | POST | `/api/threads/<sid>/hide` | feedback | `{hidden: boolean}` -> `{ok, hidden}`. 400 `bad_input`, 404 `not_found` |
-| GET | `/api/threads/<sid>/followup` | read | `{rewrite, autoProceed}`, 각각 `{on: boolean, source: "session"\|"policy"}`(다시 정리의 스위치 참고) |
+| GET | `/api/threads/<sid>/followup` | read | `{rewrite, autoProceed}`, 각각 `{on: boolean, source: "session"\|"policy", policy: boolean}`(`policy` 는 조직 정책의 값, 다시 정리의 스위치 참고) |
 | POST | `/api/threads/<sid>/followup` | feedback 또는 session | `{rewrite?, autoProceed?}`, 각각 `true`, `false`, `null`(정책으로 되돌림) -> GET과 같은 모양. 400 `bad_input` |
 | POST | `/api/threads/<sid>/reopen` | reopen | `{}` -> `{ok, via: "orca"\|"wt"\|"sink", already?}`. 409 `{error: "live"\|"cwd_missing"\|"no_session"}`, 503 `no_launcher`, 502 `launch_failed`, 404 `not_found`, `_notices` 대화는 400 |
 | POST | `/api/items/<itemId>/action` | reopen | `{action, confirm?}` -> `{ok, via: "message"\|"session"\|"offline"\|"orca"\|"wt"\|"sink", deliveryId?, off?, session?}`. 404 `not_found`, 400 `bad_input`(없는 행동 id), 409 `{error: "closed", reason}`, `busy`, `off`, `confirm_required` `{warnings}`, `stale` `{next}`, `plan_missing`, `cwd_missing`, 503 `no_launcher`, 502 `launch_failed`, 403 `forbidden` |

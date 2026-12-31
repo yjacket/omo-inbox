@@ -163,3 +163,16 @@ test("a promised proceed time is kept per revision and read only for that revisi
 	assert.equal(views.promised("p1", 1), null);
 	assert.equal(views.promised("p2", 2), null);
 });
+
+test("shown and promised proceed times can be cleared independently", (t) => {
+	const tmp = makeTmpHome("views-clear-");
+	t.after(tmp.cleanup);
+	const views = createViews({ file: path.join(tmp.home, "data", "views.json") });
+	views.markShown("p1", 2, T1.toISOString(), "page", T2.toISOString());
+	views.markPromised("p1", 2, T2.toISOString());
+	views.clearShown("p1");
+	assert.equal(views.shown("p1"), null);
+	assert.equal(views.promised("p1", 2), T2.toISOString());
+	views.clearPromised("p1");
+	assert.equal(views.promised("p1", 2), null);
+});

@@ -62,6 +62,18 @@ export function createViews({ file, now = () => new Date() } = {}) {
 			const known = load().promised[proposalId];
 			return known && known.rev === rev ? known.proceedAt : null;
 		},
+		clearShown(proposalId) {
+			const data = load();
+			if (!(proposalId in data.shown)) return;
+			delete data.shown[proposalId];
+			save(data);
+		},
+		clearPromised(proposalId) {
+			const data = load();
+			if (!(proposalId in data.promised)) return;
+			delete data.promised[proposalId];
+			save(data);
+		},
 		shownAt(proposalId, rev) {
 			const known = load().shown[proposalId];
 			return known && known.rev === rev ? known.at : null;

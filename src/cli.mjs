@@ -229,6 +229,10 @@ async function cmdRevise(rest, json) {
 		err("이 결정은 오너만 정합니다: 기본값 없이 답을 기다리세요");
 		return 2;
 	}
+	if (res.status === 400 && res.json && res.json.error === "auto_proceed_off") {
+		err("이 세션은 자율 진행이 꺼져 있습니다: 기본값 없이 답을 기다리세요");
+		return 2;
+	}
 	return mapError(res);
 }
 
