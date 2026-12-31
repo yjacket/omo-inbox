@@ -19,7 +19,7 @@ const CLI = `node "${String(process.argv[1] ?? "inbox.mjs").replace(/\\/g, "/")}
 const USAGE = [
 	`usage: ${CLI} <command> [--json]`,
 	"  submit <boardDir> [--title t] [--note n] [--new] [--session id] [--session-file path]",
-	"  revise <id> <boardDir> [--note n] [--session id] [--session-file path]",
+	"  revise <id> <boardDir> [--note n] [--default text --kind k] [--session id] [--session-file path]",
 	"  reply <id> <text...> | --file <path> | - [--session id] [--session-file path]",
 	"  close <id> <summary...> [--session id] [--session-file path]",
 	"  show <id>",
@@ -40,7 +40,7 @@ const USAGE = [
 ].join("\n");
 
 const VALUE_FLAGS = new Set([
-	"title", "note", "file", "timeout", "product", "feature", "status", "session", "session-file",
+	"title", "note", "default", "kind", "file", "timeout", "product", "feature", "status", "session", "session-file",
 	"producer", "key", "body", "urgency", "expires",
 ]);
 
@@ -195,6 +195,10 @@ async function cmdRevise(rest, json) {
 		err(`usage: ${CLI} revise <id> <boardDir>`);
 		return 1;
 	}
+	if (flags.has("default") !== flags.has("kind")) {
+		err(`usage: ${CLI} revise <id> <boardDir> --default text --kind k`);
+		return 1;
+	}
 	const env = process.env;
 	const session = sessionOf(env, flags);
 	const ensured = await ensureOk(env);
@@ -202,7 +206,8 @@ async function cmdRevise(rest, json) {
 	const res = await call(
 		"POST",
 		`/api/p/${encodeURIComponent(id)}/revise`,
-		{ srcDir: path.resolve(boardDir), note: flags.get("note") ?? null, session },
+		{ srcDir: path.resolve(boardDir), note: flags.get("note") ?? null, session,
+			...(flags.has("default") ? { default: needed(flags, "default"), kind: needed(flags, "kind") } : {}) },
 		env,
 	);
 	if (res.status === 200) {
@@ -218,6 +223,14 @@ async function cmdRevise(rest, json) {
 	}
 	if (res.status === 400 && res.json && res.json.error === "invalid_board") {
 		for (const detail of res.json.details || []) err(detail);
+		return 2;
+	}
+	if (res.status === 400 && res.json && res.json.error === "owner_only") {
+		err("이 결정은 오너만 정합니다: 기본값 없이 답을 기다리세요");
+		return 2;
+	}
+	if (res.status === 400 && res.json && res.json.error === "auto_proceed_off") {
+		err("이 세션은 자율 진행이 꺼져 있습니다: 기본값 없이 답을 기다리세요");
 		return 2;
 	}
 	return mapError(res);

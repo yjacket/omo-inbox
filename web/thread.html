@@ -198,6 +198,16 @@
 		.sheet-row { display: flex; gap: 8px; }
 		.sheet-row button { flex: 1; min-height: 44px; border-radius: var(--r-ctl); border: 1px solid var(--line); background: var(--wash-1); color: var(--ink); font: inherit; }
 		.sheet-row .pri { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+		/* the 설정 sheet: a label over a 3-way segmented control, the pressed segment in the accent */
+		.settings { display: grid; gap: var(--s3); margin: 0 0 var(--s2); }
+		.setting { display: grid; gap: var(--s1); }
+		.setting-label { font-weight: 600; }
+		.seg-row { display: flex; }
+		.seg { flex: 1; min-height: 36px; font: inherit; color: var(--ink-3); background: transparent; border: 1px solid var(--line); }
+		.seg:first-child { border-radius: var(--r-ctl) 0 0 var(--r-ctl); }
+		.seg:last-child { border-radius: 0 var(--r-ctl) var(--r-ctl) 0; }
+		.seg + .seg { margin-left: -1px; }
+		.seg[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
 		/* the close sheet's warnings and the new-session sheet's 폴더 · / 첫 메시지 · facts, spaced like the sheet's paragraph */
 		.sheet ul { margin: 0 0 14px; padding-left: var(--s5); color: var(--ink-2); }
 		.sheet .facts { display: grid; gap: var(--s1); margin: 0 0 14px; color: var(--ink-2); overflow-wrap: anywhere; }
@@ -353,7 +363,10 @@
 		.kind[data-kind="done"] { background: rgb(var(--ok-rgb) / 0.14); color: var(--ok); }
 		.head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin-bottom: var(--s1); }
 		.headline { margin: 0; font-size: var(--fs-row); font-weight: 700; line-height: 1.35; }
-		.context, .noanswer, .hint { margin: var(--s1) 0 0; font-size: var(--fs-cap); color: var(--ink-2); }
+		/* the card's muted lines; a follow-up rewrite adds .reason (why the card changed), .conflict (주의) and .alternative (대안) */
+		.reason, .context, .conflict, .alternative, .noanswer, .hint { margin: var(--s1) 0 0; font-size: var(--fs-cap); color: var(--ink-2); }
+		/* .reason sits above the headline, so its gap is below it */
+		.reason { margin: 0 0 var(--s1); }
 		.noanswer, .hint { color: var(--ink-3); }
 		.body { margin: var(--s2) 0 0; white-space: pre-wrap; }
 		.ask { margin: var(--s2) 0 0; font-weight: 600; }
@@ -606,6 +619,7 @@
 				<div class="chips" id="chips"></div>
 				<button type="button" class="toggle" id="hideToggle" aria-pressed="false">숨기기</button>
 				<button type="button" class="toggle" id="progressToggle" aria-pressed="true">과정 보기</button>
+				<button type="button" class="toggle" id="settingsToggle">설정</button>
 			</div>
 		</div>
 	</header>

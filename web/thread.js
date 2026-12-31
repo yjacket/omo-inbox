@@ -346,6 +346,12 @@
 		return wrap && wrap.summary && typeof wrap.summary === "object" ? wrap.summary : null;
 	}
 
+	// {form, why, guess, reason} kept beside the item's summary when that summary is a follow-up rewrite (README "Follow-ups"), else null.
+	function followupOf(item) {
+		const wrap = item.summary;
+		return wrap && wrap.followup && typeof wrap.followup === "object" ? wrap.followup : null;
+	}
+
 	function questionsOf(item) {
 		const list = item.raw && item.raw.request && Array.isArray(item.raw.request.questions) ? item.raw.request.questions : [];
 		return list.filter((q) => q && typeof q === "object");
@@ -469,6 +475,7 @@
 	// ★권장: a summary option marked rec whose label is one of the raw options, else the first raw option
 	// whose label or description carries a marker (the same rule as src/summary.mjs recommendedOption).
 	function recommendedOf(item, question) {
+		if (followupOf(item)) return null;
 		const options = optionsOf(question);
 		const summary = summaryOf(item);
 		const fromSummary = (summary && Array.isArray(summary.options) ? summary.options : []).find(
@@ -566,21 +573,27 @@
 
 	function optionNode(item, question, option, rec, live, chosen) {
 		const qid = String(question.id ?? "");
-		const label = optionLabel(option);
-		const isRec = rec !== null && rec.label === label;
-		const why = isRec && rec.why ? rec.why : option.description || null;
+		const rawLabel = optionLabel(option);
+		// A rewritten card shows one recommendation, its own: the session's markers leave the labels and descriptions.
+		const rewritten = Boolean(followupOf(item));
+		// Only a marker set off by brackets or a separator is a marker: 추천순 or a lone 추천 is the option itself.
+		const label = rewritten ? rawLabel.replace(/\s*(?:[\[(（【<]\s*(?:권장|추천|recommended)\s*[\])）】>]|\s[-–—·:]\s*(?:권장|추천|recommended)(?=$|[\s.,;]))\s*/gi, " ").replace(/\s+/g, " ").trim() || rawLabel : rawLabel;
+		const isRec = rec !== null && rec.label === rawLabel;
+		const description = option.description && !(rewritten && REC_MARKERS.some((marker) => String(option.description).toLowerCase().includes(marker.toLowerCase()))) ? option.description : null;
+		const why = isRec && rec.why ? rec.why : description;
 		const star = isRec ? h("span", { class: "star" }, "★권장") : null;
 		const text = h("span", { class: "label" }, label);
 		const whyNode = why ? h("span", { class: "why" }, why) : null;
+		const marked = isRec && !rewritten;
 		if (question.multiSelect === true) {
-			const input = h("input", { type: "checkbox", "data-qid": qid, "data-label": label, "data-key": `check:${qid}:${label}`, disabled: !live || null });
+			const input = h("input", { type: "checkbox", "data-qid": qid, "data-label": rawLabel, "data-key": `check:${qid}:${rawLabel}`, disabled: !live || null });
 			input.checked = chosen;
-			return h("label", { class: `opt check${isRec ? " rec" : ""}` }, input, star, text, whyNode);
+			return h("label", { class: `opt check${marked ? " rec" : ""}` }, input, marked ? star : null, text, whyNode);
 		}
 		return h(
 			"button",
-			{ type: "button", class: `opt${isRec ? " rec" : ""}`, "data-action": "pick", "data-qid": qid, "data-label": label, "aria-pressed": chosen ? "true" : "false", disabled: !live || null },
-			star,
+			{ type: "button", class: `opt${marked ? " rec" : ""}`, "data-action": "pick", "data-qid": qid, "data-label": rawLabel, "aria-pressed": chosen ? "true" : "false", disabled: !live || null },
+			marked ? star : null,
 			text,
 			whyNode,
 		);
@@ -712,8 +725,14 @@
 		const head = headline.replace(/…$/, "");
 		if (head && body.startsWith(head)) body = body.slice(head.length).replace(/^[\s.!?。]+/, "");
 		const showBody = body && body !== headline && !(questionText && questionText.includes(body.replace(/…$/, "")));
+		// A follow-up rewrite: why the card changed goes above the headline; the preference its recommendation breaks (주의) and
+		// the option that keeps it (대안) go under the body. A rewritten question shows its ask, where its recommendation is.
+		const followup = followupOf(item);
 		const askText = summary && summary.ask ? String(summary.ask) : "";
-		const ask = askText && item.kind !== "question" && item.kind !== "permission" && askText !== headline && !body.includes(askText) ? askText : "";
+		const ask = askText && (followup || (item.kind !== "question" && item.kind !== "permission")) && askText !== headline && !body.includes(askText) ? askText : "";
+		const reason = followup && followup.reason ? String(followup.reason) : "";
+		const conflict = summary && summary.conflict ? String(summary.conflict) : "";
+		const alternative = summary && summary.alternative ? String(summary.alternative) : "";
 		const listening = ui.listening === itemId;
 		// The heuristic strings already read "...답이 없으면..."; only a model's bare consequence gets the label.
 		const noAnswer = summary && summary.ifNoAnswer ? String(summary.ifNoAnswer) : "";
@@ -758,9 +777,12 @@
 			"div",
 			{ class: "bubble" },
 			h("div", { class: "head" }, kindChip(item)),
+			reason ? h("p", { class: "reason" }, reason) : null,
 			termField(headline, "headline"),
 			summary && summary.context ? termField(summary.context, "context", "하던 일 · ") : null,
 			showBody ? termField(body, "body") : null,
+			conflict ? h("p", { class: "conflict" }, `주의: ${conflict}`) : null,
+			alternative ? h("p", { class: "alternative" }, `대안: ${alternative}`) : null,
 			ask ? termField(ask, "ask") : null,
 			nextLine ? h("p", { class: "next" }, nextLine) : null,
 			popover ? h("div", { class: "term-pop", id: popId }, h("b", null, String(popover.term)), h("span", null, String(popover.meaning || ""))) : null,
@@ -1181,6 +1203,77 @@
 		document.body.append(dim, sheet);
 		document.addEventListener("keydown", onKey);
 		(sheet.querySelector(".pri") || sheet.querySelector("button")).focus();
+	}
+
+	// ---------- 설정 (README "Switches") ----------
+
+	const SETTING_ROWS = [
+		{ key: "rewrite", label: "다시 정리" },
+		{ key: "autoProceed", label: "자율 진행" },
+	];
+	// The POST value of each segment: 공통 sends null, so the policy applies again.
+	const SETTING_POST = { policy: null, on: true, off: false };
+
+	function settingRow(row, value, pick) {
+		const choice = value.source === "policy" ? "policy" : value.on ? "on" : "off";
+		const common = typeof value.policy === "boolean" ? value.policy : value.source === "policy" ? value.on : null;
+		const policy = common === null ? "공통" : `공통(${common ? "켬" : "끔"})`;
+		const segments = [
+			["policy", policy],
+			["on", "켬"],
+			["off", "끔"],
+		].map(([name, text]) => {
+			const button = h("button", { type: "button", class: "seg", "data-setting": row.key, "data-value": name, "aria-pressed": choice === name ? "true" : "false" }, text);
+			button.addEventListener("click", () => pick(row.key, name));
+			return button;
+		});
+		return h("div", { class: "setting" }, h("span", { class: "setting-label" }, row.label), h("div", { class: "seg-row" }, ...segments));
+	}
+
+	async function openSettings() {
+		const dim = h("div", { class: "sheet-dim", "data-sheet": "dim" });
+		const rows = h("div", { class: "settings" });
+		const status = h("p", { class: "status", role: "status" });
+		const close = h("button", { type: "button", "data-sheet": "close" }, "닫기");
+		const sheet = h("div", { class: "sheet", role: "dialog", "aria-modal": "true", "aria-labelledby": "sheetTitle" }, h("h3", { id: "sheetTitle" }, "설정"), rows, status, h("div", { class: "sheet-row" }, close));
+		const returnFocus = document.activeElement;
+		const onKey = (event) => {
+			if (event.key === "Escape") dismiss();
+		};
+		const dismiss = () => closeSheet(dim, sheet, onKey, returnFocus);
+		dim.addEventListener("click", dismiss);
+		close.addEventListener("click", dismiss);
+		document.body.append(dim, sheet);
+		document.addEventListener("keydown", onKey);
+		close.focus();
+
+		const draw = (value) => rows.replaceChildren(...SETTING_ROWS.map((row) => settingRow(row, value[row.key], pick)));
+		const fail = (text, error) => {
+			console.error("thread: followup setting failed", error);
+			status.textContent = text;
+			status.classList.toggle("error", true);
+		};
+		// A failed POST keeps the rows as they were; a reply redraws both rows from the server's state.
+		const pick = async (key, choice) => {
+			status.textContent = "";
+			status.classList.toggle("error", false);
+			try {
+				const res = await postJson(`${apiThread}/followup`, { [key]: SETTING_POST[choice] });
+				const json = await readJson(res);
+				if (!res.ok) throw new Error(`HTTP ${res.status}`);
+				draw(json);
+			} catch (error) {
+				fail("바꾸지 못했습니다.", error);
+			}
+		};
+		try {
+			const res = await fetch(`${apiThread}/followup`);
+			const json = await readJson(res);
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			draw(json);
+		} catch (error) {
+			fail("설정을 불러오지 못했습니다.", error);
+		}
 	}
 
 	function reopenSession() {
@@ -1734,6 +1827,7 @@
 	});
 	showProgress(storedProgress());
 	document.getElementById("hideToggle").addEventListener("click", () => void toggleHidden());
+	document.getElementById("settingsToggle").addEventListener("click", () => void openSettings());
 	els.chat.addEventListener("click", onChatClick);
 	els.chat.addEventListener("input", onChatInput);
 	els.chat.addEventListener("change", onChatInput);

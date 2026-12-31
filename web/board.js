@@ -51,6 +51,7 @@
 	const $ = (id) => document.getElementById(id);
 	const el = {
 		title: $("title"),
+		followupReason: $("followupReason"),
 		threadLink: $("threadLink"),
 		chips: $("chips"),
 		lead: $("lead"),
@@ -107,6 +108,10 @@
 		vNote: $("vNote"),
 		vDel: $("vDel"),
 	};
+	el.defaultLine = document.createElement("p");
+	el.defaultLine.className = "lead";
+	el.defaultLine.hidden = true;
+	el.lead.after(el.defaultLine);
 	const theme = getComputedStyle(document.documentElement);
 	const MARK_COLOR = theme.getPropertyValue("--mark").trim() || "#1463ff";
 	const MARK_FILL = theme.getPropertyValue("--mark-fill").trim() || "rgba(20,99,255,0.10)";
@@ -261,6 +266,9 @@
 		const s = state.summary;
 		document.title = s.title;
 		el.title.textContent = s.title;
+		const reason = state.followupReason && state.rev === state.latest ? state.followupReason : "";
+		el.followupReason.textContent = reason;
+		el.followupReason.hidden = !reason;
 		const chips = [chip("제품", s.product.name || s.product.key), chip("기능", s.feature.branch)];
 		if (isReport()) chips.push('<span class="chip">보고</span>');
 		const started = sessionStart();
@@ -353,6 +361,7 @@
 		forgetListening();
 		state.rev = n;
 		state.readOnly = n !== state.latest;
+		renderHeader();
 		if (replace) {
 			const url = new URL(location.href);
 			url.searchParams.set("rev", String(n));
@@ -362,6 +371,8 @@
 		await loadBoard(n);
 		if (state.rev !== n) return;
 		renderTabs();
+		// The default line belongs to the newest revision only: tell the server which one is on screen now.
+		markViewed();
 		renderCause();
 		renderDecide();
 		renderMarks();
@@ -1707,6 +1718,7 @@
 		state.summary = data.summary;
 		state.revs = data.revs;
 		state.latest = data.summary.rev;
+		state.followupReason = data.followupReason ?? null;
 		const fresh = [];
 		for (const ev of data.events) {
 			if (ev.seq <= state.lastSeq) continue;
@@ -1741,8 +1753,15 @@
 		}
 		if (document.visibilityState !== "visible") return;
 		try {
+			const before = state.latest;
 			const data = await api(`/api/p/${encodeURIComponent(id)}?since=${state.lastSeq}`);
 			const fresh = absorb(data);
+			state.default = data.default ?? null;
+			if (state.latest !== before) {
+				// A newer revision: its page view is told again, and the old revision's line goes until that answer comes.
+				showDefaultLine(null);
+				markViewed();
+			}
 			if (fresh.length) applyFresh(fresh);
 			else renderHeader();
 			syncDraft(data.draft);
@@ -2226,6 +2245,61 @@
 		el.fab.hidden = true;
 	}
 
+	function localTime(iso) {
+		return new Intl.DateTimeFormat("ko-KR", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Seoul" }).format(new Date(iso));
+	}
+
+	// Opening the Review is a view: the server keeps the newest one, which a follow-up reads as "viewed" (README "Follow-ups").
+	// Sent once per revision the page absorbs, naming it; never retried, and a send that fails only leaves this view unrecorded.
+	function markViewed() {
+		const rev = state.rev;
+		const headers = window.__vbSendHeaders || DEFAULT_HEADERS;
+		fetch(`/api/p/${encodeURIComponent(id)}/viewed`, { method: "POST", headers, body: JSON.stringify({ rev }), keepalive: true })
+			.then((res) => res.json())
+			.then(async (result) => {
+				// An answer for a revision the page has moved past says nothing about the one on screen.
+				if (rev !== state.rev) return;
+				if (result.proceedAt || !result.offer) return showDefaultLine(result.proceedAt);
+				// The default counts as shown only once its line is on screen: draw it, let two frames paint it, then confirm (README "Board wake").
+				showDefaultLine(result.offer);
+				await painted();
+				if (rev !== state.rev) return;
+				let res;
+				try {
+					res = await fetch(`/api/p/${encodeURIComponent(id)}/shown`, { method: "POST", headers, body: JSON.stringify({ rev, source: "page", proceedAt: result.offer }) });
+				} catch (error) {
+					// A lost answer may hide an accepted confirmation, whose stored time is never earlier than the line: keep it.
+					console.error("shown", error);
+					return;
+				}
+				const confirmed = res.ok ? await res.json().catch(() => null) : null;
+				if (rev !== state.rev) return;
+				// Refused: nothing will proceed, so the line goes. Accepted: the stored time, never earlier than the line.
+				if (!res.ok) showDefaultLine(null);
+				else if (confirmed?.proceedAt) showDefaultLine(confirmed.proceedAt);
+			})
+			.catch((error) => {
+				console.error("viewed", error);
+				showDefaultLine(null);
+			});
+	}
+
+	// Two animation frames: the line drawn before this call has been painted.
+	function painted() {
+		return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+	}
+
+	// The proceed line for the newest revision's default; hidden and cleared when there is no proceed time or no default.
+	function showDefaultLine(proceedAt) {
+		if (proceedAt && state.default?.text && state.rev === state.latest) {
+			el.defaultLine.textContent = `답이 없으면 ${localTime(proceedAt)}에 ${state.default.text}로 진행해요.`;
+			el.defaultLine.hidden = false;
+		} else {
+			el.defaultLine.textContent = "";
+			el.defaultLine.hidden = true;
+		}
+	}
+
 	async function init() {
 		if (!id) {
 			showLoadError("Review를 찾을 수 없습니다.");
@@ -2239,6 +2313,7 @@
 			showLoadError(error.status === 404 ? "Review를 찾을 수 없습니다." : "Review를 불러오지 못했습니다.");
 			return;
 		}
+		state.default = data.default ?? null;
 		absorb(data);
 		state.closed = data.summary.status === "closed";
 		const closedEvent = state.events.find((ev) => ev.type === "closed");

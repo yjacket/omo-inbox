@@ -12,17 +12,27 @@ import { feedbackMessage, pendingNotice, footerText } from "./message.mjs";
 import { createStore } from "./store.mjs";
 import { createPusher } from "./push.mjs";
 import { createThreads, writeJson } from "./threads.mjs";
-import { buildLineRequest, buildRepairRequest, buildSummaryRequest, finalizeLine, finalizeSummary, heuristicSummary, lintSummary, validateSummary } from "./summary.mjs";
+import { buildFollowupRequest, buildLineRequest, buildRepairRequest, buildSummaryRequest, clip, finalizeLine, finalizeSummary, heuristicSummary, lintSummary, validateFollowup, validateSummary } from "./summary.mjs";
 import { createStallWatch, stallMsFrom } from "./stall.mjs";
 import { redact } from "./redact.mjs";
-import { buildPushPayload, cacheReminderAt, createScheduler, pushPlan, summaryWaitDeadline, topicFor, CACHE_LEAD_MINUTES } from "./policy.mjs";
+import { buildPushPayload, cacheReminderAt, createScheduler, pushPlan, summaryWaitDeadline, topicFor, CACHE_LEAD_MINUTES, MAX_BODY, MAX_TITLE, OPEN_ACTION, TITLE_PREFIX } from "./policy.mjs";
 import { isExpired, noticeItemInput, validateNotice } from "./notices.mjs";
 import { createReopener, uuidv7 } from "./reopen.mjs";
 import { createOrgRuntime } from "./org-http.mjs";
+import { autonomyAllowed, proceedTime } from "./followup.mjs";
 import { computeNext, finalText, planSlugOf, validateProviderActions } from "./next.mjs";
+import { tzOffsetMin } from "./org/policy.mjs";
 import { probeFacts } from "./facts.mjs";
 import { buildBrief } from "./brief.mjs";
 import { holdStart, markBound, pidAlive, releaseStart, startingServer } from "./launch.mjs";
+import { createViews } from "./views.mjs";
+import { createFollowupSwitches } from "./followup-switches.mjs";
+import { contract } from "./followup.mjs";
+import { createFollowupSweep } from "./followup-sweep.mjs";
+import { orgHome, orgPaths } from "./org/paths.mjs";
+import { usableRoutine, validateProfile } from "./org/owner.mjs";
+import { loadPolicy } from "./org/policy.mjs";
+import { OrgError, readJson } from "./org/store.mjs";
 
 const BODY_LIMIT = 30 * 1024 * 1024;
 const URL_LIMIT = 30000;
@@ -70,6 +80,10 @@ const OVERDUE_LIMIT_MS = 60 * 60_000;
 const DEFAULT_SUMMARY = { enabled: true, models: ["anthropic-subscription/claude-sonnet-5", "chatgpt-subscription/gpt-6-luna-fast", "anthropic-subscription/claude-haiku-4-5"] };
 const THREAD_EXTRA_KEYS = ["sessionName", "lastRequest", "model", "sessionFile"];
 const THREAD_META_KEYS = ["cwd", "firstRequest", "ended", "title", "product", "feature", "worktree", "branch", "sessionFile", "executes"];
+
+const FOLLOWUP_TICK_MS = 60_000;
+// A Review revised this soon after a session follow-up is that follow-up's rewrite.
+const FOLLOWUP_REVISE_MS = 30 * 60_000;
 
 const nonBlank = (value) => typeof value === "string" && value.trim() !== "";
 const HANGUL_RE = /[가-힣]/;
@@ -144,8 +158,10 @@ function episodeFinalOf(item) {
 	return episode && typeof episode === "object" && typeof episode.closeReason === "string" && episode.closeReason ? episode : null;
 }
 
+const FINAL_ITEM_KINDS = new Set(["turn", "done", "blocked"]);
+
 function isFinal(item) {
-	return (item?.kind === "turn" || item?.kind === "done" || item?.kind === "blocked") && item?.policy === "needs-you";
+	return FINAL_ITEM_KINDS.has(item?.kind) && item?.policy === "needs-you";
 }
 
 // The thread payload stays small: progress lines and episode finals keep their request but lose
@@ -300,6 +316,8 @@ export function createServer({
 	pusher = null,
 	setTimer = setTimeout,
 	clearTimer = clearTimeout,
+	setEvery = setInterval,
+	clearEvery = clearInterval,
 	onIdle = () => {},
 	reopener = null,
 	onNextComputed = () => {},
@@ -353,6 +371,8 @@ export function createServer({
 	const summaryConfig = { ...DEFAULT_SUMMARY, ...(cfg.summary && typeof cfg.summary === "object" ? cfg.summary : {}) };
 	const cacheLeadMinutes = Number.isFinite(cfg.cacheLeadMinutes) && cfg.cacheLeadMinutes >= 0 ? cfg.cacheLeadMinutes : CACHE_LEAD_MINUTES;
 	const threads = createThreads({ home, now, isLive: (sid) => isLive(sid), isRecent: (sid) => isRecent(sid) });
+	const views = createViews({ file: path.join(dir.data, "views.json"), now });
+	const followupSwitches = createFollowupSwitches({ file: path.join(dir.data, "followup-switches.json") });
 	const scheduler = createScheduler({ now: nowMs, setTimer, clearTimer, log: (line) => appendLog(dir.logs, line) });
 	const stall = createStallWatch({ setTimer, clearTimer, now: nowMs, stallMs: stallMsFrom(cfg, process.env), onFire: (sid, key) => stallFire(sid, key) });
 	// itemId -> when the model summary was asked for; itemIds whose push is parked until it arrives.
@@ -499,6 +519,60 @@ export function createServer({
 		log: (line) => appendLog(dir.logs, `org: ${line}`),
 	});
 
+	const orgDir = orgHome(env, undefined, home);
+	const orgFiles = orgPaths(orgDir);
+	const followupSweep = createFollowupSweep({
+		home,
+		threads,
+		store,
+		views,
+		live: isLive,
+		loadPolicy: () => loadPolicy(readJson(orgFiles.policy, {})),
+		switchLookup: (sid, policy) => followupSwitches.effective(sid, policy),
+		loadRoutine: () => usableRecord(orgFiles.routine, usableRoutine),
+		nowMs,
+		orgHomeDir: orgDir,
+	});
+	let followupTimer = null;
+
+	// A record that is missing, broken or refused by `usable` counts as absent.
+	function usableRecord(file, usable) {
+		try {
+			const value = readJson(file, null);
+			return value !== null && usable(value) ? value : null;
+		} catch (error) {
+			if (!(error instanceof OrgError)) throw error;
+			return null;
+		}
+	}
+
+	function ownerProfile() {
+		const profile = usableRecord(orgFiles.profile, (value) => validateProfile(value).length === 0);
+		return profile ? [...profile.preferences, ...profile.corrections].map(({ text }) => text) : [];
+	}
+
+	function proposalDefault(id) {
+		const events = store.get(id).events;
+		const latest = [...events].reverse().find((event) => ["submitted", "revised", "feedback"].includes(event.type));
+		return latest?.type === "revised" ? latest.default ?? null : null;
+	}
+
+	// When a shown Review default may proceed: a page confirmation counts at once, a phone display from the end of quiet hours (README "Board wake").
+	// The latest of the given ISO times; values that are not times are skipped.
+	function laterIso(...values) {
+		const times = values.map((value) => (typeof value === "string" ? Date.parse(value) : Number.NaN)).filter(Number.isFinite);
+		return new Date(Math.max(...times)).toISOString();
+	}
+
+	// Fixed when the default is shown and stored with it, so a later policy change never moves it.
+	function proceedAtFor(atMs, source) {
+		const policy = loadPolicy(readJson(orgFiles.policy, {}));
+		const ms = source === "display"
+			? proceedTime(atMs, { policy, routine: usableRecord(orgFiles.routine, usableRoutine) }).proceedAt
+			: atMs + policy.nudge.vetoMin * 60_000;
+		return new Date(ms).toISOString();
+	}
+
 	function proposalMessage(title, body, id) {
 		return { title, body, url: `/p/${id}`, tag: `inbox-${id}` };
 	}
@@ -598,7 +672,9 @@ export function createServer({
 		scheduler.cancel(`wait:${itemId}`);
 		track(
 			Promise.resolve()
-				.then(() => push.notify(buildPushPayload(item, view.thread, item.summary?.summary ?? null, options), { topic: topicFor(item.session) }))
+				.then(() => push.notify(item.meta?.restates
+					? followupPushPayload(item, view.thread, item.summary?.summary ?? null, item.meta.followup?.reason, options)
+					: buildPushPayload(item, view.thread, item.summary?.summary ?? null, options), { topic: topicFor(item.session) }))
 				.then(() => {
 					try {
 						threads.markPushed(itemId);
@@ -608,6 +684,115 @@ export function createServer({
 				})
 				.catch((error) => appendLog(dir.logs, `push notify failed: ${error && error.stack ? error.stack : error}`)),
 		);
+	}
+
+	// --- follow-ups (README "Follow-ups") ---------------------------------------
+
+	function runFollowups() {
+		if (closing) return;
+		let actions;
+		try {
+			actions = followupSweep.tick();
+		} catch (error) {
+			appendLog(dir.logs, `follow-up sweep failed: ${error && error.stack ? error.stack : error}`);
+			return;
+		}
+		for (const { targetId, kind, tier, form, why, guess, reason } of actions) {
+			try {
+				// The rewrite rules travel with the follow-up, so the session gets the same text the summary model does.
+				const rules = contract(form);
+				if (kind === "board") store.writeFollowupMailbox(targetId, { tier, form, why, guess, reason, contract: rules });
+				else threads.writeAnswerMailbox(targetId, null, { type: "followup", tier, form, why, guess, reason, contract: rules });
+			} catch (error) {
+				appendLog(dir.logs, `follow-up mailbox failed for ${targetId}: ${error && error.stack ? error.stack : error}`);
+			}
+		}
+	}
+
+	// The item's newest follow-up while its rewrite is still owed. An item never repeats a form, so the form names the
+	// follow-up; read from the stored events, so a restart neither loses the request nor pushes a rewrite twice.
+	function owedFollowup(item) {
+		const sent = item.followups.at(-1);
+		if (!sent) return null;
+		const { events } = threads.getThread(item.session);
+		return events.some((event) => event.type === "summary" && event.itemId === item.itemId && event.followup?.form === sent.form) ? null : sent;
+	}
+
+	function followupRequestOf(item) {
+		const sent = item.status === "open" ? owedFollowup(item) : null;
+		if (!sent) return null;
+		return buildFollowupRequest(item, summaryThread(item.session), {
+			contractText: contract(sent.form),
+			profile: ownerProfile(),
+			reason: sent.reason,
+			episodeOptions: episodeOptions(item.session, item),
+		});
+	}
+
+	const followupTitle = (title) => clip(`${TITLE_PREFIX}다시 정리했어요: ${redact(title)}`, MAX_TITLE);
+
+	function handleFollowupSummary(res, item, body) {
+		const sent = item.followups.at(-1);
+		if (!sent) return sendJson(res, 409, { error: "no_followup" });
+		const validated = validateFollowup(body.text, item);
+		if (!validated) {
+			return sendJson(res, 200, { ok: false });
+		}
+		const owed = owedFollowup(item) !== null;
+		const { form, why, guess, reason } = sent;
+		const summary = finalizeSummary(validated, item, summaryThread(item.session), { followup: true });
+		threads.addSummary(item.itemId, summary, "model", typeof body.model === "string" ? body.model : null, false, { form, why, guess, reason });
+		const refresh = isFinal(item) ? track(refreshNext(item.session, item.itemId)) : Promise.resolve();
+		if (owed) refresh.finally(() => pushFollowup(item.itemId, summary, reason));
+		return sendJson(res, 200, { ok: true, summary });
+	}
+
+	function pushFollowup(itemId, summary, reason) {
+		const item = threads.getItem(itemId);
+		const view = threads.getThread(item.session);
+		if (view.thread.hidden || item.pushSuppressed || org.personaSession(item.session)) return;
+		const options = { mode, now: nowMs(), activityAt: lastActivityAt(view.events) };
+		if (!pushPlan(item, view.thread, mode, options).push) return;
+		// A first push that is still held is replaced by this one, not sent after it.
+		if (!item.pushedAt) {
+			cancelPushes(itemId);
+			threads.markPushed(itemId);
+		}
+		notifyLater(followupPushPayload(item, view.thread, summary, reason, options), { topic: topicFor(item.session) });
+	}
+
+	// A follow-up push only opens the card: the rewrite may recommend another option than a one-tap answer would send.
+	function followupPushPayload(item, thread, summary, reason, options) {
+		const { rec, ...base } = buildPushPayload(item, thread, summary, options);
+		return {
+			...base,
+			title: followupTitle(thread.title ?? item.session),
+			body: clip(redact([reason, summary?.headline, summary?.ask].filter(Boolean).join(" ")), MAX_BODY),
+			actions: [{ ...OPEN_ACTION }],
+		};
+	}
+
+	// The session's next final after a session follow-up on one of its finals is that final's restatement (README "Follow-ups").
+	function restatementOf(sid) {
+		let view;
+		try {
+			view = threads.getThread(sid);
+		} catch {
+			return null;
+		}
+		const since = nowMs() - FOLLOWUP_REVISE_MS;
+		const asked = view.events.findLast((event) => event.type === "followup" && event.tier === "session" && Date.parse(event.at) >= since);
+		if (!asked || view.items.some((entry) => entry.meta?.restates === asked.itemId)) return null;
+		const { why, guess, form, reason } = asked;
+		return { restates: asked.itemId, followup: { why, guess, form, reason } };
+	}
+
+	function boardFollowupReason(id, revisedAt) {
+		const records = usableRecord(path.join(dir.data, "board-followups.json"), (value) => Array.isArray(value.boards?.[id]));
+		// The follow-up this revision answered: the newest one recorded before it, within 30 minutes; a later demand does not hide it.
+		const answered = records?.boards[id].findLast((record) => Date.parse(record.at) <= Date.parse(revisedAt));
+		if (!answered || typeof answered.reason !== "string" || !answered.reason) return null;
+		return Date.parse(revisedAt) - Date.parse(answered.at) <= FOLLOWUP_REVISE_MS ? answered.reason : null;
 	}
 
 	// Board items push through the desk create/revise/reply notifications, never through the scheduler.
@@ -883,7 +1068,8 @@ export function createServer({
 
 	// Dedupe, store the heuristic summary at once, arm the hold-off push and say whether the model should summarize.
 	function addItem(sid, input) {
-		const { item, created } = threads.createItem(sid, input);
+		const restating = FINAL_ITEM_KINDS.has(input?.kind) ? restatementOf(sid) : null;
+		const { item, created } = threads.createItem(sid, restating ? { ...input, meta: { ...(input.meta ?? {}), ...restating } } : input);
 		if (!created) return { item, created, summaryRequest: null };
 		const info = summaryThread(sid);
 		const stored = threads.addSummary(item.itemId, finalizeSummary(heuristicSummary(item, info), item, info), "heuristic");
@@ -896,7 +1082,12 @@ export function createServer({
 		if (episodeKey && episodeFinalOf(stored) !== null) stall.cancel(sid, episodeKey);
 		let summaryRequest = null;
 		if (wantsSummary(stored)) {
-			summaryRequest = stored.kind === "progress" ? buildLineRequest(stored, info) : buildSummaryRequest(stored, info, episodeOptions(sid, stored));
+			const asked = stored.meta?.restates ? stored.meta.followup : null;
+			summaryRequest = stored.kind === "progress"
+				? buildLineRequest(stored, info)
+				: asked
+					? buildFollowupRequest(stored, info, { contractText: contract(asked.form), profile: ownerProfile(), reason: asked.reason, episodeOptions: episodeOptions(sid, stored) })
+					: buildSummaryRequest(stored, info, episodeOptions(sid, stored));
 		}
 		if (summaryRequest) summaryAsked.set(stored.itemId, nowMs());
 		if (isFinal(stored)) track(refreshNext(sid, stored.itemId));
@@ -955,6 +1146,25 @@ export function createServer({
 	}
 
 	async function handleThreadPost(res, req, sid, action, body, access) {
+		if (action === "followup") {
+			if (!hasAccess(access, "feedback") && !hasAccess(access, "session")) return sendJson(res, 403, { error: "forbidden" });
+			const keys = Object.keys(body);
+			if (keys.some((key) => !["rewrite", "autoProceed"].includes(key)) ||
+				keys.some((key) => body[key] !== true && body[key] !== false && body[key] !== null)) {
+				return sendJson(res, 400, { error: "bad_input" });
+			}
+			const before = followupSwitches.effective(sid, loadPolicy(readJson(orgFiles.policy, {})));
+			followupSwitches.set(sid, body);
+			const after = followupSwitches.effective(sid, loadPolicy(readJson(orgFiles.policy, {})));
+			if (before.autoProceed.on && !after.autoProceed.on) {
+				for (const board of store.waitingOnOwner()) {
+					if (board.owner !== sid) continue;
+					views.clearShown(board.id);
+					views.clearPromised(board.id);
+				}
+			}
+			return sendJson(res, 200, after);
+		}
 		if (action === "deferred") {
 			if (!guard(res, access, "session")) return;
 			const { deferId } = threads.defer(sid, body.text);
@@ -1215,6 +1425,7 @@ export function createServer({
 		if (!guard(res, access, "session")) return;
 		if (action === "summary") {
 			const item = threads.getItem(itemId);
+			if (body.followup === true) return handleFollowupSummary(res, item, body);
 			// A progress line answer is one headline only: no schema, lint or repair.
 			if (item.kind === "progress") {
 				const headline = finalizeLine(body.text);
@@ -1225,18 +1436,20 @@ export function createServer({
 				summaryAsked.delete(itemId);
 				return sendJson(res, 200, { ok: true, summary });
 			}
-			const validated = validateSummary(body.text, item);
+			// A restatement, or a simpler version of a rewritten card, stays a follow-up summary with its reason and its own recommendation.
+			const restating = item.meta?.restates ? item.meta.followup ?? null : body.simpler === true && item.summary?.followup ? item.summary.followup : null;
+			const validated = restating ? validateFollowup(body.text, item) : validateSummary(body.text, item);
 			if (!validated) return sendJson(res, 200, { ok: false });
-			const summary = finalizeSummary(validated, item, summaryThread(item.session));
-			threads.addSummary(itemId, summary, "model", typeof body.model === "string" ? body.model : null, body.simpler === true);
+			const summary = finalizeSummary(validated, item, summaryThread(item.session), { followup: Boolean(restating) });
+			threads.addSummary(itemId, summary, "model", typeof body.model === "string" ? body.model : null, body.simpler === true, restating);
 			summaryAsked.delete(itemId);
 			const refresh = isFinal(item) ? track(refreshNext(item.session, itemId)) : Promise.resolve();
 			if (pushDeferred.delete(itemId)) {
 				scheduler.cancel(`wait:${itemId}`);
 				refresh.finally(() => fireItem(itemId, { force: true }));
 			}
-			// One repair per item and request: a repair post is never linted again.
-			if (body.repair === true) return sendJson(res, 200, { ok: true, summary });
+			// One repair per item and request: a repair post is never linted again; a restatement keeps its follow-up request.
+			if (body.repair === true || restating) return sendJson(res, 200, { ok: true, summary });
 			const issues = lintSummary(body.text, item, summaryThread(item.session));
 			if (!issues.length) return sendJson(res, 200, { ok: true, summary });
 			const repairRequest = buildRepairRequest(item, summaryThread(item.session), String(body.text ?? ""), issues, episodeOptions(item.session, item));
@@ -1370,6 +1583,12 @@ export function createServer({
 				if (actionable && actionable.itemId !== openFinal?.itemId && staleNext(actionable)) track(refreshNext(sid, actionable.itemId));
 				return sendJson(res, 200, { thread: threadView(data.thread), items: liteRequests(data.items.map((item) => itemView(item, true))), events: data.events.map(eventView) });
 			}
+			if (parts[2] === "threads" && parts.length === 5 && parts[4] === "followup") {
+				if (!guard(res, access, "read")) return;
+				const sid = decodeOnce(parts[3]);
+				const policy = loadPolicy(readJson(orgFiles.policy, {}));
+				return sendJson(res, 200, followupSwitches.effective(sid, policy));
+			}
 			if (parts[2] === "threads" && parts.length === 6 && parts[4] === "episodes") {
 				if (!guard(res, access, "read")) return;
 				const sid = decodeOnce(parts[3]);
@@ -1397,7 +1616,10 @@ export function createServer({
 				if (!guard(res, access, "read")) return;
 				const itemId = decodeOnce(parts[3]);
 				expireNotices(threads.getItem(itemId).session);
-				return sendJson(res, 200, itemView(threads.getItem(itemId)));
+				const item = threads.getItem(itemId);
+				// The request carries the owner's preferences: only the session's own extension gets it.
+				const followupRequest = hasAccess(access, "session") ? followupRequestOf(item) : null;
+				return sendJson(res, 200, { ...itemView(item), ...(followupRequest ? { followupRequest } : {}) });
 			}
 			if (parts[2] === "here" && parts.length === 3) {
 				if (!guard(res, access, "session")) return;
@@ -1415,7 +1637,9 @@ export function createServer({
 				const id = decodeOnce(parts[3]);
 				const since = Number.parseInt(query.get("since") || "0", 10) || 0;
 				const data = store.get(id, { since });
-				return sendJson(res, 200, { ...data, draft: store.draft(id), url: url(id) });
+				const latestRev = data.revs.at(-1);
+				const followupReason = latestRev ? boardFollowupReason(id, latestRev.at) : null;
+				return sendJson(res, 200, { ...data, default: proposalDefault(id), ...(followupReason ? { followupReason } : {}), draft: store.draft(id), url: url(id) });
 			}
 		}
 		return sendJson(res, 404, { error: "not_found" });
@@ -1497,7 +1721,13 @@ export function createServer({
 				latest: feedback ? { seq: feedback.seq, delivery: feedback.delivery } : null,
 			};
 		});
-		const waiting = session ? store.waitingFor(session) : [];
+		const waiting = session ? store.waitingFor(session).map((item) => {
+			const shown = views.shown(item.id);
+			const enabled = followupSwitches.effective(session, loadPolicy(readJson(orgFiles.policy, {}))).autoProceed.on;
+			const proceedAt = enabled && shown && shown.rev === item.defaultRev ? shown.proceedAt : null;
+			const { defaultKind, defaultRev, ...visible } = item;
+			return { ...visible, defaultText: item.defaultText ?? null, proceedAt };
+		}) : [];
 		expireAll();
 		const noticed = pending.filter((item) => {
 			if (start && item.owner === session) return true;
@@ -1624,6 +1854,35 @@ export function createServer({
 				const saved = store.saveDraft(id, { base: body.base, rev: body.rev, comment: body.comment ?? null, answers: body.answers ?? {}, answerTexts: body.answerTexts ?? {}, marks: body.marks ?? [] });
 				return sendJson(res, 200, { v: saved.v, at: saved.at });
 			}
+			if (action === "viewed") {
+				if (!guard(res, access, "feedback")) return;
+				// An unknown Review is 404 before anything is written.
+				const shownDefault = proposalDefault(id);
+				views.mark(id);
+				// A view never marks a default shown: the page confirms through /shown after it drew the line (README "Board wake").
+				const rev = store.get(id).summary.rev;
+				const known = shownDefault ? views.shown(id) : null;
+				const enabled = store.get(id).summary.owner == null || followupSwitches.effective(store.get(id).summary.owner, loadPolicy(readJson(orgFiles.policy, {}))).autoProceed.on;
+				const proceedAt = enabled && known && known.rev === rev ? known.proceedAt : null;
+				const offer = enabled && shownDefault && !proceedAt && body.rev === rev ? laterIso(proceedAtFor(nowMs(), "page"), views.promised(id, rev)) : null;
+				return sendJson(res, 200, { ok: true, proceedAt, offer });
+			}
+			if (action === "shown") {
+				if (!guard(res, access, "feedback")) return;
+				if (!Number.isInteger(body.rev) || body.rev < 1) return sendJson(res, 400, { error: "bad_input" });
+				const data = store.get(id);
+				if (!proposalDefault(id) || data.summary.rev !== body.rev) return sendJson(res, 400, { error: "bad_input" });
+				if (data.summary.owner != null && !followupSwitches.effective(data.summary.owner, loadPolicy(readJson(orgFiles.policy, {}))).autoProceed.on) {
+					views.clearShown(id);
+					return sendJson(res, 200, { ok: true, proceedAt: null });
+				}
+				const source = body.source === "page" ? "page" : "display";
+				const at = nowMs();
+				// Never earlier than the time the owner was shown: the line the page drew, or the time the notification promised.
+				const proceedAt = laterIso(proceedAtFor(at, source), typeof body.proceedAt === "string" ? body.proceedAt : null, views.promised(id, body.rev));
+				const shown = views.markShown(id, body.rev, new Date(at).toISOString(), source, proceedAt);
+				return sendJson(res, 200, { ok: true, proceedAt: shown.proceedAt });
+			}
 			if (action === "revise") {
 				if (!guard(res, access, "session")) return;
 				return handleRevise(res, id, body);
@@ -1699,16 +1958,41 @@ export function createServer({
 	function handleRevise(res, id, body) {
 		const validated = validateBoard(body.srcDir);
 		if (!validated.ok) return sendJson(res, 400, { error: "invalid_board", details: validated.errors });
+		const defaultText = typeof body.default === "string" ? body.default.trim() : "";
+		// The Review's own session decides: the one that submitted it, else the one revising it.
+		const ownerSession = store.get(id).summary.owner ?? body.session ?? null;
+		if (defaultText && ownerSession && !followupSwitches.effective(ownerSession, loadPolicy(readJson(orgFiles.policy, {}))).autoProceed.on) {
+			return sendJson(res, 400, { error: "auto_proceed_off" });
+		}
+		const shownTitle = store.get(id).summary.title;
+		if (defaultText && !autonomyAllowed({ kind: body.kind, text: `${defaultText} ${shownTitle} ${validated.board.title} ${body.note ?? ""}` }, loadPolicy(readJson(orgFiles.policy, {})))) {
+			return sendJson(res, 400, { error: "owner_only" });
+		}
 		const summary = store.revise(id, {
 			srcDir: body.srcDir,
 			files: validated.files,
 			note: body.note ?? null,
 			session: body.session ?? null,
 			kind: validated.board.kind ?? "decision",
+			...(defaultText ? { defaultText, defaultKind: body.kind } : {}),
 		});
 		sendJson(res, 200, { summary, url: url(summary.id) });
 		const note = typeof body.note === "string" ? body.note.trim().slice(0, REPLY_BODY_LIMIT) : "";
-		notifyLater(proposalMessage(`수정본 ${summary.rev} · ${summary.title}`, note || where(summary), summary.id));
+		const followupReason = boardFollowupReason(id, store.get(id).revs.at(-1)?.at);
+		const title = followupReason ? followupTitle(summary.title) : `수정본 ${summary.rev} · ${summary.title}`;
+		const policy = loadPolicy(readJson(orgFiles.policy, {}));
+		const promisedMs = nowMs() + (policy.nudge?.vetoMin ?? 60) * 60_000;
+		const defaultLine = defaultText
+			? `답이 없으면 ${new Date(promisedMs + tzOffsetMin(policy.tz) * 60_000).toISOString().slice(11, 16)}에 ${defaultText}로 진행해요`
+			: "";
+		const bodyText = [followupReason, defaultLine, note || where(summary)].filter(Boolean).join(" ");
+		const payload = proposalMessage(title, bodyText, summary.id);
+		// The display receipt sends the promised time back, so the stored proceed time is never earlier than this push said.
+		if (defaultText) {
+			payload.shown = { proposalId: summary.id, rev: summary.rev, proceedAt: new Date(promisedMs).toISOString() };
+			views.markPromised(summary.id, summary.rev, payload.shown.proceedAt);
+		}
+		notifyLater(payload);
 		boardItem(summary, `수정본 ${summary.rev}`, note);
 	}
 
@@ -1848,6 +2132,8 @@ export function createServer({
 			appendLog(dir.logs, `stall rebuild failed: ${error && error.stack ? error.stack : error}`);
 		}
 		track(refreshStoredNexts());
+		followupTimer = setEvery(runFollowups, FOLLOWUP_TICK_MS);
+		followupTimer?.unref?.();
 		return { port: actualPort };
 	}
 
@@ -1881,6 +2167,7 @@ export function createServer({
 		closing = true;
 		track(org.close());
 		scheduler.stop();
+		clearEvery(followupTimer);
 		stall.clear();
 		try {
 			publisher.stop();

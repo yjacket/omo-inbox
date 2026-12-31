@@ -8,8 +8,8 @@ import { OrgError } from "./store.mjs";
  * no file access and no clock read; times arrive as epoch milliseconds.
  */
 
-const FORMS = ["short", "split", "full", "timing", "medium", "default-veto"];
-const FORM_BY_GUESS = {
+export const FORMS = ["short", "split", "full", "timing", "medium", "default-veto"];
+export const FORM_BY_GUESS = {
 	too_long: "short",
 	unclear: "split",
 	missing_info: "full",

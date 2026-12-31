@@ -20,6 +20,7 @@ const MAX_ANSWER_VALUE = 1000;
 // Every question's `직접 입력` option (README "Board schema"); its answer's text sits in `answerTexts` under the question id.
 const CUSTOM_VALUE = "custom";
 const MAX_CUSTOM_TEXT = 2000;
+const MAX_DEFAULT_TEXT = 200;
 
 const isPlainObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
 
@@ -366,13 +367,16 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		return { summary: summaryOf(entry), existing: false };
 	}
 
-	function revise(id, { srcDir, files = [], note = null, session = null, kind = "decision" } = {}) {
+	function revise(id, { srcDir, files = [], note = null, session = null, kind = "decision", defaultText = null, defaultKind = null } = {}) {
 		const entry = openEntry(id);
 		if ((kind ?? "decision") !== (entry.proposal.kind ?? "decision")) throw fail("bad_input", "kind");
 		const rev = revOf(entry) + 1;
 		const hash = hashFiles(srcDir, files);
 		copyRevision(entry.dir, srcDir, files, rev);
-		writeEvent(entry, { seq: entry.nextSeq, type: "revised", at: now().toISOString(), rev, note: note ?? null, session, hash });
+		const text = typeof defaultText === "string" ? defaultText.trim() : "";
+		const shownKind = typeof defaultKind === "string" ? defaultKind.trim() : "";
+		const shown = text && shownKind && text.length <= MAX_DEFAULT_TEXT ? { default: { text, kind: shownKind } } : {};
+		writeEvent(entry, { seq: entry.nextSeq, type: "revised", at: now().toISOString(), rev, note: note ?? null, session, hash, ...shown });
 		return summaryOf(entry);
 	}
 
@@ -591,6 +595,15 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		return file;
 	}
 
+	// A follow-up goes to the board owner's folder under the name a feedback at the next seq would take; no owner, no file.
+	function writeFollowupMailbox(proposalId, { tier, form, why, guess, reason, contract } = {}) {
+		const entry = getEntry(proposalId);
+		const owner = ownerOf(entry);
+		if (owner == null) return false;
+		writeJson(inboxPath(owner, proposalId, entry.nextSeq), { v: 1, type: "followup", proposalId, tier, form, why, guess, reason, contract });
+		return true;
+	}
+
 	function withDelivery(entry, event) {
 		if (event.type !== "feedback") return event;
 		const nothingToDeliver = event.verdict === "ack" && !event.comment && (!event.marks || event.marks.length === 0);
@@ -705,6 +718,12 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		return { mine, theirs, pending };
 	}
 
+	// The default a Review shows: the last submitted, revised or feedback event's default when that event is a revised event with one.
+	function defaultOf(event) {
+		const shown = event && event.type === "revised" && event.default ? event : null;
+		return { defaultText: shown ? shown.default.text : null, defaultKind: shown ? shown.default.kind : null, defaultRev: shown ? shown.rev : null };
+	}
+
 	function waitingFor(session) {
 		if (typeof session !== "string" || !session) return [];
 		const items = [];
@@ -722,6 +741,7 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 				status: summary.status,
 				since: lastEvent.at,
 				seq: summary.status === "theirs" ? feedback.seq : null,
+				...defaultOf(lastEvent),
 			});
 		}
 		return items.sort((a, b) => a.since < b.since ? -1 : a.since > b.since ? 1 : 0);
@@ -734,7 +754,7 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 			const summary = summaryOf(entry);
 			if (summary.kind !== "decision" || summary.status !== "mine") continue;
 			const lastEvent = [...entry.events].reverse().find((event) => ["submitted", "revised", "feedback"].includes(event.type));
-			items.push({ id: summary.id, title: summary.title, owner: summary.owner, product: summary.product.key, since: lastEvent ? lastEvent.at : summary.created });
+			items.push({ id: summary.id, title: summary.title, owner: summary.owner, product: summary.product.key, since: lastEvent ? lastEvent.at : summary.created, ...defaultOf(lastEvent) });
 		}
 		return items.sort((a, b) => a.since < b.since ? -1 : a.since > b.since ? 1 : 0);
 	}
@@ -778,6 +798,7 @@ export function createStore({ dataDir, inboxDir, now = () => new Date(), rand } 
 		draft,
 		saveDraft: writing(saveDraft),
 		writeInbox: writing(writeInbox),
+		writeFollowupMailbox: writing(writeFollowupMailbox),
 		get,
 		board,
 		list,

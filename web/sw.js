@@ -102,6 +102,22 @@ async function handleClick(payload, action, fetchImpl, clientsImpl) {
 	return { answered: false, opened: true, focused, url };
 }
 
+async function reportShown(data, fetchImpl) {
+	if (!data || !data.shown || typeof fetchImpl !== "function") return false;
+	const { proposalId, rev, proceedAt } = data.shown;
+	if (typeof proposalId !== "string" || !Number.isInteger(rev)) return false;
+	try {
+		const res = await fetchImpl(`/api/p/${encodeURIComponent(proposalId)}/shown`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-inbox": "1" },
+			body: JSON.stringify({ rev, source: "display", proceedAt }),
+		});
+		return Boolean(res && res.ok);
+	} catch {
+		return false;
+	}
+}
+
 // Everything below runs in the service worker only; importing this file in Node registers nothing.
 const inWorkerContext = typeof self !== "undefined" && self !== null && typeof self.addEventListener === "function";
 
@@ -132,11 +148,11 @@ if (inWorkerContext) {
 			body: data.body || "",
 			tag: data.tag || undefined,
 			renotify: typeof data.renotify === "boolean" ? data.renotify : Boolean(data.tag),
-			data: { url: data.url || "/", itemId: data.itemId || null, rec: data.rec || null },
+			data: { url: data.url || "/", itemId: data.itemId || null, rec: data.rec || null, shown: data.shown || null },
 		};
 		if (Array.isArray(data.actions) && data.actions.length) options.actions = data.actions;
 		if (typeof data.badge === "number") self.registration.setAppBadge?.(data.badge);
-		event.waitUntil(self.registration.showNotification(data.title || "Inbox", options));
+		event.waitUntil(self.registration.showNotification(data.title || "Inbox", options).then(() => reportShown(options.data, doFetch)));
 	});
 
 	self.addEventListener("notificationclick", (event) => {
@@ -146,4 +162,4 @@ if (inWorkerContext) {
 	});
 }
 
-export { handleClick };
+export { handleClick, reportShown };

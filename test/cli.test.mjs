@@ -140,6 +140,26 @@ function waitForText(child, marker, timeoutMs = 15000) {
 	});
 }
 
+test("revise --default requires both default text and kind", async (t) => {
+	const ctx = await setup(t);
+	const dir = makeBoard(path.join(ctx.repo, "default-flags"));
+	const id = idOf(await runCli(ctx, ["submit", dir, "--title", "기본값"]));
+	const result = await runCli(ctx, ["revise", id, dir, "--default", "계속 진행"]);
+	assert.equal(result.code, 1);
+	assert.match(result.stderr, /--default text --kind k/);
+	let detail = JSON.parse((await runCli(ctx, ["show", id, "--json"])).stdout);
+	assert.equal(detail.events.some((event) => event.type === "revised"), false);
+	const allowed = await runCli(ctx, ["revise", id, dir, "--default", "계속 진행", "--kind", "plain"]);
+	assert.equal(allowed.code, 0, allowed.stderr);
+	detail = JSON.parse((await runCli(ctx, ["show", id, "--json"])).stdout);
+	assert.deepEqual(detail.events.find((event) => event.type === "revised").default, { text: "계속 진행", kind: "plain" });
+	const refused = await runCli(ctx, ["revise", id, dir, "--default", "배포", "--kind", "plain"]);
+	assert.equal(refused.code, 2);
+	assert.match(refused.stderr, /이 결정은 오너만 정합니다: 기본값 없이 답을 기다리세요/);
+	detail = JSON.parse((await runCli(ctx, ["show", id, "--json"])).stdout);
+	assert.equal(detail.events.filter((event) => event.type === "revised").length, 1);
+});
+
 test("submit prints the id and url lines", async (t) => {
 	const ctx = await setup(t);
 	const dir = makeBoard(path.join(ctx.repo, "proto"));
